@@ -1,0 +1,7 @@
+.venv
+.vscode
+*.egg-info/
+src/depth_pro.egg-info/
+src/depth_pro/__pycache__/
+src/depth_pro/network/__pycache__/
+checkpoints/
