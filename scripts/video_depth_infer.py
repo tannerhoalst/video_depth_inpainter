@@ -46,18 +46,35 @@ def create_lut(device: torch.device) -> torch.Tensor:
 
 
 def depth_to_colormap_cuda(depth: torch.Tensor, lut: torch.Tensor) -> torch.Tensor:
-    """depth: [H,W] or [1,H,W] float32 CUDA; lut: [256,3] uint8 CUDA -> CHW uint8."""
+    """
+    Convert depth (meters) to a uint8 RGB colormap image on CUDA.
+    Uses the same non-inverted normalization logic as the working image script.
+    """
     if depth.dim() == 2:
         depth = depth.unsqueeze(0)
     finite = torch.isfinite(depth)  # bool mask; avoids uint8 deprecation warning
-    if finite.any():
-        d = depth[finite]
-        vmin = torch.quantile(d, 0.02)
-        vmax = torch.quantile(d, 0.98)
-    else:
-        vmin, vmax = torch.tensor(0.0, device=depth.device), torch.tensor(1.0, device=depth.device)
-    scale = (depth - vmin) / (vmax - vmin + 1e-8)
-    scale = torch.clamp(scale, 0, 1)
+    
+    if not finite.any():
+        H, W = depth.shape[-2], depth.shape[-1]
+        return torch.zeros((3, H, W), device=depth.device, dtype=torch.uint8)
+
+    d = depth[finite]
+    # Robust normalization to reduce outlier influence.
+    vmin = torch.quantile(d, 0.02)
+    vmax = torch.quantile(d, 0.98)
+    
+    # Safety check
+    if vmax <= vmin:
+        vmin = torch.min(d)
+        vmax = torch.max(d)
+        
+    # Calculate scale (0 for vmin (close), 1 for vmax (far)) - NO INVERSION.
+    scale_raw = (depth - vmin) / (vmax - vmin + 1e-8)
+    scale = torch.clamp(scale_raw, 0, 1)
+    
+    # Handle non-finite values (map to index 0, which is black/purple)
+    scale[~finite] = 0.0 
+    
     idx = (scale * 255).to(torch.long).squeeze(0)  # HxW long for safe indexing
     rgb = lut[idx]  # HxWx3
     return rgb.permute(2, 0, 1).contiguous()  # CHW uint8
@@ -227,14 +244,26 @@ def main() -> None:
             else:
                 vis_chw = depth_to_colormap_cuda(depth, lut)  # CHW uint8
                 vis_hwc = vis_chw.permute(1, 2, 0).contiguous()
-                # ABGR: alpha=255, B,G,R
+                
+                # NVENC expects ABGR; build tensor in that exact channel order.
                 alpha = torch.full(
                     (vis_hwc.shape[0], vis_hwc.shape[1], 1),
                     255,
                     dtype=torch.uint8,
                     device=vis_hwc.device,
                 )
-                abgr = torch.cat([alpha, vis_hwc[..., 2:3], vis_hwc[..., 1:2], vis_hwc[..., 0:1]], dim=2)
+                
+                # vis_hwc is R,G,B (indices 0, 1, 2). 
+                # Concatenate as A,B,G,R to satisfy the "ABGR" encoder input.
+                abgr = torch.cat(
+                    [
+                        alpha,                       # A
+                        vis_hwc[..., 2:3],           # B (from vis_hwc index 2)
+                        vis_hwc[..., 1:2],           # G (from vis_hwc index 1)
+                        vis_hwc[..., 0:1]            # R (from vis_hwc index 0)
+                    ],
+                    dim=2
+                )
                 packet = encode_frame(encoder, abgr)
                 if packet:
                     outfile.write(packet)
@@ -280,7 +309,6 @@ def main() -> None:
             print(f"Remux to MP4 failed; raw stream left at: {raw_path}")
     elif args.format == "npy":
         print(f"Wrote per-frame depth .npy maps to: {npy_dir}")
-
 
 if __name__ == "__main__":
     main()
