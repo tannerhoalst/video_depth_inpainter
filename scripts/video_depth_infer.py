@@ -245,7 +245,8 @@ def main() -> None:
                 vis_chw = depth_to_colormap_cuda(depth, lut)  # CHW uint8
                 vis_hwc = vis_chw.permute(1, 2, 0).contiguous()
                 
-                # NVENC expects ABGR; build tensor in that exact channel order.
+                # NVENC expects ABGR. We PRE-SWAP R and B channels here 
+                # so the downstream player (which swaps them back) displays them correctly as RGB.
                 alpha = torch.full(
                     (vis_hwc.shape[0], vis_hwc.shape[1], 1),
                     255,
@@ -254,13 +255,13 @@ def main() -> None:
                 )
                 
                 # vis_hwc is R,G,B (indices 0, 1, 2). 
-                # Concatenate as A,B,G,R to satisfy the "ABGR" encoder input.
+                # Concatenate as A,R,G,B in the ABGR input slots:
                 abgr = torch.cat(
                     [
                         alpha,                       # A
-                        vis_hwc[..., 2:3],           # B (from vis_hwc index 2)
-                        vis_hwc[..., 1:2],           # G (from vis_hwc index 1)
-                        vis_hwc[..., 0:1]            # R (from vis_hwc index 0)
+                        vis_hwc[..., 0:1],           # R -> sent to the encoder's B slot
+                        vis_hwc[..., 1:2],           # G -> sent to the encoder's G slot
+                        vis_hwc[..., 2:3]            # B -> sent to the encoder's R slot
                     ],
                     dim=2
                 )
