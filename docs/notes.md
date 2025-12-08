@@ -27,3 +27,15 @@ python scripts/video_depth_infer.py \
     --preset P5 \
     --surface-count 8
 ```
+
+Project Title: Temporal Refinement of Metric Depth for VR via State-Space Models (Mamba)
+
+Bullet Points for your Resume:
+
+ - Designed a modular pipeline to convert SOTA monocular depth (Depth Pro) into temporally stable video depth for VR, eliminating flicker while preserving metric scale.
+
+ - Engineered a custom "Confidence Discriminator" using texture-weighted stereo supervision to detect geometric anomalies in featureless regions (eg. white walls).
+
+ - Implemented a Mamba (SSM) residual generator with state-passing for infinite-context inference, outperforming standard sliding-window approaches.
+
+ - Solved "Identity Collapse" using a synthetic noise injection strategy and self-distillation, reducing temporal flicker energy (Eflicker​) by X% while maintaining <1% metric error.
