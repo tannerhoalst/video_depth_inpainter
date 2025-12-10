@@ -1,23 +1,25 @@
 [project]
 name = "depth_pro"
 version = "0.1"
-description = "Inference/Network/Model code for Apple Depth Pro monocular depth estimation."
+description = "Inference/Network/Model code for Apple Depth Pro monocular video depth estimation."
 readme = "README.md"
 dependencies = [
-    "torch==2.9.1+cu130",
-    "torchvision==0.24.1+cu130",
+    "torch>=2.10.0.dev",
+    "torchvision>=0.25.0.dev",
     "timm==1.0.22",
     "numpy>=2.0.0",
     "pillow_heif==1.1.1",
     "matplotlib==3.10.7",
+    "xformers",
+    "pycuda",
+    "pynvvideocodec",
 ]
-
 [project.scripts]
 depth-pro-run = "depth_pro.cli:run_main"
 
 [project.urls]
 Homepage = "https://github.com/apple/ml-depth-pro"
-Repository = "https://github.com/apple/ml-depth-pro"
+Repository = "https://github.com/tannerhoalst/depth"
 
 [build-system]
 requires = ["setuptools", "setuptools-scm"]
@@ -32,7 +34,7 @@ exclude = [
     "**/node_modules",
     "**/__pycache__",
 ]
-pythonVersion = "3.9"
+pythonVersion = "3.12"
 
 [tool.pytest.ini_options]
 minversion = "6.0"
@@ -56,4 +58,4 @@ extend-exclude = [
     "third_party",
 ]
 src = ["depth_pro", "tests"]
-target-version = "py39"
+target-version = "py312"

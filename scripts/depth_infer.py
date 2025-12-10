@@ -17,6 +17,35 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--out", type=Path, default=None,
                         help="Output file (.npy for raw depth, or .png/.jpg to save a visualization). "
                         "Defaults to <image>.depth.npy")
+    parser.add_argument(
+        "--device",
+        default="auto",
+        choices=["auto", "cuda", "cpu", "mps"],
+        help="Device to run on. Defaults to CUDA if available.",
+    )
+    parser.add_argument(
+        "--precision",
+        default="auto",
+        choices=["auto", "float32", "bfloat16", "float16"],
+        help="Autocast precision for inference. 'auto' picks bfloat16 on CUDA.",
+    )
+    parser.add_argument(
+        "--compile",
+        action="store_true",
+        help="Enable torch.compile for faster inference (CUDA only).",
+    )
+    parser.add_argument(
+        "--no-channels-last",
+        dest="channels_last",
+        action="store_false",
+        help="Disable channels-last memory layout.",
+    )
+    parser.add_argument(
+        "--no-flash-attn",
+        dest="flash_attn",
+        action="store_false",
+        help="Disable flash/scaled-dot-product attention kernels.",
+    )
     return parser.parse_args()
 
 
@@ -25,7 +54,30 @@ def main() -> None:
     image_path = args.image
     out_path = args.out or image_path.with_suffix(".depth.npy")
 
-    model, transform = depth_pro.create_model_and_transforms()
+    device = (
+        torch.device("cuda")
+        if args.device == "auto" and torch.cuda.is_available()
+        else torch.device(args.device)
+    )
+
+    prec_map = {
+        "float32": torch.float32,
+        "bfloat16": torch.bfloat16,
+        "float16": torch.float16,
+    }
+    if args.precision == "auto":
+        autocast_dtype = torch.bfloat16 if device.type == "cuda" else torch.float32
+    else:
+        autocast_dtype = prec_map[args.precision]
+
+    model, transform = depth_pro.create_model_and_transforms(
+        device=device,
+        precision=None,  # keep weights in FP32; rely on autocast for speed.
+        autocast_dtype=autocast_dtype,
+        enable_flash_attention=args.flash_attn,
+        compile_model=args.compile and device.type == "cuda",
+        channels_last=args.channels_last and device.type == "cuda",
+    )
     model.eval()
 
     image, _, f_px = depth_pro.load_rgb(image_path)

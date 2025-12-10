@@ -36,6 +36,17 @@ def parse_args() -> argparse.Namespace:
         default=0,
         help="NVENC surface pool size (0 = driver default).",
     )
+    parser.add_argument(
+        "--precision",
+        default="auto",
+        choices=["auto", "float32", "bfloat16", "float16"],
+        help="Autocast precision for inference. 'auto' picks bfloat16 on CUDA.",
+    )
+    parser.add_argument(
+        "--compile",
+        action="store_true",
+        help="Enable torch.compile for the depth model (CUDA only). First iteration will recompile.",
+    )
     return parser.parse_args()
 
 
@@ -163,7 +174,22 @@ def main() -> None:
 
         lut = create_lut(device)
 
-        model, _ = depth_pro.create_model_and_transforms(device=device)
+        prec_map = {
+            "float32": torch.float32,
+            "bfloat16": torch.bfloat16,
+            "float16": torch.float16,
+        }
+        if args.precision == "auto":
+            autocast_dtype = torch.bfloat16 if device.type == "cuda" else torch.float32
+        else:
+            autocast_dtype = prec_map[args.precision]
+
+        model, _ = depth_pro.create_model_and_transforms(
+            device=device,
+            precision=None,  # keep weights in FP32 for stability
+            autocast_dtype=autocast_dtype,
+            compile_model=args.compile and device.type == "cuda",
+        )
         model = model.to(device).eval()
 
         if args.format == "mp4":

@@ -7,6 +7,9 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Mapping, Optional, Tuple, Union
 
+from contextlib import nullcontext
+import logging
+
 import torch
 from torch import nn
 from torchvision.transforms import (
@@ -22,6 +25,7 @@ from .network.encoder import DepthProEncoder
 from .network.fov import FOVNetwork
 from .network.vit_factory import VIT_CONFIG_DICT, ViTPreset, create_vit
 
+LOGGER = logging.getLogger(__name__)
 
 @dataclass
 class DepthProConfig:
@@ -71,22 +75,42 @@ def create_backbone_model(
 
 def create_model_and_transforms(
     config: DepthProConfig = DEFAULT_MONODEPTH_CONFIG_DICT,
-    device: torch.device = torch.device("cpu"),
-    precision: torch.dtype = torch.float32,
+    device: Union[torch.device, str, None] = None,
+    precision: Optional[torch.dtype] = None,
+    autocast_dtype: Optional[torch.dtype] = None,
+    enable_flash_attention: bool = True,
+    compile_model: bool = False,
+    channels_last: bool = True,
 ) -> Tuple[DepthPro, Compose]:
     """Create a DepthPro model and load weights from `config.checkpoint_uri`.
 
     Args:
     ----
         config: The configuration for the DPT model architecture.
-        device: The optional Torch device to load the model onto, default runs on "cpu".
-        precision: The optional precision used for the model, default is FP32.
+        device: Torch device to load the model onto. If None, pick CUDA when available.
+        precision: Optional model parameter precision. If None, keep weights in FP32.
+        autocast_dtype: Optional dtype for autocast during inference (default: BF16 on CUDA).
+        enable_flash_attention: Toggle fused/scaled-dot-product attention where available.
+        compile_model: Whether to wrap the model with torch.compile for faster inference.
+        channels_last: Use channels-last memory layout when running on CUDA.
 
     Returns:
     -------
         The Torch DepthPro model and associated Transform.
 
     """
+    if device is None:
+        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    elif isinstance(device, str):
+        device = torch.device(device)
+
+    if autocast_dtype is None:
+        autocast_dtype = torch.bfloat16 if device.type == "cuda" else torch.float32
+    if precision is None:
+        precision = torch.float32
+
+    _configure_sdp_backends(enable_flash_attention)
+
     patch_encoder, patch_encoder_config = create_backbone_model(
         preset=config.patch_encoder_preset
     )
@@ -117,17 +141,35 @@ def create_model_and_transforms(
         last_dims=(32, 1),
         use_fov_head=config.use_fov_head,
         fov_encoder=fov_encoder,
-    ).to(device)
+    )
 
-    if precision == torch.half:
-        model.half()
+    # Enable fused/scaled-dot-product attention blocks (timm Attention supports fused_attn flag).
+    if enable_flash_attention and device.type == "cuda":
+        enabled_blocks = _enable_fused_attention(model)
+        LOGGER.info("Enabled fused attention on %d blocks", enabled_blocks)
+
+    model = model.to(device)
+
+    if precision in {torch.half, torch.bfloat16}:
+        model = model.to(dtype=precision)
+
+    if channels_last and device.type == "cuda":
+        model = model.to(memory_format=torch.channels_last)
+        model._channels_last = True
+    else:
+        model._channels_last = False
+
+    model._autocast_dtype = autocast_dtype if autocast_dtype != torch.float32 else None
+    model._enable_autocast = model._autocast_dtype is not None
 
     transform = Compose(
         [
             ToTensor(),
             Lambda(lambda x: x.to(device)),
             Normalize([0.5, 0.5, 0.5], [0.5, 0.5, 0.5]),
-            ConvertImageDtype(precision),
+            ConvertImageDtype(
+                autocast_dtype if autocast_dtype is not None else precision
+            ),
         ]
     )
 
@@ -147,6 +189,9 @@ def create_model_and_transforms(
         missing_keys = [key for key in missing_keys if "fc_norm" not in key]
         if len(missing_keys) != 0:
             raise KeyError(f"Keys are missing when loading monodepth: {missing_keys}")
+
+    if compile_model:
+        model = torch.compile(model, mode="reduce-overhead", fullgraph=False)
 
     return model, transform
 
@@ -240,7 +285,7 @@ class DepthPro(nn.Module):
 
         return canonical_inverse_depth, fov_deg
 
-    @torch.no_grad()
+    @torch.inference_mode()
     def infer(
         self,
         x: torch.Tensor,
@@ -267,6 +312,18 @@ class DepthPro(nn.Module):
         """
         if len(x.shape) == 3:
             x = x.unsqueeze(0)
+
+        if getattr(self, "_channels_last", False):
+            x = x.to(memory_format=torch.channels_last)
+
+        autocast_dtype = getattr(self, "_autocast_dtype", None)
+        use_autocast = autocast_dtype is not None and x.device.type != "cpu"
+        amp_ctx = (
+            torch.autocast(device_type=x.device.type, dtype=autocast_dtype)
+            if use_autocast
+            else nullcontext()
+        )
+
         _, _, H, W = x.shape
         resize = H != self.img_size or W != self.img_size
 
@@ -278,10 +335,12 @@ class DepthPro(nn.Module):
                 align_corners=False,
             )
 
-        canonical_inverse_depth, fov_deg = self.forward(x)
+        with amp_ctx:
+            canonical_inverse_depth, fov_deg = self.forward(x)
+
         if f_px is None:
             f_px = 0.5 * W / torch.tan(0.5 * torch.deg2rad(fov_deg.to(torch.float)))
-        
+
         inverse_depth = canonical_inverse_depth * (W / f_px)
         f_px = f_px.squeeze()
 
@@ -296,3 +355,36 @@ class DepthPro(nn.Module):
             "depth": depth.squeeze(),
             "focallength_px": f_px,
         }
+
+
+def _configure_sdp_backends(enable_flash_attention: bool) -> None:
+    """Enable fast scaled-dot-product attention kernels when available."""
+    if not enable_flash_attention or not torch.cuda.is_available():
+        return
+    try:
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cuda.enable_flash_sdp(True)
+        torch.backends.cuda.enable_mem_efficient_sdp(True)
+        torch.backends.cuda.enable_math_sdp(True)
+        LOGGER.info("Enabled CUDA SDP backends (flash & mem-efficient).")
+    except AttributeError:
+        try:
+            torch.backends.cuda.sdp_kernel(
+                enable_flash=True, enable_mem_efficient=True, enable_math=True
+            )
+            LOGGER.info("Configured torch.backends.cuda.sdp_kernel for fused attention.")
+        except Exception as exc:  # pragma: no cover - best effort
+            LOGGER.warning("Could not configure SDP backends: %s", exc)
+
+
+def _enable_fused_attention(module: nn.Module) -> int:
+    """Set fused_attn flag on timm Attention blocks so they use SDPA."""
+    enabled = 0
+    for sub in module.modules():
+        if hasattr(sub, "fused_attn"):
+            try:
+                sub.fused_attn = True
+                enabled += 1
+            except Exception:
+                continue
+    return enabled
