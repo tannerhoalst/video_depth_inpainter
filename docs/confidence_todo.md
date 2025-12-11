@@ -73,26 +73,31 @@ We calculate $W_{text}$ based on the gradient magnitude of the center frame $I_t
 
 # Phase 2 — Input Feature Construction (Optimal 8-Channel Stack)
 
-We use an 8-channel input stack that balances lightness with necessary context (Motion, Texture, and Absolute Scale).
+We use an 8-channel input stack designed to be robust against global lighting changes (Auto-Exposure) and preserve absolute scale.
 
 ### 2.1 Per-frame features
 For frames $k \in \{t-1, t, t+1\}$:
 - [ ] Compute $\nabla \rho_k(x)$ (spatial inverse-depth gradient magnitude).
 
 ### 2.2 Temporal & Scale features
-- [ ] **Center Absolute Inverse Depth:** $\rho_t$ (Normalized 0-1 range).
-      *Why: Provides global context (Near vs. Far) which affects expected parallax error.*
+- [ ] **Center Absolute Inverse Depth:** $\rho_t$ (Globally Scaled).
+  - **Important:** Do *not* normalize per-image (min-max). That destroys scale.
+  - **Fix:** Use a global scalar based on dataset stats. E.g., $\rho_{norm} = \text{clamp}(\rho_t \times 0.5, 0, 1)$. This assumes most inverse depths are $< 2.0$.
+
 - [ ] **Temporal Inverse Depth Diffs:**
   - $\rho_{diff, prev} = \rho_t - \rho_{t-1}$
   - $\rho_{diff, next} = \rho_{t+1} - \rho_t$
-- [ ] **Temporal Luminance Diffs (Noise Reduced):**
-  - $Y_{diff, prev} = |Y_t - Y_{t-1}|$
-  - $Y_{diff, next} = |Y_{t+1} - Y_t|$
+
+- [ ] **Temporal Luminance Diffs (Exposure Robust):**
+  - Raw luminance difference fails if the camera auto-exposure shifts.
+  - **Fix:** Normalize each frame locally before differencing: $Y' = (Y - \mu) / (\sigma + \epsilon)$.
+  - $Y_{diff, prev} = |Y'_t - Y'_{t-1}|$
+  - $Y_{diff, next} = |Y'_{t+1} - Y'_t|$
 
 ### 2.3 Final Input Channel Layout (C_in = 8)
 
 - Frame $t-1$: $[\nabla \rho_{t-1}]$ → 1 channel
-- Frame $t$: $[\rho_t, \nabla \rho_t]$ → **2 channels** (Includes Absolute Scale)
+- Frame $t$: $[\rho_{norm}, \nabla \rho_t]$ → **2 channels** (Includes Absolute Scale)
 - Frame $t+1$: $[\nabla \rho_{t+1}]$ → 1 channel
 - **Temporal $\rho$ Diffs:** $[\rho_{diff, prev}, \rho_{diff, next}]$ → 2 channels
 - **Temporal Y Diffs:** $[Y_{diff, prev}, Y_{diff, next}]$ → 2 channels
@@ -115,22 +120,38 @@ We use a lightweight U-Net style CNN starting with a Context Stem to handle moti
 
 ---
 
-# Phase 4 — Training Loop (Weighted Loss)
+# Phase 4 — Training Loop (Dual-Objective Weighted Loss)
 
-### 4.1 Loss Function (Weighted MAE + Gradient Consistency)
-We use the texture weight $W_{text}$ to scale the Mean Absolute Error (MAE) loss, and add a gradient penalty for sharpness.
+### 4.1 Loss Function: The "Soft Switch"
+We use a **Dual-Objective Loss** that acts like a continuous crossfader. This ensures the model learns valid stereo cues where texture exists, but defaults to high confidence (trusting the Depth Pro prior) in textureless regions where stereo is unreliable.
 
-Let $M_{occ}$ be the occlusion mask (pixels where a label exists).
+**Definitions:**
+- $\hat{c}(x)$: Predicted confidence.
+- $c^*(x)$: Target confidence derived from stereo error.
+- $W_{text}(x)$: Texture weight $\in [0,1]$ (1 = High Texture).
+- $M_{occ}(x)$: Valid pixel mask (occlusion & border check).
 
-$$L_{base} = \text{mean}_{x} \left( M_{occ}(x) \cdot W_{text}(x) \cdot | \hat{c}(x) - c^*(x) | \right)$$
+**The Two Objectives:**
+1.  **Stereo Match ($L_{stereo}$):** When texture is high, minimize distance to the stereo label.
+    $$L_{stereo} = \text{mean} \left( M_{occ} \cdot W_{text} \cdot | \hat{c} - c^* | \right)$$
 
-$$L_{grad} = \text{mean} ( |\nabla \hat{c}| - |\nabla c^*| )$$
+2.  **Flat Prior ($L_{flat}$):** When texture is low, force confidence towards 1.0 (High Trust).
+    $$L_{flat} = \text{mean} \left( M_{occ} \cdot (1 - W_{text}) \cdot | \hat{c} - 1.0 | \right)$$
 
-$$L_{total} = L_{base} + \lambda_{grad} \cdot L_{grad}$$
+**Total Loss:**
+$$L_{total} = L_{stereo} + \lambda_{flat} \cdot L_{flat} + \lambda_{grad} \cdot L_{grad}$$
 
-### 4.2 Dataset & Augmentations
-- [ ] **Loader:** Must load the 8 input features, $c^*$, $M_{occ}$, and $W_{text}$ consistently.
-- [ ] **Augmentation:** Random crops and photometric augmentations applied consistently across $t-1, t, t+1$.
+*Params:* $\lambda_{flat} \approx 1.0$ (Controls strength of the "safety" prior), $\lambda_{grad} \approx 0.1$.
+
+### 4.2 Gradient Smoothness (Regularization)
+To prevent high-frequency noise ("splotchiness") in the predicted confidence map:
+$$L_{grad} = \text{mean} ( |\nabla \hat{c}| )$$
+*(We penalize the gradient magnitude of the prediction itself to encourage locally smooth confidence maps).*
+
+### 4.3 Dataset & Augmentations
+- [ ] **Loader:** Must load the 8-channel input stack, Label $c^*$, Mask $M_{occ}$, and Weight $W_{text}$ consistently.
+- [ ] **Augmentation:** Random crops and flips applied to all tensors.
+- [ ] **Note on Noise:** Photometric augmentation (jitter) applies to the Input Images, but **do not** re-calculate $W_{text}$ based on the jittered image. $W_{text}$ should represent the inherent texture of the clean scene.
 
 ---
 
@@ -147,3 +168,18 @@ $$L_{total} = L_{base} + \lambda_{grad} \cdot L_{grad}$$
 - [ ] **Input Buffer:** Maintain a rolling buffer of 3 inverse depth maps and 2 RGB images for feature computation.
 - [ ] **Inference:** Compute the 8-channel input stack on the fly and run ConfidenceNet → $\hat{c}(x,t)$.
 - [ ] **Usage:** $\hat{c}(x,t)$ is used as a blending weight between the warped view and the fallback view in the VR pipeline.
+
+---
+
+# Phase 7 — Risks & Future Extension
+
+### 7.1 The "Lazy Student" Risk (Class Imbalance)
+**Risk:** Since Depth Pro is highly accurate, the majority of pixels in the training set will have high confidence ($c^* \approx 1.0$). Combined with the $L_{flat}$ prior (which forces low-texture regions to 1.0), the dataset may be 95%+ "High Confidence." The network may fall into a local minimum where it simply predicts `1.0` for every pixel, ignoring the input features entirely.
+
+**Mitigation Plan:**
+- [ ] **Metric Monitoring:**
+  - Track `mean_pred_confidence` per batch. If it converges to >0.98, the model has collapsed.
+  - Track `recall_low_conf`: Specifically measure accuracy on pixels where $c^* < 0.5$.
+- [ ] **Hard Negative Mining (Future Extension):**
+  - If the model is too optimistic, artificially generate "bad depth" examples.
+  - *Technique:* Randomly perturb a patch of the Depth Pro output (creating a fake error), recalculate the high stereo error for that patch, and train the model to detect this discrepancy. This forces the model to look at the *input features* rather than just guessing "Good."

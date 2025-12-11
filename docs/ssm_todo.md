@@ -40,7 +40,8 @@ Confidence ĉ(x,t) is precomputed by the `confidence_todo.md` pipeline.
   - [ ] define c(x,t) = ĉ(x,t) in all later phases
 
 - [ ] Install dependencies:
-  - [ ] Torch + CUDA, Depth Pro, Mamba/VMamba
+  - [ ] Torch + CUDA, Depth Pro
+  - [ ] **VMamba / Mamba-IR** (Must use 2D Selective Scan kernels, not vanilla 1D Mamba)
   - [ ] decord / PyAV, einops, tqdm, ffmpeg
 
 - [ ] Anti-collapse strategy for SSM (ΔD ≡ 0 & flicker-denial):
@@ -109,7 +110,9 @@ Confidence ĉ(x,t) is precomputed by the `confidence_todo.md` pipeline.
 
 ---
 
-# Phase 2 — Dataset & Temporal Window Sampling
+# Phase 2 — Dataset & Stateful Streaming
+
+We use a **Multi-Lane Stateful IterableDataset** to allow proper "Truncated BPTT" training without shuffling artifacts.
 
 - [ ] `transforms.py`:
   - [ ] resize/pad RGB + depth (camera-aware)
@@ -118,29 +121,26 @@ Confidence ĉ(x,t) is precomputed by the `confidence_todo.md` pipeline.
   - [ ] downsample confidence → `conf_low`
   - [ ] record mapping tensor **M** for upsampling (scales + offsets)
 
-- [ ] `dataset_video.py`:
-  - [ ] windows of length N with overlap To
-  - [ ] load tensors:
-    - `depth_low`:  [B, N, 1, Hs, Ws]
-    - `depth_full`: [B, N, 1, Hf, Wf]
-    - `rgb`:        [B, N, 3, Hf, Wf]
-    - `conf_low`:   [B, N, 1, Hs, Ws]
-    - `guidance`:   optional edges / grad magnitude
-  - [ ] temporal reversal augmentation (20%)
-  - [ ] support flags:
-    - `mode = {"normal", "jitter", "denoise"}` for loss routing
-  - [ ] sanity checks: shapes / NaNs / intrinsics consistency
+- [ ] `dataset_video.py` (The "Proper" Stateful Loader):
+  - [ ] **Type:** `torch.utils.data.IterableDataset` (not standard Dataset).
+  - [ ] **Logic:** Maintains `B` parallel "streamers" (lanes).
+    - Each lane plays a random video from start to finish.
+    - When a video ends, the lane immediately loads a new random video.
+  - [ ] **Outputs per step:**
+    - `batch_data`: [B, Time, C, H, W]
+    - `is_new_video`: [B] (Boolean flag, True if the lane just started a new file).
+  - [ ] **Augmentation:** Temporal reversal allowed (handled per-video before streaming starts).
 
 ---
 
-# Phase 3 — Temporal Refiner Model (SSM Residual + State Passing + Guided Upsample)
+# Phase 3 — Temporal Refiner Model (VMamba + Stateful Truncated BPTT)
 
 ### Inputs (low-res)
 
 - `depth_low`
 - `log_depth_low`
 - `confidence_low = c(x)`
-- `hidden_state_prev` (optional, from previous window)
+- `hidden_state_prev` (managed by training loop)
 
 ### Architecture
 
@@ -149,15 +149,18 @@ Confidence ĉ(x,t) is precomputed by the `confidence_todo.md` pipeline.
   - **Stage 1 — Teacher anchor:**
     - keep `D_teacher_full` as metric baseline
 
-  - **Stage 2 — Low-res SSM refinement (Stateful):**
+  - **Stage 2 — Low-res SSM refinement (Stateful VMamba):**
     - encode `[D_low, logD_low, c_low, (edges_low)]` with a small CNN
-    - **Temporal Mamba/VMamba:**
+    - **VMamba / VideoMamba Block:**
+      - **Crucial:** Must use **2D Selective Scan (SS2D)**.
+      - *Why:* Vanilla Mamba flattens images to 1D ($H \times W \to L$), destroying vertical adjacency. VMamba scans TL$\to$BR, BR$\to$TL, etc., preserving 2D spatial context.
       - Process N frames.
-      - **State Passing Mechanism:**
-        - Input: Accept initial hidden state $h_0$ (from previous window's end).
-        - Output: Return final hidden state $h_N$ (to pass to next window).
-        - *Training:* Detach gradients of $h_0$ (Truncated BPTT) to enable efficient training on batches of windows while simulating long-range context.
-        - *Inference:* Pass $h$ continuously for infinite context length.
+    - **State Passing Mechanism (Truncated BPTT):**
+      - *Input:* Accept `h_prev`.
+      - *Logic inside Loop:*
+        - `h_prev = h_prev * (1 - is_new_video)` (Reset state if new video).
+        - `h_prev = h_prev.detach()` (Stop gradients flowing to previous batch).
+      - *Output:* Return `h_curr` to be fed to next batch.
     - output residual `ΔD_low`
 
   - **Stage 3 — Edge-aware upsampling (Guided Filter):**
@@ -178,7 +181,7 @@ Confidence ĉ(x,t) is precomputed by the `confidence_todo.md` pipeline.
 
 ---
 
-# Phase 4 — Losses (Confidence-Weighted + Drift-Control + Flicker-Frequency)
+# Phase 4 — Losses (Confidence-Weighted + Drift-Control)
 
 We explicitly attack "Do Nothing" collapse, Drift, and Frequency noise.
 
@@ -201,8 +204,10 @@ Total loss family:
 ## 5. Anti-collapse variance
 `L_var`: Enforce minimum variance of ΔD in low-confidence regions.
 
-## 6. Global Scale-Invariant Drift Loss
-`L_drift`: `|| mean(D_final) - mean(D_teacher) ||²` per window. Prevents breathing.
+## 6. Global Scale-Invariant Drift Loss (Confidence Aware)
+`L_drift`: Penalize mean shift, but weighted by reliability.
+$$L_{drift} = \left( \text{mean}(c_{window}) \right) \cdot || \text{mean}(D_{final}) - \text{mean}(D_{teacher}) ||^2$$
+*Goal:* Prevents breathing/drift, but only anchors to the teacher's scale if the teacher actually knows what it's looking at (High Confidence). If looking at a white wall (Low Confidence), allow the SSM to maintain its own consistent scale.
 
 ## 7. Denoising Objective (Synthetic Flicker)
 `L_denoise`: `|D_final - D_clean|` (active only on "denoise" batches).
@@ -282,3 +287,22 @@ Total loss family:
 
 - Feed refined `D_final` into VR stereo warping.
 - Verify comfort (lack of eye strain from temporal noise).
+
+---
+
+
+
+
+⚠️ The "Hidden State" Warning (Crucial for Phase 3)
+
+There is one specific code modification you will likely need to make.
+
+Most open-source Mamba implementations (including this one) are optimized for Training (taking a whole video clip and outputting a classification). They often hide the hidden state inside the CUDA kernel to save memory.
+
+For your "Stateful Streaming" (Option A), you need access to that state.
+
+    The Issue: The default forward(x) usually returns output.
+
+    The Requirement: You need forward(x, previous_state) → (output, new_state).
+
+Action Item: When you install VideoMamba, look at their block definition (usually in models/videomamba.py or similar). You may need to slightly modify the forward signature of the SSM layer to explicitly return the last_state so you can pass it to the next batch.

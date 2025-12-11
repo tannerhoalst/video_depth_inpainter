@@ -4,15 +4,27 @@ version = "0.1"
 description = "Inference/Network/Model code for Apple Depth Pro monocular video depth estimation."
 readme = "README.md"
 dependencies = [
-    "torch>=2.10.0.dev",
-    "torchvision>=0.25.0.dev",
-    "timm==1.0.22",
+    # Core PyTorch/Vision/ML Stack
+    "torch==2.10.0.dev20251210",
+    "torchvision==0.25.0.dev20251210+cu130",
+    "timm>=1.0.15",
     "numpy>=2.0.0",
-    "pillow_heif==1.1.1",
-    "matplotlib==3.10.7",
-    "xformers",
-    "pycuda",
-    "pynvvideocodec",
+    "pillow_heif>=1.1.1",
+    "matplotlib>=3.10.7",
+    "transformers @ git+https://github.com/huggingface/transformers",
+    "xformers @ git+https://github.com/facebookresearch/xformers",
+
+    # Video/Hardware utils
+    "pycuda>=2025.1.2",
+    "pynvvideocodec>=2.0.3",
+
+    # Mamba SSM Architecture Kernels
+    "einops>=0.8.1",
+    "ninja>=1.13.0",
+    "packaging>=25.0",
+    "mamba-ssm @ git+https://github.com/state-spaces/mamba",
+    "causal-conv1d @ git+https://github.com/Dao-AILab/causal-conv1d",
+    "video-mamba @ git+https://github.com/tannerhoalst/VideoMamba"
 ]
 [project.scripts]
 depth-pro-run = "depth_pro.cli:run_main"
