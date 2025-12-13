@@ -1,7 +1,7 @@
 ```shell
-codex --model gpt-5.1-codex-max \
+codex --model gpt-5.2-codex-max \
   --dangerously-bypass-approvals-and-sandbox \
-  --search 
+  --search
 
 python3 -m venv .venv
 source .venv/bin/activate
@@ -45,3 +45,20 @@ Bullet Points for your Resume:
  - Implemented a Mamba (SSM) residual generator with state-passing for infinite-context inference, outperforming standard sliding-window approaches.
 
  - Solved "Identity Collapse" using a synthetic noise injection strategy and self-distillation, reducing temporal flicker energy (Eflicker​) by X% while maintaining <1% metric error.
+
+
+```shell
+python scripts/precompute_depthpro_vr.py \
+  --video path/to/input.mp4 \
+  --out-dir tmpdepthpro_phase0 \
+  --gpu-id 0
+```
+
+
+can you help me review my plan to turn apple's depth pro model (per frame depth estimation) into a video depth estimation model? please review this plan as if i am a junior ai researcher and you are a senior researcher. imagine i am submitting this plan... do you think it will work? do you think there are any improvements that need to be made? :
+
+part 1: docs/confidence_todo.md
+
+part 2: docs/ssm_todo.md
+
+please read the full files for both part 1 and part 2, so you can get the full understanding. 

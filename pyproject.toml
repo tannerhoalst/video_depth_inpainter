@@ -1,5 +1,8 @@
 [project]
-name = "depth_pro"
+name = "video_depth_pro"
+authors = [
+  {name = "Tanner Hoalst", email = "tanner.hoalst@gmail.com"}
+]
 version = "0.1"
 description = "Inference/Network/Model code for Apple Depth Pro monocular video depth estimation."
 readme = "README.md"
