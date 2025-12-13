@@ -1,175 +1,322 @@
-# confidence_todo.md — Final Temporal Confidence CNN (Inverse Depth + Weighted Loss)
+# confidence_todo.md — Temporal ConfidenceNet (Depth Accuracy + Warp Reliability + Covisibility, Calibrated)
 
-A lightweight CNN that ingests Depth Pro outputs across **3 frames** (t−1, t, t+1) and an optimized **8-channel feature set**, predicting per-pixel confidence for VR stereo warping.
+A lightweight temporal CNN that ingests Depth Pro outputs across 3 frames (t−1, t, t+1) plus cheap appearance/difference features, and predicts confidence signals used for VR stereo warping + inpainting gating.
 
-**Goal:**
-Build a small temporal CNN that predicts a high-fidelity confidence map $\hat{c}(x,t) \in [0,1]$.
-Training uses **TartanAir V2 (moving drone data)** to learn geometric parallax, while using **Weighted Loss** (Texture) to handle ambiguous surfaces (white walls).
+Outputs (recommended):
+- ĉ_depth(x,t) ∈ [0,1] : is Depth Pro accurate here
+- ĉ_covis(x,t) ∈ [0,1] : is this pixel covisible / warpable (not occluded / not out-of-FOV)
+- ĉ_stereo(x,t) ∈ [0,1] : is stereo/warp measurement reliable (texture + disparity regime)
+- ê_u(x,t) ≥ 0 : expected reprojection error in pixels (aux regression, improves calibration)
 
-**Key Design Principles:**
-- **Dataset:** Trained on **TartanAir V2** (Moving Stereo) to learn motion/parallax.
-- **Inference:** Deployed on **Stationary VR Video** (Generalizes well due to physics-based training).
-- **Scale Invariance:** All depth metrics are calculated in **Inverse Depth ($\rho$)**.
-- **No Flow at Inference:** Temporal reasoning is handled by lightweight difference features and the Context Stem.
-- **Weighted Supervision:** Loss is weighted by image texture to ignore unreliable stereo signals.
+Runtime usage (recommended):
+- c_warp(x,t) = ĉ_covis(x,t) · ĉ_stereo(x,t)
+- c_final(x,t) = ĉ_depth(x,t) · c_warp(x,t)
 
----
-
-## Concept & Notation
-
-Depth model is fixed: **Depth Pro**. We work in **Inverse Depth** space ($\rho = 1/D$).
-
-For each eye and time t:
-
-- $\rho_{pred}(x)$  = Inverse depth predicted by Depth Pro = $1 / (D_{pred}(x) + \epsilon)$
-- $\rho_{gt}(x)$    = Ground Truth Inverse Depth (from TartanAir)
-- $Y_t(x)$      = Luminance (grayscale) image at t
-- $E_{stereo}(x,t)$ = Absolute Error vs Ground Truth: $| \rho_{pred} - \rho_{gt} |$
-- $c^*(x,t)$     = Target confidence label derived from Error
-- $W_{text}(x,t)$ = Continuous weight [0,1] derived from image texture
-- $\hat{c}(x,t)$      = Model’s predicted confidence
+Notes:
+- Do not force confidence = 1.0 on textureless regions (avoids confident but wrong warps).
+- Calibrate depth confidence using an acceptable pixel reprojection tolerance δu_tol (not a guessed σ).
 
 ---
 
-# Phase 0 — Data Setup (TartanAir V2)
+## 0. Notation
 
-We replace the custom video decoding script with a standard dataset loader, as TartanAir provides pre-extracted frames.
+For pixel x at time t:
 
-### 0.1 Dataset Preparation
-- [ ] **Download:** TartanAir V2 (e.g., `Office` or `Neighborhood` scene).
-- [ ] **Structure Verification:** Ensure folders exist for:
-  - `image_left/` (RGB)
-  - `image_right/` (RGB - needed for stereo context if expanding later)
-  - `depth_left/` (Ground Truth Depth)
-- [ ] **Script:** `scripts/precompute_tartanair_depthpro.py`
-  - Iterate through TartanAir `image_left` folder.
-  - Run **Depth Pro** on each image.
-  - Save output: `data/tartanair/depth_pro_pred/left_inv_depth_{t:06d}.npy` (Float16).
-  - *Note:* We do not need to save RGB (it already exists in the dataset).
+Depth Pro:
+- D_pro(x,t) : depth in meters
+- ρ_pro(x,t) = 1 / (D_pro(x,t) + ε)
 
----
+Ground truth (TartanAir):
+- D_gt(x,t) : GT depth in meters
+- ρ_gt(x,t) = 1 / (D_gt(x,t) + ε)
 
-# Phase 1 — Ground Truth Confidence Labels $c^*(x,t)$
+Images:
+- RGB_t(x) : input
+- Y_t(x) : luminance in [0,1]
 
-**Why Ground Truth?**
-Although our final goal is stereo warping, training on raw warping error introduces noise (occlusion artifacts) that confuses the model. By training on **Ground Truth Error** from TartanAir, we teach the model to detect *actual depth errors* with high precision. This results in a better "Safety Map" for the warping engine at runtime.
+Errors:
+- E_ρ(x,t) = |ρ_pro(x,t) − ρ_gt(x,t)|
+- E_u(x,t) ≈ f · B · E_ρ(x,t)   (pixel reprojection error proxy)
 
-### 1.1 True Error Calculation
-Script: `scripts/precompute_tartanair_labels.py`
+Camera:
+- f : focal length in pixels
+- B : stereo baseline in meters
+- δu_tol : acceptable pixel error (e.g., 1.0 px or 0.5 px)
 
-For each frame $t$:
-- [ ] **Load Data:** Load `DepthPro_Pred` (Prediction) and `Depth_GT` (Ground Truth) from TartanAir.
-- [ ] **Compute Absolute Error:**
-  $$E(x,t) = | \rho_{pred}(x,t) - \rho_{gt}(x,t) |$$
-  *(Note: Ensure GT is converted to Inverse Depth first to match Depth Pro's output space).*
+Masks:
+- m_gt(x,t) : valid GT depth mask
+- m_covis(x,t) : covisibility / not-occluded mask (GT geometry based)
 
-### 1.2 Texture Weight $W_{text}(x,t)$
-We calculate $W_{text}$ to ensure we don't punish the model for errors on textureless walls (where Depth Pro is expected to fail, but the "Inpainting" fallback will handle it).
-
-- [ ] **Compute Gradient Magnitude:** Sobel filter on Grayscale Image $Y_t$.
-- [ ] **Map to Weight:**
-  $$W_{text}(x,t) = \text{clamp} \left( \frac{\text{Mag}(x,t) - \tau_{\text{low}}}{\tau_{\text{high}} - \tau_{\text{low}}}, 0, 1 \right)$$
-  - *Params:* $\tau_{\text{low}} \approx 0.02$, $\tau_{\text{high}} \approx 0.1$.
-
-### 1.3 Soft Labels $c^*(x,t)$
-- [ ] **Confidence Label:** Map the error $E(x,t)$ to a confidence $c^*(x,t)$:
-  $$c^*(x,t) = \exp \left( - \frac{E(x,t)^2}{2 \sigma_{\rho}^2} \right)$$
-  - $\sigma_{\rho} \approx 0.1$ (inverse meters).
-  - *Interpretation:* If Error is 0, Confidence is 1.0. If Error is large, Confidence drops to 0.
-
-- [ ] Save: `labels/conf_label_{t}.npy`, `labels/texture_weight_{t}.npy`.
+Targets:
+- c*_depth(x,t) : depth accuracy confidence target
+- c*_stereo(x,t) : stereo reliability target (texture + disparity regime)
+- c*_covis(x,t) : covisibility target (binary/soft)
 
 ---
 
-# Phase 2 — Input Feature Construction (8-Channel Stack)
+## Phase 1 — Data setup (TartanAir V2)
 
-Standardize inputs to make the model robust to lighting changes.
+Use multiple environments to reduce overfitting:
+- Train: Office + Neighborhood + at least one more if feasible
+- Test: held-out environments
 
-### 2.1 Per-frame features
-For frames $k \in \{t-1, t, t+1\}$:
-- [ ] Compute $\nabla \rho_k(x)$ (spatial inverse-depth gradient magnitude).
+Folders:
+- image_left/
+- image_right/ (optional for some geometry tooling, not required by the net)
+- depth_left/ (GT depth)
 
-### 2.2 Temporal & Scale features
-- [ ] **Center Absolute Inverse Depth:** $\rho_t$ (Globally Scaled).
-  - Normalization: $\rho_{norm} = \text{clamp}(\rho_t \times 0.5, 0, 1)$.
-
-- [ ] **Temporal Inverse Depth Diffs:**
-  - $\rho_{diff, prev} = \rho_t - \rho_{t-1}$
-  - $\rho_{diff, next} = \rho_{t+1} - \rho_t$
-
-- [ ] **Temporal Luminance Diffs (Exposure Robust):**
-  - Normalize locally: $Y' = (Y - \mu) / (\sigma + \epsilon)$.
-  - $Y_{diff, prev} = |Y'_t - Y'_{t-1}|$
-  - $Y_{diff, next} = |Y'_{t+1} - Y'_t|$
-
-### 2.3 Final Input Channel Layout (C_in = 8)
-1. Frame $t-1$: $[\nabla \rho_{t-1}]$
-2. Frame $t$: $[\rho_{norm}, \nabla \rho_t]$ (2 channels)
-3. Frame $t+1$: $[\nabla \rho_{t+1}]$
-4. Diff Prev: $[\rho_{diff, prev}]$
-5. Diff Next: $[\rho_{diff, next}]$
-6. Luma Prev: $[Y_{diff, prev}]$
-7. Luma Next: $[Y_{diff, next}]$
-
-**Total $C_{in} = 8$ channels.**
+Recommended metadata (if available):
+- intrinsics K
+- baseline B or stereo config
+- camera poses (helps for covisibility masks)
 
 ---
 
-# Phase 3 — ConfidenceNet Architecture
+## Phase 2 — Precompute Depth Pro predictions
 
-Lightweight U-Net (Context-Aware).
+Script: scripts/precompute_tartanair_depthpro.py
 
-### 3.1 Context Stem
-- Input ($C_{in}=8$) → Conv2d(8, 32)
-- **Dilated Block:** Stack 2-3 Conv layers with increasing dilation (e.g., $d=1, 2, 4$) to capture local motion patterns without heavy optical flow.
-
-### 3.2 Encoder-Decoder
-- Standard U-Net structure (3-level).
-- **Output:** Conv2d(..., 1, k=1) $\rightarrow$ Sigmoid $\rightarrow \hat{c}(x,t) \in [0,1]$.
-
----
-
-# Phase 4 — Training Loop (The "Soft Switch")
-
-We train the model to trust the Stereo/GT signal ONLY when texture is present.
-
-**Loss Function:**
-$$L_{total} = L_{match} + \lambda_{flat} \cdot L_{flat} + \lambda_{grad} \cdot L_{grad}$$
-
-1.  **Match Loss ($L_{match}$):** Where texture is high ($W_{text} \approx 1$), force prediction to match the calculated Confidence Label $c^*$.
-    $$L_{match} = \text{mean} \left( W_{text} \cdot | \hat{c} - c^* | \right)$$
-
-2.  **Flat Prior ($L_{flat}$):** Where texture is low ($W_{text} \approx 0$), force confidence to 1.0 (Trust the Prior).
-    $$L_{flat} = \text{mean} \left( (1 - W_{text}) \cdot | \hat{c} - 1.0 | \right)$$
-
-3.  **Smoothness:** $L_{grad} = |\nabla \hat{c}|$.
-
-**Params:** $\lambda_{flat} \approx 1.0$, $\lambda_{grad} \approx 0.1$.
+For each frame t:
+- Run Depth Pro on RGB_left_t.
+- Save:
+  - data/tartanair/depthpro/left_depth_t.npy
+  - optionally data/tartanair/depthpro/left_invdepth_t.npy
+- Build and save m_gt_t for valid GT pixels.
 
 ---
 
-# Phase 5 — Evaluation
+## Phase 3 — Precompute geometry masks (covisibility)
 
-- [ ] **Train/Test Split:** Train on TartanAir "Office", Test on "Neighborhood".
-- [ ] **AUSE:** Area Under Sparsification Error (Standard metric).
-- [ ] **Generalization Check:**
-  - Run the trained model on your **Stationary VR Video**.
-  - *Expectation:* It should highlight edges and complex geometry as "Low Confidence" (due to learned physics) if they flicker, while keeping walls "High Confidence".
+Script: scripts/precompute_tartanair_geometry.py
+
+Goal: compute m_covis_t(x) = whether pixel x in frame t is warpable/covisible relative to a paired view.
+
+Useful version:
+- compute m_covis_{t-1→t} using GT depth + relative pose + intrinsics
+- mark pixels that are:
+  - in-bounds after projection
+  - visible under z-buffer test (not occluded)
+
+Store:
+- masks/m_covis_prev_t.npy  (for t-1→t)
+Optionally also:
+- masks/m_covis_next_t.npy  (for t→t+1)
+
+If poses are unavailable, fallback:
+- set m_covis = 1 (weak supervision)
+- still train the head, but expect worse performance on occlusions.
 
 ---
 
-# Phase 6 — Runtime Integration
+## Phase 4 — Label generation (depth, stereo, covisibility, reprojection error)
 
-- [ ] **Input Buffer:** Rolling buffer of 3 inverse depth maps and 2 RGB images for feature computation.
-- [ ] **Inference:** Compute $\hat{c}(x,t)$.
-- [ ] **Application:** Use $\hat{c}$ to weight the stereo warping in the VR player (blend between Warped View and Fallback View).
+Script: scripts/precompute_tartanair_confidence_labels.py
+
+### 4.1 Depth accuracy target c*_depth(x,t) (calibrated to pixels)
+
+Compute:
+E_ρ(x,t) = |ρ_pro − ρ_gt|
+
+Calibrate σ_ρ from δu_tol:
+- δu ≈ f · B · δρ
+- choose δu_tol (default 1.0 px; try 0.5 px for stricter warp)
+- σ_ρ = δu_tol / (f · B)
+
+Then:
+c*_depth(x,t) = exp( − E_ρ(x,t)^2 / (2 σ_ρ^2) )
+
+Mask:
+- apply only where m_gt=1
+
+Save:
+- labels/c_depth_t.npy
+- meta/sigma_rho_t.npy (optional debug)
+
+### 4.2 Stereo reliability target c*_stereo(x,t) (texture + disparity regime)
+
+Texture weight:
+- gY = |∇Y_t|
+- w_text = clamp((gY − τ_low)/(τ_high − τ_low), 0, 1)
+
+Disparity regime weight (GT-based):
+- disp_gt(x,t) = f · B · ρ_gt(x,t)  (pixels)
+- w_disp = clamp((disp_gt − d_low)/(d_high − d_low), 0, 1)
+
+Define:
+c*_stereo(x,t) = w_text(x,t) · w_disp(x,t)
+
+Do not multiply by covisibility here; supervise covisibility in its own head.
+
+Save:
+- labels/c_stereo_t.npy
+- labels/w_text_t.npy
+- labels/w_disp_t.npy
+
+Recommended start:
+- τ_low=0.02, τ_high=0.10 (depends on luminance scaling)
+- d_low=0.25 px, d_high=2.0 px
+
+### 4.3 Covisibility target c*_covis(x,t)
+
+Use GT geometry mask:
+- c*_covis(x,t) = m_covis(x,t)  (binary, or optionally blurred to soften edges)
+
+Save:
+- labels/c_covis_t.npy
+
+### 4.4 Auxiliary reprojection error regression target E_u(x,t)
+
+Compute pixel error proxy:
+E_u(x,t) = f · B · E_ρ(x,t)
+
+Save:
+- labels/e_u_t.npy
 
 ---
 
-# Phase 7 — Risks & Mitigation
+## Phase 5 — Input feature construction
 
-### 7.1 The "Lazy Student" Risk
-**Risk:** TartanAir GT is very clean. The model might just learn to predict 1.0 everywhere if Depth Pro performs too well on this synthetic data.
-**Mitigation:**
-- **Metric Monitoring:** Track `mean_pred_confidence`.
-- **Hard Negative Mining:** If confidence stays >0.98, introduce "Synthetic Jitter" to the input Depth Pro maps (artificially creating errors) and force the model to detect them.
+We avoid optical flow at inference. Use 3 frames (t−1, t, t+1).
+
+Recommended features (C_in = 10):
+1) ρ_norm_t
+2) gρ_t = |∇ρ_t|
+3) ρ_diff_prev = ρ_t − ρ_{t−1}
+4) ρ_diff_next = ρ_{t+1} − ρ_t
+5) Y_t
+6) gY_t = |∇Y_t|
+7) Y_diff_prev = |Y'_t − Y'_{t−1}|
+8) Y_diff_next = |Y'_{t+1} − Y'_t|
+9) gρ_{t−1}
+10) gρ_{t+1}
+
+Normalization:
+- ρ_norm_t = clamp(ρ_t / ρ_scale, 0, 1), tune ρ_scale from depth range
+- For Y diffs use local contrast normalization:
+  Y' = (Y − μ_local) / (σ_local + ε)
+
+Optional (training-only, if poses available):
+- motion-compensated warped previous inverse depth:
+  ρ_prev_warp_to_t = W_{t-1→t}(ρ_{t-1})
+- add channel:
+  ρ_wdiff = ρ_t − ρ_prev_warp_to_t
+
+---
+
+## Phase 6 — ConfidenceNet architecture (shared trunk + multi-head)
+
+Shared trunk:
+- Stem: Conv(C_in → 32)
+- Context: small dilated/residual stack (d=1,2,4)
+- Encoder-decoder: 3-level U-Net (lightweight)
+
+Heads:
+- Head depth: 1ch sigmoid → ĉ_depth
+- Head stereo: 1ch sigmoid → ĉ_stereo
+- Head covis: 1ch sigmoid → ĉ_covis
+- Head error: 1ch softplus/relu → ê_u (recommended)
+
+---
+
+## Phase 7 — Training losses
+
+Let all losses be masked by m_gt unless otherwise noted.
+
+Depth confidence:
+L_depth = mean( m_gt · |ĉ_depth − c*_depth| )
+
+Stereo reliability:
+L_stereo = mean( m_gt · |ĉ_stereo − c*_stereo| )
+
+Covisibility:
+L_covis = BCE( ĉ_covis, c*_covis )  (optionally masked by m_gt)
+
+Aux reprojection error:
+L_eu = Huber( ê_u − E_u )  (masked by m_gt)
+
+Edge-aware smoothness (confidence maps):
+L_smooth = mean( |∇ĉ_depth| · exp(−α gY_t) )
+         + mean( |∇ĉ_stereo| · exp(−α gY_t) )
+         + mean( |∇ĉ_covis| · exp(−α gY_t) )
+Suggested α: 10 (tune)
+
+Conservative prior regularization (small, optional):
+p0_depth = 0.5
+p0_stereo = 0.2
+L_prior = mean( m_gt · (1−w_text) · (|ĉ_depth−p0_depth| + |ĉ_stereo−p0_stereo|) )
+
+Total:
+L_total = L_depth
+        + λ_stereo L_stereo
+        + λ_covis L_covis
+        + λ_eu L_eu
+        + λ_smooth L_smooth
+        + λ_prior L_prior
+
+Suggested start:
+- λ_stereo=1.0, λ_covis=1.0, λ_eu=0.5, λ_smooth=0.05, λ_prior=0.1
+
+---
+
+## Phase 8 — Domain gap reduction (important)
+
+Augment RGB before computing Y/gY/Y_diffs:
+- compression artifacts (JPEG/H.264-like blockiness)
+- exposure flicker / gain shifts
+- blur, noise
+- mild sharpening halos
+
+Optional (stronger but more expensive):
+- for a subset, recompute Depth Pro on augmented RGB and store corrupted D_pro
+
+---
+
+## Phase 9 — Evaluation
+
+Depth head:
+- AUSE/sparsification on E_ρ and E_u
+- calibration: reliability diagram / ECE-style metric
+
+Stereo/covis heads:
+- accuracy vs c*_stereo and c*_covis
+- focus: disocclusions, thin structures, boundaries
+
+Downstream VR proxy:
+- c_final = ĉ_depth · ĉ_stereo · ĉ_covis to gate warping vs fallback
+- measure hole/occlusion area and visible artifact proxy
+- visualize overlays and per-frame histograms
+
+---
+
+## Phase 10 — Post-hoc calibration (free win)
+
+Temperature scaling on a validation set:
+- depth head logits → calibrated ĉ_depth
+- stereo head logits → calibrated ĉ_stereo
+- covis head logits → calibrated ĉ_covis
+
+Optionally calibrate ê_u with a simple scale/bias fit.
+
+---
+
+## TODO checklist
+
+Data
+- [ ] TartanAir loader: RGB, GT depth, intrinsics/baseline, poses if available
+- [ ] Precompute Depth Pro depth/inv-depth
+- [ ] Build valid GT masks m_gt
+- [ ] Precompute covisibility masks m_covis
+
+Labels
+- [ ] Calibrate σ_ρ from δu_tol, f, B
+- [ ] Generate c*_depth, c*_stereo, c*_covis, E_u targets
+
+Model
+- [ ] Implement feature stack (C_in=10)
+- [ ] Implement multi-head ConfidenceNet (+ ê_u)
+
+Train/Eval
+- [ ] Train with augmentations
+- [ ] Evaluate AUSE + calibration + downstream VR proxy
+- [ ] Temperature scaling calibration
+- [ ] Integrate runtime gating: c_final = ĉ_depth · ĉ_stereo · ĉ_covis
