@@ -74,7 +74,7 @@ Recommended metadata (if available):
 
 ## Phase 2 — Precompute Depth Pro predictions
 
-Script: scripts/precompute_tartanair_depthpro.py
+Script: scripts/precompute_dataset_depthpro.py
 
 For each frame t:
 - Run Depth Pro on RGB_left_t.
@@ -87,7 +87,7 @@ For each frame t:
 
 ## Phase 3 — Precompute geometry masks (covisibility)
 
-Script: scripts/precompute_tartanair_geometry.py
+Script: scripts/precompute_dataset_geometry.py
 
 Goal: compute m_covis_t(x) = whether pixel x in frame t is warpable/covisible relative to a paired view.
 
@@ -110,7 +110,7 @@ If poses are unavailable, fallback:
 
 ## Phase 4 — Label generation (depth, stereo, covisibility, reprojection error)
 
-Script: scripts/precompute_tartanair_confidence_labels.py
+Script: scripts/precompute_dataset_confidence_labels.py
 
 ### 4.1 Depth accuracy target c*_depth(x,t) (calibrated to pixels)
 

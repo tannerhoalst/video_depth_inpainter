@@ -1,0 +1,265 @@
+"""Precompute covisibility masks m_covis for a frame sequence using GT depth and poses.
+
+Outputs (per docs):
+- masks/m_covis_prev_XXXXXX.npy : covisible pixels in frame t when warping from t-1 → t.
+- optionally masks/m_covis_next_XXXXXX.npy : covisible pixels in frame t when warping from t+1 → t.
+
+If poses are missing, falls back to all-ones masks (weak supervision).
+"""
+
+import argparse
+from pathlib import Path
+from typing import List, Optional, Tuple
+
+import numpy as np
+
+
+def parse_args() -> argparse.Namespace:
+    p = argparse.ArgumentParser(description="Precompute covisibility masks using GT depth + poses + intrinsics.")
+    p.add_argument("--depth-dir", type=Path, required=True, help="Directory with per-frame GT depth files (npy/npz/png).")
+    poses = p.add_mutually_exclusive_group()
+    poses.add_argument("--poses-npz", type=Path, help="NPZ/NPY with shape (N,4,4) camera-to-world (T_wc).")
+    poses.add_argument("--poses-txt", type=Path, help="TXT with one 12/16-number pose per line (row-major 3x4 or 4x4).")
+    poses.add_argument("--poses-dir", type=Path, help="Directory of per-frame pose files (npy/npz/txt, 3x4 or 4x4).")
+    p.add_argument("--intrinsics-npy", type=Path, help="NPY/NPZ containing 3x3 K. If not set, use fx/fy/cx/cy args.")
+    p.add_argument("--fx", type=float, help="Focal length fx (pixels).")
+    p.add_argument("--fy", type=float, help="Focal length fy (pixels).")
+    p.add_argument("--cx", type=float, help="Principal point cx (pixels).")
+    p.add_argument("--cy", type=float, help="Principal point cy (pixels).")
+    p.add_argument("--out-dir", type=Path, required=True, help="Root output directory (masks/ will be created inside).")
+    p.add_argument("--prefix", default="left", help="Filename prefix, e.g., left.")
+    p.add_argument("--also-next", action="store_true", help="Also compute m_covis_next (t → t+1).")
+    p.add_argument("--occlusion-tol", type=float, default=0.01, help="Meters. Allowance for z-buffer test (default 1 cm).")
+    p.add_argument("--min-depth", type=float, default=1e-4, help="Clamp invalid/non-positive depth.")
+    return p.parse_args()
+
+
+# ---------- IO helpers ----------
+
+
+def list_depth_files(depth_dir: Path) -> List[Path]:
+    exts = {".npy", ".npz", ".png"}
+    files = [p for p in depth_dir.iterdir() if p.suffix.lower() in exts]
+    files = sorted(files)
+    if not files:
+        raise ValueError(f"No depth files found in {depth_dir}")
+    return files
+
+
+def load_depth(path: Path) -> np.ndarray:
+    if path.suffix.lower() == ".npy":
+        return np.load(path).astype(np.float32)
+    if path.suffix.lower() == ".npz":
+        with np.load(path) as data:
+            return data[list(data.files)[0]].astype(np.float32)
+    # png
+    import imageio.v2 as imageio  # lazy import
+
+    arr = imageio.imread(path)
+    return arr.astype(np.float32)
+
+
+def load_intrinsics(args: argparse.Namespace) -> np.ndarray:
+    if args.intrinsics_npy:
+        K = np.load(args.intrinsics_npy)
+        if K.shape == (3, 3):
+            return K.astype(np.float32)
+        raise ValueError(f"Expected intrinsics 3x3, got {K.shape}")
+    required = [args.fx, args.fy, args.cx, args.cy]
+    if any(v is None for v in required):
+        raise ValueError("Must provide --intrinsics-npy or fx/fy/cx/cy.")
+    K = np.array([[args.fx, 0, args.cx], [0, args.fy, args.cy], [0, 0, 1]], dtype=np.float32)
+    return K
+
+
+def load_poses(args: argparse.Namespace, n: int) -> Optional[np.ndarray]:
+    """Return poses as (N,4,4) T_wc (camera to world)."""
+    if args.poses_npz:
+        poses = np.load(args.poses_npz)
+        if isinstance(poses, np.lib.npyio.NpzFile):
+            poses = poses[list(poses.files)[0]]
+        poses = poses.astype(np.float32)
+    elif args.poses_txt:
+        lines = Path(args.poses_txt).read_text().strip().splitlines()
+        poses_list = [pose_from_line(l) for l in lines if l.strip()]
+        poses = np.stack(poses_list, axis=0)
+    elif args.poses_dir:
+        files = sorted(args.poses_dir.iterdir())
+        poses_list = [pose_from_file(p) for p in files]
+        poses = np.stack(poses_list, axis=0)
+    else:
+        return None
+
+    if poses.shape[0] < n:
+        raise ValueError(f"Poses count {poses.shape[0]} < depth frames {n}")
+    return poses
+
+
+def pose_from_line(line: str) -> np.ndarray:
+    vals = [float(x) for x in line.strip().split()]
+    if len(vals) == 16:
+        M = np.array(vals, dtype=np.float32).reshape(4, 4)
+    elif len(vals) == 12:
+        M = np.array(vals, dtype=np.float32).reshape(3, 4)
+        M = np.vstack([M, np.array([0, 0, 0, 1], dtype=np.float32)])
+    else:
+        raise ValueError(f"Unsupported pose line with {len(vals)} numbers. Expect 12 or 16.")
+    return M
+
+
+def pose_from_file(path: Path) -> np.ndarray:
+    if path.suffix.lower() in {".npy", ".npz"}:
+        M = np.load(path)
+        if isinstance(M, np.lib.npyio.NpzFile):
+            M = M[list(M.files)[0]]
+    else:
+        text = path.read_text().strip()
+        M = pose_from_line(text)
+    if M.shape == (3, 4):
+        M = np.vstack([M, np.array([0, 0, 0, 1], dtype=np.float32)])
+    if M.shape != (4, 4):
+        raise ValueError(f"Pose file {path} has shape {M.shape}, expected 4x4")
+    return M.astype(np.float32)
+
+
+# ---------- Geometry ----------
+
+
+def compute_rel(prev_Twc: np.ndarray, curr_Twc: np.ndarray) -> np.ndarray:
+    """Return T_prev_to_curr (maps prev camera coords to curr camera coords)."""
+    return np.linalg.inv(curr_Twc) @ prev_Twc
+
+
+def backproject(depth: np.ndarray, K_inv: np.ndarray, min_depth: float) -> np.ndarray:
+    H, W = depth.shape
+    u, v = np.meshgrid(np.arange(W, dtype=np.float32), np.arange(H, dtype=np.float32))
+    z = np.maximum(depth, min_depth)
+    ones = np.ones_like(z)
+    pixels = np.stack([u, v, ones], axis=0).reshape(3, -1)  # 3xN
+    xyz = (K_inv @ pixels) * z.reshape(1, -1)
+    return xyz  # 3xN
+
+
+def project_and_mask(
+    xyz_prev: np.ndarray,
+    T_prev_to_curr: np.ndarray,
+    depth_curr: np.ndarray,
+    K: np.ndarray,
+    occlusion_tol: float,
+) -> np.ndarray:
+    H, W = depth_curr.shape
+    R = T_prev_to_curr[:3, :3]
+    t = T_prev_to_curr[:3, 3:4]
+
+    xyz_curr = (R @ xyz_prev) + t  # 3xN
+    z = xyz_curr[2]
+    valid_z = z > 0
+
+    x = xyz_curr[0] / (z + 1e-8)
+    y = xyz_curr[1] / (z + 1e-8)
+    u = K[0, 0] * x + K[0, 2]
+    v = K[1, 1] * y + K[1, 2]
+
+    u_int = np.round(u).astype(np.int32)
+    v_int = np.round(v).astype(np.int32)
+
+    in_bounds = (u_int >= 0) & (u_int < W) & (v_int >= 0) & (v_int < H)
+    keep = valid_z & in_bounds
+    if not np.any(keep):
+        return np.zeros((H, W), dtype=np.uint8)
+
+    u_int = u_int[keep]
+    v_int = v_int[keep]
+    z_keep = z[keep]
+
+    flat_idx = v_int * W + u_int
+    depth_curr_flat = depth_curr.reshape(-1)
+
+    # z-buffer: keep nearest along each pixel
+    min_z = np.full_like(depth_curr_flat, np.inf)
+    np.minimum.at(min_z, flat_idx, z_keep)
+    visible = z_keep <= (min_z[flat_idx] + occlusion_tol)
+
+    mask_flat = np.zeros_like(depth_curr_flat, dtype=np.uint8)
+    mask_flat[flat_idx[visible]] = 1
+    return mask_flat.reshape(H, W)
+
+
+def compute_covisibility(
+    depth_prev: np.ndarray,
+    depth_curr: np.ndarray,
+    T_prev_to_curr: np.ndarray,
+    K: np.ndarray,
+    min_depth: float,
+    occlusion_tol: float,
+) -> np.ndarray:
+    K_inv = np.linalg.inv(K)
+    xyz_prev = backproject(depth_prev, K_inv, min_depth)
+    mask = project_and_mask(xyz_prev, T_prev_to_curr, depth_curr, K, occlusion_tol)
+    return mask
+
+
+# ---------- Main ----------
+
+
+def main() -> None:
+    args = parse_args()
+    depth_files = list_depth_files(args.depth_dir)
+    K = load_intrinsics(args)
+    poses = load_poses(args, n=len(depth_files))
+
+    out_masks = args.out_dir / "masks"
+    out_masks.mkdir(parents=True, exist_ok=True)
+
+    if poses is None:
+        print("Poses not provided; writing all-ones covisibility masks (weak supervision).")
+        sample = load_depth(depth_files[0])
+        H, W = sample.shape
+        ones = np.ones((H, W), dtype=np.uint8)
+        for i in range(1, len(depth_files)):
+            np.save(out_masks / f"{args.prefix}_m_covis_prev_{i:06d}.npy", ones)
+            if args.also_next and i < len(depth_files) - 1:
+                np.save(out_masks / f"{args.prefix}_m_covis_next_{i:06d}.npy", ones)
+        print(f"Wrote {len(depth_files)-1} all-ones masks to {out_masks}")
+        return
+
+    # Ensure float32
+    K = K.astype(np.float32)
+    poses = poses.astype(np.float32)
+
+    for i in range(1, len(depth_files)):
+        depth_prev = load_depth(depth_files[i - 1]).astype(np.float32)
+        depth_curr = load_depth(depth_files[i]).astype(np.float32)
+        T_prev_to_curr = compute_rel(poses[i - 1], poses[i])
+
+        m_prev = compute_covisibility(
+            depth_prev,
+            depth_curr,
+            T_prev_to_curr,
+            K,
+            min_depth=args.min_depth,
+            occlusion_tol=args.occlusion_tol,
+        )
+        np.save(out_masks / f"{args.prefix}_m_covis_prev_{i:06d}.npy", m_prev)
+
+        if args.also_next and i < len(depth_files) - 1:
+            T_next_to_curr = compute_rel(poses[i + 1], poses[i])
+            depth_next = load_depth(depth_files[i + 1]).astype(np.float32)
+            m_next = compute_covisibility(
+                depth_next,
+                depth_curr,
+                T_next_to_curr,
+                K,
+                min_depth=args.min_depth,
+                occlusion_tol=args.occlusion_tol,
+            )
+            np.save(out_masks / f"{args.prefix}_m_covis_next_{i:06d}.npy", m_next)
+
+        if i % 20 == 0:
+            print(f"Processed {i}/{len(depth_files)-1} masks", end="\r")
+
+    print(f"Wrote covisibility masks to {out_masks}")
+
+
+if __name__ == "__main__":
+    main()
