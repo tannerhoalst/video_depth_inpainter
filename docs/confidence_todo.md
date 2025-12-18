@@ -54,21 +54,21 @@ Targets:
 
 ---
 
-## Phase 1 — Data setup (TartanAir V2)
+## Phase 1 — Data setup (multi-dataset)
+
+Primary goal: balance higher-quality visuals (e.g., Hypersim) with real stereo geometry (e.g., TartanAir V2).
 
 Use multiple environments to reduce overfitting:
-- Train: Office + Neighborhood + at least one more if feasible
+- Train: multiple envs per dataset (e.g., TartanAir Office + Neighborhood; Hypersim scene splits)
 - Test: held-out environments
 
-Folders:
+Recommended folders per dataset:
 - image_left/
-- image_right/ (optional for some geometry tooling, not required by the net)
+- image_right/ (optional for geometry tooling; net does not require right view)
 - depth_left/ (GT depth)
-
-Recommended metadata (if available):
-- intrinsics K
-- baseline B or stereo config
-- camera poses (helps for covisibility masks)
+- intrinsics K (per env)
+- baseline B (per env; 0.25 m for TartanAir V2; virtual B if missing)
+- camera poses (GT extrinsics, for covisibility masks)
 
 ---
 
@@ -76,11 +76,11 @@ Recommended metadata (if available):
 
 Script: scripts/precompute_dataset_depthpro.py
 
-For each frame t:
+For each frame t (per dataset/env):
 - Run Depth Pro on RGB_left_t.
 - Save:
-  - data/tartanair/depthpro/left_depth_t.npy
-  - optionally data/tartanair/depthpro/left_invdepth_t.npy
+  - data/{dataset}/depthpro/{env}/left_depth_t.npy
+  - optionally .../left_invdepth_t.npy
 - Build and save m_gt_t for valid GT pixels.
 
 ---
@@ -270,6 +270,25 @@ Optional (stronger but more expensive):
 - for a subset, recompute Depth Pro on augmented RGB and store corrupted D_pro
 
 ---
+
+## Phase 8b — Training strategy (multi-dataset)
+
+Two-stage plan to balance visual quality (Hypersim) and real stereo geometry (TartanAir):
+
+- **Stage 1 (Hypersim pretrain)**
+  - Train shared trunk + ĉ_depth + ĉ_covis on Hypersim only; set λ_stereo=0.
+  - Use a virtual baseline (e.g., 0.065 m) to keep σ_ρ / E_u numeric; not used at runtime.
+  - Goal: learn strong appearance/depth features from higher-quality visuals.
+
+- **Stage 2 (TartanAir fine-tune)**
+  - Keep trunk trainable but lower LR; do not freeze (ĉ_stereo needs adaptation).
+  - Train ĉ_stereo on TartanAir only; keep λ_stereo>0 only for TartanAir batches.
+  - Keep ĉ_depth/ĉ_covis losses on TartanAir to recalibrate to real baseline geometry; down-weight them vs Stage 1 if stereo calibration is the focus.
+  - Optional: mix a small % of Hypersim batches for regularization, but zero λ_stereo on those.
+
+- **Sampling**
+  - Use a multi-sequence sampler to interleave environments uniformly (e.g., uniform over env, uniform over frames) to avoid overfitting to a single scene.
+  - Balance per-dataset sampling (e.g., 80/20 TartanAir/Hypersim in Stage 2) so smaller envs aren’t drowned by larger ones.
 
 ## Phase 9 — Evaluation
 

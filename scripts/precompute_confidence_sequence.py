@@ -1,0 +1,168 @@
+"""Run the full ConfidenceNet preprocessing pipeline for one prepared sequence.
+
+Prepared sequence layout (as produced by scripts/data_prep_hypersim/prepare_hypersim.py or your own prep):
+  <seq>/
+    image_left/                # RGB frames
+    depth_left/                # GT depth (npy/npz/png)
+    K.npy                      # 3x3 intrinsics
+    baseline.txt               # baseline meters (real for TartanAir, virtual for Hypersim)
+    poses.npy                  # optional (N,4,4) camera-to-world (T_wc)
+
+This script writes into the same <seq>/ tree:
+  depthpro/                    # DepthPro predictions + invdepth/ + m_gt/
+  geometry/masks/              # covisibility masks (optional; all ones if poses missing)
+  confidence/labels + meta/    # confidence supervision labels
+
+It shells out to the existing per-step scripts so behavior stays consistent.
+"""
+
+from __future__ import annotations
+
+import argparse
+import subprocess
+import sys
+from pathlib import Path
+from typing import List, Optional
+
+
+def parse_args() -> argparse.Namespace:
+    p = argparse.ArgumentParser(description="Precompute ConfidenceNet data for a single sequence.")
+    p.add_argument("--seq-dir", type=Path, required=True, help="Prepared sequence root directory.")
+    p.add_argument("--prefix", default="left")
+    p.add_argument("--delta-u-tol", type=float, default=1.0)
+    p.add_argument("--also-next", action="store_true", help="Also compute m_covis_next (t -> t+1).")
+    p.add_argument("--skip-existing", action="store_true")
+    p.add_argument("--dry-run", action="store_true")
+    p.add_argument("--no-depthpro", action="store_true", help="Skip DepthPro precompute.")
+    p.add_argument("--no-geometry", action="store_true", help="Skip geometry mask precompute.")
+    p.add_argument("--no-labels", action="store_true", help="Skip label precompute.")
+    return p.parse_args()
+
+
+def _run(cmd: List[str], dry_run: bool) -> None:
+    if dry_run:
+        print("DRY_RUN:", " ".join(cmd))
+        return
+    subprocess.run(cmd, check=True)
+
+
+def _read_baseline(seq_dir: Path) -> float:
+    p = seq_dir / "baseline.txt"
+    if not p.exists():
+        raise FileNotFoundError(f"Missing baseline.txt in {seq_dir}")
+    return float(p.read_text().strip().split()[0])
+
+
+def main() -> None:
+    args = parse_args()
+    seq_dir = args.seq_dir
+    if not seq_dir.exists():
+        raise SystemExit(f"seq-dir not found: {seq_dir}")
+
+    rgb_dir = seq_dir / "image_left"
+    gt_depth_dir = seq_dir / "depth_left"
+    intrinsics = seq_dir / "K.npy"
+    poses = seq_dir / "poses.npy"
+
+    if not rgb_dir.exists():
+        raise SystemExit(f"Missing {rgb_dir}")
+    if not gt_depth_dir.exists():
+        raise SystemExit(f"Missing {gt_depth_dir}")
+    if not intrinsics.exists():
+        raise SystemExit(f"Missing {intrinsics}")
+
+    baseline = _read_baseline(seq_dir)
+
+    depthpro_dir = seq_dir / "depthpro"
+    geometry_out = seq_dir / "geometry"
+    mcovis_dir = geometry_out / "masks"
+    labels_out = seq_dir / "confidence"
+
+    repo_root = Path(__file__).resolve().parents[1]
+    py = sys.executable
+
+    # 1) DepthPro predictions + invdepth + m_gt
+    if not args.no_depthpro:
+        depth_exists = depthpro_dir.exists() and any(depthpro_dir.glob(f"{args.prefix}_depth_*.npy"))
+        if (not args.skip_existing) or (not depth_exists):
+            cmd = [
+                py,
+                str(repo_root / "scripts" / "precompute_dataset_depthpro.py"),
+                "--rgb-dir",
+                str(rgb_dir),
+                "--out-dir",
+                str(depthpro_dir),
+                "--format",
+                "npy",
+                "--prefix",
+                str(args.prefix),
+                "--save-invdepth",
+                "--gt-dir",
+                str(gt_depth_dir),
+            ]
+            _run(cmd, args.dry_run)
+        else:
+            print(f"[skip] depthpro already exists in {depthpro_dir}")
+
+    # 2) Covisibility masks (optional if poses missing; script falls back to ones if not provided)
+    if not args.no_geometry:
+        covis_exists = mcovis_dir.exists() and any(mcovis_dir.glob(f"{args.prefix}_m_covis_prev_*.npy"))
+        if (not args.skip_existing) or (not covis_exists):
+            cmd = [
+                py,
+                str(repo_root / "scripts" / "precompute_dataset_geometry.py"),
+                "--depth-dir",
+                str(gt_depth_dir),
+                "--intrinsics-npy",
+                str(intrinsics),
+                "--out-dir",
+                str(geometry_out),
+                "--prefix",
+                str(args.prefix),
+            ]
+            if poses.exists():
+                cmd += ["--poses-npz", str(poses)]
+            if args.also_next:
+                cmd += ["--also-next"]
+            _run(cmd, args.dry_run)
+        else:
+            print(f"[skip] geometry masks already exist in {mcovis_dir}")
+
+    # 3) Confidence labels
+    if not args.no_labels:
+        labels_dir = labels_out / "labels"
+        label_exists = labels_dir.exists() and any(labels_dir.glob(f"{args.prefix}_c_depth_*.npy"))
+        if (not args.skip_existing) or (not label_exists):
+            cmd = [
+                py,
+                str(repo_root / "scripts" / "precompute_dataset_confidence_labels.py"),
+                "--rgb-dir",
+                str(rgb_dir),
+                "--depth-pro-dir",
+                str(depthpro_dir),
+                "--gt-depth-dir",
+                str(gt_depth_dir),
+                "--mgt-dir",
+                str(depthpro_dir / "m_gt"),
+                "--out-dir",
+                str(labels_out),
+                "--intrinsics-npy",
+                str(intrinsics),
+                "--baseline",
+                str(baseline),
+                "--delta-u-tol",
+                str(args.delta_u_tol),
+                "--prefix",
+                str(args.prefix),
+            ]
+            if mcovis_dir.exists():
+                cmd += ["--mcovis-dir", str(mcovis_dir)]
+            _run(cmd, args.dry_run)
+        else:
+            print(f"[skip] labels already exist in {labels_dir}")
+
+    print(f"Done: {seq_dir}")
+
+
+if __name__ == "__main__":
+    main()

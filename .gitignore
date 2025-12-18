@@ -7,3 +7,7 @@ src/depth_pro/network/__pycache__/
 scripts/__pycache__/
 checkpoints/
 build/
+
+_tmp_hypersim_prepare2
+_tmp_hypersim_prepare_all2
+_tmp_hypersim_prepare_all

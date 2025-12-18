@@ -1,0 +1,98 @@
+"""Run ConfidenceNet preprocessing for many prepared sequences under a root.
+
+This is a convenience wrapper around scripts/precompute_confidence_sequence.py.
+"""
+
+from __future__ import annotations
+
+import argparse
+import concurrent.futures as futures
+import subprocess
+import sys
+from pathlib import Path
+from typing import List, Tuple
+
+
+def parse_args() -> argparse.Namespace:
+    p = argparse.ArgumentParser(description="Precompute ConfidenceNet data for all sequences under a root.")
+    p.add_argument("--root", type=Path, required=True, help="Directory containing per-sequence folders.")
+    p.add_argument("--pattern", type=str, default="*", help="Glob pattern to select sequences.")
+    p.add_argument("--workers", type=int, default=4)
+    p.add_argument("--skip-existing", action="store_true")
+    p.add_argument("--dry-run", action="store_true")
+    p.add_argument("--fail-fast", action="store_true")
+    p.add_argument("--prefix", default="left")
+    p.add_argument("--delta-u-tol", type=float, default=1.0)
+    p.add_argument("--also-next", action="store_true")
+    p.add_argument("--no-depthpro", action="store_true")
+    p.add_argument("--no-geometry", action="store_true")
+    p.add_argument("--no-labels", action="store_true")
+    return p.parse_args()
+
+
+def main() -> None:
+    args = parse_args()
+    seq_dirs = [p for p in sorted(args.root.glob(args.pattern)) if p.is_dir()]
+    if not seq_dirs:
+        raise SystemExit(f"No sequence dirs under {args.root} matching {args.pattern}")
+
+    repo_root = Path(__file__).resolve().parents[1]
+    seq_script = repo_root / "scripts" / "precompute_confidence_sequence.py"
+    py = sys.executable
+
+    def run_one(seq_dir: Path) -> None:
+        cmd: List[str] = [
+            py,
+            str(seq_script),
+            "--seq-dir",
+            str(seq_dir),
+            "--prefix",
+            str(args.prefix),
+            "--delta-u-tol",
+            str(args.delta_u_tol),
+        ]
+        if args.also_next:
+            cmd.append("--also-next")
+        if args.skip_existing:
+            cmd.append("--skip-existing")
+        if args.dry_run:
+            cmd.append("--dry-run")
+        if args.no_depthpro:
+            cmd.append("--no-depthpro")
+        if args.no_geometry:
+            cmd.append("--no-geometry")
+        if args.no_labels:
+            cmd.append("--no-labels")
+        subprocess.run(cmd, check=True)
+
+    failures: List[Tuple[str, str]] = []
+    total = len(seq_dirs)
+
+    with futures.ThreadPoolExecutor(max_workers=max(1, int(args.workers))) as ex:
+        fut_map = {ex.submit(run_one, d): d for d in seq_dirs}
+        done = 0
+        for fut in futures.as_completed(fut_map):
+            done += 1
+            d = fut_map[fut]
+            try:
+                fut.result()
+            except Exception as exc:  # noqa: BLE001
+                failures.append((d.name, repr(exc)))
+                print(f"[error] {d}: {exc}")
+                if args.fail_fast:
+                    break
+            if done % 10 == 0 or done == total:
+                print(f"Progress: {done}/{total}")
+
+    if failures:
+        print(f"Finished with {len(failures)} failures (showing up to 20):")
+        for name, err in failures[:20]:
+            print(f"  - {name}: {err}")
+        raise SystemExit(1)
+
+    print(f"Finished preprocessing {total} sequences under {args.root}")
+
+
+if __name__ == "__main__":
+    main()
+
