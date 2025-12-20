@@ -27,6 +27,7 @@ from confidence.data.multi_sampler import (
     SequenceMeta,
 )
 from confidence.network.confidence_net import ConfidenceNet, ConfidenceNetConfig
+from confidence.utils.appearance_augment import AppearanceAugmentConfig, ConfidenceAppearanceAugment
 
 
 # ----------------- losses ----------------- #
@@ -199,7 +200,23 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--lambda-smooth", type=float, default=0.05)
     p.add_argument("--lambda-prior", type=float, default=0.1)
     p.add_argument("--ckpt", type=Path, help="Resume from checkpoint.")
+    p.add_argument("--augment", action="store_true", help="Enable RGB appearance augmentations.")
+    p.add_argument(
+        "--augment-config",
+        type=Path,
+        help="Optional JSON file to override AppearanceAugmentConfig fields.",
+    )
     return p.parse_args()
+
+
+def _build_appearance_augment(args: argparse.Namespace) -> Optional[ConfidenceAppearanceAugment]:
+    if not args.augment and args.augment_config is None:
+        return None
+    cfg = AppearanceAugmentConfig()
+    if args.augment_config is not None:
+        data = json.loads(args.augment_config.read_text())
+        cfg = AppearanceAugmentConfig(**data)
+    return ConfidenceAppearanceAugment(cfg)
 
 
 def _validate_single_dataset_args(args: argparse.Namespace) -> None:
@@ -221,6 +238,8 @@ def create_dataset(args: argparse.Namespace) -> ConfidenceDataset:
     if args.intrinsics_npy is None:
         intrinsics = (args.fx, args.fy, args.cx, args.cy)
 
+    appearance_augment = _build_appearance_augment(args)
+
     cfg = ConfidenceDatasetConfig(
         rgb_dir=args.rgb_dir,
         rgb_right_dir=args.rgb_right_dir,
@@ -239,6 +258,7 @@ def create_dataset(args: argparse.Namespace) -> ConfidenceDataset:
         include_rgb_right_seq=bool(args.include_rgb_right_seq),
         include_inv_seq=True,
         sigma_rho_path=args.sigma_rho,
+        appearance_augment=appearance_augment,
     )
     return ConfidenceDataset(cfg)
 
@@ -262,6 +282,7 @@ def create_multi_dataset_and_sampler(
         raise ValueError("Manifest contains no sequences.")
 
     wrapped: List[Tuple[ConfidenceDataset, SequenceMeta]] = []
+    appearance_augment = _build_appearance_augment(args)
     for s in sequences:
         dataset_key = str(s.get("dataset", "dataset"))
         sequence_key = str(s.get("name") or s.get("env") or s.get("sequence") or "seq")
@@ -285,6 +306,7 @@ def create_multi_dataset_and_sampler(
             include_inv_seq=True,
             sigma_rho_path=Path(s["sigma_rho"]) if s.get("sigma_rho") else None,
             delta_u_tol=float(s["delta_u_tol"]) if s.get("delta_u_tol") is not None else None,
+            appearance_augment=appearance_augment,
         )
         if cfg.intrinsics_path is None and cfg.intrinsics is None:
             raise ValueError(

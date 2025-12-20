@@ -3,8 +3,6 @@
 Outputs (per docs):
 - masks/m_covis_prev_XXXXXX.npy : covisible pixels in frame t when warping from t-1 → t.
 - optionally masks/m_covis_next_XXXXXX.npy : covisible pixels in frame t when warping from t+1 → t.
-
-If poses are missing, falls back to all-ones masks (weak supervision).
 """
 
 import argparse
@@ -17,7 +15,7 @@ import numpy as np
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Precompute covisibility masks using GT depth + poses + intrinsics.")
     p.add_argument("--depth-dir", type=Path, required=True, help="Directory with per-frame GT depth files (npy/npz/png).")
-    poses = p.add_mutually_exclusive_group()
+    poses = p.add_mutually_exclusive_group(required=True)
     poses.add_argument("--poses-npz", type=Path, help="NPZ/NPY with shape (N,4,4) camera-to-world (T_wc).")
     poses.add_argument("--poses-txt", type=Path, help="TXT with one 12/16-number pose per line (row-major 3x4 or 4x4).")
     poses.add_argument("--poses-dir", type=Path, help="Directory of per-frame pose files (npy/npz/txt, 3x4 or 4x4).")
@@ -130,14 +128,15 @@ def compute_rel(prev_Twc: np.ndarray, curr_Twc: np.ndarray) -> np.ndarray:
     return np.linalg.inv(curr_Twc) @ prev_Twc
 
 
-def backproject(depth: np.ndarray, K_inv: np.ndarray, min_depth: float) -> np.ndarray:
+def backproject(depth: np.ndarray, K_inv: np.ndarray, min_depth: float) -> Tuple[np.ndarray, np.ndarray]:
     H, W = depth.shape
     u, v = np.meshgrid(np.arange(W, dtype=np.float32), np.arange(H, dtype=np.float32))
-    z = np.maximum(depth, min_depth)
+    valid = np.isfinite(depth) & (depth > min_depth)
+    z = np.where(valid, depth, np.nan).astype(np.float32)
     ones = np.ones_like(z)
     pixels = np.stack([u, v, ones], axis=0).reshape(3, -1)  # 3xN
     xyz = (K_inv @ pixels) * z.reshape(1, -1)
-    return xyz  # 3xN
+    return xyz, valid  # 3xN, HxW
 
 
 def project_and_mask(
@@ -153,10 +152,13 @@ def project_and_mask(
 
     xyz_curr = (R @ xyz_prev) + t  # 3xN
     z = xyz_curr[2]
-    valid_z = z > 0
+    valid_z = np.isfinite(z) & (z > 0)
+    if not np.any(valid_z):
+        return np.zeros((H, W), dtype=np.uint8)
 
-    x = xyz_curr[0] / (z + 1e-8)
-    y = xyz_curr[1] / (z + 1e-8)
+    z_valid = z[valid_z]
+    x = xyz_curr[0, valid_z] / (z_valid + 1e-8)
+    y = xyz_curr[1, valid_z] / (z_valid + 1e-8)
     u = K[0, 0] * x + K[0, 2]
     v = K[1, 1] * y + K[1, 2]
 
@@ -164,13 +166,12 @@ def project_and_mask(
     v_int = np.round(v).astype(np.int32)
 
     in_bounds = (u_int >= 0) & (u_int < W) & (v_int >= 0) & (v_int < H)
-    keep = valid_z & in_bounds
-    if not np.any(keep):
+    if not np.any(in_bounds):
         return np.zeros((H, W), dtype=np.uint8)
 
-    u_int = u_int[keep]
-    v_int = v_int[keep]
-    z_keep = z[keep]
+    u_int = u_int[in_bounds]
+    v_int = v_int[in_bounds]
+    z_keep = z_valid[in_bounds]
 
     flat_idx = v_int * W + u_int
     depth_curr_flat = depth_curr.reshape(-1)
@@ -194,9 +195,12 @@ def compute_covisibility(
     occlusion_tol: float,
 ) -> np.ndarray:
     K_inv = np.linalg.inv(K)
-    xyz_prev = backproject(depth_prev, K_inv, min_depth)
+    xyz_prev, _ = backproject(depth_prev, K_inv, min_depth)
     mask = project_and_mask(xyz_prev, T_prev_to_curr, depth_curr, K, occlusion_tol)
-    return mask
+    valid_curr = np.isfinite(depth_curr) & (depth_curr > min_depth)
+    if not np.any(valid_curr):
+        return np.zeros_like(mask, dtype=np.uint8)
+    return (mask * valid_curr.astype(np.uint8)).astype(np.uint8)
 
 
 # ---------- Main ----------
@@ -212,16 +216,7 @@ def main() -> None:
     out_masks.mkdir(parents=True, exist_ok=True)
 
     if poses is None:
-        print("Poses not provided; writing all-ones covisibility masks (weak supervision).")
-        sample = load_depth(depth_files[0])
-        H, W = sample.shape
-        ones = np.ones((H, W), dtype=np.uint8)
-        for i in range(1, len(depth_files)):
-            np.save(out_masks / f"{args.prefix}_m_covis_prev_{i:06d}.npy", ones)
-            if args.also_next and i < len(depth_files) - 1:
-                np.save(out_masks / f"{args.prefix}_m_covis_next_{i:06d}.npy", ones)
-        print(f"Wrote {len(depth_files)-1} all-ones masks to {out_masks}")
-        return
+        raise SystemExit("Poses are required to compute covisibility masks.")
 
     # Ensure float32
     K = K.astype(np.float32)

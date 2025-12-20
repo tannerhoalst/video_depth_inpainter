@@ -21,9 +21,9 @@ Intrinsics:
 - You can override with --fx/--fy, or fallback to --fov-x-deg.
 
 After preparing, run:
-  1) scripts/precompute_dataset_depthpro.py
-  2) scripts/precompute_dataset_geometry.py
-  3) scripts/precompute_dataset_confidence_labels.py
+  1) scripts/confidence/precompute_dataset_depthpro.py
+  2) scripts/confidence/precompute_dataset_geometry.py
+  3) scripts/confidence/precompute_dataset_confidence_labels.py
   4) scripts/build_stage_manifests.py + scripts/train_confidence_net.py
 """
 
@@ -410,4 +410,3 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
-

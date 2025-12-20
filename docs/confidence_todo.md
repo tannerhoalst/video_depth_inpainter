@@ -74,7 +74,7 @@ Recommended folders per dataset:
 
 ## Phase 2 — Precompute Depth Pro predictions
 
-Script: scripts/precompute_dataset_depthpro.py
+Script: scripts/confidence/precompute_dataset_depthpro.py
 
 For each frame t (per dataset/env):
 - Run Depth Pro on RGB_left_t.
@@ -87,7 +87,7 @@ For each frame t (per dataset/env):
 
 ## Phase 3 — Precompute geometry masks (covisibility)
 
-Script: scripts/precompute_dataset_geometry.py
+Script: scripts/confidence/precompute_dataset_geometry.py
 
 Goal: compute m_covis_t(x) = whether pixel x in frame t is warpable/covisible relative to a paired view.
 
@@ -102,15 +102,13 @@ Store:
 Optionally also:
 - masks/m_covis_next_t.npy  (for t→t+1)
 
-If poses are unavailable, fallback:
-- set m_covis = 1 (weak supervision)
-- still train the head, but expect worse performance on occlusions.
+Poses are required to compute m_covis (no fallback).
 
 ---
 
 ## Phase 4 — Label generation (depth, stereo, covisibility, reprojection error)
 
-Script: scripts/precompute_dataset_confidence_labels.py
+Script: scripts/confidence/precompute_dataset_confidence_labels.py
 
 ### 4.1 Depth accuracy target c*_depth(x,t) (calibrated to pixels)
 
@@ -130,7 +128,7 @@ Mask:
 
 Save:
 - labels/c_depth_t.npy
-- meta/sigma_rho_t.npy (optional debug)
+- meta/sigma_rho.npy (optional debug)
 
 ### 4.2 Stereo reliability target c*_stereo(x,t) (texture + disparity regime)
 
@@ -176,6 +174,10 @@ Save:
 
 ## Phase 5 — Input feature construction
 
+File naming convention (labels + masks):
+- <prefix>_<name>_<frame>.npy
+- example: left_c_depth_000123.npy
+
 We avoid optical flow at inference. Use 3 frames (t−1, t, t+1).
 
 Recommended features (C_in = 10):
@@ -195,11 +197,6 @@ Normalization:
 - For Y diffs use local contrast normalization:
   Y' = (Y − μ_local) / (σ_local + ε)
 
-Optional (training-only, if poses available):
-- motion-compensated warped previous inverse depth:
-  ρ_prev_warp_to_t = W_{t-1→t}(ρ_{t-1})
-- add channel:
-  ρ_wdiff = ρ_t − ρ_prev_warp_to_t
 
 ---
 
@@ -265,9 +262,8 @@ Augment RGB before computing Y/gY/Y_diffs:
 - exposure flicker / gain shifts
 - blur, noise
 - mild sharpening halos
-
-Optional (stronger but more expensive):
-- for a subset, recompute Depth Pro on augmented RGB and store corrupted D_pro
+Use temporally consistent augments across (t-1, t, t+1), with small per-frame exposure jitter.
+Script: scripts/train_confidence_net.py (enable --augment, optional --augment-config)
 
 ---
 
@@ -304,6 +300,8 @@ Downstream VR proxy:
 - c_final = ĉ_depth · ĉ_stereo · ĉ_covis to gate warping vs fallback
 - measure hole/occlusion area and visible artifact proxy
 - visualize overlays and per-frame histograms
+Script: scripts/confidence/eval_confidence_net.py
+Use `--plot-dir` for reliability diagrams + sparsification curves (requires matplotlib).
 
 ---
 
@@ -315,6 +313,7 @@ Temperature scaling on a validation set:
 - covis head logits → calibrated ĉ_covis
 
 Optionally calibrate ê_u with a simple scale/bias fit.
+Script: scripts/confidence/calibrate_confidence_net.py
 
 ---
 
@@ -335,7 +334,9 @@ Model
 - [ ] Implement multi-head ConfidenceNet (+ ê_u)
 
 Train/Eval
-- [ ] Train with augmentations
-- [ ] Evaluate AUSE + calibration + downstream VR proxy
-- [ ] Temperature scaling calibration
-- [ ] Integrate runtime gating: c_final = ĉ_depth · ĉ_stereo · ĉ_covis
+- [x] Train with augmentations
+- [x] Temporal-consistent augmentations across 3-frame context
+- [x] Evaluate AUSE + calibration + downstream VR proxy
+- [x] Reliability + sparsification plots (matplotlib)
+- [x] Temperature scaling calibration
+- [x] Integrate runtime gating: c_final = ĉ_depth · ĉ_stereo · ĉ_covis

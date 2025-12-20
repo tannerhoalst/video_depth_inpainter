@@ -1,7 +1,7 @@
 """PyTorch dataset for ConfidenceNet training on precomputed DepthPro outputs.
 
 Loads triples (t-1, t, t+1) of RGB + DepthPro inverse depth, covisibility masks,
-and confidence supervision labels produced by `scripts/precompute_dataset_confidence_labels.py`.
+and confidence supervision labels produced by `scripts/confidence/precompute_dataset_confidence_labels.py`.
 
 Outputs per sample include:
 - feature stack (10ch) for frame t
@@ -30,14 +30,16 @@ from confidence.utils.conf_features import (
 # ---------------------- utilities ---------------------- #
 
 
-def _to_tensor(img: np.ndarray) -> torch.Tensor:
-    """Convert HxWxC or HxW numpy to torch float tensor, CHW if needed, range [0,1] for uint8."""
+def _to_tensor(img: np.ndarray, normalize_uint8: bool = False) -> torch.Tensor:
+    """Convert HxWxC or HxW numpy to torch float tensor, CHW if needed."""
     if img.ndim == 2:
-        t = torch.from_numpy(img).float()  # HxW
+        t = torch.from_numpy(img)  # HxW
     else:
-        t = torch.from_numpy(img).float().permute(2, 0, 1)  # CxHxW
-    if t.dtype == torch.uint8:
-        t = t / 255.0
+        t = torch.from_numpy(img).permute(2, 0, 1)  # CxHxW
+    if normalize_uint8 and t.dtype == torch.uint8:
+        t = t.float() / 255.0
+    else:
+        t = t.float()
     return t
 
 
@@ -65,6 +67,7 @@ class ConfidenceDatasetConfig:
     sigma_rho_path: Optional[Path] = None
     delta_u_tol: Optional[float] = None  # used only if sigma_rho not provided
     local_norm_ksize: int = 5
+    appearance_augment: Optional[Callable[[Sequence[torch.Tensor]], Sequence[torch.Tensor]]] = None
     transform: Optional[Callable[[Dict[str, torch.Tensor]], Dict[str, torch.Tensor]]] = None
     device: Optional[torch.device] = None  # if set, tensors moved here
 
@@ -101,6 +104,8 @@ class ConfidenceDataset(Dataset):
         ids = [t - 1, t, t + 1]
 
         rgb_seq = [self._load_rgb(self.rgb_paths[i]) for i in ids]
+        if self.cfg.appearance_augment is not None:
+            rgb_seq = list(self.cfg.appearance_augment(rgb_seq))
         rgb_right_seq = None
         if self.cfg.include_rgb_right_seq:
             if self.rgb_right_paths is None:
@@ -178,7 +183,7 @@ class ConfidenceDataset(Dataset):
     def _load_rgb(self, path: Path) -> torch.Tensor:
         rgb = Image.open(path).convert("RGB")
         arr = np.array(rgb, copy=False)
-        return _to_tensor(arr)  # 3xHxW float in [0,1]
+        return _to_tensor(arr, normalize_uint8=True)  # 3xHxW float in [0,1]
 
     @staticmethod
     def _load_depth_file(path: Path) -> np.ndarray:

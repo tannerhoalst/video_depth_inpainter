@@ -13,7 +13,7 @@ Assumptions:
 - DepthPro depth maps were precomputed as {prefix}_depth_XXXXXX.npy.
 - GT depth available per frame.
 - Intrinsics fx, fy, cx, cy and stereo baseline B are known.
-- Covisibility masks (optional) stored as {prefix}_m_covis_prev_XXXXXX.npy; if missing, fall back to ones.
+- Covisibility masks stored as {prefix}_m_covis_prev_XXXXXX.npy.
 """
 
 import argparse
@@ -30,7 +30,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--depth-pro-dir", type=Path, required=True, help="Directory containing DepthPro npy files.")
     p.add_argument("--gt-depth-dir", type=Path, required=True, help="Directory with GT depth files.")
     p.add_argument("--mgt-dir", type=Path, help="Directory with m_gt masks (optional; otherwise computed from GT).")
-    p.add_argument("--mcovis-dir", type=Path, help="Directory with covisibility masks (optional).")
+    p.add_argument("--mcovis-dir", type=Path, required=True, help="Directory with covisibility masks.")
     p.add_argument("--out-dir", type=Path, required=True, help="Root directory to write labels/ and meta/.")
     p.add_argument("--prefix", default="left", help="Filename prefix used in saved files.")
 
@@ -191,13 +191,11 @@ def main() -> None:
         c_stereo = (w_text * w_disp).astype(np.float32)
         c_stereo *= m_gt
 
-        # Covisibility
-        c_covis = np.ones((H, W), dtype=np.float32)
-        if args.mcovis_dir:
-            mc_path = args.mcovis_dir / f"{args.prefix}_m_covis_prev_{idx:06d}.npy"
-            if mc_path.exists():
-                c_covis = np.load(mc_path).astype(np.float32)
-        c_covis = c_covis.astype(np.float32)
+        # Covisibility (required)
+        mc_path = args.mcovis_dir / f"{args.prefix}_m_covis_prev_{idx:06d}.npy"
+        if not mc_path.exists():
+            raise FileNotFoundError(f"Missing covisibility mask: {mc_path}")
+        c_covis = np.load(mc_path).astype(np.float32)
 
         # Save
         np.save(labels_dir / f"{args.prefix}_c_depth_{idx:06d}.npy", c_depth)

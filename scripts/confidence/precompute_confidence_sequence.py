@@ -10,7 +10,7 @@ Prepared sequence layout (as produced by scripts/data_prep_hypersim/prepare_hype
 
 This script writes into the same <seq>/ tree:
   depthpro/                    # DepthPro predictions + invdepth/ + m_gt/
-  geometry/masks/              # covisibility masks (optional; all ones if poses missing)
+  geometry/masks/              # covisibility masks
   confidence/labels + meta/    # confidence supervision labels
 
 It shells out to the existing per-step scripts so behavior stays consistent.
@@ -78,7 +78,7 @@ def main() -> None:
     mcovis_dir = geometry_out / "masks"
     labels_out = seq_dir / "confidence"
 
-    repo_root = Path(__file__).resolve().parents[1]
+    repo_root = Path(__file__).resolve().parents[2]
     py = sys.executable
 
     # 1) DepthPro predictions + invdepth + m_gt
@@ -87,7 +87,7 @@ def main() -> None:
         if (not args.skip_existing) or (not depth_exists):
             cmd = [
                 py,
-                str(repo_root / "scripts" / "precompute_dataset_depthpro.py"),
+                str(repo_root / "scripts" / "confidence" / "precompute_dataset_depthpro.py"),
                 "--rgb-dir",
                 str(rgb_dir),
                 "--out-dir",
@@ -104,13 +104,15 @@ def main() -> None:
         else:
             print(f"[skip] depthpro already exists in {depthpro_dir}")
 
-    # 2) Covisibility masks (optional if poses missing; script falls back to ones if not provided)
+    # 2) Covisibility masks
     if not args.no_geometry:
+        if not poses.exists():
+            raise SystemExit(f"Missing poses.npy for covisibility masks: {poses} (use --no-geometry to skip).")
         covis_exists = mcovis_dir.exists() and any(mcovis_dir.glob(f"{args.prefix}_m_covis_prev_*.npy"))
         if (not args.skip_existing) or (not covis_exists):
             cmd = [
                 py,
-                str(repo_root / "scripts" / "precompute_dataset_geometry.py"),
+                str(repo_root / "scripts" / "confidence" / "precompute_dataset_geometry.py"),
                 "--depth-dir",
                 str(gt_depth_dir),
                 "--intrinsics-npy",
@@ -133,9 +135,13 @@ def main() -> None:
         labels_dir = labels_out / "labels"
         label_exists = labels_dir.exists() and any(labels_dir.glob(f"{args.prefix}_c_depth_*.npy"))
         if (not args.skip_existing) or (not label_exists):
+            if not mcovis_dir.exists():
+                raise SystemExit(
+                    f"Missing covisibility masks in {mcovis_dir} (run geometry precompute or use --no-labels)."
+                )
             cmd = [
                 py,
-                str(repo_root / "scripts" / "precompute_dataset_confidence_labels.py"),
+                str(repo_root / "scripts" / "confidence" / "precompute_dataset_confidence_labels.py"),
                 "--rgb-dir",
                 str(rgb_dir),
                 "--depth-pro-dir",
@@ -154,9 +160,9 @@ def main() -> None:
                 str(args.delta_u_tol),
                 "--prefix",
                 str(args.prefix),
+                "--mcovis-dir",
+                str(mcovis_dir),
             ]
-            if mcovis_dir.exists():
-                cmd += ["--mcovis-dir", str(mcovis_dir)]
             _run(cmd, args.dry_run)
         else:
             print(f"[skip] labels already exist in {labels_dir}")

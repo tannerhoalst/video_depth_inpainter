@@ -1,6 +1,6 @@
 """Run ConfidenceNet preprocessing for many prepared sequences under a root.
 
-This is a convenience wrapper around scripts/precompute_confidence_sequence.py.
+This is a convenience wrapper around scripts/confidence/precompute_confidence_sequence.py.
 """
 
 from __future__ import annotations
@@ -36,8 +36,8 @@ def main() -> None:
     if not seq_dirs:
         raise SystemExit(f"No sequence dirs under {args.root} matching {args.pattern}")
 
-    repo_root = Path(__file__).resolve().parents[1]
-    seq_script = repo_root / "scripts" / "precompute_confidence_sequence.py"
+    repo_root = Path(__file__).resolve().parents[2]
+    seq_script = repo_root / "scripts" / "confidence" / "precompute_confidence_sequence.py"
     py = sys.executable
 
     def run_one(seq_dir: Path) -> None:
@@ -95,4 +95,3 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
-

@@ -11,3 +11,7 @@ build/
 _tmp_hypersim_prepare2
 _tmp_hypersim_prepare_all2
 _tmp_hypersim_prepare_all
+
+
+src/confidence/__pycache__/
+src/confidence/utils/__pycache__/

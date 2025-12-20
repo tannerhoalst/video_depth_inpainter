@@ -30,18 +30,25 @@ def luminance(rgb: torch.Tensor) -> torch.Tensor:
 def grad_mag(x: torch.Tensor) -> torch.Tensor:
     """Finite-difference gradient magnitude for HxW or CxHxW tensor."""
     if x.dim() == 2:
-        x = x.unsqueeze(0)  # 1xHxW
-    if x.dim() == 3:
-        x = x.unsqueeze(0)  # 1xCxHxW
+        x4d = x.unsqueeze(0).unsqueeze(0)  # 1x1xHxW
+        squeeze_channel = True
+    elif x.dim() == 3:
+        x4d = x.unsqueeze(0)  # 1xCxHxW
+        squeeze_channel = False
+    else:
+        raise ValueError(f"Expected HxW or CxHxW tensor, got {x.shape}")
 
-    dx = x[..., :, :, 1:] - x[..., :, :, :-1]
-    dy = x[..., :, 1:, :] - x[..., :, :-1, :]
+    dx = x4d[..., :, :, 1:] - x4d[..., :, :, :-1]
+    dy = x4d[..., :, 1:, :] - x4d[..., :, :-1, :]
 
     dx = F.pad(dx, (0, 1, 0, 0))
     dy = F.pad(dy, (0, 0, 0, 1))
 
     grad = torch.sqrt(dx.pow(2) + dy.pow(2) + 1e-12)
-    return grad.squeeze(0)  # back to CxHxW or HxW
+    grad = grad.squeeze(0)
+    if squeeze_channel:
+        grad = grad.squeeze(0)
+    return grad  # back to CxHxW or HxW
 
 
 def local_contrast_normalize(y: torch.Tensor, ksize: int = 5, eps: float = 1e-4) -> torch.Tensor:
@@ -115,4 +122,3 @@ __all__ = [
     "grad_mag",
     "local_contrast_normalize",
 ]
-
