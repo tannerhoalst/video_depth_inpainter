@@ -3,8 +3,8 @@ Setup and installation:
 python3 -m venv .venv
 source .venv/bin/activate
 
-pip install --upgrade pip setuptools wheel
-pip install --no-build-isolation -U --pre --extra-index-url https://download.pytorch.org/whl/nightly/cu130 "torch==2.10.0.dev20251210" "torchvision==0.25.0.dev20251210+cu130"
+pip install ninja setuptools wheel packaging
+pip install --pre torch torchvision torchaudio --index-url https://download.pytorch.org/whl/nightly/cu130 -U
 pip install --no-build-isolation -U --pre --extra-index-url https://download.pytorch.org/whl/nightly/cu130 .
 
 source get_pretrained_models.sh
