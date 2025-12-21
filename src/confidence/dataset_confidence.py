@@ -32,6 +32,8 @@ from confidence.utils.conf_features import (
 
 def _to_tensor(img: np.ndarray, normalize_uint8: bool = False) -> torch.Tensor:
     """Convert HxWxC or HxW numpy to torch float tensor, CHW if needed."""
+    if not img.flags.writeable:
+        img = np.array(img, copy=True)
     if img.ndim == 2:
         t = torch.from_numpy(img)  # HxW
     else:

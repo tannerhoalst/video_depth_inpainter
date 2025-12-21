@@ -47,6 +47,8 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--curves-out", type=Path, help="Optional NPZ output for curves.")
     p.add_argument("--plot-dir", type=Path, help="Write reliability and sparsification plots here.")
     p.add_argument("--plot-bins", type=int, default=15)
+    p.add_argument("--hist-bins", type=int, default=50, help="Histogram bins for c_final.")
+    p.add_argument("--log-interval", type=int, default=50, help="Print progress every N batches.")
     return p.parse_args()
 
 
@@ -189,6 +191,25 @@ def _plot_sparsification(
     plt.close(fig)
 
 
+def _plot_histogram(edges: np.ndarray, counts: np.ndarray, out_path: Path, title: str) -> None:
+    plt = _require_matplotlib()
+    fig = plt.figure(figsize=(4.5, 4.0))
+    ax = fig.add_subplot(1, 1, 1)
+    widths = edges[1:] - edges[:-1]
+    centers = edges[:-1] + 0.5 * widths
+    total = counts.sum()
+    values = counts / total if total > 0 else counts
+    ax.bar(centers, values, width=widths, align="center", edgecolor="black", linewidth=0.5)
+    ax.set_xlim(0.0, 1.0)
+    ax.set_xlabel("c_final")
+    ax.set_ylabel("Fraction of pixels" if total > 0 else "Count")
+    ax.set_title(title)
+    fig.tight_layout()
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(out_path, dpi=150)
+    plt.close(fig)
+
+
 def main() -> None:
     args = parse_args()
     device = torch.device(args.device if torch.cuda.is_available() else "cpu")
@@ -202,7 +223,13 @@ def main() -> None:
         dataset = _create_dataset(args)
         loader = DataLoader(dataset, batch_size=args.batch_size, shuffle=False, num_workers=args.num_workers)
 
-    ckpt = torch.load(args.ckpt, map_location=device)
+    try:
+        total_batches = len(loader)
+    except TypeError:
+        total_batches = None
+
+    with torch.serialization.safe_globals([ConfidenceNetConfig]):
+        ckpt = torch.load(args.ckpt, map_location=device, weights_only=False)
     model = ConfidenceNet(ConfidenceNetConfig(in_channels=10)).to(device)
     model.load_state_dict(ckpt["model"])
     model.eval()
@@ -224,6 +251,11 @@ def main() -> None:
 
     total_pixels = 0
     max_pixels = int(args.max_pixels) if args.max_pixels else None
+    hist_edges = None
+    hist_counts = None
+    if args.hist_bins > 0:
+        hist_edges = np.linspace(0.0, 1.0, args.hist_bins + 1)
+        hist_counts = np.zeros(args.hist_bins, dtype=np.int64)
 
     warp_count = 0
     total_count = 0
@@ -235,7 +267,7 @@ def main() -> None:
     covis_warp_count = 0
 
     with torch.inference_mode():
-        for batch in loader:
+        for batch_idx, batch in enumerate(loader):
             batch = {k: (v.to(device) if isinstance(v, torch.Tensor) else v) for k, v in batch.items()}
             feats = batch["features"]
             with torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=args.precision != "fp32"):
@@ -260,6 +292,9 @@ def main() -> None:
             c_final_np = c_final.detach().cpu().numpy()
             e_u_np = e_u.detach().cpu().numpy()
             covis_np = labels_c_covis.detach().cpu().numpy()
+            if hist_counts is not None and hist_edges is not None:
+                if mask.any():
+                    hist_counts += np.histogram(c_final_np[mask], bins=hist_edges)[0]
             warp_mask = (c_final_np >= args.c_final_threshold) & mask
             warp_count += int(warp_mask.sum())
             total_count += int(mask.sum())
@@ -307,6 +342,15 @@ def main() -> None:
                     tgt_eu_list.append(teu)
                     erho_list.append(erho)
                     unc_depth_list.append(1.0 - cd)
+
+            if args.log_interval > 0 and (batch_idx % args.log_interval == 0):
+                batch_cur = batch_idx + 1
+                batch_total = f"/{total_batches}" if total_batches is not None else ""
+                if max_pixels is not None:
+                    pixel_msg = f" pixels {total_pixels}/{max_pixels}"
+                else:
+                    pixel_msg = f" pixels {total_pixels}"
+                print(f"eval batch {batch_cur}{batch_total}{pixel_msg}")
 
     preds_depth = np.concatenate(pred_depth_list) if pred_depth_list else np.array([])
     tgts_depth = np.concatenate(tgt_depth_list) if tgt_depth_list else np.array([])
@@ -363,6 +407,7 @@ def main() -> None:
         _, oracle_eu = sparsification_curve(tgts_eu, tgts_eu, mask_flat)
 
         if args.curves_out:
+            args.curves_out.parent.mkdir(parents=True, exist_ok=True)
             np.savez(
                 args.curves_out,
                 fracs_erho=fracs_erho,
@@ -381,6 +426,10 @@ def main() -> None:
         _plot_reliability(ece_stats["c_depth"], plot_dir / "reliability_c_depth.png", "c_depth", args.plot_bins)
         _plot_reliability(ece_stats["c_stereo"], plot_dir / "reliability_c_stereo.png", "c_stereo", args.plot_bins)
         _plot_reliability(ece_stats["c_covis"], plot_dir / "reliability_c_covis.png", "c_covis", args.plot_bins)
+
+    if args.plot_dir and hist_counts is not None and hist_counts.sum() > 0:
+        plot_dir = args.plot_dir
+        _plot_histogram(hist_edges, hist_counts, plot_dir / "hist_c_final.png", "c_final")
 
     if args.out:
         args.out.parent.mkdir(parents=True, exist_ok=True)

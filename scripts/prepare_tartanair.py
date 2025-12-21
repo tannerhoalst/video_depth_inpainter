@@ -47,6 +47,19 @@ _IMG_EXTS = {".png", ".jpg", ".jpeg"}
 _DEPTH_EXTS = {".npy", ".npz", ".png"}
 
 
+def _resolve_difficulty_dir(env_dir: Path, diff: str) -> Optional[Path]:
+    diff_lower = diff.lower()
+    candidates = {diff_lower}
+    if diff_lower.startswith("data_"):
+        candidates.add(diff_lower[len("data_") :])
+    else:
+        candidates.add(f"data_{diff_lower}")
+    for child in env_dir.iterdir():
+        if child.is_dir() and child.name.lower() in candidates:
+            return child
+    return None
+
+
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Prepare TartanAir-V2 sequences into image_left/depth_left layout.")
     p.add_argument("--tartanair-root", type=Path, required=True)
@@ -107,9 +120,13 @@ def _find_stream(
     camera: str,
     exts: set[str],
 ) -> Tuple[Path, List[Path]]:
-    base = traj_dir / f"{side}_{'left' if side.startswith('image') else 'left'}"
     # caller passes full folder name e.g. image_left/depth_left; so just use side directly
     base = traj_dir / side
+    if not base.exists():
+        # TartanAir V2 layout uses image_lcam_front / depth_lcam_front per camera
+        v2_base = traj_dir / f"{side.split('_')[0]}_{camera}"
+        if v2_base.exists():
+            base = v2_base
     if not base.exists():
         raise FileNotFoundError(f"Missing {side} in {traj_dir}")
 
@@ -378,8 +395,8 @@ def _iter_trajs(root: Path, env_glob: str, difficulties: Sequence[str], traj_glo
     for env_dir in sorted([p for p in root.glob(env_glob) if p.is_dir()]):
         env = env_dir.name
         for diff in difficulties:
-            diff_dir = env_dir / diff
-            if not diff_dir.exists():
+            diff_dir = _resolve_difficulty_dir(env_dir, diff)
+            if diff_dir is None or not diff_dir.exists():
                 continue
             for traj_dir in sorted([p for p in diff_dir.glob(traj_glob) if p.is_dir()]):
                 traj = traj_dir.name
@@ -465,4 +482,3 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
-

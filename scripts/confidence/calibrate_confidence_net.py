@@ -134,7 +134,8 @@ def main() -> None:
         dataset = _create_dataset(args)
         loader = DataLoader(dataset, batch_size=args.batch_size, shuffle=False, num_workers=args.num_workers)
 
-    ckpt = torch.load(args.ckpt, map_location=device)
+    with torch.serialization.safe_globals([ConfidenceNetConfig]):
+        ckpt = torch.load(args.ckpt, map_location=device, weights_only=False)
     model = ConfidenceNet(ConfidenceNetConfig(in_channels=10)).to(device)
     model.load_state_dict(ckpt["model"])
     model.eval()

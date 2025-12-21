@@ -107,9 +107,13 @@ def forward_loss(batch: Dict[str, torch.Tensor], model: ConfidenceNet, args: arg
     guide_gy = F.pad(guide_gy, (0, 0, 0, 1))
     guide_g = torch.sqrt(guide_gx.pow(2) + guide_gy.pow(2) + 1e-12).unsqueeze(1)  # Bx1xHxW
 
+    labels_covis = batch["labels_c_covis"]
+    if labels_covis.dim() == 3:
+        labels_covis = labels_covis.unsqueeze(1)
+
     loss_depth = masked_l1(out["c_depth"], batch["labels_c_depth"], m_gt)
     loss_stereo = masked_l1(out["c_stereo"], batch["labels_c_stereo"], m_gt)
-    loss_covis = F.binary_cross_entropy(out["c_covis"], batch["labels_c_covis"])
+    loss_covis = F.binary_cross_entropy(out["c_covis"], labels_covis)
     loss_eu = masked_huber(out["e_u"], batch["labels_e_u"], m_gt, delta=1.0)
 
     loss_smooth = (
@@ -363,10 +367,13 @@ def main() -> None:
     model = ConfidenceNet(ConfidenceNetConfig(in_channels=10)).to(device)
 
     optim = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
-    scaler = torch.cuda.amp.GradScaler(enabled=args.precision != "fp32")
+    amp_device = "cuda" if device.type == "cuda" else "cpu"
+    amp_enabled = args.precision != "fp32" and amp_device == "cuda"
+    scaler = torch.amp.GradScaler(amp_device, enabled=amp_enabled)
 
     if args.ckpt and args.ckpt.exists():
-        ckpt = torch.load(args.ckpt, map_location=device)
+        with torch.serialization.safe_globals([ConfidenceNetConfig]):
+            ckpt = torch.load(args.ckpt, map_location=device, weights_only=False)
         model.load_state_dict(ckpt["model"])
         optim.load_state_dict(ckpt["optim"])
         scaler.load_state_dict(ckpt["scaler"])
@@ -385,7 +392,7 @@ def main() -> None:
         for batch_idx, batch in enumerate(loader):
             batch = {k: (v.to(device) if isinstance(v, torch.Tensor) else v) for k, v in batch.items()}
 
-            with torch.cuda.amp.autocast(enabled=args.precision != "fp32", dtype=amp_dtype):
+            with torch.amp.autocast(device_type=amp_device, enabled=amp_enabled, dtype=amp_dtype):
                 losses = forward_loss(batch, model, args)
                 total = losses["total"]
 

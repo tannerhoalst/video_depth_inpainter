@@ -5,9 +5,10 @@ source .venv/bin/activate
 
 pip install ninja setuptools wheel packaging
 pip install --pre torch torchvision torchaudio --index-url https://download.pytorch.org/whl/nightly/cu130 -U
-pip install --no-build-isolation -U --pre --extra-index-url https://download.pytorch.org/whl/nightly/cu130 .
+pip install --no-build-isolation -U --pre --extra-index-url https://download.pytorch.org/whl/nightly/cu130 -e .
 
 source get_pretrained_models.sh
+pip install tartanair
 ```
 Visualization:
 ```shell
@@ -69,14 +70,23 @@ python scripts/data_prep_hypersim/prepare_hypersim.py \
 Data prep (TartanAir sequences):
 ```shell
 source .venv/bin/activate
+pip install tartanair
+
+python scripts/data_prep_tartanair/download_tartanairv2.py \
+  --root /mnt/vrdata/depth_ground_truth/tartanair \
+  --scenes ArchVizTinyHouseDay,Office \
+  --difficulties easy \
+  --modalities image,depth \
+  --cameras lcam_front \
+  --workers 8
 
 python scripts/prepare_tartanair.py \
   --tartanair-root /mnt/vrdata/depth_ground_truth/tartanair \
   --out-root /mnt/vrdata/depth_ground_truth/tartanair_prepared \
   --camera lcam_front \
-  --include-right \
   --workers 4 \
-  --skip-existing
+  --skip-existing \
+  --fx 320 --fy 320 --cx 320 --cy 320
 ```
 
 
@@ -169,3 +179,12 @@ python scripts/confidence/eval_confidence_net.py \
   --curves-out reports/confidence/curves.npz \
   --out reports/confidence/metrics.json
 ```
+{
+  "temperature": {
+    "c_depth": 1.7820234298706055,
+    "c_stereo": 6.268918514251709,
+    "c_covis": 1.2540284395217896
+  },
+  "eu_scale": 4.991497562692637,
+  "eu_bias": -3.718705571371796
+}

@@ -193,9 +193,13 @@ def main() -> None:
 
         # Covisibility (required)
         mc_path = args.mcovis_dir / f"{args.prefix}_m_covis_prev_{idx:06d}.npy"
-        if not mc_path.exists():
+        if mc_path.exists():
+            c_covis = np.load(mc_path).astype(np.float32)
+        elif idx == 0:
+            print(f"[warn] missing covisibility mask for frame 0; using zeros: {mc_path}")
+            c_covis = np.zeros((H, W), dtype=np.float32)
+        else:
             raise FileNotFoundError(f"Missing covisibility mask: {mc_path}")
-        c_covis = np.load(mc_path).astype(np.float32)
 
         # Save
         np.save(labels_dir / f"{args.prefix}_c_depth_{idx:06d}.npy", c_depth)
