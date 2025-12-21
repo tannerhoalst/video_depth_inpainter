@@ -51,6 +51,11 @@ Data prep (Hypersim scenes):
 ```shell
 source .venv/bin/activate
 
+python scripts/data_prep_hypersim/improved_hypersim_download.py \
+  --root /mnt/vrdata/depth_ground_truth/hypersim \
+  --scenes ai_001_001,ai_001_002 \
+  --workers 8
+
 python scripts/data_prep_hypersim/prepare_hypersim.py \
   --hypersim-root /mnt/vrdata/depth_ground_truth/hypersim \
   --all-scenes \
@@ -74,16 +79,6 @@ python scripts/prepare_tartanair.py \
   --skip-existing
 ```
 
-Precompute (single prepared sequence, wrapper pipeline):
-```shell
-source .venv/bin/activate
-
-python scripts/confidence/precompute_confidence_sequence.py \
-  --seq-dir /mnt/vrdata/depth_ground_truth/hypersim_prepared_cam00/ai_001_002_cam_00 \
-  --prefix left \
-  --delta-u-tol 1.0 \
-  --skip-existing
-```
 
 Precompute (corpus of prepared sequences):
 ```shell
@@ -93,39 +88,28 @@ python scripts/confidence/precompute_confidence_corpus.py \
   --root /mnt/vrdata/depth_ground_truth/hypersim_prepared_cam00 \
   --pattern "*" \
   --workers 4 \
+  --prefix left \
+  --delta-u-tol 1.0 \
+  --gpu-id 0 \
+  --precision auto \
+  --occlusion-tol 0.01 \
+  --min-depth 0.0001 \
+  --tau-low 0.02 \
+  --tau-high 0.10 \
+  --d-low 0.25 \
+  --d-high 2.0 \
+  --eps 1e-8 \
   --skip-existing
-```
 
-Precompute (manual per-step scripts):
-```shell
-source .venv/bin/activate
-
-python scripts/confidence/precompute_dataset_depthpro.py \
-  --rgb-dir /path/images \
-  --gt-dir /path/gt_depth \
-  --out-dir data/tartanair/depthpro \
-  --prefix left \
-  --save-invdepth \
-  --format npy
-
-python scripts/confidence/precompute_dataset_geometry.py \
-  --depth-dir data/tartanair/depth_gt \
-  --poses-npz data/tartanair/poses.npy \
-  --intrinsics-npy data/tartanair/K.npy \
-  --out-dir data/tartanair/depthpro \
-  --prefix left
-
-python scripts/confidence/precompute_dataset_confidence_labels.py \
-  --rgb-dir data/tartanair/rgb_left \
-  --depth-pro-dir data/tartanair/depthpro \
-  --gt-depth-dir data/tartanair/depth_gt \
-  --mgt-dir data/tartanair/depthpro/m_gt \
-  --mcovis-dir data/tartanair/depthpro/masks \
-  --intrinsics-npy data/tartanair/K.npy \
-  --baseline 0.12 \
-  --out-dir data/tartanair/depthpro \
-  --prefix left \
-  --delta-u-tol 1.0 --tau-low 0.02 --tau-high 0.10 --d-low 0.25 --d-high 2.0
+# Optional toggles:
+# --also-next
+# --compile
+# --no-save-invdepth
+# --no-depthpro
+# --no-geometry
+# --no-labels
+# --dry-run
+# --fail-fast
 ```
 
 Build Stage 1/Stage 2 manifests:

@@ -36,6 +36,22 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--no-depthpro", action="store_true", help="Skip DepthPro precompute.")
     p.add_argument("--no-geometry", action="store_true", help="Skip geometry mask precompute.")
     p.add_argument("--no-labels", action="store_true", help="Skip label precompute.")
+    p.add_argument("--gpu-id", type=int, default=0, help="CUDA GPU id for DepthPro.")
+    p.add_argument(
+        "--precision",
+        default="auto",
+        choices=["auto", "float32", "bfloat16", "float16"],
+        help="Autocast precision for DepthPro inference.",
+    )
+    p.add_argument("--compile", action="store_true", help="Enable torch.compile for DepthPro.")
+    p.add_argument("--no-save-invdepth", action="store_true", help="Disable invdepth saving in DepthPro step.")
+    p.add_argument("--occlusion-tol", type=float, default=0.01, help="Occlusion tolerance for geometry masks.")
+    p.add_argument("--min-depth", type=float, default=1e-4, help="Min depth clamp for geometry masks.")
+    p.add_argument("--tau-low", type=float, default=0.02, help="Texture threshold low.")
+    p.add_argument("--tau-high", type=float, default=0.10, help="Texture threshold high.")
+    p.add_argument("--d-low", type=float, default=0.25, help="Disparity threshold low (pixels).")
+    p.add_argument("--d-high", type=float, default=2.0, help="Disparity threshold high (pixels).")
+    p.add_argument("--eps", type=float, default=1e-8, help="Epsilon for label computation.")
     return p.parse_args()
 
 
@@ -96,10 +112,17 @@ def main() -> None:
                 "npy",
                 "--prefix",
                 str(args.prefix),
-                "--save-invdepth",
                 "--gt-dir",
                 str(gt_depth_dir),
+                "--gpu-id",
+                str(args.gpu_id),
+                "--precision",
+                str(args.precision),
             ]
+            if not args.no_save_invdepth:
+                cmd.append("--save-invdepth")
+            if args.compile:
+                cmd.append("--compile")
             _run(cmd, args.dry_run)
         else:
             print(f"[skip] depthpro already exists in {depthpro_dir}")
@@ -121,6 +144,10 @@ def main() -> None:
                 str(geometry_out),
                 "--prefix",
                 str(args.prefix),
+                "--occlusion-tol",
+                str(args.occlusion_tol),
+                "--min-depth",
+                str(args.min_depth),
             ]
             if poses.exists():
                 cmd += ["--poses-npz", str(poses)]
@@ -162,6 +189,16 @@ def main() -> None:
                 str(args.prefix),
                 "--mcovis-dir",
                 str(mcovis_dir),
+                "--tau-low",
+                str(args.tau_low),
+                "--tau-high",
+                str(args.tau_high),
+                "--d-low",
+                str(args.d_low),
+                "--d-high",
+                str(args.d_high),
+                "--eps",
+                str(args.eps),
             ]
             _run(cmd, args.dry_run)
         else:
