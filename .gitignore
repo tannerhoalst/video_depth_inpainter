@@ -15,3 +15,5 @@ _tmp_hypersim_prepare_all
 
 src/confidence/__pycache__/
 src/confidence/utils/__pycache__/
+
+reports/

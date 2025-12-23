@@ -179,12 +179,31 @@ python scripts/confidence/eval_confidence_net.py \
   --curves-out reports/confidence/curves.npz \
   --out reports/confidence/metrics.json
 ```
-{
-  "temperature": {
-    "c_depth": 1.7820234298706055,
-    "c_stereo": 6.268918514251709,
-    "c_covis": 1.2540284395217896
-  },
-  "eu_scale": 4.991497562692637,
-  "eu_bias": -3.718705571371796
-}
+
+• Viewed Image
+  └ reports/confidence/plots/hist_c_final.png
+
+─ Worked for 5s ───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+• Here’s how I read it:
+
+  - Almost all mass is between ~0.02 and ~0.18, with the peak around ~0.10–0.12.
+  - There’s essentially nothing above ~0.2, which explains the tiny warp_fraction at a 0.5 threshold.
+  - This is expected for a product of three confidences; even moderately high per‑head scores collapse to a much lower product.
+
+  Interpretation: if you want a meaningful gating rate, you’ll likely need a much lower --c-final-threshold (e.g., 0.1–0.2). You can tune this based on the histogram so that the right tail matches the
+  fraction of frames you’re willing to warp. If you want, I can add a line to the histogram showing the chosen threshold and the fraction above it.
+
+
+codex resume 019b4653-1247-7252-b45c-2b3f67555ac6
+
+right now you evaluated on the same manifest you trained/calibrated on, so these numbers are probably optimistic.
+
+  - set up a clean train/val/test manifest split and pick a sensible c_final threshold from the histogram.
+  - Sweep thresholds (e.g., 0.02 → 0.5) and record warp_fraction, mean_eu_warp, and mean_covis_in_warp from
+    scripts/confidence/eval_confidence_net.py.
+  - Pick the threshold at the knee of the curve where warp_fraction rises but mean_eu_warp is still
+    acceptable.
+
+
+

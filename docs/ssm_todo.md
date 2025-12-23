@@ -5,7 +5,7 @@ A residual, motion-aware, metric-preserving temporal refiner for VR video depth.
 Core approach:
 - Depth Pro provides strong per-frame metric depth.
 - We refine temporally to reduce flicker and correct errors, but keep a strict do-no-harm posture via confidence-weighted anchoring and residual gating.
-- Supervised training uses TartanAir V2 GT depth with motion-compensated temporal losses.
+- Supervised training uses Hypersim GT depth with motion-compensated temporal losses.
 - A small self-training stage on unlabeled real video improves generalization without heavy machinery.
 - Long-video consistency uses overlap stitching + keyframe re-anchoring + state hygiene.
 
@@ -46,9 +46,9 @@ Per pixel x and time t:
 
 Confidence (from confidence_todo.md):
 - ĉ_depth(x,t)
-- ĉ_stereo(x,t)
 - ĉ_covis(x,t)
-- c_final(x,t) = ĉ_depth · ĉ_stereo · ĉ_covis
+- ê_u(x,t)
+- c_final(x,t) = ĉ_depth · ĉ_covis
 
 Masks:
 - m_gt(x,t): valid GT depth
@@ -66,22 +66,22 @@ Refiner output:
 
 ## 2. Data and precomputation
 
-### 2.1 Supervised dataset: TartanAir V2
+### 2.1 Supervised dataset: Hypersim
 Per frame:
-- RGB_left_t
-- D_gt_left_t
-- intrinsics K, baseline B, poses (strongly recommended)
+- RGB_t (image_<prefix>/)
+- D_gt_t (depth_<prefix>/)
+- intrinsics K, baseline B (virtual constant ok)
+- poses (required for m_covis)
 
 Precompute:
 - ρ_pro_t (Depth Pro)
-- confidence maps ĉ_depth_t, ĉ_stereo_t, ĉ_covis_t, c_final_t
+- confidence maps ĉ_depth_t, ĉ_covis_t, ê_u_t, c_final_t
 - m_gt_t
-- m_covis_{t-1→t} masks (recommended)
+- m_covis_{t-1→t} masks
 
 Scripts:
-- scripts/precompute_tartanair_depthpro.py
-- scripts/precompute_tartanair_confidence.py
-- scripts/precompute_tartanair_geometry.py (m_gt, m_covis)
+- scripts/confidence/precompute_confidence_sequence.py (Depth Pro + m_covis + labels)
+- scripts/confidence/precompute_dataset_geometry.py (geometry-only)
 
 ### 2.2 Unlabeled real video dataset (small, for self-training)
 - A folder of long real clips (your VR footage + any allowed clips)
@@ -89,6 +89,7 @@ Scripts:
   - RGB_t
   - Depth Pro output ρ_pro_t
   - confidence maps (run ConfidenceNet)
+  - poses (required for r_warp)
 
 No GT needed.
 
@@ -124,26 +125,23 @@ High-level:
 - guided upsampling produces Δρ_guided_t
 - output ρ_final_t = ρ_pro_t + Δρ_guided_t
 
-### 4.1 Low-res input pack
+### 4.1 Low-res input pack (7ch)
 
-Option 1 (cheap):
-X_low_t = concat[
-  ρ_pro_low_t,
-  c_final_low_t,
-  Y_low_t,
-  gY_low_t
-]  -> (B,4,H_low,W_low)
-
-Option 2 (richer):
 X_low_t = concat[
   ρ_pro_low_t,
   ĉ_depth_low_t,
-  ĉ_stereo_low_t,
   ĉ_covis_low_t,
-  RGB_low_t
-] -> (B,7,H_low,W_low)
+  ê_u_low_t,
+  r_warp_low_t,
+  Y_low_t,
+  gY_low_t
+]  -> (B,7,H_low,W_low)
 
-Start with Option 1.
+Definitions:
+- ê_u_low_t: normalize/clamp to [0,1] (percentile or fixed scale)
+- r_warp_low_t = |ρ_pro_low_t − W_{t-1→t}(ρ_pro_low_{t-1})|
+- r_warp uses poses + intrinsics; compute at low-res for speed
+- poses are required to compute r_warp (no fallback)
 
 ### 4.2 Spatial encoder
 - small conv stack producing F_t (B, C_feat, H_low, W_low)
@@ -215,14 +213,14 @@ Use option B if you have poses/intrinsics.
 ### 5.3 Confidence-weighted teacher anchor (do no harm)
 Preserve Depth Pro where it is likely correct.
 
-Let w_anchor = stopgrad(ĉ_depth_full) (or stopgrad(c_final_full) for more conservative).
+Let w_anchor = stopgrad(c_final_full).
 
 L_anchor = mean( m_gt · w_anchor · |ρ_final − ρ_pro| )
 
 ### 5.4 Residual gating (make corrections explicitly confidence-shaped)
 If Depth Pro is accurate, residual should be near zero.
 
-L_res_gate = mean( m_gt · stopgrad(ĉ_depth_full) · |Δρ_guided| )
+L_res_gate = mean( m_gt · stopgrad(c_final_full) · |Δρ_guided| )
 
 This complements L_anchor and protects fine detail.
 
@@ -230,7 +228,7 @@ This complements L_anchor and protects fine detail.
 Penalize low-frequency bias on trusted pixels.
 
 Trusted mask:
-m_trust = stopgrad(ĉ_depth > 0.8) · m_gt
+m_trust = stopgrad(c_final > 0.8) · m_gt
 
 Per-frame trusted mean:
 μ_t = mean(m_trust · ρ_final) / (mean(m_trust)+ε)
@@ -293,7 +291,7 @@ Where gρ_final_t = |∇ρ_final_t|.
 
 Usage:
 - In real-video self-training: use a meaningful weight (this is the main anti-boil term).
-- In supervised training: optional small weight as a regularizer (helps shimmer).
+- In supervised training: use a small weight (e.g., λ_edge_static=0.05) as a regularizer (helps shimmer).
 
 ---
 
@@ -311,7 +309,7 @@ Prevents boundary flicker at chunk edges.
 ### 7.2 Keyframe re-anchoring (prevents state drift)
 Every K frames (e.g., K=120), apply a keyframe anchor:
 ρ_final(t_k) ← lerp(ρ_final(t_k), ρ_pro(t_k), w_key)
-where w_key = stopgrad(ĉ_depth) or (ĉ_depth > 0.8)
+where w_key = stopgrad(c_final) or (c_final > 0.8)
 
 Re-locks to a trusted metric reference periodically.
 
@@ -339,14 +337,14 @@ Keep corruption mild.
 
 ## 9. Training plan (staged)
 
-Stage 1: supervised windowed training (TartanAir)
+Stage 1: supervised windowed training (Hypersim)
 - T_clip = 8–16, no cross-clip state
 - losses:
   - L_gt + L_temp + L_anchor + L_res_gate + L_drift + L_smooth + L_edge_align
-  - optionally small L_edge_static
+  - L_edge_static (small weight, e.g., λ_edge_static=0.05)
 - include structured corruption
 
-Stage 2: supervised streaming training (TartanAir)
+Stage 2: supervised streaming training (Hypersim)
 - T_chunk=16–32 with overlap
 - per-trajectory state dict + truncated BPTT
 - add L_overlap
@@ -358,8 +356,8 @@ Dataset: long real clips, no GT.
 Real-video losses:
 - L_static = mean( m_static · |ρ_final_t − ρ_final_{t-1}| )
 - L_edge_static (stable edges): mean( m_edge_stable · |gρ_final_t − gρ_final_{t-1}| )
-- L_anchor_real = mean( stopgrad(ĉ_depth) · |ρ_final − ρ_pro| )
-- L_res_gate_real = mean( stopgrad(ĉ_depth) · |Δρ_guided| )
+- L_anchor_real = mean( stopgrad(c_final) · |ρ_final − ρ_pro| )
+- L_res_gate_real = mean( stopgrad(c_final) · |Δρ_guided| )
 
 Total real-video loss:
 L_real = λ_static L_static
@@ -379,7 +377,7 @@ Goal:
 Per frame:
 - RGB_t
 - Depth Pro output ρ_pro_t
-- confidence maps ĉ_depth_t, ĉ_stereo_t, ĉ_covis_t, c_final_t
+- confidence maps ĉ_depth_t, ĉ_covis_t, ê_u_t, c_final_t
 
 Loop:
 - process in chunks with overlap stitching
@@ -426,11 +424,10 @@ Steps:
 Baselines:
 - raw Depth Pro
 - EMA / temporal median on ρ_pro
-- small 3D conv clip model (optional)
 
 Metrics:
 - MAE in ρ-space (masked)
-- motion-compensated temporal stability (TartanAir)
+- motion-compensated temporal stability (Hypersim)
 - chunk boundary error (overlap A vs overlap B)
 - drift metric: variance of μ_t over long sequences
 - edge boiling metric: mean(|gρ_final_t − gρ_final_{t-1}|) on stable edges
@@ -440,22 +437,22 @@ Downstream VR proxy:
 - visual checks: thin structures, disocclusions, speculars, screens
 
 Confidence alignment:
-- verify high ĉ_depth regions get small |Δρ|
-- verify low ĉ_covis / low ĉ_stereo regions are treated conservatively
+- verify high ĉ_depth / ĉ_covis regions get small |Δρ|
+- verify low c_final regions are treated conservatively
 
 ---
 
 ## TODO checklist
 
 Data
-- [ ] TartanAir loader with intrinsics and poses
+- [ ] Hypersim loader with intrinsics and poses
 - [ ] Precompute Depth Pro outputs (ρ_pro)
-- [ ] Precompute confidence maps (ĉ_depth, ĉ_stereo, ĉ_covis, c_final)
+- [ ] Precompute confidence maps (ĉ_depth, ĉ_covis, ê_u, c_final)
 - [ ] Compute m_gt and m_covis masks
 - [ ] Collect unlabeled real long clips
 
 Model
-- [ ] Feature builder X_low_t
+- [ ] Feature builder X_low_t (7ch pack)
 - [ ] Spatial encoder
 - [ ] Patchify + temporal VideoMamba core (stateful)
 - [ ] Residual head with clamp
