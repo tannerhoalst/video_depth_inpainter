@@ -53,8 +53,12 @@ source .venv/bin/activate
 
 python scripts/data_prep_hypersim/improved_hypersim_download.py \
   --root /mnt/vrdata/depth_ground_truth/hypersim \
-  --scenes ai_001_001,ai_001_002 \
-  --workers 8
+  --total-scenes 80 \
+  --val-scenes 10 \
+  --test-scenes 10 \
+  --split-out /mnt/vrdata/depth_ground_truth/hypersim/splits/hypersim_80_scenes.json
+
+# Splits are written to the JSON above plus train.txt/val.txt/test.txt in the same folder.
 
 python scripts/data_prep_hypersim/prepare_hypersim.py \
   --hypersim-root /mnt/vrdata/depth_ground_truth/hypersim \
@@ -65,6 +69,7 @@ python scripts/data_prep_hypersim/prepare_hypersim.py \
   --workers 4 \
   --skip-existing
 ```
+Recommended dataset size: 40-80 total Hypersim scenes split across train/val/test to balance diversity and disk usage.
 
 Precompute (corpus of prepared sequences):
 ```shell

@@ -6,10 +6,16 @@
 # pip install -r requirements.txt
 # python improved_hypersim_download.py
 
+import argparse
+import csv
+import json
 import os
-import sys
+import random
+import re
 import time
 import zipfile
+from pathlib import Path
+
 import requests
 from tqdm import tqdm
 
@@ -17,15 +23,11 @@ from tqdm import tqdm
 # USER CONFIGURATION
 # ==========================
 
-SCENES = [
-    "ai_001_001",
-    "ai_001_002",
-    "ai_001_003",
-    "ai_002_001",
-    "ai_003_001"
-]
-
-TARGET_DIR = "/mnt/vrdata/depth_ground_truth/hypersim"
+DEFAULT_TARGET_DIR = Path("/mnt/vrdata/depth_ground_truth/hypersim")
+# Recommended: 40-80 total scenes split across train/val/test.
+DEFAULT_TOTAL_SCENES = 80
+DEFAULT_VAL_RATIO = 0.125
+DEFAULT_TEST_RATIO = 0.125
 
 # Files we want to extract
 KEEP_KEYWORDS = [
@@ -38,6 +40,10 @@ KEEP_KEYWORDS = [
 ]
 
 BASE_URL = "https://docs-assets.developer.apple.com/ml-research/datasets/hypersim/v1/scenes"
+SPLIT_URL = (
+    "https://raw.githubusercontent.com/apple/ml-hypersim/main/evermotion_dataset/analysis/"
+    "metadata_images_split_scene_v1.csv"
+)
 
 CHUNK_SIZE = 1024 * 1024   # 1MB chunks
 MAX_RETRIES = 5
@@ -50,8 +56,28 @@ GLOBAL_INTRINSICS_URL = "https://raw.githubusercontent.com/apple/ml-hypersim/mai
 # HELPER FUNCTIONS
 # ==========================
 
+def parse_args() -> argparse.Namespace:
+    p = argparse.ArgumentParser(description="Download a subset of Hypersim scenes.")
+    p.add_argument("--root", type=Path, default=DEFAULT_TARGET_DIR, help="Target root for Hypersim scenes.")
+    p.add_argument("--scenes", type=str, help="Comma-separated scene list (overrides split sampling).")
+    p.add_argument("--scenes-file", type=Path, help="Text file with one scene per line.")
+    p.add_argument("--split-file", type=Path, help="CSV with scene splits (metadata_images_split_scene_v1.csv).")
+    p.add_argument("--split-url", type=str, default=SPLIT_URL, help="URL to download split CSV if missing.")
+    p.add_argument("--total-scenes", type=int, help="Total scenes to select when sampling.")
+    p.add_argument("--train-scenes", type=int, help="Train scene count.")
+    p.add_argument("--val-scenes", type=int, help="Val scene count.")
+    p.add_argument("--test-scenes", type=int, help="Test scene count.")
+    p.add_argument("--seed", type=int, default=0, help="Random seed for sampling/splitting.")
+    p.add_argument("--split-out", type=Path, help="Write JSON split list to this path.")
+    p.add_argument("--keep-zip", action="store_true", help="Keep downloaded ZIPs.")
+    p.add_argument("--dry-run", action="store_true", help="Print selected scenes and exit.")
+    p.add_argument("--workers", type=int, default=1, help="Reserved for future parallelism.")
+    return p.parse_args()
+
+
 def download_with_resume(url, out_path):
     """Download a file with resume, progress bar, and retry logic."""
+    out_path = str(out_path)
     temp_path = out_path + ".part"
 
     # Check existing partial file
@@ -92,7 +118,7 @@ def download_with_resume(url, out_path):
     return False
 
 
-def extract_selected(zip_path, scene_name):
+def extract_selected(zip_path, scene_name, target_dir):
     """Extract only files that contain needed keywords."""
     print(f"Extracting needed files from {zip_path}...")
     with zipfile.ZipFile(zip_path, "r") as z:
@@ -106,7 +132,7 @@ def extract_selected(zip_path, scene_name):
                 continue
 
             # Build output path
-            out_path = os.path.join(TARGET_DIR, entry.filename)
+            out_path = os.path.join(str(target_dir), entry.filename)
             os.makedirs(os.path.dirname(out_path), exist_ok=True)
 
             # Extract
@@ -117,15 +143,144 @@ def extract_selected(zip_path, scene_name):
     print(f"Finished extracting {scene_name}")
 
 
+def _read_scenes_file(path: Path) -> list[str]:
+    scenes = []
+    for line in path.read_text().splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        scenes.append(line)
+    return scenes
+
+
+def _parse_scenes_arg(value: str) -> list[str]:
+    return [s.strip() for s in value.split(",") if s.strip()]
+
+
+def _dedupe_keep_order(items: list[str]) -> list[str]:
+    seen = set()
+    out: list[str] = []
+    for item in items:
+        if item in seen:
+            continue
+        seen.add(item)
+        out.append(item)
+    return out
+
+
+def _normalize_scene(value: str) -> str:
+    match = re.search(r"(ai_\\d+_\\d+)", value)
+    return match.group(1) if match else value.strip()
+
+
+def _pick_column(
+    headers: list[str],
+    preferred: list[str],
+    contains: str | None = None,
+    exclude: list[str] | None = None,
+) -> str | None:
+    for name in preferred:
+        if name in headers:
+            return name
+    if contains:
+        for name in headers:
+            if contains in name and not (exclude and any(x in name for x in exclude)):
+                return name
+    return None
+
+
+def _load_split_csv(path: Path) -> dict[str, list[str]]:
+    with path.open(newline="") as f:
+        reader = csv.DictReader(f)
+        if not reader.fieldnames:
+            raise SystemExit(f"Split CSV has no header: {path}")
+        headers = [h.strip() for h in reader.fieldnames]
+        scene_key = _pick_column(headers, ["scene_name", "scene"], contains="scene", exclude=["type"])
+        split_key = _pick_column(headers, ["split", "partition", "subset"], contains="split")
+        if scene_key is None or split_key is None:
+            raise SystemExit(f"Could not find scene/split columns in {path} (headers: {headers})")
+
+        splits: dict[str, set[str]] = {"train": set(), "val": set(), "test": set()}
+        for row in reader:
+            scene_raw = row.get(scene_key, "")
+            split_raw = row.get(split_key, "")
+            if not scene_raw or not split_raw:
+                continue
+            scene = _normalize_scene(scene_raw)
+            split = split_raw.strip().lower()
+            if split.startswith("train"):
+                splits["train"].add(scene)
+            elif split.startswith("val"):
+                splits["val"].add(scene)
+            elif split.startswith("test"):
+                splits["test"].add(scene)
+
+    return {k: sorted(v) for k, v in splits.items()}
+
+
+def _download_split_csv(url: str, out_path: Path) -> Path:
+    print(f"Downloading split file: {url}")
+    resp = requests.get(url, timeout=30)
+    resp.raise_for_status()
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_bytes(resp.content)
+    print(f"Saved split file to {out_path}")
+    return out_path
+
+
+def _resolve_counts(
+    total: int | None,
+    train: int | None,
+    val: int | None,
+    test: int | None,
+    default_total: int,
+) -> tuple[int, int, int, int]:
+    if total is None:
+        if train is not None and val is not None and test is not None:
+            total = train + val + test
+        else:
+            total = default_total
+
+    val_count = val if val is not None else max(1, int(round(total * DEFAULT_VAL_RATIO)))
+    test_count = test if test is not None else max(1, int(round(total * DEFAULT_TEST_RATIO)))
+    train_count = train if train is not None else total - val_count - test_count
+
+    if train_count <= 0:
+        raise SystemExit(f"Invalid split counts: train={train_count}, val={val_count}, test={test_count}")
+    if train_count + val_count + test_count != total:
+        raise SystemExit(
+            f"Split counts do not sum to total ({total}): train={train_count}, val={val_count}, test={test_count}"
+        )
+    return total, train_count, val_count, test_count
+
+
+def _write_splits(path: Path, splits: dict[str, list[str]], seed: int, total: int) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "seed": seed,
+        "total_scenes": total,
+        "counts": {k: len(v) for k, v in splits.items()},
+        "splits": splits,
+    }
+    path.write_text(json.dumps(payload, indent=2))
+    for split_name, scenes in splits.items():
+        (path.parent / f"{split_name}.txt").write_text("\n".join(scenes) + "\n")
+
+
 # ==========================
 # MAIN
 # ==========================
 
 def main():
-    os.makedirs(TARGET_DIR, exist_ok=True)
+    args = parse_args()
+    if args.workers and args.workers > 1:
+        print("Note: --workers is reserved for future parallelism; downloads are currently sequential.")
+
+    target_dir = args.root
+    os.makedirs(target_dir, exist_ok=True)
 
     # Download global intrinsics CSV (small)
-    intr_path = os.path.join(TARGET_DIR, "metadata_camera_parameters.csv")
+    intr_path = os.path.join(str(target_dir), "metadata_camera_parameters.csv")
     try:
         resp = requests.get(GLOBAL_INTRINSICS_URL, timeout=20)
         resp.raise_for_status()
@@ -135,13 +290,83 @@ def main():
     except Exception as e:
         print(f"Warning: could not download global camera parameters: {e}")
 
-    for scene in SCENES:
+    explicit_scenes: list[str] = []
+    if args.scenes:
+        explicit_scenes.extend(_parse_scenes_arg(args.scenes))
+    if args.scenes_file:
+        explicit_scenes.extend(_read_scenes_file(args.scenes_file))
+    explicit_scenes = _dedupe_keep_order(explicit_scenes)
+
+    if explicit_scenes:
+        default_total = len(explicit_scenes)
+        total, train_count, val_count, test_count = _resolve_counts(
+            args.total_scenes, args.train_scenes, args.val_scenes, args.test_scenes, default_total
+        )
+        if total > len(explicit_scenes):
+            raise SystemExit(f"Requested {total} scenes, but only {len(explicit_scenes)} provided.")
+        rng = random.Random(args.seed)
+        scenes = explicit_scenes[:]
+        rng.shuffle(scenes)
+        scenes = scenes[:total]
+        splits = {
+            "train": scenes[:train_count],
+            "val": scenes[train_count : train_count + val_count],
+            "test": scenes[train_count + val_count : total],
+        }
+    else:
+        default_total = DEFAULT_TOTAL_SCENES
+        total, train_count, val_count, test_count = _resolve_counts(
+            args.total_scenes, args.train_scenes, args.val_scenes, args.test_scenes, default_total
+        )
+
+        split_path = args.split_file
+        if split_path is None:
+            split_path = target_dir / "metadata_images_split_scene_v1.csv"
+            if not split_path.exists() and args.split_url:
+                try:
+                    split_path = _download_split_csv(args.split_url, split_path)
+                except Exception as exc:  # noqa: BLE001
+                    raise SystemExit(
+                        f"Failed to download split file ({args.split_url}): {exc}. "
+                        "Provide --split-file or --scenes."
+                    )
+        if split_path is None or not split_path.exists():
+            raise SystemExit("No split file available; provide --split-file or --scenes.")
+
+        split_pool = _load_split_csv(split_path)
+        rng = random.Random(args.seed)
+        if train_count > len(split_pool["train"]):
+            raise SystemExit(f"Not enough train scenes in split file ({len(split_pool['train'])})")
+        if val_count > len(split_pool["val"]):
+            raise SystemExit(f"Not enough val scenes in split file ({len(split_pool['val'])})")
+        if test_count > len(split_pool["test"]):
+            raise SystemExit(f"Not enough test scenes in split file ({len(split_pool['test'])})")
+
+        splits = {
+            "train": rng.sample(split_pool["train"], train_count),
+            "val": rng.sample(split_pool["val"], val_count),
+            "test": rng.sample(split_pool["test"], test_count),
+        }
+
+    split_out = args.split_out
+    if split_out is None:
+        split_out = target_dir / "splits" / f"hypersim_{total}_scenes.json"
+    _write_splits(split_out, splits, args.seed, total)
+
+    scenes = splits["train"] + splits["val"] + splits["test"]
+    print(f"Selected {len(scenes)} scenes: train={len(splits['train'])}, val={len(splits['val'])}, test={len(splits['test'])}")
+    print(f"Wrote splits to {split_out}")
+
+    if args.dry_run:
+        return
+
+    for scene in scenes:
         print("\n======================================")
         print(f"Downloading scene ZIP: {scene}")
         print("======================================")
 
         url = f"{BASE_URL}/{scene}.zip"
-        zip_path = os.path.join(TARGET_DIR, f"{scene}.zip")
+        zip_path = os.path.join(str(target_dir), f"{scene}.zip")
 
         # Download ZIP
         success = download_with_resume(url, zip_path)
@@ -150,15 +375,16 @@ def main():
             continue
 
         # Extract needed files
-        extract_selected(zip_path, scene)
+        extract_selected(zip_path, scene, target_dir)
 
         # Delete ZIP to save space
-        print(f"Deleting ZIP: {zip_path}")
-        os.remove(zip_path)
+        if not args.keep_zip:
+            print(f"Deleting ZIP: {zip_path}")
+            os.remove(zip_path)
 
     print("\n======================================")
     print(" DONE — Hypersim selective download complete.")
-    print(f"Saved to {TARGET_DIR}")
+    print(f"Saved to {target_dir}")
     print("======================================\n")
 
 
