@@ -2,17 +2,14 @@
 
 Outputs (per frame t):
 - labels/{prefix}_c_depth_XXXXXX.npy      : calibrated depth accuracy target c*_depth
-- labels/{prefix}_c_stereo_XXXXXX.npy     : stereo reliability target c*_stereo
 - labels/{prefix}_c_covis_XXXXXX.npy      : covisibility target c*_covis (from geometry masks)
-- labels/{prefix}_w_text_XXXXXX.npy       : texture weight
-- labels/{prefix}_w_disp_XXXXXX.npy       : disparity regime weight
 - labels/{prefix}_e_u_XXXXXX.npy          : reprojection error proxy E_u
 - meta/{prefix}_sigma_rho.npy             : scalar σ_ρ used (same for all frames; saved once)
 
 Assumptions:
 - DepthPro depth maps were precomputed as {prefix}_depth_XXXXXX.npy.
 - GT depth available per frame.
-- Intrinsics fx, fy, cx, cy and stereo baseline B are known.
+- Intrinsics fx, fy, cx, cy and baseline B are known.
 - Covisibility masks stored as {prefix}_m_covis_prev_XXXXXX.npy.
 """
 
@@ -41,12 +38,8 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--cx", type=float, help="Principal point cx.")
     p.add_argument("--cy", type=float, help="Principal point cy.")
 
-    p.add_argument("--baseline", type=float, required=True, help="Stereo baseline B in meters.")
+    p.add_argument("--baseline", type=float, required=True, help="Baseline B in meters.")
     p.add_argument("--delta-u-tol", type=float, default=1.0, help="Pixel reprojection tolerance δu_tol.")
-    p.add_argument("--tau-low", type=float, default=0.02, help="Texture threshold low.")
-    p.add_argument("--tau-high", type=float, default=0.10, help="Texture threshold high.")
-    p.add_argument("--d-low", type=float, default=0.25, help="Disparity threshold low (pixels).")
-    p.add_argument("--d-high", type=float, default=2.0, help="Disparity threshold high (pixels).")
     p.add_argument("--eps", type=float, default=1e-8, help="Epsilon to avoid divide by zero.")
     return p.parse_args()
 
@@ -92,26 +85,6 @@ def load_intrinsics(args: argparse.Namespace) -> np.ndarray:
     if any(v is None for v in req):
         raise ValueError("fx/fy/cx/cy must all be provided when not using --intrinsics-npy.")
     return np.array([[args.fx, 0, args.cx], [0, args.fy, args.cy], [0, 0, 1]], dtype=np.float32)
-
-
-def luminance(rgb: np.ndarray) -> np.ndarray:
-    """rgb uint8 HxWx3 -> Y in [0,1]."""
-    if rgb.dtype != np.float32:
-        rgb = rgb.astype(np.float32) / 255.0
-    return 0.299 * rgb[..., 0] + 0.587 * rgb[..., 1] + 0.114 * rgb[..., 2]
-
-
-def grad_mag(img: np.ndarray) -> np.ndarray:
-    """Finite-difference gradient magnitude (HxW)."""
-    dx = np.zeros_like(img)
-    dy = np.zeros_like(img)
-    dx[:, :-1] = img[:, 1:] - img[:, :-1]
-    dy[:-1, :] = img[1:, :] - img[:-1, :]
-    return np.sqrt(dx * dx + dy * dy)
-
-
-def clamp01(x: np.ndarray) -> np.ndarray:
-    return np.clip(x, 0.0, 1.0)
 
 
 # -------- Label computation --------
@@ -177,20 +150,6 @@ def main() -> None:
 
         E_u = (fx * B) * E_rho
 
-        # Luminance & gradients
-        rgb = np.array(Image.open(rgb_path).convert("RGB"))
-        Y = luminance(rgb)
-        gY = grad_mag(Y)
-        w_text = (gY - args.tau_low) / (args.tau_high - args.tau_low + eps)
-        w_text = clamp01(w_text).astype(np.float32)
-
-        disp_gt = fx * B * rho_gt
-        w_disp = (disp_gt - args.d_low) / (args.d_high - args.d_low + eps)
-        w_disp = clamp01(w_disp).astype(np.float32)
-
-        c_stereo = (w_text * w_disp).astype(np.float32)
-        c_stereo *= m_gt
-
         # Covisibility (required)
         mc_path = args.mcovis_dir / f"{args.prefix}_m_covis_prev_{idx:06d}.npy"
         if mc_path.exists():
@@ -203,10 +162,7 @@ def main() -> None:
 
         # Save
         np.save(labels_dir / f"{args.prefix}_c_depth_{idx:06d}.npy", c_depth)
-        np.save(labels_dir / f"{args.prefix}_c_stereo_{idx:06d}.npy", c_stereo)
         np.save(labels_dir / f"{args.prefix}_c_covis_{idx:06d}.npy", c_covis)
-        np.save(labels_dir / f"{args.prefix}_w_text_{idx:06d}.npy", w_text)
-        np.save(labels_dir / f"{args.prefix}_w_disp_{idx:06d}.npy", w_disp)
         np.save(labels_dir / f"{args.prefix}_e_u_{idx:06d}.npy", E_u.astype(np.float32))
 
         if (idx + 1) % 20 == 0:

@@ -8,7 +8,6 @@ pip install --pre torch torchvision torchaudio --index-url https://download.pyto
 pip install --no-build-isolation -U --pre --extra-index-url https://download.pytorch.org/whl/nightly/cu130 -e .
 
 source get_pretrained_models.sh
-pip install tartanair
 ```
 Visualization:
 ```shell
@@ -40,7 +39,7 @@ Bullet Points for your Resume:
 
  - Designed a modular pipeline to convert SOTA monocular depth (Depth Pro) into temporally stable video depth for VR, eliminating flicker while preserving metric scale.
 
- - Engineered a custom "Confidence Discriminator" using texture-weighted stereo supervision to detect geometric anomalies in featureless regions (eg. white walls).
+ - Engineered a custom "Confidence Discriminator" using depth accuracy + covisibility supervision to detect geometric anomalies in featureless regions (eg. white walls).
 
  - Implemented a Mamba (SSM) residual generator with state-passing for infinite-context inference, outperforming standard sliding-window approaches.
 
@@ -67,29 +66,6 @@ python scripts/data_prep_hypersim/prepare_hypersim.py \
   --skip-existing
 ```
 
-Data prep (TartanAir sequences):
-```shell
-source .venv/bin/activate
-pip install tartanair
-
-python scripts/data_prep_tartanair/download_tartanairv2.py \
-  --root /mnt/vrdata/depth_ground_truth/tartanair \
-  --scenes ArchVizTinyHouseDay,Office \
-  --difficulties easy \
-  --modalities image,depth \
-  --cameras lcam_front \
-  --workers 8
-
-python scripts/prepare_tartanair.py \
-  --tartanair-root /mnt/vrdata/depth_ground_truth/tartanair \
-  --out-root /mnt/vrdata/depth_ground_truth/tartanair_prepared \
-  --camera lcam_front \
-  --workers 4 \
-  --skip-existing \
-  --fx 320 --fy 320 --cx 320 --cy 320
-```
-
-
 Precompute (corpus of prepared sequences):
 ```shell
 source .venv/bin/activate
@@ -104,10 +80,6 @@ python scripts/confidence/precompute_confidence_corpus.py \
   --precision auto \
   --occlusion-tol 0.01 \
   --min-depth 0.0001 \
-  --tau-low 0.02 \
-  --tau-high 0.10 \
-  --d-low 0.25 \
-  --d-high 2.0 \
   --eps 1e-8 \
   --skip-existing
 
@@ -122,39 +94,24 @@ python scripts/confidence/precompute_confidence_corpus.py \
 # --fail-fast
 ```
 
-Build Stage 1/Stage 2 manifests:
+Build manifest (Hypersim):
 ```shell
 source .venv/bin/activate
 
 python scripts/build_stage_manifests.py \
   --out-dir manifests/confidence \
-  --hypersim-root /mnt/vrdata/depth_ground_truth/hypersim_prepared_cam00 \
-  --tartanair-root /mnt/vrdata/depth_ground_truth/tartanair_prepared \
-  --stage2-include-hypersim
+  --hypersim-root /mnt/vrdata/depth_ground_truth/hypersim_prepared_cam00
 ```
 
-Train Stage 1 (Hypersim pretrain):
+Train (Hypersim):
 ```shell
 source .venv/bin/activate
 
 python scripts/train_confidence_net.py \
   --manifest manifests/confidence/stage1_hypersim.json \
   --batch-size 4 --epochs 5 --lr 1e-3 \
-  --lambda-stereo 0.0 \
   --augment \
   --save-dir checkpoints/confidence_stage1
-```
-
-Train Stage 2 (TartanAir fine-tune):
-```shell
-source .venv/bin/activate
-
-python scripts/train_confidence_net.py \
-  --manifest manifests/confidence/stage2_mix.json \
-  --batch-size 4 --epochs 5 --lr 5e-4 \
-  --stereo-datasets tartanair \
-  --augment \
-  --save-dir checkpoints/confidence_stage2
 ```
 
 Calibrate (temperature scaling + e_u scale/bias):
@@ -162,9 +119,9 @@ Calibrate (temperature scaling + e_u scale/bias):
 source .venv/bin/activate
 
 python scripts/confidence/calibrate_confidence_net.py \
-  --ckpt checkpoints/confidence_stage2/confnet_epoch004.pt \
-  --manifest manifests/confidence/stage2_mix.json \
-  --out calibrations/confidence_stage2.json
+  --ckpt checkpoints/confidence_stage1/confnet_epoch004.pt \
+  --manifest manifests/confidence/stage1_hypersim.json \
+  --out calibrations/confidence_stage1.json
 ```
 
 Evaluate (metrics + plots):
@@ -172,9 +129,9 @@ Evaluate (metrics + plots):
 source .venv/bin/activate
 
 python scripts/confidence/eval_confidence_net.py \
-  --ckpt checkpoints/confidence_stage2/confnet_epoch004.pt \
-  --manifest manifests/confidence/stage2_mix.json \
-  --calibration calibrations/confidence_stage2.json \
+  --ckpt checkpoints/confidence_stage1/confnet_epoch004.pt \
+  --manifest manifests/confidence/stage1_hypersim.json \
+  --calibration calibrations/confidence_stage1.json \
   --plot-dir reports/confidence/plots \
   --curves-out reports/confidence/curves.npz \
   --out reports/confidence/metrics.json
@@ -204,6 +161,4 @@ right now you evaluated on the same manifest you trained/calibrated on, so these
     scripts/confidence/eval_confidence_net.py.
   - Pick the threshold at the knee of the curve where warp_fraction rises but mean_eu_warp is still
     acceptable.
-
-
 

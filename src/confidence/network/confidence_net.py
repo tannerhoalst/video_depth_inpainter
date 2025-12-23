@@ -1,8 +1,7 @@
 """Lightweight multi-head ConfidenceNet (Phase 6).
 
-Shared encoder-decoder trunk with four heads:
+Shared encoder-decoder trunk with three heads:
  - c_depth   : sigmoid
- - c_stereo  : sigmoid
  - c_covis   : sigmoid
  - e_u       : softplus (expected reprojection error, non-negative)
 
@@ -145,7 +144,6 @@ class ConfidenceNet(nn.Module):
         # Head layer definitions
         head_in = C
         self.head_depth = nn.Conv2d(head_in, 1, kernel_size=1)
-        self.head_stereo = nn.Conv2d(head_in, 1, kernel_size=1)
         self.head_covis = nn.Conv2d(head_in, 1, kernel_size=1)
         self.head_eu = nn.Conv2d(head_in, 1, kernel_size=1)
 
@@ -181,13 +179,11 @@ class ConfidenceNet(nn.Module):
 
         # heads at full resolution
         c_depth = torch.sigmoid(self.head_depth(x))
-        c_stereo = torch.sigmoid(self.head_stereo(x))
         c_covis = torch.sigmoid(self.head_covis(x))
         e_u = F.softplus(self.head_eu(x))
 
         return {
             "c_depth": c_depth,
-            "c_stereo": c_stereo,
             "c_covis": c_covis,
             "e_u": e_u,
         }

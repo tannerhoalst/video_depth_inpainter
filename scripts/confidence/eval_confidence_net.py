@@ -240,8 +240,6 @@ def main() -> None:
 
     pred_depth_list: List[np.ndarray] = []
     tgt_depth_list: List[np.ndarray] = []
-    pred_stereo_list: List[np.ndarray] = []
-    tgt_stereo_list: List[np.ndarray] = []
     pred_covis_list: List[np.ndarray] = []
     tgt_covis_list: List[np.ndarray] = []
     pred_eu_list: List[np.ndarray] = []
@@ -275,16 +273,14 @@ def main() -> None:
             outputs = apply_calibration(outputs, calib)
 
             c_depth = outputs["c_depth"].squeeze(1)
-            c_stereo = outputs["c_stereo"].squeeze(1)
             c_covis = outputs["c_covis"].squeeze(1)
             e_u = outputs["e_u"].squeeze(1)
-            c_final = compute_c_final(c_depth, c_stereo, c_covis)
+            c_final = compute_c_final(c_depth, c_covis)
 
             m_gt = batch["m_gt"].squeeze(1) if batch["m_gt"].dim() == 4 else batch["m_gt"]
             mask = (m_gt > 0.5).detach().cpu().numpy()
 
             labels_c_depth = batch["labels_c_depth"].squeeze(1) if batch["labels_c_depth"].dim() == 4 else batch["labels_c_depth"]
-            labels_c_stereo = batch["labels_c_stereo"].squeeze(1) if batch["labels_c_stereo"].dim() == 4 else batch["labels_c_stereo"]
             labels_c_covis = batch["labels_c_covis"].squeeze(1) if batch["labels_c_covis"].dim() == 4 else batch["labels_c_covis"]
             labels_eu = batch["labels_e_u"].squeeze(1) if batch["labels_e_u"].dim() == 4 else batch["labels_e_u"]
 
@@ -316,11 +312,9 @@ def main() -> None:
                 if idx.size > 0:
                     total_pixels += int(idx.size)
                     cd = c_depth.detach().cpu().numpy().reshape(-1)[idx]
-                    cs = c_stereo.detach().cpu().numpy().reshape(-1)[idx]
                     cc = c_covis.detach().cpu().numpy().reshape(-1)[idx]
                     eu = e_u_np.reshape(-1)[idx]
                     tcd = labels_c_depth.detach().cpu().numpy().reshape(-1)[idx]
-                    tcs = labels_c_stereo.detach().cpu().numpy().reshape(-1)[idx]
                     tcc = labels_c_covis.detach().cpu().numpy().reshape(-1)[idx]
                     teu = labels_eu.detach().cpu().numpy().reshape(-1)[idx]
 
@@ -334,8 +328,6 @@ def main() -> None:
 
                     pred_depth_list.append(cd)
                     tgt_depth_list.append(tcd)
-                    pred_stereo_list.append(cs)
-                    tgt_stereo_list.append(tcs)
                     pred_covis_list.append(cc)
                     tgt_covis_list.append(tcc)
                     pred_eu_list.append(eu)
@@ -354,8 +346,6 @@ def main() -> None:
 
     preds_depth = np.concatenate(pred_depth_list) if pred_depth_list else np.array([])
     tgts_depth = np.concatenate(tgt_depth_list) if tgt_depth_list else np.array([])
-    preds_stereo = np.concatenate(pred_stereo_list) if pred_stereo_list else np.array([])
-    tgts_stereo = np.concatenate(tgt_stereo_list) if tgt_stereo_list else np.array([])
     preds_covis = np.concatenate(pred_covis_list) if pred_covis_list else np.array([])
     tgts_covis = np.concatenate(tgt_covis_list) if tgt_covis_list else np.array([])
     preds_eu = np.concatenate(pred_eu_list) if pred_eu_list else np.array([])
@@ -369,21 +359,17 @@ def main() -> None:
     ece_stats: Dict[str, List[Dict[str, float]]] = {}
     if preds_depth.size > 0:
         ece_depth, stats_depth = ece_soft(preds_depth, tgts_depth, mask_flat, num_bins=args.plot_bins)
-        ece_stereo, stats_stereo = ece_soft(preds_stereo, tgts_stereo, mask_flat, num_bins=args.plot_bins)
         ece_covis, stats_covis = ece_soft(preds_covis, tgts_covis, mask_flat, num_bins=args.plot_bins)
         metrics["ece"] = {
             "c_depth": ece_depth,
-            "c_stereo": ece_stereo,
             "c_covis": ece_covis,
         }
         ece_stats = {
             "c_depth": stats_depth,
-            "c_stereo": stats_stereo,
             "c_covis": stats_covis,
         }
         metrics["brier"] = {
             "c_depth": brier_score(preds_depth, tgts_depth, mask_flat),
-            "c_stereo": brier_score(preds_stereo, tgts_stereo, mask_flat),
             "c_covis": brier_score(preds_covis, tgts_covis, mask_flat),
         }
         metrics["ause"] = {
@@ -424,7 +410,6 @@ def main() -> None:
     if args.plot_dir and ece_stats:
         plot_dir = args.plot_dir
         _plot_reliability(ece_stats["c_depth"], plot_dir / "reliability_c_depth.png", "c_depth", args.plot_bins)
-        _plot_reliability(ece_stats["c_stereo"], plot_dir / "reliability_c_stereo.png", "c_stereo", args.plot_bins)
         _plot_reliability(ece_stats["c_covis"], plot_dir / "reliability_c_covis.png", "c_covis", args.plot_bins)
 
     if args.plot_dir and hist_counts is not None and hist_counts.sum() > 0:

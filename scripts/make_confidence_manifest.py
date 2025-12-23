@@ -28,7 +28,7 @@ from typing import Any, Dict, List, Optional
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Build a manifest.json for ConfidenceNet multi-sequence training.")
     p.add_argument("--root", type=Path, required=True, help="Root directory containing per-sequence folders.")
-    p.add_argument("--dataset", type=str, required=True, help="Dataset key, e.g. hypersim or tartanair.")
+    p.add_argument("--dataset", type=str, required=True, help="Dataset key, e.g. hypersim.")
     p.add_argument("--out", type=Path, required=True, help="Output manifest JSON path.")
     p.add_argument("--baseline-default", type=float, help="Fallback baseline if baseline.txt missing.")
     p.add_argument("--pattern", type=str, default="*", help="Glob pattern for selecting sequence dirs.")

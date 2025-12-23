@@ -75,7 +75,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--stride", type=int, default=1, help="Take every Nth frame.")
     p.add_argument("--max-frames", type=int, help="Optional max frames to write.")
     p.add_argument("--write-poses", action="store_true", help="Write poses.npy from _detail keyframes.")
-    p.add_argument("--baseline-virtual", type=float, default=0.065, help="Virtual stereo baseline (meters).")
+    p.add_argument("--baseline-virtual", type=float, default=0.065, help="Virtual baseline (meters).")
     p.add_argument("--workers", type=int, default=4, help="Parallel workers for --all-scenes mode.")
     p.add_argument("--skip-existing", action="store_true", help="Skip outputs that already exist.")
     p.add_argument("--fail-fast", action="store_true", help="Stop on first error in --all-scenes mode.")

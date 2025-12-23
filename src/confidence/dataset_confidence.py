@@ -5,7 +5,7 @@ and confidence supervision labels produced by `scripts/confidence/precompute_dat
 
 Outputs per sample include:
 - feature stack (10ch) for frame t
-- labels: c_depth, c_stereo, c_covis, w_text, w_disp, e_u
+- labels: c_depth, c_covis, e_u
 - masks: m_gt, m_covis_prev (optional)
 - metadata: intrinsics K (fx, fy, cx, cy), baseline B, sigma_rho
 - optional raw RGB / invdepth sequences for debugging or auxiliary losses
@@ -54,17 +54,14 @@ class ConfidenceDatasetConfig:
     depthpro_dir: Path
     labels_dir: Path
     baseline: float
-    rgb_right_dir: Optional[Path] = None
     intrinsics: Optional[Sequence[float]] = None  # (fx, fy, cx, cy)
     intrinsics_path: Optional[Path] = None
     invdepth_dir: Optional[Path] = None
     mgt_dir: Optional[Path] = None
     mcovis_dir: Optional[Path] = None
-    gt_depth_right_dir: Optional[Path] = None  # optional right GT depth for stereo supervision
     prefix: str = "left"
     rho_scale: float = 2.0  # normalization clamp for inv depth
     include_rgb_seq: bool = True
-    include_rgb_right_seq: bool = False
     include_inv_seq: bool = True
     sigma_rho_path: Optional[Path] = None
     delta_u_tol: Optional[float] = None  # used only if sigma_rho not provided
@@ -83,14 +80,6 @@ class ConfidenceDataset(Dataset):
     def __init__(self, cfg: ConfidenceDatasetConfig) -> None:
         self.cfg = cfg
         self.rgb_paths = self._list_rgb(cfg.rgb_dir)
-        self.rgb_right_paths: Optional[List[Path]] = None
-        if cfg.rgb_right_dir is not None:
-            self.rgb_right_paths = self._list_rgb(cfg.rgb_right_dir)
-            if len(self.rgb_right_paths) != len(self.rgb_paths):
-                raise ValueError(
-                    f"Right/left RGB count mismatch: {len(self.rgb_right_paths)} vs {len(self.rgb_paths)} "
-                    f"({cfg.rgb_right_dir} vs {cfg.rgb_dir})"
-                )
         if len(self.rgb_paths) < 3:
             raise ValueError("Need at least 3 frames to form temporal triples.")
         self.K = self._load_intrinsics()
@@ -108,11 +97,6 @@ class ConfidenceDataset(Dataset):
         rgb_seq = [self._load_rgb(self.rgb_paths[i]) for i in ids]
         if self.cfg.appearance_augment is not None:
             rgb_seq = list(self.cfg.appearance_augment(rgb_seq))
-        rgb_right_seq = None
-        if self.cfg.include_rgb_right_seq:
-            if self.rgb_right_paths is None:
-                raise ValueError("include_rgb_right_seq=True requires rgb_right_dir.")
-            rgb_right_seq = [self._load_rgb(self.rgb_right_paths[i]) for i in ids]
         inv_seq = [self._load_invdepth(i) for i in ids]
 
         # central labels/masks
@@ -134,10 +118,7 @@ class ConfidenceDataset(Dataset):
         sample: Dict[str, torch.Tensor] = {
             "features": feats,  # 10xHxW
             "labels_c_depth": labels["c_depth"],
-            "labels_c_stereo": labels["c_stereo"],
             "labels_c_covis": labels["c_covis"],
-            "labels_w_text": labels["w_text"],
-            "labels_w_disp": labels["w_disp"],
             "labels_e_u": labels["e_u"],
             "m_gt": m_gt,
             "m_covis_prev": m_covis_prev,
@@ -149,20 +130,8 @@ class ConfidenceDataset(Dataset):
 
         if self.cfg.include_rgb_seq:
             sample["rgb_seq"] = torch.stack(rgb_seq, dim=0)  # 3x3xHxW
-        if rgb_right_seq is not None:
-            sample["rgb_right_seq"] = torch.stack(rgb_right_seq, dim=0)  # 3x3xHxW
         if self.cfg.include_inv_seq:
             sample["invdepth_seq"] = torch.stack(inv_seq, dim=0)  # 3xHxW
-
-        if self.cfg.gt_depth_right_dir is not None:
-            # optional per-frame right GT depth (center frame) for stereo/left↔right supervision
-            right_path = self._find_gt_depth(t, self.cfg.gt_depth_right_dir)
-            if right_path is None:
-                raise FileNotFoundError(f"Missing right GT depth for frame {t} in {self.cfg.gt_depth_right_dir}")
-            depth_right = self._load_depth_file(right_path)
-            depth_right_t = _to_tensor(depth_right)
-            sample["depth_right_gt"] = depth_right_t
-            sample["m_right_gt"] = (torch.isfinite(depth_right_t) & (depth_right_t > 0)).float()
 
         if self.cfg.transform:
             sample = self.cfg.transform(sample)
@@ -186,29 +155,6 @@ class ConfidenceDataset(Dataset):
         rgb = Image.open(path).convert("RGB")
         arr = np.array(rgb, copy=False)
         return _to_tensor(arr, normalize_uint8=True)  # 3xHxW float in [0,1]
-
-    @staticmethod
-    def _load_depth_file(path: Path) -> np.ndarray:
-        if path.suffix.lower() == ".npy":
-            return np.load(path).astype(np.float32)
-        if path.suffix.lower() == ".npz":
-            with np.load(path) as data:
-                return data[list(data.files)[0]].astype(np.float32)
-        return np.array(Image.open(path), dtype=np.float32)
-
-    @staticmethod
-    def _find_gt_depth(idx: int, gt_dir: Path) -> Optional[Path]:
-        # common patterns used across our preprocess scripts
-        for cand in (
-            gt_dir / f"{idx:06d}.npy",
-            gt_dir / f"{idx:06d}.npz",
-            gt_dir / f"{idx:06d}.png",
-            gt_dir / f"left_depth_{idx:06d}.npy",
-            gt_dir / f"right_depth_{idx:06d}.npy",
-        ):
-            if cand.exists():
-                return cand
-        return None
 
     def _load_invdepth(self, idx: int) -> torch.Tensor:
         # Prefer explicit invdepth dir; fallback to depth dir / invdepth; else compute from depth.
@@ -237,7 +183,7 @@ class ConfidenceDataset(Dataset):
     def _load_labels(self, idx: int) -> Dict[str, torch.Tensor]:
         L = {}
         prefix = self.cfg.prefix
-        names = ["c_depth", "c_stereo", "c_covis", "w_text", "w_disp", "e_u"]
+        names = ["c_depth", "c_covis", "e_u"]
         for n in names:
             path = self.cfg.labels_dir / f"{prefix}_{n}_{idx:06d}.npy"
             if not path.exists():

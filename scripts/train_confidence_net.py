@@ -2,7 +2,7 @@
 
 Requirements (run the precompute steps first):
 - DepthPro inverse depth (or depth) per frame
-- Confidence labels (c_depth, c_stereo, c_covis, w_text, w_disp, e_u)
+- Confidence labels (c_depth, c_covis, e_u)
 - m_gt masks (optional; derived from GT depth in preprocessing)
 - m_covis_prev masks (optional; defaults to ones)
 
@@ -83,20 +83,6 @@ def forward_loss(batch: Dict[str, torch.Tensor], model: ConfidenceNet, args: arg
     out = model(feats)
 
     m_gt = batch["m_gt"]
-    w_text = batch["labels_w_text"]
-
-    lambda_stereo = float(args.lambda_stereo)
-    if "dataset_id" in batch and getattr(args, "stereo_dataset_ids", None) is not None:
-        dataset_ids = batch["dataset_id"]
-        if dataset_ids.ndim != 1:
-            dataset_ids = dataset_ids.reshape(-1)
-        if not torch.all(dataset_ids == dataset_ids[0]):
-            raise RuntimeError(
-                "Batch mixes datasets but per-dataset loss gating is enabled; "
-                "use MultiDatasetSequenceBatchSampler to keep batches homogeneous."
-            )
-        if int(dataset_ids[0].item()) not in set(args.stereo_dataset_ids):
-            lambda_stereo = 0.0
 
     # luminance gradient for edge-aware smoothness (center frame)
     center_rgb = batch["rgb_seq"][:, 1]  # Bx3xHxW
@@ -112,23 +98,18 @@ def forward_loss(batch: Dict[str, torch.Tensor], model: ConfidenceNet, args: arg
         labels_covis = labels_covis.unsqueeze(1)
 
     loss_depth = masked_l1(out["c_depth"], batch["labels_c_depth"], m_gt)
-    loss_stereo = masked_l1(out["c_stereo"], batch["labels_c_stereo"], m_gt)
     loss_covis = F.binary_cross_entropy(out["c_covis"], labels_covis)
     loss_eu = masked_huber(out["e_u"], batch["labels_e_u"], m_gt, delta=1.0)
 
     loss_smooth = (
         edge_aware_smoothness(out["c_depth"], guide_g, alpha=args.alpha_smooth)
-        + edge_aware_smoothness(out["c_stereo"], guide_g, alpha=args.alpha_smooth)
         + edge_aware_smoothness(out["c_covis"], guide_g, alpha=args.alpha_smooth)
     )
 
-    loss_prior = prior_reg(out["c_depth"], args.p0_depth, m_gt, (1 - w_text)) + prior_reg(
-        out["c_stereo"], args.p0_stereo, m_gt, (1 - w_text)
-    )
+    loss_prior = prior_reg(out["c_depth"], args.p0_depth, m_gt, torch.ones_like(m_gt))
 
     total = (
         loss_depth
-        + lambda_stereo * loss_stereo
         + args.lambda_covis * loss_covis
         + args.lambda_eu * loss_eu
         + args.lambda_smooth * loss_smooth
@@ -138,7 +119,6 @@ def forward_loss(batch: Dict[str, torch.Tensor], model: ConfidenceNet, args: arg
     return {
         "total": total,
         "depth": loss_depth,
-        "stereo": loss_stereo,
         "covis": loss_covis,
         "eu": loss_eu,
         "smooth": loss_smooth,
@@ -153,18 +133,11 @@ def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Train ConfidenceNet.")
     p.add_argument("--manifest", type=Path, help="JSON manifest for multi-sequence/multi-dataset training.")
     p.add_argument("--rgb-dir", type=Path)
-    p.add_argument("--rgb-right-dir", type=Path, help="Optional right RGB directory (for stereo supervision tooling).")
-    p.add_argument(
-        "--include-rgb-right-seq",
-        action="store_true",
-        help="If set, include rgb_right_seq in each sample (requires --rgb-right-dir or manifest rgb_right_dir).",
-    )
     p.add_argument("--depthpro-dir", type=Path)
     p.add_argument("--labels-dir", type=Path)
     p.add_argument("--invdepth-dir", type=Path)
     p.add_argument("--mgt-dir", type=Path)
     p.add_argument("--mcovis-dir", type=Path)
-    p.add_argument("--gt-depth-right-dir", type=Path, help="Optional right GT depth directory (center frame only).")
     p.add_argument("--intrinsics-npy", type=Path)
     p.add_argument("--fx", type=float)
     p.add_argument("--fy", type=float)
@@ -178,13 +151,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument(
         "--dataset-weights",
         type=str,
-        help="When using --manifest, dataset sampling weights: 'tartanair=0.8,hypersim=0.2'.",
-    )
-    p.add_argument(
-        "--stereo-datasets",
-        type=str,
-        default="tartanair",
-        help="Comma-separated dataset keys to apply stereo loss to (Stage 2: usually 'tartanair').",
+        help="When using --manifest, dataset sampling weights: 'hypersim=1.0'.",
     )
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--epochs", type=int, default=5)
@@ -197,12 +164,10 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--precision", choices=["fp32", "bf16", "fp16"], default="fp32")
     p.add_argument("--alpha-smooth", type=float, default=10.0)
     p.add_argument("--p0-depth", type=float, default=0.5)
-    p.add_argument("--p0-stereo", type=float, default=0.2)
-    p.add_argument("--lambda-stereo", type=float, default=1.0)
     p.add_argument("--lambda-covis", type=float, default=1.0)
     p.add_argument("--lambda-eu", type=float, default=0.5)
     p.add_argument("--lambda-smooth", type=float, default=0.05)
-    p.add_argument("--lambda-prior", type=float, default=0.1)
+    p.add_argument("--lambda-prior", type=float, default=0.05)
     p.add_argument("--ckpt", type=Path, help="Resume from checkpoint.")
     p.add_argument("--augment", action="store_true", help="Enable RGB appearance augmentations.")
     p.add_argument(
@@ -246,7 +211,6 @@ def create_dataset(args: argparse.Namespace) -> ConfidenceDataset:
 
     cfg = ConfidenceDatasetConfig(
         rgb_dir=args.rgb_dir,
-        rgb_right_dir=args.rgb_right_dir,
         depthpro_dir=args.depthpro_dir,
         labels_dir=args.labels_dir,
         baseline=args.baseline,
@@ -255,11 +219,9 @@ def create_dataset(args: argparse.Namespace) -> ConfidenceDataset:
         invdepth_dir=args.invdepth_dir,
         mgt_dir=args.mgt_dir,
         mcovis_dir=args.mcovis_dir,
-        gt_depth_right_dir=args.gt_depth_right_dir,
         prefix="left",
         rho_scale=args.rho_scale,
         include_rgb_seq=True,
-        include_rgb_right_seq=bool(args.include_rgb_right_seq),
         include_inv_seq=True,
         sigma_rho_path=args.sigma_rho,
         appearance_augment=appearance_augment,
@@ -293,7 +255,6 @@ def create_multi_dataset_and_sampler(
 
         cfg = ConfidenceDatasetConfig(
             rgb_dir=Path(s["rgb_dir"]),
-            rgb_right_dir=Path(s["rgb_right_dir"]) if s.get("rgb_right_dir") else None,
             depthpro_dir=Path(s["depthpro_dir"]),
             labels_dir=Path(s["labels_dir"]),
             baseline=float(s["baseline"]),
@@ -302,11 +263,9 @@ def create_multi_dataset_and_sampler(
             invdepth_dir=Path(s["invdepth_dir"]) if s.get("invdepth_dir") else None,
             mgt_dir=Path(s["mgt_dir"]) if s.get("mgt_dir") else None,
             mcovis_dir=Path(s["mcovis_dir"]) if s.get("mcovis_dir") else None,
-            gt_depth_right_dir=Path(s["gt_depth_right_dir"]) if s.get("gt_depth_right_dir") else None,
             prefix=str(s.get("prefix", "left")),
             rho_scale=float(s.get("rho_scale", args.rho_scale)),
             include_rgb_seq=True,
-            include_rgb_right_seq=bool(s.get("include_rgb_right_seq", args.include_rgb_right_seq)),
             include_inv_seq=True,
             sigma_rho_path=Path(s["sigma_rho"]) if s.get("sigma_rho") else None,
             delta_u_tol=float(s["delta_u_tol"]) if s.get("delta_u_tol") is not None else None,
@@ -333,9 +292,7 @@ def create_multi_dataset_and_sampler(
         seed=int(args.seed),
     )
 
-    stereo_keys = [k.strip() for k in str(args.stereo_datasets).split(",") if k.strip()]
     args.dataset_keys = list(multi_ds.dataset_keys)
-    args.stereo_dataset_ids = [args.dataset_keys.index(k) for k in stereo_keys if k in args.dataset_keys]
 
     return multi_ds, sampler
 
@@ -406,7 +363,6 @@ def main() -> None:
                     f"epoch {epoch} step {global_step} "
                     f"total {losses['total'].item():.4f} "
                     f"d {losses['depth'].item():.4f} "
-                    f"s {losses['stereo'].item():.4f} "
                     f"c {losses['covis'].item():.4f} "
                     f"eu {losses['eu'].item():.4f} "
                     f"sm {losses['smooth'].item():.4f} "

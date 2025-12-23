@@ -141,7 +141,7 @@ Definitions:
 - ê_u_low_t: normalize/clamp to [0,1] (percentile or fixed scale)
 - r_warp_low_t = |ρ_pro_low_t − W_{t-1→t}(ρ_pro_low_{t-1})|
 - r_warp uses poses + intrinsics; compute at low-res for speed
-- poses are required to compute r_warp (no fallback)
+- poses are required to compute r_warp
 
 ### 4.2 Spatial encoder
 - small conv stack producing F_t (B, C_feat, H_low, W_low)

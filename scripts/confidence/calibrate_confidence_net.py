@@ -142,8 +142,6 @@ def main() -> None:
 
     pred_depth_list: List[np.ndarray] = []
     tgt_depth_list: List[np.ndarray] = []
-    pred_stereo_list: List[np.ndarray] = []
-    tgt_stereo_list: List[np.ndarray] = []
     pred_covis_list: List[np.ndarray] = []
     tgt_covis_list: List[np.ndarray] = []
     pred_eu_list: List[np.ndarray] = []
@@ -160,7 +158,6 @@ def main() -> None:
                 outputs = model(feats)
 
             c_depth = outputs["c_depth"].squeeze(1)
-            c_stereo = outputs["c_stereo"].squeeze(1)
             c_covis = outputs["c_covis"].squeeze(1)
             e_u = outputs["e_u"].squeeze(1)
 
@@ -175,8 +172,6 @@ def main() -> None:
 
             pred_depth_list.append(c_depth.detach().cpu().numpy().reshape(-1)[idx])
             tgt_depth_list.append(batch["labels_c_depth"].detach().cpu().numpy().reshape(-1)[idx])
-            pred_stereo_list.append(c_stereo.detach().cpu().numpy().reshape(-1)[idx])
-            tgt_stereo_list.append(batch["labels_c_stereo"].detach().cpu().numpy().reshape(-1)[idx])
             pred_covis_list.append(c_covis.detach().cpu().numpy().reshape(-1)[idx])
             tgt_covis_list.append(batch["labels_c_covis"].detach().cpu().numpy().reshape(-1)[idx])
             pred_eu_list.append(e_u.detach().cpu().numpy().reshape(-1)[idx])
@@ -187,8 +182,6 @@ def main() -> None:
 
     preds_depth = np.concatenate(pred_depth_list) if pred_depth_list else np.array([])
     tgts_depth = np.concatenate(tgt_depth_list) if tgt_depth_list else np.array([])
-    preds_stereo = np.concatenate(pred_stereo_list) if pred_stereo_list else np.array([])
-    tgts_stereo = np.concatenate(tgt_stereo_list) if tgt_stereo_list else np.array([])
     preds_covis = np.concatenate(pred_covis_list) if pred_covis_list else np.array([])
     tgts_covis = np.concatenate(tgt_covis_list) if tgt_covis_list else np.array([])
     preds_eu = np.concatenate(pred_eu_list) if pred_eu_list else np.array([])
@@ -202,10 +195,6 @@ def main() -> None:
         logits_from_probs(torch.from_numpy(preds_depth).to(device_cal)),
         torch.from_numpy(tgts_depth).to(device_cal),
     )
-    t_stereo = fit_temperature(
-        logits_from_probs(torch.from_numpy(preds_stereo).to(device_cal)),
-        torch.from_numpy(tgts_stereo).to(device_cal),
-    )
     t_covis = fit_temperature(
         logits_from_probs(torch.from_numpy(preds_covis).to(device_cal)),
         torch.from_numpy(tgts_covis).to(device_cal),
@@ -214,7 +203,7 @@ def main() -> None:
     eu_scale, eu_bias = fit_linear_scale(preds_eu, tgts_eu)
 
     calib = {
-        "temperature": {"c_depth": t_depth, "c_stereo": t_stereo, "c_covis": t_covis},
+        "temperature": {"c_depth": t_depth, "c_covis": t_covis},
         "eu_scale": eu_scale,
         "eu_bias": eu_bias,
     }

@@ -1,7 +1,7 @@
 """Multi-sequence / multi-dataset dataset wrapper + sampler utilities.
 
 Goal: avoid overfitting a single large scene by sampling uniformly over sequences
-(environments), and optionally balance datasets (e.g., TartanAir vs Hypersim).
+(environments), and optionally balance datasets.
 """
 
 from __future__ import annotations
@@ -17,7 +17,7 @@ from torch.utils.data import Dataset, Sampler
 class SequenceMeta:
     """Metadata for a single temporal sequence/environment."""
 
-    dataset_key: str  # e.g., "tartanair", "hypersim"
+    dataset_key: str  # e.g., "hypersim"
     sequence_key: str  # e.g., "Office", "ai_001_001"
 
 
@@ -121,7 +121,7 @@ class MultiDatasetSequenceBatchSampler(Sampler[List[int]]):
       3) choose frames uniformly within that sequence
 
     This yields batches that come from a single dataset and a single sequence,
-    which makes it easy to gate losses per dataset (e.g., stereo only on TartanAir).
+    which keeps batches homogeneous for any per-dataset behavior.
     """
 
     def __init__(
@@ -199,4 +199,3 @@ __all__ = [
     "MultiSequenceConfidenceDataset",
     "MultiDatasetSequenceBatchSampler",
 ]
-

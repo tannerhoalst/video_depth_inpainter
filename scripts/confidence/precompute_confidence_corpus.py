@@ -37,10 +37,6 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--no-save-invdepth", action="store_true")
     p.add_argument("--occlusion-tol", type=float, default=0.01)
     p.add_argument("--min-depth", type=float, default=1e-4)
-    p.add_argument("--tau-low", type=float, default=0.02)
-    p.add_argument("--tau-high", type=float, default=0.10)
-    p.add_argument("--d-low", type=float, default=0.25)
-    p.add_argument("--d-high", type=float, default=2.0)
     p.add_argument("--eps", type=float, default=1e-8)
     return p.parse_args()
 
@@ -73,14 +69,6 @@ def main() -> None:
             str(args.occlusion_tol),
             "--min-depth",
             str(args.min_depth),
-            "--tau-low",
-            str(args.tau_low),
-            "--tau-high",
-            str(args.tau_high),
-            "--d-low",
-            str(args.d_low),
-            "--d-high",
-            str(args.d_high),
             "--eps",
             str(args.eps),
         ]

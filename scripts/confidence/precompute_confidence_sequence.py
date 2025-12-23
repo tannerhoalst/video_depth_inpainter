@@ -5,7 +5,7 @@ Prepared sequence layout (as produced by scripts/data_prep_hypersim/prepare_hype
     image_left/                # RGB frames
     depth_left/                # GT depth (npy/npz/png)
     K.npy                      # 3x3 intrinsics
-    baseline.txt               # baseline meters (real for TartanAir, virtual for Hypersim)
+    baseline.txt               # baseline meters (virtual constant ok)
     poses.npy                  # optional (N,4,4) camera-to-world (T_wc)
 
 This script writes into the same <seq>/ tree:
@@ -47,10 +47,6 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--no-save-invdepth", action="store_true", help="Disable invdepth saving in DepthPro step.")
     p.add_argument("--occlusion-tol", type=float, default=0.01, help="Occlusion tolerance for geometry masks.")
     p.add_argument("--min-depth", type=float, default=1e-4, help="Min depth clamp for geometry masks.")
-    p.add_argument("--tau-low", type=float, default=0.02, help="Texture threshold low.")
-    p.add_argument("--tau-high", type=float, default=0.10, help="Texture threshold high.")
-    p.add_argument("--d-low", type=float, default=0.25, help="Disparity threshold low (pixels).")
-    p.add_argument("--d-high", type=float, default=2.0, help="Disparity threshold high (pixels).")
     p.add_argument("--eps", type=float, default=1e-8, help="Epsilon for label computation.")
     return p.parse_args()
 
@@ -189,14 +185,6 @@ def main() -> None:
                 str(args.prefix),
                 "--mcovis-dir",
                 str(mcovis_dir),
-                "--tau-low",
-                str(args.tau_low),
-                "--tau-high",
-                str(args.tau_high),
-                "--d-low",
-                str(args.d_low),
-                "--d-high",
-                str(args.d_high),
                 "--eps",
                 str(args.eps),
             ]
