@@ -65,6 +65,8 @@ class ConfidenceDatasetConfig:
     include_inv_seq: bool = True
     sigma_rho_path: Optional[Path] = None
     delta_u_tol: Optional[float] = None  # used only if sigma_rho not provided
+    lowres_factor: float = 1.0
+    u_scale_path: Optional[Path] = None
     local_norm_ksize: int = 5
     appearance_augment: Optional[Callable[[Sequence[torch.Tensor]], Sequence[torch.Tensor]]] = None
     transform: Optional[Callable[[Dict[str, torch.Tensor]], Dict[str, torch.Tensor]]] = None
@@ -84,6 +86,7 @@ class ConfidenceDataset(Dataset):
             raise ValueError("Need at least 3 frames to form temporal triples.")
         self.K = self._load_intrinsics()
         self.sigma_rho = self._load_sigma_rho()
+        self.u_scale = self._load_u_scale()
         self.device = cfg.device
 
     def __len__(self) -> int:
@@ -125,6 +128,7 @@ class ConfidenceDataset(Dataset):
             "K": torch.tensor(self.K, dtype=torch.float32),
             "baseline": torch.tensor(self.cfg.baseline, dtype=torch.float32),
             "sigma_rho": torch.tensor(self.sigma_rho, dtype=torch.float32),
+            "u_scale": torch.tensor(self.u_scale, dtype=torch.float32),
             "index": torch.tensor(t, dtype=torch.int32),
         }
 
@@ -226,12 +230,24 @@ class ConfidenceDataset(Dataset):
         # compute from delta_u_tol if provided
         if self.cfg.delta_u_tol is not None:
             fx = float(self.K[0, 0])
-            return self.cfg.delta_u_tol / (fx * float(self.cfg.baseline) + 1e-8)
+            lowres_factor = max(float(self.cfg.lowres_factor), 1e-8)
+            delta_u_tol = float(self.cfg.delta_u_tol) / lowres_factor
+            return delta_u_tol / (fx * float(self.cfg.baseline) + 1e-8)
         # fallback: try meta file under labels_dir/meta
         meta_path = self.cfg.labels_dir.parent / "meta" / f"{self.cfg.prefix}_sigma_rho.npy"
         if meta_path.exists():
             arr = np.load(meta_path)
             return float(arr.reshape(-1)[0])
         raise FileNotFoundError("sigma_rho not found; provide sigma_rho_path or delta_u_tol.")
+
+    def _load_u_scale(self) -> float:
+        if self.cfg.u_scale_path and self.cfg.u_scale_path.exists():
+            arr = np.load(self.cfg.u_scale_path)
+            return float(arr.reshape(-1)[0])
+        meta_path = self.cfg.labels_dir.parent / "meta" / f"{self.cfg.prefix}_u_scale.npy"
+        if meta_path.exists():
+            arr = np.load(meta_path)
+            return float(arr.reshape(-1)[0])
+        return 1.0
 
 __all__ = ["ConfidenceDataset", "ConfidenceDatasetConfig"]

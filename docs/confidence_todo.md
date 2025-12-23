@@ -51,7 +51,7 @@ Masks:
 
 Targets:
 - c*_depth(x,t): depth accuracy confidence target
-- c*_covis(x,t): covisibility target (binary/soft)
+- c*_covis(x,t): covisibility target (soft, boundary-aware)
 - E_u(x,t): reprojection error regression target
 
 ---
@@ -119,6 +119,10 @@ Calibrate sigma_rho from delta u tol:
 - δu ≈ f * B * δρ
 - choose δu_tol (default 1.0 px; try 0.5 px for stricter warp)
 - sigma_rho = δu_tol / (f * B)
+Notes:
+- If labels are trained at full-res but runtime gating is at low-res by factor s,
+  define δu_tol_low = δu_tol / s for consistency.
+  Set s = 4 (so δu_tol_low = δu_tol / 4).
 
 Then:
 c*_depth(x,t) = exp( -E_ρ(x,t)^2 / (2 * sigma_rho^2) )
@@ -133,7 +137,12 @@ Save:
 ### 4.2 Covisibility target c*_covis(x,t)
 
 Use GT geometry mask:
-- c*_covis(x,t) = m_covis_prev(x,t)  (binary)
+- c*_covis(x,t) = m_covis_prev(x,t)  (base binary mask)
+Softening near boundaries (thin-structure aware):
+- Build a boundary band from z-buffer visibility and/or depth discontinuities.
+- Set c*_covis in [0,1] via distance transform from the occlusion boundary.
+Use boundary band = 2 low-res pixels. If labels are full-res with downsample factor s,
+set covis_band_px = 2 * s (e.g., s=4 -> covis_band_px=8).
 
 Save:
 - labels/c_covis_t.npy
@@ -145,6 +154,7 @@ E_u(x,t) = f * B * E_ρ(x,t)
 
 Save:
 - labels/e_u_t.npy
+- compute u_scale (95th percentile of E_u over training) and save meta/u_scale.npy
 
 ---
 
@@ -159,8 +169,8 @@ We avoid optical flow at inference. Use 3 frames (t-1, t, t+1).
 Recommended features (C_in = 10):
 1) ρ_norm_t
 2) gρ_t = |∇ρ_t|
-3) ρ_diff_prev = ρ_t - ρ_{t-1}
-4) ρ_diff_next = ρ_{t+1} - ρ_t
+3) ρ_diff_prev = |ρ_t - ρ_{t-1}| / (|ρ_t| + ε)
+4) ρ_diff_next = |ρ_{t+1} - ρ_t| / (|ρ_t| + ε)
 5) Y_t
 6) gY_t = |∇Y_t|
 7) Y_diff_prev = |Y'_t - Y'_{t-1}|
@@ -172,6 +182,8 @@ Normalization:
 - ρ_norm_t = clamp(ρ_t / ρ_scale, 0, 1), tune ρ_scale from depth range
 - For Y diffs use local contrast normalization:
   Y' = (Y - μ_local) / (σ_local + ε)
+Notes:
+- Depth diffs are normalized by |ρ_t| + ε for scale robustness.
 
 ---
 
@@ -186,23 +198,28 @@ Heads:
 - Head depth: 1ch sigmoid -> ĉ_depth
 - Head covis: 1ch sigmoid -> ĉ_covis
 - Head error: 1ch softplus/relu -> ê_u (recommended)
+  - If ê_u regression is unstable, predict log(ê_u + ε) and train with Huber in log-space.
 
 ---
 
-## Phase 6b — Downstream SSM input pack (low-res, 7ch)
+## Phase 6b — Downstream SSM input pack (low-res, 8ch)
 
 Compute per frame t at the SSM's low resolution:
 1) ρ_pro_low(t)
 2) ĉ_depth_low(t)
 3) ĉ_covis_low(t)
 4) ê_u_low(t) (normalize/clamp to [0,1])
-5) r_warp_low(t) = |ρ_pro_low(t) - warp(ρ_pro_low(t-1) -> t)|
+5) r_warp_low(t) = ĉ_covis_low(t-1) * |ρ_pro_low(t) - warp(ρ_pro_low(t-1) -> t)|
 6) Y_low(t)
 7) gY_low(t) (luminance gradient magnitude)
+8) f_flicker_low(t) = ĉ_covis_low(t) * min(1, |ρ_diff_prev_low| / ρdiff_scale)
 
 Notes:
 - r_warp uses poses + intrinsics; compute at low-res for speed.
+- Keep an unweighted r_warp_raw for debugging if needed.
 - Normalize e_u by a percentile or fixed scale, then clamp to [0,1].
+- Lock u_scale at train time (e.g., 95th percentile of E_u) and reuse at inference.
+- Set ρdiff_scale from a training percentile of |ρ_diff_prev_low|.
 
 ---
 
@@ -211,7 +228,12 @@ Notes:
 Let all losses be masked by m_gt unless otherwise noted.
 
 Depth confidence:
-L_depth = mean( m_gt * |ĉ_depth - c*_depth| )
+L_depth = BCE( ĉ_depth, c*_depth )  (soft target, masked by m_gt)
+or
+L_depth = Huber( ĉ_depth - c*_depth )  (masked by m_gt)
+Notes:
+- c*_depth is probability-like; BCE improves calibration near 0/1 compared to L1.
+- L1 encourages median fitting; keep it only as a baseline if needed.
 
 Covisibility:
 L_covis = BCE( ĉ_covis, c*_covis )  (masked by m_gt)
@@ -227,6 +249,8 @@ Suggested α: 10 (tune)
 Conservative prior regularization:
 p0_depth = 0.5
 L_prior = mean( m_gt * |ĉ_depth - p0_depth| )
+Notes:
+- To avoid over-flattening or suppressing legitimate high-confidence regions, anneal λ_prior -> 0 or apply only in early epochs.
 
 Total:
 L_total = L_depth
@@ -290,7 +314,7 @@ Temperature scaling on a validation set:
 - depth head logits -> calibrated ĉ_depth
 - covis head logits -> calibrated ĉ_covis
 
-Optionally calibrate ê_u with a simple scale/bias fit.
+Calibrate ê_u with a simple scale/bias fit.
 Script: scripts/confidence/calibrate_confidence_net.py
 
 ---

@@ -3,8 +3,8 @@
 Given inverse depth and RGB for frames (t-1, t, t+1), produce the 10-channel tensor:
 1) rho_norm_t
 2) g_rho_t
-3) rho_diff_prev
-4) rho_diff_next
+3) rho_diff_prev (abs, normalized)
+4) rho_diff_next (abs, normalized)
 5) Y_t
 6) gY_t
 7) Y_diff_prev
@@ -82,8 +82,10 @@ def build_confidence_feature_stack(
     g_rho_prev = grad_mag(inv_prev)
     g_rho_next = grad_mag(inv_next)
 
-    rho_diff_prev = inv_t - inv_prev
-    rho_diff_next = inv_next - inv_t
+    eps = 1e-8
+    rho_denom = inv_t.abs() + eps
+    rho_diff_prev = (inv_t - inv_prev).abs() / rho_denom
+    rho_diff_next = (inv_next - inv_t).abs() / rho_denom
 
     Y_prev = luminance(rgb_prev)
     Y_t = luminance(rgb_t)

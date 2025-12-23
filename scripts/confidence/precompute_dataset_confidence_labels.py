@@ -5,6 +5,7 @@ Outputs (per frame t):
 - labels/{prefix}_c_covis_XXXXXX.npy      : covisibility target c*_covis (from geometry masks)
 - labels/{prefix}_e_u_XXXXXX.npy          : reprojection error proxy E_u
 - meta/{prefix}_sigma_rho.npy             : scalar σ_ρ used (same for all frames; saved once)
+- meta/{prefix}_u_scale.npy               : percentile scale for E_u normalization (saved once)
 
 Assumptions:
 - DepthPro depth maps were precomputed as {prefix}_depth_XXXXXX.npy.
@@ -19,6 +20,7 @@ from typing import List, Optional
 
 import numpy as np
 from PIL import Image
+from scipy import ndimage as ndi
 
 
 def parse_args() -> argparse.Namespace:
@@ -40,7 +42,38 @@ def parse_args() -> argparse.Namespace:
 
     p.add_argument("--baseline", type=float, required=True, help="Baseline B in meters.")
     p.add_argument("--delta-u-tol", type=float, default=1.0, help="Pixel reprojection tolerance δu_tol.")
+    p.add_argument(
+        "--lowres-factor",
+        type=float,
+        default=1.0,
+        help="Downsample factor for runtime gating; δu_tol is scaled by 1/lowres-factor.",
+    )
     p.add_argument("--eps", type=float, default=1e-8, help="Epsilon to avoid divide by zero.")
+    p.add_argument(
+        "--covis-band-px",
+        type=float,
+        default=3.0,
+        help="Boundary band width (pixels) for soft covis labels; <=0 disables band.",
+    )
+    p.add_argument(
+        "--covis-smooth-eps",
+        type=float,
+        default=0.02,
+        help="Label smoothing epsilon used when covis band is disabled.",
+    )
+    p.add_argument(
+        "--u-scale-percentile",
+        type=float,
+        default=95.0,
+        help="Percentile for u_scale (e.g., 95).",
+    )
+    p.add_argument(
+        "--u-scale-max-samples",
+        type=int,
+        default=2_000_000,
+        help="Max E_u samples for u_scale estimation; <=0 uses all values.",
+    )
+    p.add_argument("--seed", type=int, default=0, help="Random seed for u_scale sampling.")
     return p.parse_args()
 
 
@@ -90,6 +123,23 @@ def load_intrinsics(args: argparse.Namespace) -> np.ndarray:
 # -------- Label computation --------
 
 
+def soften_covis(mask: np.ndarray, band_px: float, smooth_eps: float) -> np.ndarray:
+    mask_bool = mask > 0.5
+    if band_px > 0 and (mask_bool.all() or (~mask_bool).all()):
+        return mask.astype(np.float32)
+    if band_px > 0:
+        dist_in = ndi.distance_transform_edt(mask_bool)
+        dist_out = ndi.distance_transform_edt(~mask_bool)
+        signed = dist_in - dist_out
+        scaled = np.clip(signed / float(band_px), -1.0, 1.0)
+        soft = 0.5 + 0.5 * scaled
+        return soft.astype(np.float32)
+    if smooth_eps > 0:
+        mask = mask.astype(np.float32)
+        return mask * (1.0 - 2.0 * smooth_eps) + smooth_eps
+    return mask.astype(np.float32)
+
+
 def main() -> None:
     args = parse_args()
 
@@ -101,7 +151,9 @@ def main() -> None:
     B = float(args.baseline)
     eps = args.eps
 
-    sigma_rho = args.delta_u_tol / (fx * B + eps)
+    lowres_factor = max(args.lowres_factor, eps)
+    delta_u_tol = args.delta_u_tol / lowres_factor
+    sigma_rho = delta_u_tol / (fx * B + eps)
 
     labels_dir = args.out_dir / "labels"
     meta_dir = args.out_dir / "meta"
@@ -109,6 +161,12 @@ def main() -> None:
     meta_dir.mkdir(parents=True, exist_ok=True)
 
     np.save(meta_dir / f"{args.prefix}_sigma_rho.npy", np.array([sigma_rho], dtype=np.float32))
+
+    rng = np.random.default_rng(args.seed)
+    eu_samples: List[np.ndarray] = []
+    samples_per_frame: Optional[int] = None
+    if args.u_scale_max_samples is not None and args.u_scale_max_samples > 0:
+        samples_per_frame = max(1, int(args.u_scale_max_samples) // max(1, n))
 
     for idx, rgb_path in enumerate(rgb_paths):
         depth_pro_path = args.depth_pro_dir / f"{args.prefix}_depth_{idx:06d}.npy"
@@ -160,13 +218,34 @@ def main() -> None:
         else:
             raise FileNotFoundError(f"Missing covisibility mask: {mc_path}")
 
+        c_covis = soften_covis(c_covis, args.covis_band_px, args.covis_smooth_eps)
+
         # Save
         np.save(labels_dir / f"{args.prefix}_c_depth_{idx:06d}.npy", c_depth)
         np.save(labels_dir / f"{args.prefix}_c_covis_{idx:06d}.npy", c_covis)
         np.save(labels_dir / f"{args.prefix}_e_u_{idx:06d}.npy", E_u.astype(np.float32))
 
+        valid_eu = E_u[m_gt > 0]
+        if valid_eu.size:
+            if samples_per_frame is None:
+                eu_samples.append(valid_eu.reshape(-1))
+            else:
+                flat = valid_eu.reshape(-1)
+                if flat.size > samples_per_frame:
+                    take = rng.choice(flat.size, size=samples_per_frame, replace=False)
+                    eu_samples.append(flat[take])
+                else:
+                    eu_samples.append(flat)
+
         if (idx + 1) % 20 == 0:
             print(f"Processed {idx+1}/{n} frames", end="\r")
+
+    if eu_samples:
+        all_eu = np.concatenate(eu_samples, axis=0)
+        u_scale = float(np.percentile(all_eu, args.u_scale_percentile))
+    else:
+        u_scale = 1.0
+    np.save(meta_dir / f"{args.prefix}_u_scale.npy", np.array([u_scale], dtype=np.float32))
 
     print(f"Finished label generation for {n} frames. Labels at {labels_dir}")
 

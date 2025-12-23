@@ -23,6 +23,12 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--fail-fast", action="store_true")
     p.add_argument("--prefix", default="left")
     p.add_argument("--delta-u-tol", type=float, default=1.0)
+    p.add_argument("--lowres-factor", type=float, default=1.0)
+    p.add_argument("--covis-band-px", type=float, default=3.0)
+    p.add_argument("--covis-smooth-eps", type=float, default=0.02)
+    p.add_argument("--u-scale-percentile", type=float, default=95.0)
+    p.add_argument("--u-scale-max-samples", type=int, default=2_000_000)
+    p.add_argument("--seed", type=int, default=0)
     p.add_argument("--also-next", action="store_true")
     p.add_argument("--no-depthpro", action="store_true")
     p.add_argument("--no-geometry", action="store_true")
@@ -61,6 +67,18 @@ def main() -> None:
             str(args.prefix),
             "--delta-u-tol",
             str(args.delta_u_tol),
+            "--lowres-factor",
+            str(args.lowres_factor),
+            "--covis-band-px",
+            str(args.covis_band_px),
+            "--covis-smooth-eps",
+            str(args.covis_smooth_eps),
+            "--u-scale-percentile",
+            str(args.u_scale_percentile),
+            "--u-scale-max-samples",
+            str(args.u_scale_max_samples),
+            "--seed",
+            str(args.seed),
             "--gpu-id",
             str(args.gpu_id),
             "--precision",

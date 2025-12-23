@@ -48,6 +48,7 @@ Confidence (from confidence_todo.md):
 - ĉ_depth(x,t)
 - ĉ_covis(x,t)
 - ê_u(x,t)
+- f_flicker(x,t)
 - c_final(x,t) = ĉ_depth · ĉ_covis
 
 Masks:
@@ -75,7 +76,7 @@ Per frame:
 
 Precompute:
 - ρ_pro_t (Depth Pro)
-- confidence maps ĉ_depth_t, ĉ_covis_t, ê_u_t, c_final_t
+- confidence maps ĉ_depth_t, ĉ_covis_t, ê_u_t, f_flicker_t, c_final_t
 - m_gt_t
 - m_covis_{t-1→t} masks
 
@@ -88,7 +89,7 @@ Scripts:
 - For each frame:
   - RGB_t
   - Depth Pro output ρ_pro_t
-  - confidence maps (run ConfidenceNet)
+  - confidence maps (ĉ_depth, ĉ_covis, ê_u, f_flicker; run ConfidenceNet)
   - poses (required for r_warp)
 
 No GT needed.
@@ -125,7 +126,7 @@ High-level:
 - guided upsampling produces Δρ_guided_t
 - output ρ_final_t = ρ_pro_t + Δρ_guided_t
 
-### 4.1 Low-res input pack (7ch)
+### 4.1 Low-res input pack (8ch)
 
 X_low_t = concat[
   ρ_pro_low_t,
@@ -134,14 +135,17 @@ X_low_t = concat[
   ê_u_low_t,
   r_warp_low_t,
   Y_low_t,
-  gY_low_t
-]  -> (B,7,H_low,W_low)
+  gY_low_t,
+  f_flicker_low_t
+]  -> (B,8,H_low,W_low)
 
 Definitions:
 - ê_u_low_t: normalize/clamp to [0,1] (percentile or fixed scale)
+- ê_u represents expected reprojection error severity and should bias the SSM toward conservative updates when large, even if covisible.
 - r_warp_low_t = |ρ_pro_low_t − W_{t-1→t}(ρ_pro_low_{t-1})|
 - r_warp uses poses + intrinsics; compute at low-res for speed
 - poses are required to compute r_warp
+- f_flicker_low_t: normalize/clamp to [0,1] (flicker likelihood)
 
 ### 4.2 Spatial encoder
 - small conv stack producing F_t (B, C_feat, H_low, W_low)
@@ -164,6 +168,10 @@ Pipeline:
 ### 4.4 Residual head and safety clamp
 Per frame:
 - Δρ_low_t = Head(F_temporal_t) -> (B,1,H_low,W_low)
+
+Optional flicker bias (soft permission to correct):
+- Δρ_low_t = Δρ_low_t · (1 + κ · f_flicker_low_t)
+- κ ~ 0.3-0.5
 
 Clamp to prevent catastrophic corrections:
 - Δρ_low_t = tanh(Δρ_low_t / s) * s
@@ -202,11 +210,15 @@ Warp operator using GT geometry:
 - ρ_prev_warp = W_{t-1→t}(ρ_final_{t-1})
 - ρ_gt_prev_warp = W_{t-1→t}(ρ_gt_{t-1})
 
+Define flicker-aware weights:
+w_temp = m_covis · clamp(1 + γ · f_flicker_t, 1, w_max)
+γ small (e.g., 0.5), w_max ~ 2
+
 Option A (simple):
-L_temp = mean( m_covis · |ρ_final_t − ρ_prev_warp| )
+L_temp = mean( w_temp · |ρ_final_t − ρ_prev_warp| )
 
 Option B (match GT temporal behavior; safer):
-L_temp = mean( m_covis · |(ρ_final_t − ρ_prev_warp) − (ρ_gt_t − ρ_gt_prev_warp)| )
+L_temp = mean( w_temp · |(ρ_final_t − ρ_prev_warp) − (ρ_gt_t − ρ_gt_prev_warp)| )
 
 Use option B if you have poses/intrinsics.
 
@@ -352,6 +364,7 @@ Stage 2: supervised streaming training (Hypersim)
 
 Stage 3: unlabeled real-video self-training (domain gap closure)
 Dataset: long real clips, no GT.
+f_flicker is predicted by ConfidenceNet and treated as a soft cue; it is not assumed to be perfectly accurate and is always combined with anchor and residual gating.
 
 Real-video losses:
 - L_static = mean( m_static · |ρ_final_t − ρ_final_{t-1}| )
@@ -377,7 +390,7 @@ Goal:
 Per frame:
 - RGB_t
 - Depth Pro output ρ_pro_t
-- confidence maps ĉ_depth_t, ĉ_covis_t, ê_u_t, c_final_t
+- confidence maps ĉ_depth_t, ĉ_covis_t, ê_u_t, f_flicker_t, c_final_t
 
 Loop:
 - process in chunks with overlap stitching
@@ -447,12 +460,12 @@ Confidence alignment:
 Data
 - [ ] Hypersim loader with intrinsics and poses
 - [ ] Precompute Depth Pro outputs (ρ_pro)
-- [ ] Precompute confidence maps (ĉ_depth, ĉ_covis, ê_u, c_final)
+- [ ] Precompute confidence maps (ĉ_depth, ĉ_covis, ê_u, f_flicker, c_final)
 - [ ] Compute m_gt and m_covis masks
 - [ ] Collect unlabeled real long clips
 
 Model
-- [ ] Feature builder X_low_t (7ch pack)
+- [ ] Feature builder X_low_t (8ch pack)
 - [ ] Spatial encoder
 - [ ] Patchify + temporal VideoMamba core (stateful)
 - [ ] Residual head with clamp

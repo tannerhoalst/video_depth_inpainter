@@ -30,6 +30,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--seq-dir", type=Path, required=True, help="Prepared sequence root directory.")
     p.add_argument("--prefix", default="left")
     p.add_argument("--delta-u-tol", type=float, default=1.0)
+    p.add_argument("--lowres-factor", type=float, default=1.0)
     p.add_argument("--also-next", action="store_true", help="Also compute m_covis_next (t -> t+1).")
     p.add_argument("--skip-existing", action="store_true")
     p.add_argument("--dry-run", action="store_true")
@@ -48,6 +49,11 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--occlusion-tol", type=float, default=0.01, help="Occlusion tolerance for geometry masks.")
     p.add_argument("--min-depth", type=float, default=1e-4, help="Min depth clamp for geometry masks.")
     p.add_argument("--eps", type=float, default=1e-8, help="Epsilon for label computation.")
+    p.add_argument("--covis-band-px", type=float, default=3.0)
+    p.add_argument("--covis-smooth-eps", type=float, default=0.02)
+    p.add_argument("--u-scale-percentile", type=float, default=95.0)
+    p.add_argument("--u-scale-max-samples", type=int, default=2_000_000)
+    p.add_argument("--seed", type=int, default=0)
     return p.parse_args()
 
 
@@ -181,12 +187,24 @@ def main() -> None:
                 str(baseline),
                 "--delta-u-tol",
                 str(args.delta_u_tol),
+                "--lowres-factor",
+                str(args.lowres_factor),
                 "--prefix",
                 str(args.prefix),
                 "--mcovis-dir",
                 str(mcovis_dir),
                 "--eps",
                 str(args.eps),
+                "--covis-band-px",
+                str(args.covis_band_px),
+                "--covis-smooth-eps",
+                str(args.covis_smooth_eps),
+                "--u-scale-percentile",
+                str(args.u_scale_percentile),
+                "--u-scale-max-samples",
+                str(args.u_scale_max_samples),
+                "--seed",
+                str(args.seed),
             ]
             _run(cmd, args.dry_run)
         else:

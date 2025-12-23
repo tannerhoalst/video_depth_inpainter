@@ -41,6 +41,18 @@ def masked_l1(pred: torch.Tensor, target: torch.Tensor, mask: torch.Tensor) -> t
     return (mask * (pred - target).abs()).sum() / denom
 
 
+def masked_bce(pred: torch.Tensor, target: torch.Tensor, mask: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
+    mask = mask.float()
+    if mask.dim() == 3:
+        mask = mask.unsqueeze(1)
+    if target.dim() == 3:
+        target = target.unsqueeze(1)
+    pred = torch.clamp(pred, eps, 1.0 - eps)
+    loss = F.binary_cross_entropy(pred, target, reduction="none")
+    denom = mask.sum().clamp_min(1.0)
+    return (mask * loss).sum() / denom
+
+
 def masked_huber(pred: torch.Tensor, target: torch.Tensor, mask: torch.Tensor, delta: float = 1.0) -> torch.Tensor:
     mask = mask.float()
     if mask.dim() == 3:
@@ -75,10 +87,24 @@ def prior_reg(pred: torch.Tensor, target_val: float, mask: torch.Tensor, weight_
     return (mask * weight_map * (pred - target_val).abs()).sum() / denom
 
 
+def prior_anneal_weight(epoch: int, anneal_epochs: int) -> float:
+    if anneal_epochs <= 0:
+        return 1.0
+    if anneal_epochs == 1:
+        return 0.0
+    progress = min(1.0, float(epoch) / float(max(1, anneal_epochs - 1)))
+    return max(0.0, 1.0 - progress)
+
+
 # ----------------- training step ----------------- #
 
 
-def forward_loss(batch: Dict[str, torch.Tensor], model: ConfidenceNet, args: argparse.Namespace) -> Dict[str, torch.Tensor]:
+def forward_loss(
+    batch: Dict[str, torch.Tensor],
+    model: ConfidenceNet,
+    args: argparse.Namespace,
+    prior_weight: float,
+) -> Dict[str, torch.Tensor]:
     feats = batch["features"]
     out = model(feats)
 
@@ -94,11 +120,16 @@ def forward_loss(batch: Dict[str, torch.Tensor], model: ConfidenceNet, args: arg
     guide_g = torch.sqrt(guide_gx.pow(2) + guide_gy.pow(2) + 1e-12).unsqueeze(1)  # Bx1xHxW
 
     labels_covis = batch["labels_c_covis"]
-    if labels_covis.dim() == 3:
-        labels_covis = labels_covis.unsqueeze(1)
+    labels_depth = batch["labels_c_depth"]
 
-    loss_depth = masked_l1(out["c_depth"], batch["labels_c_depth"], m_gt)
-    loss_covis = F.binary_cross_entropy(out["c_covis"], labels_covis)
+    if args.depth_loss == "bce":
+        loss_depth = masked_bce(out["c_depth"], labels_depth, m_gt)
+    elif args.depth_loss == "huber":
+        loss_depth = masked_huber(out["c_depth"], labels_depth, m_gt, delta=args.depth_huber_delta)
+    else:
+        loss_depth = masked_l1(out["c_depth"], labels_depth, m_gt)
+
+    loss_covis = masked_bce(out["c_covis"], labels_covis, m_gt)
     loss_eu = masked_huber(out["e_u"], batch["labels_e_u"], m_gt, delta=1.0)
 
     loss_smooth = (
@@ -113,7 +144,7 @@ def forward_loss(batch: Dict[str, torch.Tensor], model: ConfidenceNet, args: arg
         + args.lambda_covis * loss_covis
         + args.lambda_eu * loss_eu
         + args.lambda_smooth * loss_smooth
-        + args.lambda_prior * loss_prior
+        + (args.lambda_prior * prior_weight) * loss_prior
     )
 
     return {
@@ -146,6 +177,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--baseline", type=float)
     p.add_argument("--sigma-rho", type=Path, help="Optional explicit sigma_rho path; otherwise meta lookup.")
     p.add_argument("--rho-scale", type=float, default=2.0)
+    p.add_argument("--lowres-factor", type=float, default=1.0)
     p.add_argument("--batch-size", type=int, default=4)
     p.add_argument("--batches-per-epoch", type=int, help="When using --manifest, number of batches per epoch.")
     p.add_argument(
@@ -164,10 +196,13 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--precision", choices=["fp32", "bf16", "fp16"], default="fp32")
     p.add_argument("--alpha-smooth", type=float, default=10.0)
     p.add_argument("--p0-depth", type=float, default=0.5)
+    p.add_argument("--depth-loss", choices=["bce", "huber", "l1"], default="bce")
+    p.add_argument("--depth-huber-delta", type=float, default=1.0)
     p.add_argument("--lambda-covis", type=float, default=1.0)
     p.add_argument("--lambda-eu", type=float, default=0.5)
     p.add_argument("--lambda-smooth", type=float, default=0.05)
     p.add_argument("--lambda-prior", type=float, default=0.05)
+    p.add_argument("--prior-anneal-epochs", type=int)
     p.add_argument("--ckpt", type=Path, help="Resume from checkpoint.")
     p.add_argument("--augment", action="store_true", help="Enable RGB appearance augmentations.")
     p.add_argument(
@@ -221,6 +256,7 @@ def create_dataset(args: argparse.Namespace) -> ConfidenceDataset:
         mcovis_dir=args.mcovis_dir,
         prefix="left",
         rho_scale=args.rho_scale,
+        lowres_factor=args.lowres_factor,
         include_rgb_seq=True,
         include_inv_seq=True,
         sigma_rho_path=args.sigma_rho,
@@ -265,10 +301,12 @@ def create_multi_dataset_and_sampler(
             mcovis_dir=Path(s["mcovis_dir"]) if s.get("mcovis_dir") else None,
             prefix=str(s.get("prefix", "left")),
             rho_scale=float(s.get("rho_scale", args.rho_scale)),
+            lowres_factor=float(s.get("lowres_factor", 1.0)),
             include_rgb_seq=True,
             include_inv_seq=True,
             sigma_rho_path=Path(s["sigma_rho"]) if s.get("sigma_rho") else None,
             delta_u_tol=float(s["delta_u_tol"]) if s.get("delta_u_tol") is not None else None,
+            u_scale_path=Path(s["u_scale"]) if s.get("u_scale") else None,
             appearance_augment=appearance_augment,
         )
         if cfg.intrinsics_path is None and cfg.intrinsics is None:
@@ -300,6 +338,8 @@ def create_multi_dataset_and_sampler(
 def main() -> None:
     args = parse_args()
     device = torch.device(args.device if torch.cuda.is_available() else "cpu")
+    if args.prior_anneal_epochs is None:
+        args.prior_anneal_epochs = int(args.epochs)
 
     batch_sampler = None
     if args.manifest:
@@ -345,12 +385,13 @@ def main() -> None:
     for epoch in range(args.epochs):
         if batch_sampler is not None:
             batch_sampler.set_epoch(epoch)
+        prior_weight = prior_anneal_weight(epoch, int(args.prior_anneal_epochs))
         model.train()
         for batch_idx, batch in enumerate(loader):
             batch = {k: (v.to(device) if isinstance(v, torch.Tensor) else v) for k, v in batch.items()}
 
             with torch.amp.autocast(device_type=amp_device, enabled=amp_enabled, dtype=amp_dtype):
-                losses = forward_loss(batch, model, args)
+                losses = forward_loss(batch, model, args, prior_weight=prior_weight)
                 total = losses["total"]
 
             optim.zero_grad(set_to_none=True)

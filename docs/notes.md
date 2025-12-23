@@ -76,6 +76,12 @@ python scripts/confidence/precompute_confidence_corpus.py \
   --workers 4 \
   --prefix left \
   --delta-u-tol 1.0 \
+  --lowres-factor 4 \
+  --covis-band-px 8 \
+  --covis-smooth-eps 0.02 \
+  --u-scale-percentile 95 \
+  --u-scale-max-samples 2000000 \
+  --seed 0 \
   --gpu-id 0 \
   --precision auto \
   --occlusion-tol 0.01 \
@@ -83,7 +89,9 @@ python scripts/confidence/precompute_confidence_corpus.py \
   --eps 1e-8 \
   --skip-existing
 
-# Optional toggles:
+# lowres-factor=4; covis-band-px=8 corresponds to 2 low-res pixels.
+
+# Other toggles:
 # --also-next
 # --compile
 # --no-save-invdepth
@@ -111,6 +119,8 @@ python scripts/train_confidence_net.py \
   --manifest manifests/confidence/stage1_hypersim.json \
   --batch-size 4 --epochs 5 --lr 1e-3 \
   --augment \
+  --depth-loss bce \
+  --prior-anneal-epochs 5 \
   --save-dir checkpoints/confidence_stage1
 ```
 
@@ -162,3 +172,7 @@ right now you evaluated on the same manifest you trained/calibrated on, so these
   - Pick the threshold at the knee of the curve where warp_fraction rises but mean_eu_warp is still
     acceptable.
 
+
+
+  1. Wire these choices into the preprocessing/training scripts (u_scale, boundary band, diff normalization).
+  2. Update any configs to reflect the new SSM flicker channel.

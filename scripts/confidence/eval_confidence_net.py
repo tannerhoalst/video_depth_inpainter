@@ -36,6 +36,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--cy", type=float)
     p.add_argument("--baseline", type=float)
     p.add_argument("--rho-scale", type=float, default=2.0)
+    p.add_argument("--lowres-factor", type=float, default=1.0)
     p.add_argument("--batch-size", type=int, default=2)
     p.add_argument("--num-workers", type=int, default=2)
     p.add_argument("--device", default="cuda")
@@ -90,6 +91,7 @@ def _create_dataset(args: argparse.Namespace) -> ConfidenceDataset:
         mgt_dir=args.mgt_dir,
         mcovis_dir=args.mcovis_dir,
         rho_scale=args.rho_scale,
+        lowres_factor=args.lowres_factor,
         include_rgb_seq=True,
         include_inv_seq=True,
     )
@@ -114,6 +116,8 @@ def _create_multi_dataset(args: argparse.Namespace) -> MultiSequenceConfidenceDa
             mcovis_dir=Path(s["mcovis_dir"]) if s.get("mcovis_dir") else None,
             prefix=str(s.get("prefix", "left")),
             rho_scale=float(s.get("rho_scale", args.rho_scale)),
+            lowres_factor=float(s.get("lowres_factor", 1.0)),
+            u_scale_path=Path(s["u_scale"]) if s.get("u_scale") else None,
             include_rgb_seq=True,
             include_inv_seq=True,
         )
