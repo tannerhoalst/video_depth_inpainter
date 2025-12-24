@@ -56,9 +56,12 @@ python scripts/data_prep_hypersim/improved_hypersim_download.py \
   --total-scenes 80 \
   --val-scenes 10 \
   --test-scenes 10 \
+  --skip-existing-scenes \
   --split-out /mnt/vrdata/depth_ground_truth/hypersim/splits/hypersim_80_scenes.json
 
 # Splits are written to the JSON above plus train.txt/val.txt/test.txt in the same folder.
+# The script excludes known missing cam_00 scenes and can replace any missing cam_00 entries to keep counts.
+# Use --required-cams for a different camera or --no-fill-missing to disable replacement.
 
 python scripts/data_prep_hypersim/prepare_hypersim.py \
   --hypersim-root /mnt/vrdata/depth_ground_truth/hypersim \
@@ -176,8 +179,6 @@ right now you evaluated on the same manifest you trained/calibrated on, so these
     scripts/confidence/eval_confidence_net.py.
   - Pick the threshold at the knee of the curve where warp_fraction rises but mean_eu_warp is still
     acceptable.
-
-
 
   1. Wire these choices into the preprocessing/training scripts (u_scale, boundary band, diff normalization).
   2. Update any configs to reflect the new SSM flicker channel.

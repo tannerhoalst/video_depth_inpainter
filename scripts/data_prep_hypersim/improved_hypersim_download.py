@@ -28,6 +28,10 @@ DEFAULT_TARGET_DIR = Path("/mnt/vrdata/depth_ground_truth/hypersim")
 DEFAULT_TOTAL_SCENES = 80
 DEFAULT_VAL_RATIO = 0.125
 DEFAULT_TEST_RATIO = 0.125
+DEFAULT_REQUIRED_CAMS = ["cam_00"]
+DEFAULT_EXCLUDE_BY_CAM = {
+    "cam_00": {"ai_051_005"},
+}
 
 # Files we want to extract
 KEEP_KEYWORDS = [
@@ -61,15 +65,29 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--root", type=Path, default=DEFAULT_TARGET_DIR, help="Target root for Hypersim scenes.")
     p.add_argument("--scenes", type=str, help="Comma-separated scene list (overrides split sampling).")
     p.add_argument("--scenes-file", type=Path, help="Text file with one scene per line.")
+    p.add_argument("--exclude-scenes", type=str, help="Comma-separated scene list to exclude.")
+    p.add_argument("--exclude-scenes-file", type=Path, help="Text file with one scene per line to exclude.")
     p.add_argument("--split-file", type=Path, help="CSV with scene splits (metadata_images_split_scene_v1.csv).")
     p.add_argument("--split-url", type=str, default=SPLIT_URL, help="URL to download split CSV if missing.")
     p.add_argument("--total-scenes", type=int, help="Total scenes to select when sampling.")
     p.add_argument("--train-scenes", type=int, help="Train scene count.")
     p.add_argument("--val-scenes", type=int, help="Val scene count.")
     p.add_argument("--test-scenes", type=int, help="Test scene count.")
+    p.add_argument(
+        "--required-cams",
+        type=str,
+        default="cam_00",
+        help="Comma-separated camera names required per scene (default: cam_00). Use empty string to disable.",
+    )
     p.add_argument("--seed", type=int, default=0, help="Random seed for sampling/splitting.")
     p.add_argument("--split-out", type=Path, help="Write JSON split list to this path.")
     p.add_argument("--keep-zip", action="store_true", help="Keep downloaded ZIPs.")
+    p.add_argument("--no-fill-missing", action="store_true", help="Do not replace scenes missing required cams.")
+    p.add_argument(
+        "--skip-existing-scenes",
+        action="store_true",
+        help="Skip downloads for scenes that already exist on disk.",
+    )
     p.add_argument("--dry-run", action="store_true", help="Print selected scenes and exit.")
     p.add_argument("--workers", type=int, default=1, help="Reserved for future parallelism.")
     return p.parse_args()
@@ -157,6 +175,15 @@ def _parse_scenes_arg(value: str) -> list[str]:
     return [s.strip() for s in value.split(",") if s.strip()]
 
 
+def _parse_cams(value: str | None) -> list[str]:
+    if value is None:
+        return []
+    raw = value.strip()
+    if not raw or raw.lower() in {"none", "null", "off"}:
+        return []
+    return [c.strip() for c in raw.split(",") if c.strip()]
+
+
 def _dedupe_keep_order(items: list[str]) -> list[str]:
     seen = set()
     out: list[str] = []
@@ -171,6 +198,45 @@ def _dedupe_keep_order(items: list[str]) -> list[str]:
 def _normalize_scene(value: str) -> str:
     match = re.search(r"(ai_\\d+_\\d+)", value)
     return match.group(1) if match else value.strip()
+
+
+def _scene_has_any_data(scene_dir: Path) -> bool:
+    if not scene_dir.exists():
+        return False
+    if not (scene_dir / "_detail" / "metadata_scene.csv").exists():
+        return False
+    images_dir = scene_dir / "images"
+    if not images_dir.exists():
+        return False
+    if not any(images_dir.rglob("*.color.hdf5")):
+        return False
+    if not any(images_dir.rglob("*.depth_meters.hdf5")):
+        return False
+    return True
+
+
+def _scene_has_cam(scene_dir: Path, cam: str) -> bool:
+    if not scene_dir.exists():
+        return False
+    images_dir = scene_dir / "images"
+    color_dir = images_dir / f"scene_{cam}_final_hdf5"
+    depth_dir = images_dir / f"scene_{cam}_geometry_hdf5"
+    if not color_dir.exists() or not depth_dir.exists():
+        return False
+    if not any(color_dir.glob("*.color.hdf5")):
+        return False
+    if not any(depth_dir.glob("*.depth_meters.hdf5")):
+        return False
+
+    detail_cam_dir = scene_dir / "_detail" / cam
+    if not detail_cam_dir.exists():
+        return False
+    required = [
+        "camera_keyframe_positions.hdf5",
+        "camera_keyframe_orientations.hdf5",
+        "camera_keyframe_frame_indices.hdf5",
+    ]
+    return all((detail_cam_dir / name).exists() for name in required)
 
 
 def _pick_column(
@@ -267,6 +333,38 @@ def _write_splits(path: Path, splits: dict[str, list[str]], seed: int, total: in
         (path.parent / f"{split_name}.txt").write_text("\n".join(scenes) + "\n")
 
 
+def _filter_excluded_splits(splits: dict[str, list[str]], exclude: set[str]) -> list[str]:
+    removed: list[str] = []
+    for split_name, scenes in splits.items():
+        kept: list[str] = []
+        for scene in scenes:
+            if scene in exclude:
+                removed.append(scene)
+                continue
+            kept.append(scene)
+        splits[split_name] = kept
+    return removed
+
+
+def _find_missing_by_split(
+    splits: dict[str, list[str]],
+    target_dir: Path,
+    required_cams: list[str],
+) -> tuple[dict[str, list[str]], dict[str, list[str]]]:
+    missing_by_split = {k: [] for k in splits}
+    missing_detail: dict[str, list[str]] = {}
+    if not required_cams:
+        return missing_by_split, missing_detail
+    for split_name, scenes in splits.items():
+        for scene in scenes:
+            scene_dir = target_dir / scene
+            missing = [cam for cam in required_cams if not _scene_has_cam(scene_dir, cam)]
+            if missing:
+                missing_by_split[split_name].append(scene)
+                missing_detail[scene] = missing
+    return missing_by_split, missing_detail
+
+
 # ==========================
 # MAIN
 # ==========================
@@ -296,8 +394,25 @@ def main():
     if args.scenes_file:
         explicit_scenes.extend(_read_scenes_file(args.scenes_file))
     explicit_scenes = _dedupe_keep_order(explicit_scenes)
+    required_cams = _parse_cams(args.required_cams)
+
+    exclude_scenes: set[str] = set()
+    if required_cams:
+        for cam in required_cams:
+            exclude_scenes.update(DEFAULT_EXCLUDE_BY_CAM.get(cam, set()))
+    if args.exclude_scenes:
+        exclude_scenes.update(_parse_scenes_arg(args.exclude_scenes))
+    if args.exclude_scenes_file:
+        exclude_scenes.update(_read_scenes_file(args.exclude_scenes_file))
+    if exclude_scenes:
+        print(f"Excluding {len(exclude_scenes)} scenes explicitly.")
+
+    split_pool: dict[str, list[str]] | None = None
+    target_counts: dict[str, int] | None = None
 
     if explicit_scenes:
+        if exclude_scenes:
+            explicit_scenes = [s for s in explicit_scenes if s not in exclude_scenes]
         default_total = len(explicit_scenes)
         total, train_count, val_count, test_count = _resolve_counts(
             args.total_scenes, args.train_scenes, args.val_scenes, args.test_scenes, default_total
@@ -334,6 +449,10 @@ def main():
             raise SystemExit("No split file available; provide --split-file or --scenes.")
 
         split_pool = _load_split_csv(split_path)
+        if exclude_scenes:
+            for split_name, scenes in split_pool.items():
+                split_pool[split_name] = [s for s in scenes if s not in exclude_scenes]
+
         rng = random.Random(args.seed)
         if train_count > len(split_pool["train"]):
             raise SystemExit(f"Not enough train scenes in split file ({len(split_pool['train'])})")
@@ -347,6 +466,8 @@ def main():
             "val": rng.sample(split_pool["val"], val_count),
             "test": rng.sample(split_pool["test"], test_count),
         }
+
+    target_counts = {"train": train_count, "val": val_count, "test": test_count}
 
     split_out = args.split_out
     if split_out is None:
@@ -365,6 +486,12 @@ def main():
         print(f"Downloading scene ZIP: {scene}")
         print("======================================")
 
+        if args.skip_existing_scenes:
+            scene_dir = target_dir / scene
+            if _scene_has_any_data(scene_dir):
+                print(f"Skipping {scene} (already present).")
+                continue
+
         url = f"{BASE_URL}/{scene}.zip"
         zip_path = os.path.join(str(target_dir), f"{scene}.zip")
 
@@ -381,6 +508,99 @@ def main():
         if not args.keep_zip:
             print(f"Deleting ZIP: {zip_path}")
             os.remove(zip_path)
+
+    splits_changed = False
+    if required_cams:
+        missing_by_split, missing_detail = _find_missing_by_split(splits, target_dir, required_cams)
+        missing_total = sum(len(v) for v in missing_by_split.values())
+        if missing_total:
+            print(f"[warn] {missing_total} scenes missing required cams: {sorted(required_cams)}")
+            examples = list(missing_detail.items())[:5]
+            if examples:
+                for scene, cams in examples:
+                    print(f"  - {scene}: missing {','.join(cams)}")
+            for split_name, missing_scenes in missing_by_split.items():
+                if missing_scenes:
+                    splits[split_name] = [s for s in splits[split_name] if s not in missing_scenes]
+            splits_changed = True
+
+        fill_missing = not args.no_fill_missing
+        if fill_missing and split_pool is not None:
+            rng = random.Random(args.seed)
+            selected = set(splits["train"] + splits["val"] + splits["test"])
+            rounds = 0
+            while rounds < 3:
+                rounds += 1
+                needed_by_split = {
+                    name: max(0, target_counts[name] - len(splits[name])) for name in splits
+                }
+                needed_total = sum(needed_by_split.values())
+                if needed_total == 0:
+                    break
+
+                new_scenes: list[str] = []
+                for split_name, needed in needed_by_split.items():
+                    if needed <= 0:
+                        continue
+                    candidates = [
+                        s for s in split_pool[split_name]
+                        if s not in selected and s not in exclude_scenes
+                    ]
+                    if not candidates:
+                        print(f"[warn] no replacement candidates available for {split_name}")
+                        continue
+                    picks = rng.sample(candidates, min(needed, len(candidates)))
+                    splits[split_name].extend(picks)
+                    new_scenes.extend(picks)
+                    selected.update(picks)
+                    if len(picks) < needed:
+                        print(f"[warn] only {len(picks)}/{needed} replacements available for {split_name}")
+
+                if not new_scenes:
+                    break
+
+                splits_changed = True
+                print(f"[info] downloading {len(new_scenes)} replacement scenes (round {rounds})")
+                for scene in new_scenes:
+                    print("\n======================================")
+                    print(f"Downloading scene ZIP: {scene}")
+                    print("======================================")
+                    url = f"{BASE_URL}/{scene}.zip"
+                    zip_path = os.path.join(str(target_dir), f"{scene}.zip")
+                    success = download_with_resume(url, zip_path)
+                    if not success:
+                        print(f"Skipping {scene} because download failed.")
+                        continue
+                    extract_selected(zip_path, scene, target_dir)
+                    if not args.keep_zip:
+                        print(f"Deleting ZIP: {zip_path}")
+                        os.remove(zip_path)
+
+                missing_by_split, missing_detail = _find_missing_by_split(splits, target_dir, required_cams)
+                missing_total = sum(len(v) for v in missing_by_split.values())
+                if missing_total:
+                    print(f"[warn] {missing_total} replacement scenes missing required cams.")
+                    examples = list(missing_detail.items())[:5]
+                    if examples:
+                        for scene, cams in examples:
+                            print(f"  - {scene}: missing {','.join(cams)}")
+                    for split_name, missing_scenes in missing_by_split.items():
+                        if missing_scenes:
+                            splits[split_name] = [s for s in splits[split_name] if s not in missing_scenes]
+                            for scene in missing_scenes:
+                                selected.discard(scene)
+
+        final_missing_by_split, _final_detail = _find_missing_by_split(splits, target_dir, required_cams)
+        final_missing = sum(len(v) for v in final_missing_by_split.values())
+        if splits_changed:
+            total = sum(len(v) for v in splits.values())
+            _write_splits(split_out, splits, args.seed, total)
+            print(f"Wrote updated splits to {split_out}")
+        if final_missing:
+            print(f"[warn] {final_missing} scenes still missing required cams in the final split.")
+        deficit = sum(max(0, target_counts[name] - len(splits[name])) for name in splits)
+        if deficit:
+            print(f"[warn] {deficit} scenes short of the requested split counts.")
 
     print("\n======================================")
     print(" DONE — Hypersim selective download complete.")
