@@ -1,14 +1,13 @@
 .venv
 .vscode
 
-checkpoints/
-build/
-reports/
-
 **/__pycache__/
 **/*.pyc
 
 *.egg-info/
 *.egg
 
-manifests/confidence/stage1_hypersim.json
+checkpoints/
+build/
+reports/
+manifests/

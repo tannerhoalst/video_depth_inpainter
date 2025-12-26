@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import sys
+import time
 from pathlib import Path
 from typing import List, Tuple
 
@@ -14,7 +16,7 @@ from torch.utils.data import DataLoader
 from confidence.dataset_confidence import ConfidenceDataset, ConfidenceDatasetConfig
 from confidence.data.multi_sampler import MultiSequenceConfidenceDataset, SequenceMeta
 from confidence.network.confidence_net import ConfidenceNet, ConfidenceNetConfig
-from confidence.utils.conf_calibration import fit_linear_scale, fit_temperature, logits_from_probs
+from confidence.utils.conf_calibration import fit_isotonic, fit_linear_scale, fit_temperature, logits_from_probs
 
 
 def parse_args() -> argparse.Namespace:
@@ -39,8 +41,22 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--num-workers", type=int, default=2)
     p.add_argument("--device", default="cuda")
     p.add_argument("--precision", choices=["fp32", "bf16", "fp16"], default="fp32")
-    p.add_argument("--max-pixels", type=int, help="Limit total pixels used for fitting.")
+    p.add_argument("--eu-log-eps", type=float, default=1e-3, help="Epsilon for log(E_u + eps).")
+    p.add_argument(
+        "--covis-calibration",
+        choices=["temperature", "isotonic"],
+        default="temperature",
+        help="Calibration strategy for c_covis head.",
+    )
+    p.add_argument("--isotonic-max-points", type=int, default=200, help="Max points for isotonic knot list.")
+    p.add_argument(
+        "--max-pixels",
+        type=int,
+        help="Optional reservoir size for approximate calibration (omit or 0 to stream full dataset).",
+    )
+    p.add_argument("--log-interval", type=int, default=50, help="Log progress every N batches.")
     p.add_argument("--out", type=Path, required=True, help="Output JSON calibration file.")
+    p.add_argument("--seed", type=int, help="Random seed for sampling.")
     return p.parse_args()
 
 
@@ -105,7 +121,7 @@ def _create_multi_dataset(args: argparse.Namespace) -> MultiSequenceConfidenceDa
             invdepth_dir=Path(s["invdepth_dir"]) if s.get("invdepth_dir") else None,
             mgt_dir=Path(s["mgt_dir"]) if s.get("mgt_dir") else None,
             mcovis_dir=Path(s["mcovis_dir"]) if s.get("mcovis_dir") else None,
-            prefix=str(s.get("prefix", "left")),
+            prefix=str(s.get("prefix", "mono")),
             rho_scale=float(s.get("rho_scale", args.rho_scale)),
             lowres_factor=float(s.get("lowres_factor", 1.0)),
             u_scale_path=Path(s["u_scale"]) if s.get("u_scale") else None,
@@ -116,13 +132,112 @@ def _create_multi_dataset(args: argparse.Namespace) -> MultiSequenceConfidenceDa
     return MultiSequenceConfidenceDataset(wrapped)
 
 
-def _maybe_sample_indices(mask_flat: np.ndarray, remaining: int | None) -> np.ndarray:
-    idx = np.flatnonzero(mask_flat)
-    if idx.size == 0:
-        return idx
-    if remaining is None or idx.size <= remaining:
-        return idx
-    return np.random.choice(idx, size=remaining, replace=False)
+class CalibReservoir:
+    def __init__(self, capacity: int, rng: np.random.Generator) -> None:
+        self.capacity = max(0, int(capacity))
+        self.rng = rng
+        self.size = 0
+        self.seen = 0
+        if self.capacity > 0:
+            self.c_depth = np.empty(self.capacity, dtype=np.float32)
+            self.t_c_depth = np.empty(self.capacity, dtype=np.float32)
+            self.c_covis = np.empty(self.capacity, dtype=np.float32)
+            self.t_c_covis = np.empty(self.capacity, dtype=np.float32)
+            self.e_u = np.empty(self.capacity, dtype=np.float32)
+            self.t_e_u = np.empty(self.capacity, dtype=np.float32)
+
+    def update(
+        self,
+        c_depth: np.ndarray,
+        t_c_depth: np.ndarray,
+        c_covis: np.ndarray,
+        t_c_covis: np.ndarray,
+        e_u: np.ndarray,
+        t_e_u: np.ndarray,
+    ) -> None:
+        if self.capacity <= 0:
+            self.seen += int(c_depth.size)
+            return
+        c_depth = np.asarray(c_depth, dtype=np.float32).reshape(-1)
+        t_c_depth = np.asarray(t_c_depth, dtype=np.float32).reshape(-1)
+        c_covis = np.asarray(c_covis, dtype=np.float32).reshape(-1)
+        t_c_covis = np.asarray(t_c_covis, dtype=np.float32).reshape(-1)
+        e_u = np.asarray(e_u, dtype=np.float32).reshape(-1)
+        t_e_u = np.asarray(t_e_u, dtype=np.float32).reshape(-1)
+        n = c_depth.size
+        if n == 0:
+            return
+        if not (
+            t_c_depth.size == n
+            and c_covis.size == n
+            and t_c_covis.size == n
+            and e_u.size == n
+            and t_e_u.size == n
+        ):
+            raise ValueError("Reservoir inputs must have matching sizes.")
+
+        start = 0
+        if self.size < self.capacity:
+            take = min(n, self.capacity - self.size)
+            if take > 0:
+                end = self.size + take
+                self.c_depth[self.size:end] = c_depth[:take]
+                self.t_c_depth[self.size:end] = t_c_depth[:take]
+                self.c_covis[self.size:end] = c_covis[:take]
+                self.t_c_covis[self.size:end] = t_c_covis[:take]
+                self.e_u[self.size:end] = e_u[:take]
+                self.t_e_u[self.size:end] = t_e_u[:take]
+                self.size = end
+                self.seen += take
+                start = take
+
+        remaining = n - start
+        if remaining <= 0:
+            return
+        seen_before = self.seen
+        total_seen = seen_before + np.arange(1, remaining + 1, dtype=np.int64)
+        j = (self.rng.random(remaining) * total_seen).astype(np.int64)
+        sel = j < self.capacity
+        if np.any(sel):
+            j_sel = j[sel]
+            idx_sel = np.flatnonzero(sel)
+            order = np.argsort(j_sel, kind="stable")
+            j_sorted = j_sel[order]
+            idx_sorted = idx_sel[order]
+            unique, counts = np.unique(j_sorted, return_counts=True)
+            last_positions = np.cumsum(counts) - 1
+            last_idx = idx_sorted[last_positions]
+            src = start + last_idx
+            self.c_depth[unique] = c_depth[src]
+            self.t_c_depth[unique] = t_c_depth[src]
+            self.c_covis[unique] = c_covis[src]
+            self.t_c_covis[unique] = t_c_covis[src]
+            self.e_u[unique] = e_u[src]
+            self.t_e_u[unique] = t_e_u[src]
+        self.seen += remaining
+
+
+def _fit_linear_streaming(sum_x: float, sum_y: float, sum_xx: float, sum_xy: float, count: int) -> Tuple[float, float]:
+    if count <= 0:
+        return 1.0, 0.0
+    denom = count * sum_xx - sum_x * sum_x
+    if denom == 0.0:
+        return 1.0, 0.0
+    scale = (count * sum_xy - sum_x * sum_y) / denom
+    bias = (sum_y - scale * sum_x) / count
+    return float(scale), float(bias)
+
+
+def _update_temperature(temp: float, grad: float, hess: float, min_temp: float = 1e-3) -> float:
+    if not np.isfinite(grad) or not np.isfinite(hess):
+        return max(min_temp, temp)
+    if hess <= 0.0:
+        step = -0.01 * grad
+    else:
+        step = -grad / hess
+    max_step = 0.5 * temp
+    step = float(np.clip(step, -max_step, max_step))
+    return max(min_temp, temp + step)
 
 
 def main() -> None:
@@ -144,73 +259,232 @@ def main() -> None:
     model.load_state_dict(ckpt["model"])
     model.eval()
 
-    pred_depth_list: List[np.ndarray] = []
-    tgt_depth_list: List[np.ndarray] = []
-    pred_covis_list: List[np.ndarray] = []
-    tgt_covis_list: List[np.ndarray] = []
-    pred_eu_list: List[np.ndarray] = []
-    tgt_eu_list: List[np.ndarray] = []
+    rng = np.random.default_rng(args.seed)
+    if args.seed is not None:
+        torch.manual_seed(args.seed)
 
-    total_pixels = 0
-    max_pixels = int(args.max_pixels) if args.max_pixels else None
+    max_pixels = args.max_pixels
+    if max_pixels is not None and max_pixels < 0:
+        raise SystemExit("--max-pixels must be >= 0.")
+    use_reservoir = max_pixels is not None and max_pixels > 0
+    if args.covis_calibration == "isotonic" and not use_reservoir:
+        raise SystemExit("--covis-calibration isotonic requires --max-pixels > 0.")
+    reservoir = CalibReservoir(max_pixels, rng) if use_reservoir else None
 
-    with torch.inference_mode():
-        for batch in loader:
-            batch = {k: (v.to(device) if isinstance(v, torch.Tensor) else v) for k, v in batch.items()}
-            feats = batch["features"]
-            with torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=args.precision != "fp32"):
-                outputs = model(feats)
+    total_batches = None
+    try:
+        total_batches = len(loader)
+    except TypeError:
+        total_batches = None
+    if use_reservoir:
+        start_time = time.time()
+        last_log_len = 0
+        with torch.inference_mode():
+            for batch_idx, batch in enumerate(loader, start=1):
+                batch = {k: (v.to(device) if isinstance(v, torch.Tensor) else v) for k, v in batch.items()}
+                feats = batch["features"]
+                with torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=args.precision != "fp32"):
+                    outputs = model(feats)
 
-            c_depth = outputs["c_depth"].squeeze(1)
-            c_covis = outputs["c_covis"].squeeze(1)
-            e_u = outputs["e_u"].squeeze(1)
+                c_depth = outputs["c_depth"].squeeze(1)
+                c_covis = outputs["c_covis"].squeeze(1)
+                e_u = outputs["e_u"].squeeze(1)
 
-            m_gt = batch["m_gt"].squeeze(1) if batch["m_gt"].dim() == 4 else batch["m_gt"]
-            mask = (m_gt > 0.5).detach().cpu().numpy().reshape(-1)
+                m_gt = batch["m_gt"].squeeze(1) if batch["m_gt"].dim() == 4 else batch["m_gt"]
+                mask = (m_gt > 0.5)
+                if not mask.any().item():
+                    continue
 
-            remaining = None if max_pixels is None else max(0, max_pixels - total_pixels)
-            idx = _maybe_sample_indices(mask, remaining)
-            if idx.size == 0:
-                continue
-            total_pixels += int(idx.size)
+                labels_c_depth = batch["labels_c_depth"].squeeze(1) if batch["labels_c_depth"].dim() == 4 else batch["labels_c_depth"]
+                labels_c_covis = batch["labels_c_covis"].squeeze(1) if batch["labels_c_covis"].dim() == 4 else batch["labels_c_covis"]
+                labels_eu = batch["labels_e_u"].squeeze(1) if batch["labels_e_u"].dim() == 4 else batch["labels_e_u"]
 
-            pred_depth_list.append(c_depth.detach().cpu().numpy().reshape(-1)[idx])
-            tgt_depth_list.append(batch["labels_c_depth"].detach().cpu().numpy().reshape(-1)[idx])
-            pred_covis_list.append(c_covis.detach().cpu().numpy().reshape(-1)[idx])
-            tgt_covis_list.append(batch["labels_c_covis"].detach().cpu().numpy().reshape(-1)[idx])
-            pred_eu_list.append(e_u.detach().cpu().numpy().reshape(-1)[idx])
-            tgt_eu_list.append(batch["labels_e_u"].detach().cpu().numpy().reshape(-1)[idx])
+                c_depth_np = c_depth.float()[mask].detach().cpu().numpy()
+                c_covis_np = c_covis.float()[mask].detach().cpu().numpy()
+                e_u_np = e_u.float()[mask].detach().cpu().numpy()
+                t_cd = labels_c_depth.float()[mask].detach().cpu().numpy()
+                t_cc = labels_c_covis.float()[mask].detach().cpu().numpy()
+                t_eu = labels_eu.float()[mask].detach().cpu().numpy()
+                reservoir.update(c_depth_np, t_cd, c_covis_np, t_cc, e_u_np, t_eu)
 
-            if max_pixels is not None and total_pixels >= max_pixels:
+                if args.log_interval > 0 and (
+                    batch_idx % args.log_interval == 0
+                    or (total_batches is not None and batch_idx == total_batches)
+                ):
+                    elapsed = time.time() - start_time
+                    rate = batch_idx / elapsed if elapsed > 0 else 0.0
+                    if total_batches is not None:
+                        pct = 100.0 * batch_idx / max(1, total_batches)
+                        progress = f"{batch_idx}/{total_batches} ({pct:.1f}%)"
+                    else:
+                        progress = f"{batch_idx} batches"
+                    pix_msg = f", sample={reservoir.size}/{reservoir.capacity}"
+                    msg = f"[calib] {progress}{pix_msg}, {rate:.2f} batches/s"
+                    pad = max(0, last_log_len - len(msg))
+                    sys.stdout.write("\r" + msg + (" " * pad))
+                    sys.stdout.flush()
+                    last_log_len = len(msg)
+        if last_log_len:
+            sys.stdout.write("\n")
+            sys.stdout.flush()
+
+        if reservoir.size == 0:
+            raise SystemExit("No valid pixels found for calibration.")
+
+        device_cal = torch.device("cpu")
+        t_depth = fit_temperature(
+            logits_from_probs(torch.from_numpy(reservoir.c_depth[: reservoir.size]).to(device_cal)),
+            torch.from_numpy(reservoir.t_c_depth[: reservoir.size]).to(device_cal),
+        )
+        t_covis = None
+        iso_covis = None
+        if args.covis_calibration == "temperature":
+            t_covis = fit_temperature(
+                logits_from_probs(torch.from_numpy(reservoir.c_covis[: reservoir.size]).to(device_cal)),
+                torch.from_numpy(reservoir.t_c_covis[: reservoir.size]).to(device_cal),
+            )
+        else:
+            xs, ys = fit_isotonic(
+                reservoir.c_covis[: reservoir.size],
+                reservoir.t_c_covis[: reservoir.size],
+                max_points=args.isotonic_max_points,
+            )
+            iso_covis = {"x": xs.tolist(), "y": ys.tolist()}
+
+        eu_pred = reservoir.e_u[: reservoir.size]
+        eu_tgt = np.log(reservoir.t_e_u[: reservoir.size] + args.eu_log_eps)
+        eu_scale, eu_bias = fit_linear_scale(eu_pred, eu_tgt)
+    else:
+        temp_max_iter = 5
+        temp_tol = 1e-4
+        min_temp = 1e-3
+        t_depth = 1.0
+        t_covis = 1.0
+
+        eu_sum_x = 0.0
+        eu_sum_y = 0.0
+        eu_sum_xx = 0.0
+        eu_sum_xy = 0.0
+        eu_count = 0
+
+        for iter_idx in range(temp_max_iter):
+            grad_depth = 0.0
+            hess_depth = 0.0
+            grad_covis = 0.0
+            hess_covis = 0.0
+            valid_pixels = 0
+            start_time = time.time()
+            last_log_len = 0
+
+            t_depth = max(min_temp, t_depth)
+            t_covis = max(min_temp, t_covis)
+            t_depth2 = t_depth * t_depth
+            t_depth3 = t_depth2 * t_depth
+            t_depth4 = t_depth2 * t_depth2
+            t_covis2 = t_covis * t_covis
+            t_covis3 = t_covis2 * t_covis
+            t_covis4 = t_covis2 * t_covis2
+
+            with torch.inference_mode():
+                for batch_idx, batch in enumerate(loader, start=1):
+                    batch = {k: (v.to(device) if isinstance(v, torch.Tensor) else v) for k, v in batch.items()}
+                    feats = batch["features"]
+                    with torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=args.precision != "fp32"):
+                        outputs = model(feats)
+
+                    c_depth = outputs["c_depth"].squeeze(1)
+                    c_covis = outputs["c_covis"].squeeze(1)
+                    e_u = outputs["e_u"].squeeze(1)
+
+                    m_gt = batch["m_gt"].squeeze(1) if batch["m_gt"].dim() == 4 else batch["m_gt"]
+                    mask = (m_gt > 0.5)
+                    if not mask.any().item():
+                        continue
+                    labels_c_depth = batch["labels_c_depth"].squeeze(1) if batch["labels_c_depth"].dim() == 4 else batch["labels_c_depth"]
+                    labels_c_covis = batch["labels_c_covis"].squeeze(1) if batch["labels_c_covis"].dim() == 4 else batch["labels_c_covis"]
+                    labels_eu = batch["labels_e_u"].squeeze(1) if batch["labels_e_u"].dim() == 4 else batch["labels_e_u"]
+
+                    c_depth_f = c_depth.float()
+                    c_covis_f = c_covis.float()
+                    e_u_f = e_u.float()
+                    labels_c_depth_f = labels_c_depth.float()
+                    labels_c_covis_f = labels_c_covis.float()
+                    labels_eu_f = labels_eu.float()
+
+                    mask_f = mask.to(dtype=c_depth_f.dtype)
+                    valid_pixels += int(mask_f.sum().item())
+
+                    logits_depth = logits_from_probs(c_depth_f)
+                    z_depth = logits_depth / t_depth
+                    p_depth = torch.sigmoid(z_depth)
+                    diff_depth = (p_depth - labels_c_depth_f) * mask_f
+                    grad_depth += float(torch.sum(-logits_depth * diff_depth).item()) / t_depth2
+                    hess_depth += float(torch.sum((logits_depth * logits_depth) * p_depth * (1.0 - p_depth) * mask_f).item()) / t_depth4
+                    hess_depth += float(torch.sum(2.0 * logits_depth * diff_depth).item()) / t_depth3
+
+                    logits_covis = logits_from_probs(c_covis_f)
+                    z_covis = logits_covis / t_covis
+                    p_covis = torch.sigmoid(z_covis)
+                    diff_covis = (p_covis - labels_c_covis_f) * mask_f
+                    grad_covis += float(torch.sum(-logits_covis * diff_covis).item()) / t_covis2
+                    hess_covis += float(torch.sum((logits_covis * logits_covis) * p_covis * (1.0 - p_covis) * mask_f).item()) / t_covis4
+                    hess_covis += float(torch.sum(2.0 * logits_covis * diff_covis).item()) / t_covis3
+
+                    if iter_idx == 0:
+                        eu_sel = e_u_f[mask].double()
+                        tgt_sel = torch.log(labels_eu_f[mask].double() + args.eu_log_eps)
+                        eu_sum_x += float(torch.sum(eu_sel).item())
+                        eu_sum_y += float(torch.sum(tgt_sel).item())
+                        eu_sum_xx += float(torch.sum(eu_sel * eu_sel).item())
+                        eu_sum_xy += float(torch.sum(eu_sel * tgt_sel).item())
+                        eu_count += int(eu_sel.numel())
+
+                    if args.log_interval > 0 and (
+                        batch_idx % args.log_interval == 0
+                        or (total_batches is not None and batch_idx == total_batches)
+                    ):
+                        elapsed = time.time() - start_time
+                        rate = batch_idx / elapsed if elapsed > 0 else 0.0
+                        if total_batches is not None:
+                            pct = 100.0 * batch_idx / max(1, total_batches)
+                            progress = f"{batch_idx}/{total_batches} ({pct:.1f}%)"
+                        else:
+                            progress = f"{batch_idx} batches"
+                        msg = f"[calib] iter {iter_idx + 1}/{temp_max_iter} {progress}, pixels={valid_pixels}, {rate:.2f} batches/s"
+                        pad = max(0, last_log_len - len(msg))
+                        sys.stdout.write("\r" + msg + (" " * pad))
+                        sys.stdout.flush()
+                        last_log_len = len(msg)
+
+            if last_log_len:
+                sys.stdout.write("\n")
+                sys.stdout.flush()
+
+            if valid_pixels == 0:
+                raise SystemExit("No valid pixels found for calibration.")
+
+            new_t_depth = _update_temperature(t_depth, grad_depth, hess_depth, min_temp=min_temp)
+            new_t_covis = _update_temperature(t_covis, grad_covis, hess_covis, min_temp=min_temp)
+            delta_depth = abs(new_t_depth - t_depth) / max(min_temp, t_depth)
+            delta_covis = abs(new_t_covis - t_covis) / max(min_temp, t_covis)
+            t_depth = new_t_depth
+            t_covis = new_t_covis
+            if delta_depth < temp_tol and delta_covis < temp_tol:
                 break
 
-    preds_depth = np.concatenate(pred_depth_list) if pred_depth_list else np.array([])
-    tgts_depth = np.concatenate(tgt_depth_list) if tgt_depth_list else np.array([])
-    preds_covis = np.concatenate(pred_covis_list) if pred_covis_list else np.array([])
-    tgts_covis = np.concatenate(tgt_covis_list) if tgt_covis_list else np.array([])
-    preds_eu = np.concatenate(pred_eu_list) if pred_eu_list else np.array([])
-    tgts_eu = np.concatenate(tgt_eu_list) if tgt_eu_list else np.array([])
-
-    if preds_depth.size == 0:
-        raise SystemExit("No valid pixels found for calibration.")
-
-    device_cal = torch.device("cpu")
-    t_depth = fit_temperature(
-        logits_from_probs(torch.from_numpy(preds_depth).to(device_cal)),
-        torch.from_numpy(tgts_depth).to(device_cal),
-    )
-    t_covis = fit_temperature(
-        logits_from_probs(torch.from_numpy(preds_covis).to(device_cal)),
-        torch.from_numpy(tgts_covis).to(device_cal),
-    )
-
-    eu_scale, eu_bias = fit_linear_scale(preds_eu, tgts_eu)
+        eu_scale, eu_bias = _fit_linear_streaming(eu_sum_x, eu_sum_y, eu_sum_xx, eu_sum_xy, eu_count)
+        iso_covis = None
 
     calib = {
-        "temperature": {"c_depth": t_depth, "c_covis": t_covis},
+        "temperature": {"c_depth": t_depth},
         "eu_scale": eu_scale,
         "eu_bias": eu_bias,
+        "eu_log_eps": args.eu_log_eps,
     }
+    if args.covis_calibration == "temperature" and t_covis is not None:
+        calib["temperature"]["c_covis"] = t_covis
+    if iso_covis is not None:
+        calib["isotonic"] = {"c_covis": iso_covis}
 
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps(calib, indent=2))

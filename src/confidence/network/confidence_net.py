@@ -3,7 +3,7 @@
 Shared encoder-decoder trunk with three heads:
  - c_depth   : sigmoid
  - c_covis   : sigmoid
- - e_u       : softplus (expected reprojection error, non-negative)
+ - e_u       : raw log-space output (log(E_u + eps))
 
 Architecture: small UNet with dilated residual blocks in the bottleneck.
 Defaults follow the recommendations in docs/confidence_todo.md.
@@ -180,7 +180,7 @@ class ConfidenceNet(nn.Module):
         # heads at full resolution
         c_depth = torch.sigmoid(self.head_depth(x))
         c_covis = torch.sigmoid(self.head_covis(x))
-        e_u = F.softplus(self.head_eu(x))
+        e_u = self.head_eu(x)
 
         return {
             "c_depth": c_depth,

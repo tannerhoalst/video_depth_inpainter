@@ -43,7 +43,7 @@ def parse_args() -> argparse.Namespace:
         default="mp4",
         help="Output format: per-frame .npy depth maps or a colorized .mp4 (video mode only).",
     )
-    parser.add_argument("--prefix", default="left", help="Filename prefix for saved maps (dataset mode).")
+    parser.add_argument("--prefix", default="mono", help="Filename prefix for saved maps (dataset mode).")
     parser.add_argument("--save-invdepth", action="store_true", help="Also save inverse depth .npy (dataset mode).")
     parser.add_argument("--gt-dir", type=Path, help="GT depth directory matching rgb-dir (dataset mode, optional).")
     parser.add_argument("--gt-scale", type=float, default=1.0, help="Multiply loaded GT depth by this scale.")

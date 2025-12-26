@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import random
+import sys
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
@@ -15,7 +17,7 @@ from confidence.dataset_confidence import ConfidenceDataset, ConfidenceDatasetCo
 from confidence.data.multi_sampler import MultiSequenceConfidenceDataset, SequenceMeta
 from confidence.network.confidence_net import ConfidenceNet, ConfidenceNetConfig
 from confidence.utils.conf_calibration import apply_calibration
-from confidence.utils.conf_metrics import ause, brier_score, ece_soft, sparsification_curve
+from confidence.utils.conf_metrics import ause, sparsification_curve
 from confidence.utils.runtime_gating import compute_c_final
 
 
@@ -41,15 +43,35 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--num-workers", type=int, default=2)
     p.add_argument("--device", default="cuda")
     p.add_argument("--precision", choices=["fp32", "bf16", "fp16"], default="fp32")
+    p.add_argument("--eu-log-eps", type=float, default=1e-3, help="Epsilon for log(E_u + eps).")
     p.add_argument("--calibration", type=Path, help="Optional calibration JSON to apply.")
     p.add_argument("--c-final-threshold", type=float, default=0.5)
-    p.add_argument("--max-pixels", type=int, help="Limit total pixels for curve metrics.")
+    p.add_argument(
+        "--c-final-sweep",
+        type=str,
+        help="Comma-separated list of c_final thresholds for VR proxy sweep.",
+    )
+    p.add_argument("--c-final-sweep-min", type=float, default=0.05)
+    p.add_argument("--c-final-sweep-max", type=float, default=0.95)
+    p.add_argument("--c-final-sweep-steps", type=int, default=0)
+    p.add_argument(
+        "--c-final-target-warp",
+        type=float,
+        help="Optional target warp fraction; picks closest threshold from sweep.",
+    )
+    p.add_argument(
+        "--ause-max-pixels",
+        type=int,
+        default=3_000_000,
+        help="Reservoir size for AUSE/sparsification curves (set 0 to disable curves).",
+    )
     p.add_argument("--out", type=Path, help="Write metrics JSON to this path.")
     p.add_argument("--curves-out", type=Path, help="Optional NPZ output for curves.")
     p.add_argument("--plot-dir", type=Path, help="Write reliability and sparsification plots here.")
     p.add_argument("--plot-bins", type=int, default=15)
     p.add_argument("--hist-bins", type=int, default=50, help="Histogram bins for c_final.")
     p.add_argument("--log-interval", type=int, default=50, help="Print progress every N batches.")
+    p.add_argument("--seed", type=int, help="Random seed for sampling.")
     return p.parse_args()
 
 
@@ -114,7 +136,7 @@ def _create_multi_dataset(args: argparse.Namespace) -> MultiSequenceConfidenceDa
             invdepth_dir=Path(s["invdepth_dir"]) if s.get("invdepth_dir") else None,
             mgt_dir=Path(s["mgt_dir"]) if s.get("mgt_dir") else None,
             mcovis_dir=Path(s["mcovis_dir"]) if s.get("mcovis_dir") else None,
-            prefix=str(s.get("prefix", "left")),
+            prefix=str(s.get("prefix", "mono")),
             rho_scale=float(s.get("rho_scale", args.rho_scale)),
             lowres_factor=float(s.get("lowres_factor", 1.0)),
             u_scale_path=Path(s["u_scale"]) if s.get("u_scale") else None,
@@ -123,16 +145,6 @@ def _create_multi_dataset(args: argparse.Namespace) -> MultiSequenceConfidenceDa
         )
         wrapped.append((ConfidenceDataset(cfg), SequenceMeta(dataset_key=dataset_key, sequence_key=sequence_key)))
     return MultiSequenceConfidenceDataset(wrapped)
-
-
-def _maybe_sample_indices(mask_flat: np.ndarray, remaining: Optional[int]) -> np.ndarray:
-    idx = np.flatnonzero(mask_flat)
-    if idx.size == 0:
-        return idx
-    if remaining is None or idx.size <= remaining:
-        return idx
-    choice = np.random.choice(idx, size=remaining, replace=False)
-    return choice
 
 
 def _require_matplotlib():
@@ -214,6 +226,149 @@ def _plot_histogram(edges: np.ndarray, counts: np.ndarray, out_path: Path, title
     plt.close(fig)
 
 
+def _build_sweep_thresholds(args: argparse.Namespace) -> np.ndarray:
+    if args.c_final_sweep:
+        vals = [float(v) for v in args.c_final_sweep.split(",") if v.strip()]
+        return np.array(sorted(set(vals)), dtype=np.float32)
+    if args.c_final_sweep_steps and args.c_final_sweep_steps > 1:
+        return np.linspace(
+            float(args.c_final_sweep_min),
+            float(args.c_final_sweep_max),
+            int(args.c_final_sweep_steps),
+            dtype=np.float32,
+        )
+    return np.array([], dtype=np.float32)
+
+
+class StreamingECE:
+    def __init__(self, num_bins: int) -> None:
+        self.num_bins = num_bins
+        self.counts = np.zeros(num_bins, dtype=np.int64)
+        self.pred_sum = np.zeros(num_bins, dtype=np.float64)
+        self.tgt_sum = np.zeros(num_bins, dtype=np.float64)
+
+    def update(self, preds: np.ndarray, targets: np.ndarray, mask: Optional[np.ndarray]) -> None:
+        if mask is not None:
+            preds = preds[mask]
+            targets = targets[mask]
+        if preds.size == 0:
+            return
+        preds = np.clip(preds.reshape(-1), 0.0, 1.0)
+        targets = targets.reshape(-1)
+        idx = np.minimum((preds * self.num_bins).astype(np.int64), self.num_bins - 1)
+        self.counts += np.bincount(idx, minlength=self.num_bins)
+        self.pred_sum += np.bincount(idx, weights=preds, minlength=self.num_bins)
+        self.tgt_sum += np.bincount(idx, weights=targets, minlength=self.num_bins)
+
+    def compute(self) -> Tuple[float, List[Dict[str, float]]]:
+        total = int(self.counts.sum())
+        if total == 0:
+            return float("nan"), []
+        stats: List[Dict[str, float]] = []
+        ece = 0.0
+        for i in range(self.num_bins):
+            cnt = int(self.counts[i])
+            if cnt > 0:
+                pred_mean = float(self.pred_sum[i] / cnt)
+                tgt_mean = float(self.tgt_sum[i] / cnt)
+            else:
+                pred_mean = 0.0
+                tgt_mean = 0.0
+            ece += abs(pred_mean - tgt_mean) * (cnt / total)
+            stats.append({"bin": i, "count": cnt, "pred_mean": pred_mean, "target_mean": tgt_mean})
+        return float(ece), stats
+
+
+class StreamingBrier:
+    def __init__(self) -> None:
+        self.sum_sq = 0.0
+        self.count = 0
+
+    def update(self, preds: np.ndarray, targets: np.ndarray, mask: Optional[np.ndarray]) -> None:
+        if mask is not None:
+            preds = preds[mask]
+            targets = targets[mask]
+        if preds.size == 0:
+            return
+        diff = preds.reshape(-1) - targets.reshape(-1)
+        self.sum_sq += float(np.sum(diff * diff))
+        self.count += int(diff.size)
+
+    def compute(self) -> float:
+        if self.count == 0:
+            return float("nan")
+        return float(self.sum_sq / float(self.count))
+
+
+class ReservoirSampler:
+    def __init__(self, capacity: int, rng: np.random.Generator) -> None:
+        self.capacity = max(0, int(capacity))
+        self.rng = rng
+        self.size = 0
+        self.seen = 0
+        if self.capacity > 0:
+            self.erho = np.empty(self.capacity, dtype=np.float32)
+            self.unc_depth = np.empty(self.capacity, dtype=np.float32)
+            self.tgts_eu = np.empty(self.capacity, dtype=np.float32)
+            self.preds_eu = np.empty(self.capacity, dtype=np.float32)
+
+    def update(
+        self,
+        erho: np.ndarray,
+        unc_depth: np.ndarray,
+        tgts_eu: np.ndarray,
+        preds_eu: np.ndarray,
+    ) -> None:
+        if self.capacity <= 0:
+            self.seen += int(erho.size)
+            return
+        erho = np.asarray(erho, dtype=np.float32).reshape(-1)
+        unc_depth = np.asarray(unc_depth, dtype=np.float32).reshape(-1)
+        tgts_eu = np.asarray(tgts_eu, dtype=np.float32).reshape(-1)
+        preds_eu = np.asarray(preds_eu, dtype=np.float32).reshape(-1)
+        n = erho.size
+        if n == 0:
+            return
+        if not (unc_depth.size == n and tgts_eu.size == n and preds_eu.size == n):
+            raise ValueError("Reservoir inputs must have matching sizes.")
+
+        start = 0
+        if self.size < self.capacity:
+            take = min(n, self.capacity - self.size)
+            if take > 0:
+                end = self.size + take
+                self.erho[self.size:end] = erho[:take]
+                self.unc_depth[self.size:end] = unc_depth[:take]
+                self.tgts_eu[self.size:end] = tgts_eu[:take]
+                self.preds_eu[self.size:end] = preds_eu[:take]
+                self.size = end
+                self.seen += take
+                start = take
+
+        remaining = n - start
+        if remaining <= 0:
+            return
+        seen_before = self.seen
+        total_seen = seen_before + np.arange(1, remaining + 1, dtype=np.int64)
+        j = (self.rng.random(remaining) * total_seen).astype(np.int64)
+        sel = j < self.capacity
+        if np.any(sel):
+            j_sel = j[sel]
+            idx_sel = np.flatnonzero(sel)
+            order = np.argsort(j_sel, kind="stable")
+            j_sorted = j_sel[order]
+            idx_sorted = idx_sel[order]
+            unique, counts = np.unique(j_sorted, return_counts=True)
+            last_positions = np.cumsum(counts) - 1
+            last_idx = idx_sorted[last_positions]
+            src = start + last_idx
+            self.erho[unique] = erho[src]
+            self.unc_depth[unique] = unc_depth[src]
+            self.tgts_eu[unique] = tgts_eu[src]
+            self.preds_eu[unique] = preds_eu[src]
+        self.seen += remaining
+
+
 def main() -> None:
     args = parse_args()
     device = torch.device(args.device if torch.cuda.is_available() else "cpu")
@@ -241,23 +396,41 @@ def main() -> None:
     calib = None
     if args.calibration:
         calib = json.loads(args.calibration.read_text())
+    if calib is None:
+        calib = {}
+    if "eu_log_eps" not in calib:
+        calib["eu_log_eps"] = args.eu_log_eps
 
-    pred_depth_list: List[np.ndarray] = []
-    tgt_depth_list: List[np.ndarray] = []
-    pred_covis_list: List[np.ndarray] = []
-    tgt_covis_list: List[np.ndarray] = []
-    pred_eu_list: List[np.ndarray] = []
-    tgt_eu_list: List[np.ndarray] = []
-    erho_list: List[np.ndarray] = []
-    unc_depth_list: List[np.ndarray] = []
+    rng = np.random.default_rng(args.seed)
+    if args.seed is not None:
+        random.seed(args.seed)
+        torch.manual_seed(args.seed)
 
-    total_pixels = 0
-    max_pixels = int(args.max_pixels) if args.max_pixels else None
+    max_pixels = int(args.ause_max_pixels)
+    if max_pixels < 0:
+        raise SystemExit("--ause-max-pixels must be >= 0.")
+
+    ece_depth = StreamingECE(args.plot_bins)
+    ece_covis = StreamingECE(args.plot_bins)
+    brier_depth = StreamingBrier()
+    brier_covis = StreamingBrier()
+    reservoir = ReservoirSampler(max_pixels, rng)
+
     hist_edges = None
     hist_counts = None
     if args.hist_bins > 0:
         hist_edges = np.linspace(0.0, 1.0, args.hist_bins + 1)
         hist_counts = np.zeros(args.hist_bins, dtype=np.int64)
+
+    sweep_thresholds = _build_sweep_thresholds(args)
+    if sweep_thresholds.size > 0:
+        sweep_warp_count = np.zeros(sweep_thresholds.size, dtype=np.int64)
+        sweep_eu_warp_sum = np.zeros(sweep_thresholds.size, dtype=np.float64)
+        sweep_eu_nowarp_sum = np.zeros(sweep_thresholds.size, dtype=np.float64)
+        sweep_eu_warp_count = np.zeros(sweep_thresholds.size, dtype=np.int64)
+        sweep_eu_nowarp_count = np.zeros(sweep_thresholds.size, dtype=np.int64)
+        sweep_covis_sum = np.zeros(sweep_thresholds.size, dtype=np.float64)
+        sweep_covis_count = np.zeros(sweep_thresholds.size, dtype=np.int64)
 
     warp_count = 0
     total_count = 0
@@ -267,6 +440,7 @@ def main() -> None:
     eu_nowarp_count = 0
     covis_warp_sum = 0.0
     covis_warp_count = 0
+    last_log_len = 0
 
     with torch.inference_mode():
         for batch_idx, batch in enumerate(loader):
@@ -288,10 +462,21 @@ def main() -> None:
             labels_c_covis = batch["labels_c_covis"].squeeze(1) if batch["labels_c_covis"].dim() == 4 else batch["labels_c_covis"]
             labels_eu = batch["labels_e_u"].squeeze(1) if batch["labels_e_u"].dim() == 4 else batch["labels_e_u"]
 
+            c_depth_np = c_depth.detach().cpu().numpy()
+            c_covis_np = c_covis.detach().cpu().numpy()
+            e_u_np = e_u.detach().cpu().numpy()
+            labels_c_depth_np = labels_c_depth.detach().cpu().numpy()
+            labels_c_covis_np = labels_c_covis.detach().cpu().numpy()
+            labels_eu_np = labels_eu.detach().cpu().numpy()
+
+            ece_depth.update(c_depth_np, labels_c_depth_np, mask)
+            ece_covis.update(c_covis_np, labels_c_covis_np, mask)
+            brier_depth.update(c_depth_np, labels_c_depth_np, mask)
+            brier_covis.update(c_covis_np, labels_c_covis_np, mask)
+
             # VR proxy gating stats
             c_final_np = c_final.detach().cpu().numpy()
-            e_u_np = e_u.detach().cpu().numpy()
-            covis_np = labels_c_covis.detach().cpu().numpy()
+            covis_np = labels_c_covis_np
             if hist_counts is not None and hist_edges is not None:
                 if mask.any():
                     hist_counts += np.histogram(c_final_np[mask], bins=hist_edges)[0]
@@ -307,79 +492,85 @@ def main() -> None:
             if nowarp_mask.any():
                 eu_nowarp_sum += float(e_u_np[nowarp_mask].sum())
                 eu_nowarp_count += int(nowarp_mask.sum())
+            if sweep_thresholds.size > 0:
+                for i, thr in enumerate(sweep_thresholds):
+                    sweep_mask = (c_final_np >= thr) & mask
+                    sweep_warp_count[i] += int(sweep_mask.sum())
+                    if sweep_mask.any():
+                        sweep_eu_warp_sum[i] += float(e_u_np[sweep_mask].sum())
+                        sweep_eu_warp_count[i] += int(sweep_mask.sum())
+                        sweep_covis_sum[i] += float(covis_np[sweep_mask].sum())
+                        sweep_covis_count[i] += int(sweep_mask.sum())
+                    sweep_nowarp = mask & (~sweep_mask)
+                    if sweep_nowarp.any():
+                        sweep_eu_nowarp_sum[i] += float(e_u_np[sweep_nowarp].sum())
+                        sweep_eu_nowarp_count[i] += int(sweep_nowarp.sum())
+            if reservoir.capacity > 0 and mask.any():
+                K_np = batch["K"].detach().cpu().numpy()
+                baseline_np = batch["baseline"].detach().cpu().numpy()
+                for b in range(c_depth_np.shape[0]):
+                    mask_b = mask[b]
+                    if not mask_b.any():
+                        continue
+                    cd_b = c_depth_np[b][mask_b]
+                    unc_b = 1.0 - cd_b
+                    teu_b = labels_eu_np[b][mask_b]
+                    eu_b = e_u_np[b][mask_b]
+                    fx = float(K_np[b, 0, 0])
+                    B = float(baseline_np[b])
+                    erho_b = teu_b / (fx * B + 1e-8)
+                    reservoir.update(erho_b, unc_b, teu_b, eu_b)
 
-            # Curve metrics sampling
-            if max_pixels is None or total_pixels < max_pixels:
-                remaining = None if max_pixels is None else max(0, max_pixels - total_pixels)
-                mask_flat = mask.reshape(-1)
-                idx = _maybe_sample_indices(mask_flat, remaining)
-                if idx.size > 0:
-                    total_pixels += int(idx.size)
-                    cd = c_depth.detach().cpu().numpy().reshape(-1)[idx]
-                    cc = c_covis.detach().cpu().numpy().reshape(-1)[idx]
-                    eu = e_u_np.reshape(-1)[idx]
-                    tcd = labels_c_depth.detach().cpu().numpy().reshape(-1)[idx]
-                    tcc = labels_c_covis.detach().cpu().numpy().reshape(-1)[idx]
-                    teu = labels_eu.detach().cpu().numpy().reshape(-1)[idx]
-
-                    K = batch["K"].detach().cpu().numpy()
-                    baseline = batch["baseline"].detach().cpu().numpy()
-                    fx = K[:, 0, 0].reshape(-1, 1, 1)
-                    fx = np.broadcast_to(fx, c_depth.shape)
-                    fx_flat = fx.reshape(-1)[idx]
-                    B_flat = np.broadcast_to(baseline.reshape(-1, 1, 1), c_depth.shape).reshape(-1)[idx]
-                    erho = teu / (fx_flat * B_flat + 1e-8)
-
-                    pred_depth_list.append(cd)
-                    tgt_depth_list.append(tcd)
-                    pred_covis_list.append(cc)
-                    tgt_covis_list.append(tcc)
-                    pred_eu_list.append(eu)
-                    tgt_eu_list.append(teu)
-                    erho_list.append(erho)
-                    unc_depth_list.append(1.0 - cd)
-
-            if args.log_interval > 0 and (batch_idx % args.log_interval == 0):
+            if args.log_interval > 0 and (
+                batch_idx % args.log_interval == 0
+                or (total_batches is not None and batch_idx + 1 == total_batches)
+            ):
                 batch_cur = batch_idx + 1
                 batch_total = f"/{total_batches}" if total_batches is not None else ""
-                if max_pixels is not None:
-                    pixel_msg = f" pixels {total_pixels}/{max_pixels}"
-                else:
-                    pixel_msg = f" pixels {total_pixels}"
-                print(f"eval batch {batch_cur}{batch_total}{pixel_msg}")
+                pixel_msg = ""
+                if reservoir.capacity > 0:
+                    pixel_msg = f", sample={reservoir.size}/{reservoir.capacity}"
+                msg = f"[eval] {batch_cur}{batch_total}{pixel_msg}"
+                pad = max(0, last_log_len - len(msg))
+                sys.stdout.write("\r" + msg + (" " * pad))
+                sys.stdout.flush()
+                last_log_len = len(msg)
 
-    preds_depth = np.concatenate(pred_depth_list) if pred_depth_list else np.array([])
-    tgts_depth = np.concatenate(tgt_depth_list) if tgt_depth_list else np.array([])
-    preds_covis = np.concatenate(pred_covis_list) if pred_covis_list else np.array([])
-    tgts_covis = np.concatenate(tgt_covis_list) if tgt_covis_list else np.array([])
-    preds_eu = np.concatenate(pred_eu_list) if pred_eu_list else np.array([])
-    tgts_eu = np.concatenate(tgt_eu_list) if tgt_eu_list else np.array([])
-    erho = np.concatenate(erho_list) if erho_list else np.array([])
-    unc_depth = np.concatenate(unc_depth_list) if unc_depth_list else np.array([])
-
-    mask_flat = np.ones_like(preds_depth, dtype=bool)
+    if last_log_len:
+        sys.stdout.write("\n")
+        sys.stdout.flush()
 
     metrics: Dict[str, object] = {}
     ece_stats: Dict[str, List[Dict[str, float]]] = {}
-    if preds_depth.size > 0:
-        ece_depth, stats_depth = ece_soft(preds_depth, tgts_depth, mask_flat, num_bins=args.plot_bins)
-        ece_covis, stats_covis = ece_soft(preds_covis, tgts_covis, mask_flat, num_bins=args.plot_bins)
+    erho = None
+    unc_depth = None
+    tgts_eu = None
+    preds_eu = None
+    if total_count > 0:
+        ece_depth_val, stats_depth = ece_depth.compute()
+        ece_covis_val, stats_covis = ece_covis.compute()
         metrics["ece"] = {
-            "c_depth": ece_depth,
-            "c_covis": ece_covis,
+            "c_depth": ece_depth_val,
+            "c_covis": ece_covis_val,
         }
         ece_stats = {
             "c_depth": stats_depth,
             "c_covis": stats_covis,
         }
         metrics["brier"] = {
-            "c_depth": brier_score(preds_depth, tgts_depth, mask_flat),
-            "c_covis": brier_score(preds_covis, tgts_covis, mask_flat),
+            "c_depth": brier_depth.compute(),
+            "c_covis": brier_covis.compute(),
         }
-        metrics["ause"] = {
-            "E_rho": ause(erho, unc_depth, mask_flat),
-            "E_u": ause(tgts_eu, preds_eu, mask_flat),
-        }
+        if reservoir.size > 0:
+            erho = reservoir.erho[: reservoir.size]
+            unc_depth = reservoir.unc_depth[: reservoir.size]
+            tgts_eu = reservoir.tgts_eu[: reservoir.size]
+            preds_eu = reservoir.preds_eu[: reservoir.size]
+            mask_flat = np.ones_like(erho, dtype=bool)
+            metrics["ause"] = {
+                "E_rho": ause(erho, unc_depth, mask_flat),
+                "E_u": ause(tgts_eu, preds_eu, mask_flat),
+            }
 
     if total_count > 0:
         metrics["vr_proxy"] = {
@@ -389,8 +580,30 @@ def main() -> None:
             "mean_eu_nowarp": float(eu_nowarp_sum / max(1, eu_nowarp_count)),
             "mean_covis_in_warp": float(covis_warp_sum / max(1, covis_warp_count)),
         }
+        if sweep_thresholds.size > 0:
+            sweep_metrics = []
+            for i, thr in enumerate(sweep_thresholds):
+                sweep_metrics.append(
+                    {
+                        "c_final_threshold": float(thr),
+                        "warp_fraction": float(sweep_warp_count[i]) / float(total_count),
+                        "mean_eu_warp": float(sweep_eu_warp_sum[i] / max(1, sweep_eu_warp_count[i])),
+                        "mean_eu_nowarp": float(sweep_eu_nowarp_sum[i] / max(1, sweep_eu_nowarp_count[i])),
+                        "mean_covis_in_warp": float(sweep_covis_sum[i] / max(1, sweep_covis_count[i])),
+                    }
+                )
+            metrics["vr_proxy_sweep"] = sweep_metrics
+            if args.c_final_target_warp is not None:
+                diffs = [abs(m["warp_fraction"] - float(args.c_final_target_warp)) for m in sweep_metrics]
+                best_idx = int(np.argmin(np.array(diffs)))
+                metrics["vr_proxy_target"] = {
+                    "target_warp_fraction": float(args.c_final_target_warp),
+                    "c_final_threshold": sweep_metrics[best_idx]["c_final_threshold"],
+                    "warp_fraction": sweep_metrics[best_idx]["warp_fraction"],
+                }
 
-    if preds_depth.size > 0 and (args.curves_out or args.plot_dir):
+    if erho is not None and (args.curves_out or args.plot_dir):
+        mask_flat = np.ones_like(erho, dtype=bool)
         fracs_erho, curve_erho = sparsification_curve(erho, unc_depth, mask_flat)
         _, oracle_erho = sparsification_curve(erho, erho, mask_flat)
         fracs_eu, curve_eu = sparsification_curve(tgts_eu, preds_eu, mask_flat)

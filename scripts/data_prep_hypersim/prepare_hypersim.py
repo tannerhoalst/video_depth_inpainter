@@ -5,11 +5,11 @@ This works directly on the on-disk structure produced by
 
 Output layout (per scene/camera):
   <out-dir>/
-    image_left/000000.png
-    image_left/000001.png
+    image/000000.png
+    image/000001.png
     ...
-    depth_left/000000.npy          # float32 meters
-    depth_left/000001.npy
+    depth/000000.npy               # float32 meters
+    depth/000001.npy
     ...
     K.npy                          # 3x3 float32 intrinsics
     poses.npy                      # (N,4,4) float32 camera-to-world (optional)
@@ -228,7 +228,7 @@ def _prepare_one(
     if fy is not None and fx is None:
         raise SystemExit("--fy requires --fx")
 
-    if skip_existing and (out_dir / "image_left").exists() and (out_dir / "depth_left").exists() and (out_dir / "K.npy").exists():
+    if skip_existing and (out_dir / "image").exists() and (out_dir / "depth").exists() and (out_dir / "K.npy").exists():
         return
 
     scene_dir = hypersim_root / scene
@@ -262,8 +262,8 @@ def _prepare_one(
         print(f"[warn] only {len(frames)} frames selected; temporal training requires >= 3.")
 
     out_dir.mkdir(parents=True, exist_ok=True)
-    out_rgb = out_dir / "image_left"
-    out_depth = out_dir / "depth_left"
+    out_rgb = out_dir / "image"
+    out_depth = out_dir / "depth"
     out_rgb.mkdir(parents=True, exist_ok=True)
     out_depth.mkdir(parents=True, exist_ok=True)
 

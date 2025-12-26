@@ -21,7 +21,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--skip-existing", action="store_true")
     p.add_argument("--dry-run", action="store_true")
     p.add_argument("--fail-fast", action="store_true")
-    p.add_argument("--prefix", default="left")
+    p.add_argument("--prefix", default="mono")
     p.add_argument("--delta-u-tol", type=float, default=1.0)
     p.add_argument("--lowres-factor", type=float, default=1.0)
     p.add_argument("--covis-band-px", type=float, default=3.0)

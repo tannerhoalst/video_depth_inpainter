@@ -59,7 +59,7 @@ class ConfidenceDatasetConfig:
     invdepth_dir: Optional[Path] = None
     mgt_dir: Optional[Path] = None
     mcovis_dir: Optional[Path] = None
-    prefix: str = "left"
+    prefix: str = "mono"
     rho_scale: float = 2.0  # normalization clamp for inv depth
     include_rgb_seq: bool = True
     include_inv_seq: bool = True

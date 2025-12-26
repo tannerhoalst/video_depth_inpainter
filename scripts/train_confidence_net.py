@@ -130,7 +130,10 @@ def forward_loss(
         loss_depth = masked_l1(out["c_depth"], labels_depth, m_gt)
 
     loss_covis = masked_bce(out["c_covis"], labels_covis, m_gt)
-    loss_eu = masked_huber(out["e_u"], batch["labels_e_u"], m_gt, delta=1.0)
+    labels_eu = batch["labels_e_u"]
+    pred_eu = out["e_u"]
+    target_eu = torch.log(labels_eu + args.eu_log_eps)
+    loss_eu = masked_huber(pred_eu, target_eu, m_gt, delta=1.0)
 
     loss_smooth = (
         edge_aware_smoothness(out["c_depth"], guide_g, alpha=args.alpha_smooth)
@@ -198,8 +201,9 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--p0-depth", type=float, default=0.5)
     p.add_argument("--depth-loss", choices=["bce", "huber", "l1"], default="bce")
     p.add_argument("--depth-huber-delta", type=float, default=1.0)
+    p.add_argument("--eu-log-eps", type=float, default=1e-3, help="Epsilon for log(E_u + eps).")
     p.add_argument("--lambda-covis", type=float, default=1.0)
-    p.add_argument("--lambda-eu", type=float, default=0.5)
+    p.add_argument("--lambda-eu", type=float, default=0.75)
     p.add_argument("--lambda-smooth", type=float, default=0.05)
     p.add_argument("--lambda-prior", type=float, default=0.05)
     p.add_argument("--prior-anneal-epochs", type=int)
@@ -254,7 +258,7 @@ def create_dataset(args: argparse.Namespace) -> ConfidenceDataset:
         invdepth_dir=args.invdepth_dir,
         mgt_dir=args.mgt_dir,
         mcovis_dir=args.mcovis_dir,
-        prefix="left",
+        prefix="mono",
         rho_scale=args.rho_scale,
         lowres_factor=args.lowres_factor,
         include_rgb_seq=True,
@@ -299,7 +303,7 @@ def create_multi_dataset_and_sampler(
             invdepth_dir=Path(s["invdepth_dir"]) if s.get("invdepth_dir") else None,
             mgt_dir=Path(s["mgt_dir"]) if s.get("mgt_dir") else None,
             mcovis_dir=Path(s["mcovis_dir"]) if s.get("mcovis_dir") else None,
-            prefix=str(s.get("prefix", "left")),
+            prefix=str(s.get("prefix", "mono")),
             rho_scale=float(s.get("rho_scale", args.rho_scale)),
             lowres_factor=float(s.get("lowres_factor", 1.0)),
             include_rgb_seq=True,

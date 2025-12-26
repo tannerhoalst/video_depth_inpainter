@@ -1,8 +1,8 @@
 """Hypersim loader with intrinsics, virtual baseline, and poses (Phase 1).
 
 Expected per-scene layout (recommended, but configurable by pointing dirs):
-  image_left/            RGB frames
-  depth_left/            GT depth files (npy/npz/png)
+  image/                 RGB frames
+  depth/                 GT depth files (npy/npz/png)
   K.npy                  3x3 intrinsics
   poses.npy              (N,4,4) camera-to-world (T_wc)
 
@@ -25,12 +25,12 @@ from torch.utils.data import Dataset
 @dataclass
 class HypersimSequence:
     name: str
-    rgb_left_dir: Path
-    depth_left_dir: Path
+    rgb_dir: Path
+    depth_dir: Path
     K_path: Optional[Path]
     baseline_virtual: float
     poses_path: Optional[Path] = None  # npy/npz with shape (N,4,4) T_wc
-    prefix_left: str = "left"
+    prefix: str = "mono"
     K_default: Optional[np.ndarray] = None
 
 
@@ -71,13 +71,13 @@ def build_splits(
 
     def make_seq(scene: str) -> HypersimSequence:
         base = root / scene
-        rgb_left_dir = base / "image_left"
-        depth_left_dir = base / "depth_left"
+        rgb_dir = base / "image"
+        depth_dir = base / "depth"
         K_path = base / "K.npy"
         poses_path = base / "poses.npy"
 
-        if not rgb_left_dir.exists() or not depth_left_dir.exists():
-            raise FileNotFoundError(f"Missing left rgb/depth dir for scene {scene}: {rgb_left_dir} {depth_left_dir}")
+        if not rgb_dir.exists() or not depth_dir.exists():
+            raise FileNotFoundError(f"Missing rgb/depth dir for scene {scene}: {rgb_dir} {depth_dir}")
 
         K_default = None
         if not K_path.exists():
@@ -89,8 +89,8 @@ def build_splits(
 
         return HypersimSequence(
             name=scene,
-            rgb_left_dir=rgb_left_dir,
-            depth_left_dir=depth_left_dir,
+            rgb_dir=rgb_dir,
+            depth_dir=depth_dir,
             K_path=K_path_val,
             K_default=K_default,
             baseline_virtual=float(baseline_virtual),
@@ -108,12 +108,12 @@ class HypersimFrameDataset(Dataset):
 
     def __init__(self, seq: HypersimSequence):
         self.seq = seq
-        self.rgb_left_paths = _list_frames(seq.rgb_left_dir)
-        self.depth_left_paths = self._match_depths(seq.depth_left_dir, side="left")
+        self.rgb_paths = _list_frames(seq.rgb_dir)
+        self.depth_paths = self._match_depths(seq.depth_dir, prefix=seq.prefix)
 
-        if len(self.rgb_left_paths) != len(self.depth_left_paths):
+        if len(self.rgb_paths) != len(self.depth_paths):
             raise ValueError(
-                f"Left RGB/depth count mismatch for {seq.name}: {len(self.rgb_left_paths)} vs {len(self.depth_left_paths)}"
+                f"RGB/depth count mismatch for {seq.name}: {len(self.rgb_paths)} vs {len(self.depth_paths)}"
             )
 
         if seq.K_path is not None and seq.K_path.exists():
@@ -125,10 +125,10 @@ class HypersimFrameDataset(Dataset):
 
         self.poses = _load_pose_array(seq.poses_path) if seq.poses_path else None
 
-    def _match_depths(self, depth_dir: Path, side: str) -> List[Path]:
+    def _match_depths(self, depth_dir: Path, prefix: str) -> List[Path]:
         paths: List[Path] = []
-        for idx in range(len(self.rgb_left_paths)):
-            fname = depth_dir / f"{side}_depth_{idx:06d}.npy"
+        for idx in range(len(self.rgb_paths)):
+            fname = depth_dir / f"{prefix}_depth_{idx:06d}.npy"
             if fname.exists():
                 paths.append(fname)
                 continue
@@ -144,16 +144,16 @@ class HypersimFrameDataset(Dataset):
         return paths
 
     def __len__(self) -> int:
-        return len(self.rgb_left_paths)
+        return len(self.rgb_paths)
 
     def __getitem__(self, idx: int) -> Dict[str, torch.Tensor]:
-        rgb_left = np.array(Image.open(self.rgb_left_paths[idx]).convert("RGB"), dtype=np.uint8)
-        depth_left = _load_depth(self.depth_left_paths[idx])
+        rgb = np.array(Image.open(self.rgb_paths[idx]).convert("RGB"), dtype=np.uint8)
+        depth = _load_depth(self.depth_paths[idx])
 
         sample: Dict[str, torch.Tensor] = {
-            "rgb_left": torch.from_numpy(rgb_left).float().permute(2, 0, 1) / 255.0,
-            "depth_left_gt": torch.from_numpy(depth_left).float(),
-            "m_left_gt": (torch.isfinite(torch.from_numpy(depth_left)) & (torch.from_numpy(depth_left) > 0)).float(),
+            "rgb": torch.from_numpy(rgb).float().permute(2, 0, 1) / 255.0,
+            "depth_gt": torch.from_numpy(depth).float(),
+            "m_gt": (torch.isfinite(torch.from_numpy(depth)) & (torch.from_numpy(depth) > 0)).float(),
             "K": torch.from_numpy(self.K.copy()),
             "baseline": torch.tensor(float(self.seq.baseline_virtual), dtype=torch.float32),
             "index": torch.tensor(idx, dtype=torch.int32),

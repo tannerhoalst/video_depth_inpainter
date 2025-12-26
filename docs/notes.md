@@ -82,7 +82,7 @@ python scripts/confidence/precompute_confidence_corpus.py \
   --root /mnt/vrdata/depth_ground_truth/hypersim_prepared_cam00 \
   --pattern "*" \
   --workers 4 \
-  --prefix left \
+  --prefix mono \
   --delta-u-tol 1.0 \
   --lowres-factor 4 \
   --covis-band-px 8 \
@@ -98,6 +98,7 @@ python scripts/confidence/precompute_confidence_corpus.py \
   --skip-existing
 
 # lowres-factor=4; covis-band-px=8 corresponds to 2 low-res pixels.
+# If c_final mass is too low, loosen labels: increase --delta-u-tol and/or --covis-band-px.
 
 # Other toggles:
 # --also-next
@@ -116,69 +117,60 @@ source .venv/bin/activate
 
 python scripts/build_stage_manifests.py \
   --out-dir manifests/confidence \
-  --hypersim-root /mnt/vrdata/depth_ground_truth/hypersim_prepared_cam00
+  --hypersim-root /mnt/vrdata/depth_ground_truth/hypersim_prepared_cam00 \
+  --split-json /mnt/vrdata/depth_ground_truth/hypersim/splits/hypersim_80_scenes.json \
+  --out-prefix hypersim
 ```
+Writes `manifests/confidence/hypersim_train.json`, `.../hypersim_val.json`, `.../hypersim_test.json`.
+Recommended: create separate train/val/test manifests and avoid overlap; calibrate on val, evaluate on test.
 
 Train (Hypersim):
 ```shell
 source .venv/bin/activate
 
 python scripts/train_confidence_net.py \
-  --manifest manifests/confidence/stage1_hypersim.json \
+  --manifest manifests/confidence/hypersim_train.json \
   --batch-size 4 --epochs 5 --lr 1e-3 \
+  --lambda-eu 0.75 \
   --augment \
   --depth-loss bce \
+  --eu-log-eps 1e-3 \
   --prior-anneal-epochs 5 \
-  --save-dir checkpoints/confidence_stage1
+  --save-dir checkpoints/confidence
 ```
+If c_final mass is still low after retrain, try reducing --lambda-prior/--lambda-smooth in addition to loosening labels.
 
 Calibrate (temperature scaling + e_u scale/bias):
 ```shell
 source .venv/bin/activate
 
 python scripts/confidence/calibrate_confidence_net.py \
-  --ckpt checkpoints/confidence_stage1/confnet_epoch004.pt \
-  --manifest manifests/confidence/stage1_hypersim.json \
-  --out calibrations/confidence_stage1.json
+  --ckpt checkpoints/confidence/confnet_epoch004.pt \
+  --manifest manifests/confidence/hypersim_val.json \
+  --out calibrations/confidence.json \
+  --eu-log-eps 1e-3 \
+  --covis-calibration isotonic \
+  --max-pixels 3000000 \
+  --log-interval 20 \
+  --seed 0
 ```
+Keep --eu-log-eps identical across train/calibrate/eval.
 
 Evaluate (metrics + plots):
 ```shell
 source .venv/bin/activate
 
 python scripts/confidence/eval_confidence_net.py \
-  --ckpt checkpoints/confidence_stage1/confnet_epoch004.pt \
-  --manifest manifests/confidence/stage1_hypersim.json \
-  --calibration calibrations/confidence_stage1.json \
+  --ckpt checkpoints/confidence/confnet_epoch004.pt \
+  --manifest manifests/confidence/hypersim_test.json \
+  --calibration calibrations/confidence.json \
   --plot-dir reports/confidence/plots \
   --curves-out reports/confidence/curves.npz \
-  --out reports/confidence/metrics.json
+  --out reports/confidence/metrics.json \
+  --c-final-sweep-steps 19 \
+  --c-final-target-warp 0.1 \
+  --eu-log-eps 1e-3 \
+  --ause-max-pixels 3000000 \
+  --seed 0
 ```
-
-• Viewed Image
-  └ reports/confidence/plots/hist_c_final.png
-
-─ Worked for 5s ───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
-
-• Here’s how I read it:
-
-  - Almost all mass is between ~0.02 and ~0.18, with the peak around ~0.10–0.12.
-  - There’s essentially nothing above ~0.2, which explains the tiny warp_fraction at a 0.5 threshold.
-  - This is expected for a product of three confidences; even moderately high per‑head scores collapse to a much lower product.
-
-  Interpretation: if you want a meaningful gating rate, you’ll likely need a much lower --c-final-threshold (e.g., 0.1–0.2). You can tune this based on the histogram so that the right tail matches the
-  fraction of frames you’re willing to warp. If you want, I can add a line to the histogram showing the chosen threshold and the fraction above it.
-
-
-codex resume 019b4653-1247-7252-b45c-2b3f67555ac6
-
-right now you evaluated on the same manifest you trained/calibrated on, so these numbers are probably optimistic.
-
-  - set up a clean train/val/test manifest split and pick a sensible c_final threshold from the histogram.
-  - Sweep thresholds (e.g., 0.02 → 0.5) and record warp_fraction, mean_eu_warp, and mean_covis_in_warp from
-    scripts/confidence/eval_confidence_net.py.
-  - Pick the threshold at the knee of the curve where warp_fraction rises but mean_eu_warp is still
-    acceptable.
-
-  1. Wire these choices into the preprocessing/training scripts (u_scale, boundary band, diff normalization).
-  2. Update any configs to reflect the new SSM flicker channel.
+Note: --ause-max-pixels only affects AUSE/curves; ECE/Brier/VR/hist are streaming-exact.

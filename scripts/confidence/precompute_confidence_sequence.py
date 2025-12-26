@@ -2,8 +2,8 @@
 
 Prepared sequence layout (as produced by scripts/data_prep_hypersim/prepare_hypersim.py or your own prep):
   <seq>/
-    image_left/                # RGB frames
-    depth_left/                # GT depth (npy/npz/png)
+    image/                     # RGB frames
+    depth/                     # GT depth (npy/npz/png)
     K.npy                      # 3x3 intrinsics
     baseline.txt               # baseline meters (virtual constant ok)
     poses.npy                  # optional (N,4,4) camera-to-world (T_wc)
@@ -28,7 +28,7 @@ from typing import List, Optional
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Precompute ConfidenceNet data for a single sequence.")
     p.add_argument("--seq-dir", type=Path, required=True, help="Prepared sequence root directory.")
-    p.add_argument("--prefix", default="left")
+    p.add_argument("--prefix", default="mono")
     p.add_argument("--delta-u-tol", type=float, default=1.0)
     p.add_argument("--lowres-factor", type=float, default=1.0)
     p.add_argument("--also-next", action="store_true", help="Also compute m_covis_next (t -> t+1).")
@@ -77,8 +77,8 @@ def main() -> None:
     if not seq_dir.exists():
         raise SystemExit(f"seq-dir not found: {seq_dir}")
 
-    rgb_dir = seq_dir / "image_left"
-    gt_depth_dir = seq_dir / "depth_left"
+    rgb_dir = seq_dir / "image"
+    gt_depth_dir = seq_dir / "depth"
     intrinsics = seq_dir / "K.npy"
     poses = seq_dir / "poses.npy"
 

@@ -8,13 +8,13 @@ subfolders per sequence.
 
 Expected per-sequence directory structure (you can create this via preprocessing):
   <root>/<sequence_name>/
-    image_left/                # RGB frames
+    image/                     # RGB frames
     K.npy
     baseline.txt               # optional, float in meters
-    depthpro/                  # DepthPro outputs (left_depth_*.npy, invdepth/, m_gt/)
-    geometry/masks/            # optional, left_m_covis_prev_*.npy
+    depthpro/                  # DepthPro outputs (mono_depth_*.npy, invdepth/, m_gt/)
+    geometry/masks/            # optional, mono_m_covis_prev_*.npy
     confidence/labels/         # label npys
-    confidence/meta/           # optional, left_sigma_rho.npy
+    confidence/meta/           # optional, mono_sigma_rho.npy
 """
 
 from __future__ import annotations
@@ -57,7 +57,7 @@ def main() -> None:
 
     sequences: List[Dict[str, Any]] = []
     for seq_dir in seq_dirs:
-        rgb_dir = seq_dir / "image_left"
+        rgb_dir = seq_dir / "image"
         if not rgb_dir.exists():
             continue
 
@@ -86,7 +86,7 @@ def main() -> None:
             "mcovis_dir": str(seq_dir / "geometry" / "masks"),
             "intrinsics_npy": str(intrinsics),
             "baseline": _read_baseline(seq_dir, args.baseline_default),
-            "prefix": "left",
+            "prefix": "mono",
         }
         sequences.append(seq)
 

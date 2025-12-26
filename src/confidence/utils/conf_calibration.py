@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Dict, Optional, Tuple
+from typing import Dict, Iterable, Optional, Tuple
 
 import numpy as np
 import torch
@@ -50,6 +50,62 @@ def fit_linear_scale(pred: np.ndarray, target: np.ndarray) -> Tuple[float, float
     return float(sol[0]), float(sol[1])
 
 
+def fit_isotonic(
+    pred: np.ndarray,
+    target: np.ndarray,
+    max_points: int = 200,
+) -> Tuple[np.ndarray, np.ndarray]:
+    x = pred.reshape(-1).astype(np.float64)
+    y = target.reshape(-1).astype(np.float64)
+    if x.size == 0:
+        return np.array([0.0, 1.0], dtype=np.float32), np.array([0.0, 1.0], dtype=np.float32)
+    order = np.argsort(x)
+    x_sorted = x[order]
+    y_sorted = y[order]
+
+    blocks = []
+    for xi, yi in zip(x_sorted, y_sorted):
+        blocks.append([xi, xi, yi, 1.0, yi])  # min_x, max_x, sum_y, sum_w, mean
+        while len(blocks) >= 2 and blocks[-2][4] > blocks[-1][4]:
+            b2 = blocks.pop()
+            b1 = blocks.pop()
+            sum_y = b1[2] + b2[2]
+            sum_w = b1[3] + b2[3]
+            mean = sum_y / sum_w
+            blocks.append([b1[0], b2[1], sum_y, sum_w, mean])
+
+    xs = np.array([b[1] for b in blocks], dtype=np.float64)
+    ys = np.array([b[4] for b in blocks], dtype=np.float64)
+
+    xs[0] = min(xs[0], x_sorted[0])
+    xs[-1] = max(xs[-1], x_sorted[-1])
+
+    if max_points is not None and max_points > 1 and xs.size > max_points:
+        xi = np.linspace(xs[0], xs[-1], max_points)
+        yi = np.interp(xi, xs, ys)
+        xs, ys = xi, yi
+
+    return xs.astype(np.float32), ys.astype(np.float32)
+
+
+def apply_isotonic_probs(p: torch.Tensor, knots: Iterable[float], values: Iterable[float]) -> torch.Tensor:
+    x = torch.tensor(list(knots), device=p.device, dtype=p.dtype)
+    y = torch.tensor(list(values), device=p.device, dtype=p.dtype)
+    if x.numel() == 0 or y.numel() == 0:
+        return p
+    if x.numel() == 1:
+        return torch.full_like(p, y[0])
+    idx = torch.bucketize(p, x, right=True)
+    idx = torch.clamp(idx, 1, x.numel() - 1)
+    x0 = x[idx - 1]
+    x1 = x[idx]
+    y0 = y[idx - 1]
+    y1 = y[idx]
+    denom = torch.where((x1 - x0).abs() < 1e-8, torch.ones_like(x1), x1 - x0)
+    t = torch.clamp((p - x0) / denom, 0.0, 1.0)
+    return y0 + t * (y1 - y0)
+
+
 def apply_calibration(
     outputs: Dict[str, torch.Tensor],
     calib: Optional[Dict[str, float]],
@@ -58,13 +114,23 @@ def apply_calibration(
         return outputs
     out = dict(outputs)
     temps = calib.get("temperature", {}) if isinstance(calib.get("temperature", {}), dict) else {}
+    iso = calib.get("isotonic", {}) if isinstance(calib.get("isotonic", {}), dict) else {}
     for key, t in temps.items():
-        if key in out:
+        if key in out and key not in iso:
             out[key] = apply_temperature_probs(out[key], float(t))
-    if "e_u" in out and "eu_scale" in calib:
-        scale = float(calib.get("eu_scale", 1.0))
-        bias = float(calib.get("eu_bias", 0.0))
-        out["e_u"] = out["e_u"] * scale + bias
+    for key, mapping in iso.items():
+        if key in out and isinstance(mapping, dict):
+            knots = mapping.get("x", [])
+            values = mapping.get("y", [])
+            out[key] = apply_isotonic_probs(out[key], knots, values)
+    if "e_u" in out:
+        eu_eps = float(calib.get("eu_log_eps", 1e-6))
+        log_eu = out["e_u"]
+        if "eu_scale" in calib:
+            scale = float(calib.get("eu_scale", 1.0))
+            bias = float(calib.get("eu_bias", 0.0))
+            log_eu = log_eu * scale + bias
+        out["e_u"] = torch.clamp(torch.exp(log_eu) - eu_eps, min=0.0)
     return out
 
 
@@ -73,5 +139,7 @@ __all__ = [
     "apply_temperature_probs",
     "fit_temperature",
     "fit_linear_scale",
+    "fit_isotonic",
+    "apply_isotonic_probs",
     "apply_calibration",
 ]

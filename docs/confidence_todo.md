@@ -13,6 +13,7 @@ Runtime usage (recommended):
 Notes:
 - Calibrate depth confidence using an acceptable pixel reprojection tolerance δu_tol (not a guessed sigma).
 - Covisibility is temporal (t-1 -> t), not left-right stereo visibility.
+  - If you want higher confidence mass, increase δu_tol (less strict) and/or increase covis_band_px.
 
 Future extension (optional):
 - ĉ_stereo(x,t) in [0,1]: is stereo/warp measurement reliable (texture + disparity regime)
@@ -143,6 +144,7 @@ Softening near boundaries (thin-structure aware):
 - Set c*_covis in [0,1] via distance transform from the occlusion boundary.
 Use boundary band = 2 low-res pixels. If labels are full-res with downsample factor s,
 set covis_band_px = 2 * s (e.g., s=4 -> covis_band_px=8).
+  - Larger covis_band_px = softer labels = higher confidence mass.
 
 Save:
 - labels/c_covis_t.npy
@@ -197,8 +199,7 @@ Shared trunk:
 Heads:
 - Head depth: 1ch sigmoid -> ĉ_depth
 - Head covis: 1ch sigmoid -> ĉ_covis
-- Head error: 1ch softplus/relu -> ê_u (recommended)
-  - If ê_u regression is unstable, predict log(ê_u + ε) and train with Huber in log-space.
+- Head error: 1ch linear -> log(ê_u + ε) (train in log-space)
 
 ---
 
@@ -239,7 +240,7 @@ Covisibility:
 L_covis = BCE( ĉ_covis, c*_covis )  (masked by m_gt)
 
 Aux reprojection error:
-L_eu = Huber( ê_u - E_u )  (masked by m_gt)
+L_eu = Huber( log(ê_u + ε) - log(E_u + ε) )  (masked by m_gt)
 
 Edge-aware smoothness (confidence maps):
 L_smooth = mean( |∇ĉ_depth| * exp(-α gY_t) )
@@ -251,6 +252,7 @@ p0_depth = 0.5
 L_prior = mean( m_gt * |ĉ_depth - p0_depth| )
 Notes:
 - To avoid over-flattening or suppressing legitimate high-confidence regions, anneal λ_prior -> 0 or apply only in early epochs.
+  - If c_final mass is too low, reduce λ_prior/λ_smooth or loosen label strictness (δu_tol, covis_band_px).
 
 Total:
 L_total = L_depth
@@ -260,7 +262,7 @@ L_total = L_depth
         + λ_prior L_prior
 
 Suggested start:
-- λ_covis=1.0, λ_eu=0.5, λ_smooth=0.05, λ_prior=0.05
+- λ_covis=1.0, λ_eu=0.75, λ_smooth=0.05, λ_prior=0.05
 
 ---
 
@@ -305,6 +307,11 @@ Downstream VR proxy:
 - visualize overlays and per-frame histograms
 Script: scripts/confidence/eval_confidence_net.py
 Use --plot-dir for reliability diagrams + sparsification curves (requires matplotlib).
+  - Use --c-final-sweep (or --c-final-sweep-steps) to pick a threshold by warp_fraction.
+  - Optional: --c-final-target-warp selects the closest sweep threshold.
+Notes:
+- Use a held-out validation split for calibration and a separate test split for evaluation.
+- AUSE/curves use a fixed-size reservoir (see --ause-max-pixels); streaming metrics (ECE/Brier/VR/hist) are exact.
 
 ---
 
@@ -316,6 +323,9 @@ Temperature scaling on a validation set:
 
 Calibrate ê_u with a simple scale/bias fit.
 Script: scripts/confidence/calibrate_confidence_net.py
+Notes:
+- For covisibility overconfidence, use --covis-calibration isotonic (monotonic post-hoc mapping).
+- ê_u is calibrated in log space; keep eu_log_eps consistent between training, calibration, and eval.
 
 ---
 

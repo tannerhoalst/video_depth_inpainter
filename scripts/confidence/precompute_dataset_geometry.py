@@ -25,7 +25,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--cx", type=float, help="Principal point cx (pixels).")
     p.add_argument("--cy", type=float, help="Principal point cy (pixels).")
     p.add_argument("--out-dir", type=Path, required=True, help="Root output directory (masks/ will be created inside).")
-    p.add_argument("--prefix", default="left", help="Filename prefix, e.g., left.")
+    p.add_argument("--prefix", default="mono", help="Filename prefix, e.g., mono.")
     p.add_argument("--also-next", action="store_true", help="Also compute m_covis_next (t → t+1).")
     p.add_argument("--occlusion-tol", type=float, default=0.01, help="Meters. Allowance for z-buffer test (default 1 cm).")
     p.add_argument("--min-depth", type=float, default=1e-4, help="Clamp invalid/non-positive depth.")

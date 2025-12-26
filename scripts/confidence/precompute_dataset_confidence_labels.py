@@ -31,7 +31,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--mgt-dir", type=Path, help="Directory with m_gt masks (optional; otherwise computed from GT).")
     p.add_argument("--mcovis-dir", type=Path, required=True, help="Directory with covisibility masks.")
     p.add_argument("--out-dir", type=Path, required=True, help="Root directory to write labels/ and meta/.")
-    p.add_argument("--prefix", default="left", help="Filename prefix used in saved files.")
+    p.add_argument("--prefix", default="mono", help="Filename prefix used in saved files.")
 
     intr = p.add_mutually_exclusive_group(required=True)
     intr.add_argument("--intrinsics-npy", type=Path, help="NPY/NPZ with 3x3 K.")
