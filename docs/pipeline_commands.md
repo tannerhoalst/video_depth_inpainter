@@ -83,9 +83,9 @@ python scripts/confidence/precompute_confidence_corpus.py \
   --pattern "*" \
   --workers 4 \
   --prefix mono \
-  --delta-u-tol 1.0 \
+  --delta-u-tol 1.5 \
   --lowres-factor 4 \
-  --covis-band-px 8 \
+  --covis-band-px 12 \
   --covis-smooth-eps 0.02 \
   --u-scale-percentile 95 \
   --u-scale-max-samples 2000000 \
@@ -97,8 +97,10 @@ python scripts/confidence/precompute_confidence_corpus.py \
   --eps 1e-8 \
   --skip-existing
 
-# lowres-factor=4; covis-band-px=8 corresponds to 2 low-res pixels.
-# If c_final mass is too low, loosen labels: increase --delta-u-tol and/or --covis-band-px.
+# lowres-factor=4; covis-band-px=12 corresponds to 3 low-res pixels.
+# If c_final mass is too low, loosen labels further: increase --delta-u-tol and/or --covis-band-px.
+# If DepthPro/geometry are already computed, you can relabel only:
+#   --no-depthpro --no-geometry
 
 # Other toggles:
 # --also-next
@@ -121,8 +123,6 @@ python scripts/build_stage_manifests.py \
   --split-json /mnt/vrdata/depth_ground_truth/hypersim/splits/hypersim_80_scenes.json \
   --out-prefix hypersim
 ```
-Writes `manifests/confidence/hypersim_train.json`, `.../hypersim_val.json`, `.../hypersim_test.json`.
-Recommended: create separate train/val/test manifests and avoid overlap; calibrate on val, evaluate on test.
 
 Train (Hypersim):
 ```shell
@@ -131,7 +131,9 @@ source .venv/bin/activate
 python scripts/train_confidence_net.py \
   --manifest manifests/confidence/hypersim_train.json \
   --batch-size 4 --epochs 5 --lr 1e-3 \
-  --lambda-eu 0.75 \
+  --lambda-eu 1.0 \
+  --lambda-smooth 0.02 \
+  --lambda-prior 0.01 \
   --augment \
   --depth-loss bce \
   --eu-log-eps 1e-3 \

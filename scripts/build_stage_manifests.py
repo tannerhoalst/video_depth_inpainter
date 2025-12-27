@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -79,6 +80,11 @@ def main() -> None:
         if ent is not None:
             sequences.append(ent)
     by_name = {str(s.get("name", "")): s for s in sequences if s.get("name")}
+    by_base: Dict[str, List[Dict[str, Any]]] = {}
+    for s in sequences:
+        name = str(s.get("name", ""))
+        base = re.sub(r"_cam_\d+$", "", name)
+        by_base.setdefault(base, []).append(s)
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
     if args.split_json or args.split_dir:
@@ -96,8 +102,17 @@ def main() -> None:
                 splits[key] = [s.strip() for s in split_path.read_text().splitlines() if s.strip()]
 
         for split_name, scene_names in splits.items():
-            seqs = [by_name[s] for s in scene_names if s in by_name]
-            missing = [s for s in scene_names if s not in by_name]
+            seqs: List[Dict[str, Any]] = []
+            missing: List[str] = []
+            for s in scene_names:
+                if s in by_name:
+                    seqs.append(by_name[s])
+                elif s in by_base:
+                    seqs.extend(by_base[s])
+                    if len(by_base[s]) > 1:
+                        print(f"[warn] {split_name}: scene {s} matches multiple cameras; including all.")
+                else:
+                    missing.append(s)
             if missing:
                 print(f"[warn] {split_name}: missing {len(missing)} scenes in prepared root.")
             out_path = args.out_dir / f"{args.out_prefix}_{split_name}.json"

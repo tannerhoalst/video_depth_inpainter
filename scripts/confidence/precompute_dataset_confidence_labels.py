@@ -41,7 +41,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--cy", type=float, help="Principal point cy.")
 
     p.add_argument("--baseline", type=float, required=True, help="Baseline B in meters.")
-    p.add_argument("--delta-u-tol", type=float, default=1.0, help="Pixel reprojection tolerance δu_tol.")
+    p.add_argument("--delta-u-tol", type=float, default=1.5, help="Pixel reprojection tolerance δu_tol.")
     p.add_argument(
         "--lowres-factor",
         type=float,
@@ -52,7 +52,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument(
         "--covis-band-px",
         type=float,
-        default=3.0,
+        default=12.0,
         help="Boundary band width (pixels) for soft covis labels; <=0 disables band.",
     )
     p.add_argument(
