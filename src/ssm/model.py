@@ -1,0 +1,483 @@
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Optional, Sequence, Tuple
+
+import torch
+from torch import nn
+from torch.nn import functional as F
+from timm.layers import DropPath
+
+from .config import SSMRefinerConfig
+from .guided_upsample import BilinearUpsampler, GuidedFilterConfig, GuidedFilterUpsampler
+
+try:
+    from models.videomamba.videomamba import RMSNorm, create_block, layer_norm_fn, rms_norm_fn
+except ImportError as exc:  # pragma: no cover - handled by runtime configuration
+    RMSNorm = None
+    create_block = None
+    layer_norm_fn = None
+    rms_norm_fn = None
+    _IMPORT_ERROR = exc
+else:
+    _IMPORT_ERROR = None
+
+
+@dataclass
+class SSMInputs:
+    rho_pro: torch.Tensor
+    conf_depth: torch.Tensor
+    conf_covis: torch.Tensor
+    err_u: torch.Tensor
+    f_flicker: torch.Tensor
+    rgb: Optional[torch.Tensor] = None
+    luma: Optional[torch.Tensor] = None
+    luma_grad: Optional[torch.Tensor] = None
+    r_warp: Optional[torch.Tensor] = None
+
+    def slice_time(self, start: int, end: int) -> "SSMInputs":
+        def _slice(value: Optional[torch.Tensor]) -> Optional[torch.Tensor]:
+            if value is None:
+                return None
+            return value[:, start:end]
+
+        return SSMInputs(
+            rho_pro=_slice(self.rho_pro),
+            conf_depth=_slice(self.conf_depth),
+            conf_covis=_slice(self.conf_covis),
+            err_u=_slice(self.err_u),
+            f_flicker=_slice(self.f_flicker),
+            rgb=_slice(self.rgb),
+            luma=_slice(self.luma),
+            luma_grad=_slice(self.luma_grad),
+            r_warp=_slice(self.r_warp),
+        )
+
+
+@dataclass
+class SSMRefinerOutput:
+    rho_final: torch.Tensor
+    delta_rho_low: torch.Tensor
+    delta_rho_guided: torch.Tensor
+
+
+class SpatialEncoder(nn.Module):
+    def __init__(self, in_channels: int, out_channels: int, layers: int) -> None:
+        super().__init__()
+        if layers < 1:
+            raise ValueError("Spatial encoder must have at least one layer.")
+        norm_groups = 8 if out_channels % 8 == 0 else 1
+        blocks = [
+            nn.Conv2d(in_channels, out_channels, kernel_size=3, padding=1),
+            nn.GroupNorm(norm_groups, out_channels),
+            nn.SiLU(),
+        ]
+        for _ in range(layers - 1):
+            blocks.extend(
+                [
+                    nn.Conv2d(out_channels, out_channels, kernel_size=3, padding=1),
+                    nn.GroupNorm(norm_groups, out_channels),
+                    nn.SiLU(),
+                ]
+            )
+        self.net = nn.Sequential(*blocks)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.net(x)
+
+
+class Patchify(nn.Module):
+    def __init__(self, in_channels: int, embed_dim: int, patch_size: int) -> None:
+        super().__init__()
+        if patch_size < 1:
+            raise ValueError("Patch size must be >= 1.")
+        self.patch_size = patch_size
+        self.proj = nn.Conv2d(
+            in_channels,
+            embed_dim,
+            kernel_size=patch_size,
+            stride=patch_size,
+        )
+        self.unproj = nn.ConvTranspose2d(
+            embed_dim,
+            in_channels,
+            kernel_size=patch_size,
+            stride=patch_size,
+        )
+
+    def _pad_to_patch(self, x: torch.Tensor) -> Tuple[torch.Tensor, Tuple[int, int]]:
+        _, _, height, width = x.shape
+        pad_h = (self.patch_size - height % self.patch_size) % self.patch_size
+        pad_w = (self.patch_size - width % self.patch_size) % self.patch_size
+        if pad_h == 0 and pad_w == 0:
+            return x, (0, 0)
+        return F.pad(x, (0, pad_w, 0, pad_h)), (pad_h, pad_w)
+
+    def patchify(self, x: torch.Tensor) -> Tuple[torch.Tensor, Tuple[int, int, int, int]]:
+        bsz, time, channels, height, width = x.shape
+        x = x.reshape(bsz * time, channels, height, width)
+        x, (pad_h, pad_w) = self._pad_to_patch(x)
+        height_pad, width_pad = x.shape[-2:]
+        patches = self.proj(x)
+        height_p, width_p = patches.shape[-2:]
+        patches = patches.reshape(bsz, time, -1, height_p, width_p)
+        tokens = patches.flatten(3).permute(0, 1, 3, 2)
+        return tokens, (height, width, height_pad, width_pad, pad_h, pad_w)
+
+    def unpatchify(
+        self, tokens: torch.Tensor, meta: Tuple[int, int, int, int, int, int]
+    ) -> torch.Tensor:
+        height, width, height_pad, width_pad, _, _ = meta
+        bsz, time, num_tokens, channels = tokens.shape
+        height_p = height_pad // self.patch_size
+        width_p = width_pad // self.patch_size
+        patches = tokens.permute(0, 1, 3, 2).reshape(bsz * time, channels, height_p, width_p)
+        x = self.unproj(patches)
+        x = x[..., :height, :width]
+        return x.reshape(bsz, time, -1, height, width)
+
+    def grid_size(self, height: int, width: int) -> Tuple[int, int]:
+        pad_h = (self.patch_size - height % self.patch_size) % self.patch_size
+        pad_w = (self.patch_size - width % self.patch_size) % self.patch_size
+        height_pad = height + pad_h
+        width_pad = width + pad_w
+        return height_pad // self.patch_size, width_pad // self.patch_size
+
+
+class TemporalMambaCore(nn.Module):
+    def __init__(
+        self,
+        embed_dim: int,
+        depth: int,
+        ssm_cfg: dict,
+        drop_path_rate: float,
+        rms_norm: bool,
+        fused_add_norm: bool,
+        residual_in_fp32: bool,
+        bimamba: bool,
+    ) -> None:
+        super().__init__()
+        if create_block is None:
+            raise ImportError(
+                "VideoMamba is required for TemporalMambaCore."
+            ) from _IMPORT_ERROR
+        if fused_add_norm and (layer_norm_fn is None or rms_norm_fn is None or RMSNorm is None):
+            raise ImportError("Fused add-norm requested but RMSNorm kernels are unavailable.")
+        self.fused_add_norm = fused_add_norm
+        self.residual_in_fp32 = residual_in_fp32
+        self.rms_norm = rms_norm
+        dpr = [x.item() for x in torch.linspace(0, drop_path_rate, depth)]
+        inter_dpr = [0.0] + dpr
+        self.layers = nn.ModuleList(
+            [
+                create_block(
+                    embed_dim,
+                    ssm_cfg=ssm_cfg,
+                    rms_norm=rms_norm,
+                    residual_in_fp32=residual_in_fp32,
+                    fused_add_norm=fused_add_norm,
+                    layer_idx=i,
+                    bimamba=bimamba,
+                    drop_path=inter_dpr[i],
+                )
+                for i in range(depth)
+            ]
+        )
+        norm_cls = nn.LayerNorm if not rms_norm else RMSNorm
+        self.norm = norm_cls(embed_dim, eps=1e-5)
+        self.drop_path = DropPath(drop_path_rate) if drop_path_rate > 0 else nn.Identity()
+
+    def _get_layer_state(
+        self, ssm_state: Optional[Sequence[torch.Tensor]], layer_idx: int
+    ) -> Optional[torch.Tensor]:
+        if ssm_state is None:
+            return None
+        if isinstance(ssm_state, dict):
+            layer_state = ssm_state.get(layer_idx)
+        elif isinstance(ssm_state, (list, tuple)):
+            layer_state = ssm_state[layer_idx]
+        else:
+            raise TypeError("ssm_state must be a list, tuple, or dict indexed by layer id")
+        if isinstance(layer_state, (list, tuple)) and len(layer_state) == 2:
+            return layer_state[1]
+        return layer_state
+
+    def init_ssm_state(
+        self,
+        batch_size: int,
+        device: Optional[torch.device] = None,
+        dtype: Optional[torch.dtype] = None,
+    ) -> Sequence[torch.Tensor]:
+        states = []
+        for layer in self.layers:
+            _, layer_state = layer.allocate_inference_cache(
+                batch_size, max_seqlen=1, dtype=dtype
+            )
+            if device is not None:
+                layer_state = layer_state.to(device=device)
+            states.append(layer_state)
+        return states
+
+    def forward(
+        self, x: torch.Tensor, ssm_state: Optional[Sequence[torch.Tensor]] = None
+    ) -> Tuple[torch.Tensor, Optional[Sequence[torch.Tensor]]]:
+        residual = None
+        hidden_states = x
+        for idx, layer in enumerate(self.layers):
+            layer_state = self._get_layer_state(ssm_state, idx)
+            hidden_states, residual = layer(
+                hidden_states, residual, inference_params=None, ssm_state=layer_state
+            )
+        if not self.fused_add_norm:
+            if residual is None:
+                residual = hidden_states
+            else:
+                residual = residual + self.drop_path(hidden_states)
+            hidden_states = self.norm(residual.to(dtype=self.norm.weight.dtype))
+        else:
+            fused_add_norm_fn = rms_norm_fn if isinstance(self.norm, RMSNorm) else layer_norm_fn
+            hidden_states = fused_add_norm_fn(
+                self.drop_path(hidden_states),
+                self.norm.weight,
+                self.norm.bias,
+                eps=self.norm.eps,
+                residual=residual,
+                prenorm=False,
+                residual_in_fp32=self.residual_in_fp32,
+            )
+        return hidden_states, ssm_state
+
+
+class ResidualHead(nn.Module):
+    def __init__(self, in_channels: int, clamp_scale: float, flicker_bias: float) -> None:
+        super().__init__()
+        norm_groups = 8 if in_channels % 8 == 0 else 1
+        self.net = nn.Sequential(
+            nn.Conv2d(in_channels, in_channels, kernel_size=3, padding=1),
+            nn.GroupNorm(norm_groups, in_channels),
+            nn.SiLU(),
+            nn.Conv2d(in_channels, 1, kernel_size=3, padding=1),
+        )
+        self.clamp_scale = clamp_scale
+        self.flicker_bias = flicker_bias
+
+    def forward(self, x: torch.Tensor, flicker: Optional[torch.Tensor] = None) -> torch.Tensor:
+        delta = self.net(x)
+        if flicker is not None and self.flicker_bias != 0.0:
+            delta = delta * (1.0 + self.flicker_bias * flicker)
+        if self.clamp_scale > 0:
+            delta = torch.tanh(delta / self.clamp_scale) * self.clamp_scale
+        return delta
+
+
+class SSMRefiner(nn.Module):
+    def __init__(self, config: SSMRefinerConfig) -> None:
+        super().__init__()
+        self.config = config
+        self.spatial_encoder = SpatialEncoder(
+            in_channels=config.in_channels,
+            out_channels=config.spatial_channels,
+            layers=config.spatial_layers,
+        )
+        self.patchify = Patchify(
+            in_channels=config.spatial_channels,
+            embed_dim=config.temporal_embed_dim,
+            patch_size=config.patch_size,
+        )
+        self.temporal_core = TemporalMambaCore(
+            embed_dim=config.temporal_embed_dim,
+            depth=config.temporal_depth,
+            ssm_cfg=config.ssm_cfg,
+            drop_path_rate=config.drop_path_rate,
+            rms_norm=config.rms_norm,
+            fused_add_norm=config.fused_add_norm,
+            residual_in_fp32=config.residual_in_fp32,
+            bimamba=config.bimamba,
+        )
+        self.residual_head = ResidualHead(
+            in_channels=config.spatial_channels,
+            clamp_scale=config.clamp_scale,
+            flicker_bias=config.flicker_bias,
+        )
+        if config.guided_upsample_mode == "guided":
+            gf_cfg = GuidedFilterConfig(
+                radius=config.guided_filter_radius,
+                eps=config.guided_filter_eps,
+                pad_mode=config.guided_filter_pad,
+            )
+            self.guided_upsampler = GuidedFilterUpsampler(gf_cfg)
+        else:
+            self.guided_upsampler = BilinearUpsampler(mode=config.guided_upsample_mode)
+
+    def init_ssm_state(
+        self,
+        batch_size: int,
+        low_res_shape: Tuple[int, int],
+        device: Optional[torch.device] = None,
+        dtype: Optional[torch.dtype] = None,
+    ) -> Sequence[torch.Tensor]:
+        height_low, width_low = low_res_shape
+        grid_h, grid_w = self.patchify.grid_size(height_low, width_low)
+        return self.temporal_core.init_ssm_state(
+            batch_size=batch_size * grid_h * grid_w,
+            device=device,
+            dtype=dtype,
+        )
+
+    def forward(
+        self,
+        inputs: SSMInputs,
+        ssm_state: Optional[Sequence[torch.Tensor]] = None,
+        return_state: bool = False,
+    ) -> SSMRefinerOutput | Tuple[SSMRefinerOutput, Optional[Sequence[torch.Tensor]]]:
+        x_low, pack = self._pack_inputs(inputs)
+        bsz, time, _, height_low, width_low = x_low.shape
+
+        x_low = x_low.reshape(bsz * time, x_low.shape[2], height_low, width_low)
+        features = self.spatial_encoder(x_low)
+        features = features.reshape(bsz, time, -1, height_low, width_low)
+
+        tokens, meta = self.patchify.patchify(features)
+        bsz, time, num_tokens, embed_dim = tokens.shape
+        tokens = tokens.permute(0, 2, 1, 3).reshape(bsz * num_tokens, time, embed_dim)
+
+        state = ssm_state
+        if state is None and return_state:
+            state = self.temporal_core.init_ssm_state(
+                batch_size=bsz * num_tokens,
+                device=tokens.device,
+                dtype=tokens.dtype,
+            )
+
+        tokens, state = self.temporal_core(tokens, ssm_state=state)
+        tokens = tokens.reshape(bsz, num_tokens, time, embed_dim).permute(0, 2, 1, 3)
+        features = self.patchify.unpatchify(tokens, meta)
+
+        features = features.reshape(bsz * time, features.shape[2], height_low, width_low)
+        flicker_low = pack["f_flicker_low"].reshape(bsz * time, 1, height_low, width_low)
+        delta_low = self.residual_head(features, flicker=flicker_low)
+        delta_low = delta_low.reshape(bsz, time, 1, height_low, width_low)
+
+        guide_full = pack["luma_full"]
+        guide_low = pack["luma_low"]
+        if isinstance(self.guided_upsampler, GuidedFilterUpsampler):
+            delta_guided = self.guided_upsampler(delta_low, guide_full, guide_low)
+        else:
+            delta_guided = self.guided_upsampler(delta_low, guide_full)
+        rho_source = inputs.rho_pro
+        if rho_source.dim() == 5:
+            rho_source = rho_source[:, :, 0]
+        rho_final = rho_source + delta_guided[:, :, 0]
+
+        output = SSMRefinerOutput(
+            rho_final=rho_final,
+            delta_rho_low=delta_low,
+            delta_rho_guided=delta_guided,
+        )
+        if return_state or ssm_state is not None:
+            return output, state
+        return output
+
+    def _pack_inputs(self, inputs: SSMInputs) -> Tuple[torch.Tensor, dict]:
+        rho_pro = self._ensure_5d(inputs.rho_pro)
+        conf_depth = self._ensure_5d(inputs.conf_depth)
+        conf_covis = self._ensure_5d(inputs.conf_covis)
+        err_u = self._ensure_5d(inputs.err_u)
+        f_flicker = self._ensure_5d(inputs.f_flicker)
+
+        bsz, time, _, height, width = rho_pro.shape
+        height_low = max(1, height // self.config.low_res_factor)
+        width_low = max(1, width // self.config.low_res_factor)
+
+        rho_low = self._resize_tensor(rho_pro, (height_low, width_low))
+        conf_depth_low = self._resize_tensor(conf_depth, (height_low, width_low))
+        conf_covis_low = self._resize_tensor(conf_covis, (height_low, width_low))
+        err_u_low = self._resize_tensor(err_u, (height_low, width_low))
+        f_flicker_low = self._resize_tensor(f_flicker, (height_low, width_low))
+
+        err_u_low = self._normalize_clip(err_u_low, self.config.err_u_clip)
+        f_flicker_low = self._normalize_clip(f_flicker_low, self.config.flicker_clip)
+
+        if inputs.r_warp is None:
+            r_warp_low = torch.zeros_like(rho_low)
+        else:
+            r_warp_low = self._resize_tensor(
+                self._ensure_5d(inputs.r_warp), (height_low, width_low)
+            )
+
+        luma_full = self._build_luma_full(inputs, height, width)
+        luma_low = self._resize_tensor(luma_full, (height_low, width_low))
+
+        if inputs.luma_grad is None:
+            g_y_low = self._grad_mag(luma_low)
+        else:
+            g_y_full = self._ensure_5d(inputs.luma_grad)
+            g_y_low = self._resize_tensor(g_y_full, (height_low, width_low))
+
+        x_low = torch.cat(
+            [
+                rho_low,
+                conf_depth_low,
+                conf_covis_low,
+                err_u_low,
+                r_warp_low,
+                luma_low,
+                g_y_low,
+                f_flicker_low,
+            ],
+            dim=2,
+        )
+        pack = {
+            "luma_full": luma_full,
+            "luma_low": luma_low,
+            "f_flicker_low": f_flicker_low,
+        }
+        return x_low, pack
+
+    def _build_luma_full(self, inputs: SSMInputs, height: int, width: int) -> torch.Tensor:
+        if inputs.luma is not None:
+            return self._ensure_5d(inputs.luma)
+        if inputs.rgb is None:
+            raise ValueError("Either luma or rgb must be provided to build the input pack.")
+        rgb = inputs.rgb
+        if rgb.dim() != 5 or rgb.shape[2] != 3:
+            raise ValueError("rgb must be shaped (B, T, 3, H, W).")
+        r, g, b = rgb[:, :, 0], rgb[:, :, 1], rgb[:, :, 2]
+        luma = (
+            self.config.luma_weights[0] * r
+            + self.config.luma_weights[1] * g
+            + self.config.luma_weights[2] * b
+        )
+        return luma.unsqueeze(2)
+
+    @staticmethod
+    def _normalize_clip(x: torch.Tensor, clip_value: float) -> torch.Tensor:
+        if clip_value <= 0:
+            return x
+        return torch.clamp(x / clip_value, 0.0, 1.0)
+
+    @staticmethod
+    def _ensure_5d(x: torch.Tensor) -> torch.Tensor:
+        if x.dim() == 4:
+            return x.unsqueeze(2)
+        if x.dim() == 5:
+            return x
+        raise ValueError("Expected tensor shaped (B, T, H, W) or (B, T, C, H, W).")
+
+    @staticmethod
+    def _resize_tensor(x: torch.Tensor, size: Tuple[int, int]) -> torch.Tensor:
+        bsz, time, channels, height, width = x.shape
+        x = x.reshape(bsz * time, channels, height, width)
+        x = F.interpolate(x, size=size, mode="bilinear", align_corners=False)
+        return x.reshape(bsz, time, channels, size[0], size[1])
+
+    @staticmethod
+    def _grad_mag(x: torch.Tensor) -> torch.Tensor:
+        bsz, time, channels, height, width = x.shape
+        x = x.reshape(bsz * time, channels, height, width)
+        dx = x[..., :, 1:] - x[..., :, :-1]
+        dy = x[..., 1:, :] - x[..., :-1, :]
+        dx = F.pad(dx, (0, 1, 0, 0))
+        dy = F.pad(dy, (0, 0, 0, 1))
+        grad = torch.sqrt(dx * dx + dy * dy + 1e-6)
+        return grad.reshape(bsz, time, channels, height, width)

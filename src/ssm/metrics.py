@@ -1,0 +1,111 @@
+from __future__ import annotations
+
+from typing import Dict, Optional
+
+import torch
+from torch import Tensor
+
+from .geometry import forward_warp, relative_transform
+from .losses import _grad_mag, _luma_from_rgb
+
+
+def mae_rho(rho_pred: Tensor, rho_gt: Tensor, mask: Optional[Tensor] = None) -> Tensor:
+    diff = (rho_pred - rho_gt).abs()
+    if mask is None:
+        return diff.mean()
+    denom = mask.sum().clamp_min(1.0)
+    return (diff * mask).sum() / denom
+
+
+def temporal_stability(rho_pred: Tensor, mask: Optional[Tensor] = None) -> Tensor:
+    if rho_pred.shape[1] < 2:
+        return rho_pred.new_tensor(0.0)
+    diff = (rho_pred[:, 1:] - rho_pred[:, :-1]).abs()
+    if mask is None:
+        return diff.mean()
+    m = mask[:, 1:]
+    denom = m.sum().clamp_min(1.0)
+    return (diff * m).sum() / denom
+
+
+def drift_metric(rho_pred: Tensor, mask: Optional[Tensor] = None) -> Tensor:
+    if mask is None:
+        mask = torch.ones_like(rho_pred)
+    means = (rho_pred * mask).sum(dim=(-1, -2)) / mask.sum(dim=(-1, -2)).clamp_min(1.0)
+    return means.var(dim=1).mean()
+
+
+def edge_boiling(rho_pred: Tensor, rgb: Tensor, edge_tau: float = 0.05, edge_delta_tau: float = 0.02) -> Tensor:
+    if rho_pred.shape[1] < 2:
+        return rho_pred.new_tensor(0.0)
+    g_y = _grad_mag(_luma_from_rgb(rgb))
+    g_rho = _grad_mag(rho_pred)
+    m_edge = (g_y > edge_tau).float()
+    m_stable = m_edge[:, 1:] * (g_y[:, 1:] - g_y[:, :-1]).abs().lt(edge_delta_tau).float()
+    delta = (g_rho[:, 1:] - g_rho[:, :-1]).abs()
+    denom = m_stable.sum().clamp_min(1.0)
+    return (delta * m_stable).sum() / denom
+
+
+def compute_metrics(
+    rho_pred: Tensor,
+    rho_gt: Optional[Tensor] = None,
+    mask: Optional[Tensor] = None,
+    rgb: Optional[Tensor] = None,
+    poses: Optional[Tensor] = None,
+    K: Optional[Tensor] = None,
+) -> Dict[str, Tensor]:
+    metrics: Dict[str, Tensor] = {}
+    if rho_gt is not None:
+        metrics["mae_rho"] = mae_rho(rho_pred, rho_gt, mask)
+    metrics["temporal_stability"] = temporal_stability(rho_pred, mask)
+    metrics["drift"] = drift_metric(rho_pred, mask)
+    if rgb is not None:
+        metrics["edge_boiling"] = edge_boiling(rho_pred, rgb)
+    if poses is not None and K is not None:
+        metrics.update(warp_artifact_metrics(rho_pred, poses, K))
+    return metrics
+
+
+def warp_artifact_metrics(
+    rho_pred: Tensor, poses: Tensor, K: Tensor, occlusion_tol: float = 0.01, min_depth: float = 1e-4
+) -> Dict[str, Tensor]:
+    if rho_pred.shape[1] < 2:
+        return {"warp_hole_ratio": rho_pred.new_tensor(0.0), "disocclusion_ratio": rho_pred.new_tensor(0.0)}
+    depth = torch.zeros_like(rho_pred)
+    valid = rho_pred > 0
+    depth[valid] = 1.0 / (rho_pred[valid] + 1e-8)
+
+    hole_ratios = []
+    disocclusion_ratios = []
+    for t in range(1, rho_pred.shape[1]):
+        T_prev_to_curr = relative_transform(poses[:, t - 1], poses[:, t])
+        ones = torch.ones_like(depth[:, t - 1 : t])
+        _, mask = forward_warp(
+            ones,
+            depth[:, t - 1 : t],
+            T_prev_to_curr,
+            K,
+            occlusion_tol=occlusion_tol,
+            min_depth=min_depth,
+        )
+        curr_valid = (depth[:, t : t + 1] > min_depth).float()
+        holes = (1.0 - mask) * curr_valid
+        hole_ratios.append(holes.mean())
+        denom = curr_valid.sum().clamp_min(1.0)
+        disocclusion_ratios.append(holes.sum() / denom)
+
+    return {
+        "warp_hole_ratio": torch.stack(hole_ratios).mean(),
+        "disocclusion_ratio": torch.stack(disocclusion_ratios).mean(),
+    }
+
+
+__all__ = [
+    "compute_metrics",
+    "mae_rho",
+    "temporal_stability",
+    "drift_metric",
+    "edge_boiling",
+    "warp_artifact_metrics",
+]

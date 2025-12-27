@@ -7,6 +7,9 @@ pip install ninja setuptools wheel packaging
 pip install --pre torch torchvision torchaudio --index-url https://download.pytorch.org/whl/nightly/cu130 -U
 pip install --no-build-isolation -U --pre --extra-index-url https://download.pytorch.org/whl/nightly/cu130 -e .
 
+#when reinstalling a certain package, eg:
+pip install --force-reinstall --no-deps "video-mamba @ git+https://github.com/tannerhoalst/VideoMamba@main"
+
 source get_pretrained_models.sh
 ```
 Visualization:
@@ -176,3 +179,68 @@ python scripts/confidence/eval_confidence_net.py \
   --seed 0
 ```
 Note: --ause-max-pixels only affects AUSE/curves; ECE/Brier/VR/hist are streaming-exact.
+
+SSM refiner pipeline commands
+
+Precompute SSM inputs (per prepared sequence, optional but recommended):
+```shell
+source .venv/bin/activate
+
+python scripts/ssm/precompute_ssm_inputs.py \
+  --seq-dir /mnt/vrdata/depth_ground_truth/hypersim_prepared_cam00/ai_001_001_cam_00 \
+  --prefix mono \
+  --confidence-subdir labels \
+  --rho-diff-scale 0.1 \
+  --compute-r-warp \
+  --compute-f-flicker \
+  --compute-c-final \
+  --occlusion-tol 0.01 \
+  --min-depth 0.0001
+```
+This writes to `<seq>/ssm/` and is consumed only when you pass `--use-precomputed-ssm` at train/eval time.
+
+Train (supervised Hypersim):
+```shell
+source .venv/bin/activate
+
+python scripts/ssm/build_ssm_manifests.py \
+  --out-dir manifests/ssm \
+  --hypersim-root /mnt/vrdata/depth_ground_truth/hypersim_prepared_cam00 \
+  --split-json /mnt/vrdata/depth_ground_truth/hypersim/splits/hypersim_80_scenes.json \
+  --out-prefix hypersim_ssm
+
+python scripts/ssm/train_ssm_refiner.py \
+  --manifest manifests/ssm/hypersim_ssm_train.json \
+  --epochs 5 \
+  --batch-size 1 \
+  --lr 2e-4 \
+  --clip-len 8 \
+  --stride 1 \
+  --use-precomputed-ssm \
+  --save-dir checkpoints/ssm
+```
+For streaming training, add `--streaming --chunk-size 16 --overlap 8`.
+
+Train (single sequence quick test):
+```shell
+source .venv/bin/activate
+
+python scripts/ssm/train_ssm_refiner.py \
+  --seq-dir /mnt/vrdata/depth_ground_truth/hypersim_prepared_cam00/ai_001_001_cam_00 \
+  --epochs 1 \
+  --batch-size 1 \
+  --clip-len 8 \
+  --use-precomputed-ssm
+```
+
+Evaluate (streaming inference metrics):
+```shell
+source .venv/bin/activate
+
+python scripts/ssm/eval_ssm_refiner.py \
+  --seq-dir /mnt/vrdata/depth_ground_truth/hypersim_prepared_cam00/ai_001_001_cam_00 \
+  --checkpoint checkpoints/ssm/ssm_refiner_epoch_001.pt \
+  --chunk-size 32 \
+  --overlap 8 \
+  --use-precomputed-ssm
+```

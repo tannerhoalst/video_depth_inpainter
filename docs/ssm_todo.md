@@ -98,18 +98,19 @@ No GT needed.
 
 ## 3. Data loader design (stream-safe)
 
-Mode A: windowed baseline (recommended first)
+Mode A: windowed warmup (debug-only)
 - sample clips of length T_clip = 8–16
 - reset state per clip
 - backprop through clip
 
-Mode B: true streaming (after baseline works)
-- iterate trajectories in order
+Mode B: true streaming (required; core architecture behavior)
+- iterate trajectories in order (per-sequence streaming)
 - chunk length T_chunk = 16–32 with overlap T_overlap = 8
 - maintain per-trajectory state dict:
   state[trajectory_id] = ssm_state
 - detach state between chunks (truncated BPTT)
 - reset state on trajectory boundary or discontinuity
+- allow periodic state decay to stabilize long sequences
 
 Key requirement:
 - never mix state across unrelated sequences.
@@ -356,7 +357,7 @@ Stage 1: supervised windowed training (Hypersim)
   - L_edge_static (small weight, e.g., λ_edge_static=0.05)
 - include structured corruption
 
-Stage 2: supervised streaming training (Hypersim)
+Stage 2: supervised streaming training (Hypersim) [required]
 - T_chunk=16–32 with overlap
 - per-trajectory state dict + truncated BPTT
 - add L_overlap
