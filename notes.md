@@ -1,51 +1,54 @@
-You are working in /mnt/vrdata/ml-depth-pro (workspace-write, no network).
-  Implement Mode B streaming training with persistent per‑trajectory SSM state
-  across batches (required in docs/ssm_todo.md). Keep Mode A as debug‑only (do not
-  remove it).
+  You are working in /mnt/vrdata/ml-depth-pro (workspace-write, no network). Build
+  a new inference module that runs the full pipeline on a video:
 
-  Context:
+  1. Depth Pro per frame
+  2. ConfidenceNet per frame (using pre-trained checkpoint + optional calibration)
+  3. SSM refiner full‑sequence refinement
+  4. Output per‑frame depth as .npy or .npz, and a visualization .mp4 (inferno
+     colormap)
 
-  - SSM model in src/ssm/model.py accepts ssm_state for streaming.
-  - Dataset in src/ssm/data.py returns clips; training helpers in src/ssm/
-    training.py; training script in scripts/ssm/train_ssm_refiner.py.
-  - Runtime streaming exists in src/ssm/runtime.py, but training does not carry
-    state across batches.
-  - We do NOT want automatic inference; use explicit flags.
+  Use visualization_scripts/video_depth_infer.py as a reference for MP4 encoding
+  (NVENC) and inferno colormap.
 
-  Task goals:
+  Requirements:
 
-  1. Persistent state per sequence across batches, keyed by trajectory/sequence id.
-  2. Chunked streaming: iterate frames in order, chunk size T_chunk with overlap
-     T_overlap.
-  3. State hygiene:
-      - detach state between chunks (truncated BPTT)
-      - reset state on trajectory boundary or discontinuity
-      - optional periodic state decay (e.g., every 256 frames)
-  4. Never mix state across unrelated sequences.
+  - Create a new folder, e.g. inference/ssm_refine_video/ with a single CLI script
+    (e.g. run_ssm_refiner_video.py) and any helpers.
+  - The script should accept:
+      - --video, --out-dir, --gpu-id
+      - Depth Pro options (precision/compile)
+      - ConfidenceNet checkpoint path (--confnet-ckpt) and optional calibration
+        JSON (--confnet-calibration)
+      - SSM refiner checkpoint path (--ssm-ckpt)
+      - output format choice (--format npy|npz|mp4|both)
+      - option to save intermediate maps (depth, confidence)
+  - Pipeline:
+      - Decode video (reuse VPF in visualization_scripts/video_depth_infer.py or
+        fall back to frame extraction).
+      - Run Depth Pro on each frame → depth (meters) and invdepth.
+      - For ConfidenceNet: build features using
+        confidence.utils.conf_features.build_confidence_feature_stack (needs
+        triplets t-1,t,t+1). Use border handling by duplicating edge frames.
+      - Run ConfidenceNet → c_depth/c_covis/e_u; apply calibration if provided
+        using confidence.utils.conf_calibration.apply_calibration.
+      - Build SSMInputs with rho_pro, conf_depth, conf_covis, err_u (from e_u),
+        f_flicker and r_warp as zeros (unless you want to compute them).
+      - Run SSMRefiner on full sequence (no chunking) using the new full‑sequence
+        training/inference behavior.
+      - Save refined depth (meters) per frame to .npy or .npz.
+      - Create an inferno MP4 visualization of refined depth (like
+        video_depth_infer.py does).
 
-  Implementation ideas:
+  Notes:
 
-  - Add a streaming dataset or sampler that yields ordered chunks and includes a
-    stable sequence_id (and optionally frame_start/frame_end) per sample. See src/
-    confidence/data/multi_sampler.py for inspiration.
-  - Keep a state dict keyed by sequence_id in the training loop.
-  - Ensure batch handling is defined: either (a) batches contain a single
-    sequence_id, or (b) loop per sample and update state dict accordingly.
-  - Update scripts/ssm/train_ssm_refiner.py so --streaming uses persistent state
-    across batches (not just chunked inference within a batch).
-  - Keep overlap consistency loss (loss_overlap) for consecutive chunks from the
-    same sequence.
-
-  Constraints:
-
-  - No network access or downloads.
-  - Keep changes localized; don’t break current non‑streaming training.
-  - Preserve existing CLI flags; add minimal new flags if needed (--state-decay,
-    --state-decay-interval, --streaming-state, --debug-windowed).
+  - Inputs for SSM are in inverse depth rho (1/(depth+eps)).
+  - For visualization, use refined depth 1/(rho+eps) to get meters.
+  - Use SSMRefinerConfig() and load from checkpoint.
+  - Keep it explicit: no auto inference without flags.
+  - Keep non‑streaming (full sequence) logic.
 
   Deliverables:
 
-  - Code changes implementing persistent ssm_state across batches.
-  - Update any relevant docstrings/comments if needed.
-  - No new training loops beyond what’s required; focus on state plumbing and
-    dataloader/sampler behavior.
+  - New folder + script.
+  - Any minimal helper functions or reuse of existing code.
+  - Update docstring/comments if needed.

@@ -180,6 +180,9 @@ python scripts/confidence/eval_confidence_net.py \
 ```
 Note: --ause-max-pixels only affects AUSE/curves; ECE/Brier/VR/hist are streaming-exact.
 
+
+
+
 SSM refiner pipeline commands
 
 Precompute SSM inputs (per prepared sequence, optional but recommended):
@@ -198,6 +201,7 @@ python scripts/ssm/precompute_ssm_inputs.py \
   --min-depth 0.0001
 ```
 This writes to `<seq>/ssm/` and is consumed only when you pass `--use-precomputed-ssm` at train/eval time.
+`--compute-c-final` is optional and not required for training.
 
 Train (supervised Hypersim):
 ```shell
@@ -214,12 +218,13 @@ python scripts/ssm/train_ssm_refiner.py \
   --epochs 5 \
   --batch-size 1 \
   --lr 2e-4 \
-  --clip-len 8 \
-  --stride 1 \
+  --clip-len 1000000 \
   --use-precomputed-ssm \
   --save-dir checkpoints/ssm
 ```
-For streaming training, add `--streaming --chunk-size 16 --overlap 8`.
+`--clip-len` is set large to cover full sequences; adjust if memory is limited.
+Checkpointing is enabled by default; pass `--no-checkpoint-temporal` to disable.
+Full-sequence training runs with `batch-size 1`.
 
 Train (single sequence quick test):
 ```shell
@@ -229,18 +234,16 @@ python scripts/ssm/train_ssm_refiner.py \
   --seq-dir /mnt/vrdata/depth_ground_truth/hypersim_prepared_cam00/ai_001_001_cam_00 \
   --epochs 1 \
   --batch-size 1 \
-  --clip-len 8 \
+  --clip-len 1000000 \
   --use-precomputed-ssm
 ```
 
-Evaluate (streaming inference metrics):
+Evaluate (full-sequence inference metrics):
 ```shell
 source .venv/bin/activate
 
 python scripts/ssm/eval_ssm_refiner.py \
   --seq-dir /mnt/vrdata/depth_ground_truth/hypersim_prepared_cam00/ai_001_001_cam_00 \
   --checkpoint checkpoints/ssm/ssm_refiner_epoch_001.pt \
-  --chunk-size 32 \
-  --overlap 8 \
   --use-precomputed-ssm
 ```

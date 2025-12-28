@@ -34,3 +34,4 @@ class SSMRefinerConfig:
     guided_filter_eps: float = 1e-3
     guided_filter_pad: str = "reflect"
     luma_weights: Tuple[float, float, float] = (0.2989, 0.5870, 0.1140)
+    temporal_checkpoint: bool = False

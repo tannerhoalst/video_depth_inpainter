@@ -19,8 +19,8 @@ from ssm import (
     SSMSequence,
 )
 from ssm.corruption import SSMCorruptionConfig
-from ssm.losses import compute_real_video_losses, compute_supervised_losses, loss_overlap
-from ssm.training import SSMTrainingConfig, train_step
+from ssm.losses import compute_real_video_losses, compute_supervised_losses
+from ssm.training import train_step
 
 
 def parse_args() -> argparse.Namespace:
@@ -30,14 +30,14 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--epochs", type=int, default=5)
     p.add_argument("--batch-size", type=int, default=1)
     p.add_argument("--lr", type=float, default=2e-4)
-    p.add_argument("--clip-len", type=int, default=8)
-    p.add_argument("--stride", type=int, default=1)
-    p.add_argument("--no-random-start", action="store_true")
-    p.add_argument("--streaming", action="store_true")
-    p.add_argument("--chunk-size", type=int, default=16)
-    p.add_argument("--overlap", type=int, default=8)
+    p.add_argument("--clip-len", type=int, default=1_000_000)
     p.add_argument("--save-dir", type=Path, default=Path("checkpoints/ssm"))
     p.add_argument("--device", type=str, default="cuda" if torch.cuda.is_available() else "cpu")
+    p.add_argument(
+        "--no-checkpoint-temporal",
+        action="store_true",
+        help="Disable temporal-core checkpointing (enabled by default).",
+    )
     p.add_argument("--real-video", action="store_true", help="Use real-video losses (no GT).")
     p.add_argument("--confidence-subdir", default="labels")
     p.add_argument("--confidence-prefix", default="mono")
@@ -115,8 +115,8 @@ def main() -> None:
             )
         cfg = SSMClipDatasetConfig(
             clip_len=args.clip_len,
-            stride=args.stride,
-            random_start=not args.no_random_start,
+            stride=1,
+            random_start=False,
             include_depth_gt=not args.real_video,
             confidence_subdir=args.confidence_subdir,
             confidence_prefix=args.confidence_prefix,
@@ -127,19 +127,23 @@ def main() -> None:
         datasets.append(SSMClipDataset(seq, cfg))
 
     dataset = datasets[0] if len(datasets) == 1 else ConcatDataset(datasets)
-    loader = DataLoader(dataset, batch_size=args.batch_size, shuffle=True, num_workers=0)
+    batch_size = args.batch_size
+    if batch_size != 1:
+        print("Full-sequence training expects batch_size=1; overriding to 1.")
+        batch_size = 1
+    loader = DataLoader(dataset, batch_size=batch_size, shuffle=True, num_workers=0)
 
-    model = SSMRefiner(SSMRefinerConfig()).to(device)
+    model_cfg = SSMRefinerConfig(temporal_checkpoint=not args.no_checkpoint_temporal)
+    model = SSMRefiner(model_cfg).to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr)
     loss_cfg = SSMLossConfig()
-    train_cfg = SSMTrainingConfig(chunk_size=args.chunk_size, overlap=args.overlap, device=device)
 
-    def loss_fn(*, rho_final, delta_rho_guided, batch, overlap_pairs):
+    def loss_fn(*, rho_final, delta_rho_guided, batch):
         conf_depth = batch["conf_depth"]
         conf_covis = batch["conf_covis"]
         c_final = conf_depth * conf_covis
         if args.real_video:
-            return compute_real_video_losses(
+            losses = compute_real_video_losses(
                 rho_final=rho_final,
                 rho_pro=batch["rho_pro"],
                 delta_rho_guided=delta_rho_guided,
@@ -147,32 +151,27 @@ def main() -> None:
                 c_final=c_final,
                 cfg=loss_cfg,
             )
-        depth_gt = batch["depth_gt"]
-        rho_gt = torch.zeros_like(depth_gt)
-        valid = depth_gt > 0
-        rho_gt[valid] = 1.0 / (depth_gt[valid] + 1e-8)
-        losses = compute_supervised_losses(
-            rho_final=rho_final,
-            rho_pro=batch["rho_pro"],
-            rho_gt=rho_gt,
-            depth_gt=depth_gt,
-            delta_rho_guided=delta_rho_guided,
-            rgb=batch["rgb"],
-            c_final=c_final,
-            m_gt=batch.get("m_gt"),
-            m_covis_prev=batch.get("m_covis_prev"),
-            f_flicker=batch.get("f_flicker"),
-            poses=batch.get("poses"),
-            K=batch.get("K"),
-            cfg=loss_cfg,
-        )
-        if overlap_pairs and batch.get("m_gt") is not None:
-            overlap_losses = []
-            for a, b, (s, e) in overlap_pairs:
-                m_gt = batch["m_gt"][:, s:e]
-                overlap_losses.append(loss_overlap(a, b, m_gt))
-            losses["overlap"] = torch.stack(overlap_losses).mean()
-            losses["total"] = losses["total"] + loss_cfg.lambda_overlap * losses["overlap"]
+        else:
+            depth_gt = batch["depth_gt"]
+            rho_gt = torch.zeros_like(depth_gt)
+            valid = depth_gt > 0
+            rho_gt[valid] = 1.0 / (depth_gt[valid] + 1e-8)
+            losses = compute_supervised_losses(
+                rho_final=rho_final,
+                rho_pro=batch["rho_pro"],
+                rho_gt=rho_gt,
+                depth_gt=depth_gt,
+                delta_rho_guided=delta_rho_guided,
+                rgb=batch["rgb"],
+                c_final=c_final,
+                m_gt=batch.get("m_gt"),
+                m_covis_prev=batch.get("m_covis_prev"),
+                f_flicker=batch.get("f_flicker"),
+                poses=batch.get("poses"),
+                K=batch.get("K"),
+                cfg=loss_cfg,
+            )
+
         return losses
 
     args.save_dir.mkdir(parents=True, exist_ok=True)
@@ -186,8 +185,6 @@ def main() -> None:
                 batch,
                 loss_fn,
                 optimizer,
-                train_cfg,
-                use_chunked=args.streaming,
             )
             for k, v in losses.items():
                 running[k] = running.get(k, 0.0) + float(v.detach().cpu())
@@ -198,7 +195,7 @@ def main() -> None:
         ckpt = {
             "model": model.state_dict(),
             "epoch": epoch + 1,
-            "config": SSMRefinerConfig(),
+            "config": model_cfg,
         }
         torch.save(ckpt, args.save_dir / f"ssm_refiner_epoch_{epoch+1:03d}.pt")
 

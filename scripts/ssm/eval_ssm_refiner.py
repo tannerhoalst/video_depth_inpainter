@@ -18,8 +18,6 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--seq-dir", type=Path, required=True)
     p.add_argument("--checkpoint", type=Path, required=True)
     p.add_argument("--device", type=str, default="cuda" if torch.cuda.is_available() else "cpu")
-    p.add_argument("--chunk-size", type=int, default=32)
-    p.add_argument("--overlap", type=int, default=8)
     p.add_argument("--confidence-subdir", default="labels")
     p.add_argument("--use-precomputed-ssm", action="store_true", help="Load r_warp/f_flicker from seq/ssm.")
     return p.parse_args()
@@ -44,8 +42,8 @@ def main() -> None:
     )
 
     cfg = SSMClipDatasetConfig(
-        clip_len=10_000,
-        stride=10_000,
+        clip_len=1_000_000,
+        stride=1,
         random_start=False,
         confidence_subdir=args.confidence_subdir,
         use_precomputed_ssm=args.use_precomputed_ssm,
@@ -60,7 +58,7 @@ def main() -> None:
     model.eval()
 
     inputs = build_inputs_from_batch(batch)
-    runtime_cfg = SSMRuntimeConfig(chunk_size=args.chunk_size, overlap=args.overlap)
+    runtime_cfg = SSMRuntimeConfig()
     rho_final, _ = refine_sequence(model, inputs, runtime_cfg, c_final=batch["conf_depth"] * batch["conf_covis"])
 
     depth_gt = batch.get("depth_gt")

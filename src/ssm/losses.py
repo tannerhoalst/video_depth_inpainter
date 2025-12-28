@@ -18,7 +18,6 @@ class SSMLossConfig:
     lambda_drift: float = 0.1
     lambda_smooth: float = 0.1
     lambda_edge_align: float = 0.1
-    lambda_overlap: float = 0.1
     lambda_edge_static: float = 0.05
     lambda_static: float = 1.0
     lambda_anchor_real: float = 1.0
@@ -207,11 +206,6 @@ def loss_edge_static(rho_final: Tensor, rgb: Tensor, cfg: SSMLossConfig) -> Tens
     return _masked_mean(delta, m_edge_stable)
 
 
-def loss_overlap(rho_a: Tensor, rho_b: Tensor, m_gt: Optional[Tensor]) -> Tensor:
-    diff = (rho_a - rho_b).abs()
-    return _masked_mean(diff, m_gt)
-
-
 def loss_static(rho_final: Tensor, rgb: Tensor, cfg: SSMLossConfig) -> Tensor:
     if rho_final.shape[1] < 2:
         return rho_final.new_tensor(0.0)
@@ -292,5 +286,4 @@ __all__ = [
     "SSMLossConfig",
     "compute_supervised_losses",
     "compute_real_video_losses",
-    "loss_overlap",
 ]

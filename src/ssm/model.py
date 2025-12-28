@@ -6,6 +6,7 @@ from typing import Optional, Sequence, Tuple
 import torch
 from torch import nn
 from torch.nn import functional as F
+from torch.utils import checkpoint as ckpt
 from timm.layers import DropPath
 
 from .config import SSMRefinerConfig
@@ -309,6 +310,13 @@ class SSMRefiner(nn.Module):
         else:
             self.guided_upsampler = BilinearUpsampler(mode=config.guided_upsample_mode)
 
+    @staticmethod
+    def _checkpoint(fn, *args):
+        try:
+            return ckpt.checkpoint(fn, *args, use_reentrant=False)
+        except TypeError:
+            return ckpt.checkpoint(fn, *args)
+
     def init_ssm_state(
         self,
         batch_size: int,
@@ -349,7 +357,18 @@ class SSMRefiner(nn.Module):
                 dtype=tokens.dtype,
             )
 
-        tokens, state = self.temporal_core(tokens, ssm_state=state)
+        use_checkpoint = (
+            self.config.temporal_checkpoint
+            and self.training
+            and torch.is_grad_enabled()
+            and state is None
+            and not return_state
+        )
+        if use_checkpoint:
+            tokens = self._checkpoint(lambda x: self.temporal_core(x, ssm_state=None)[0], tokens)
+            state = None
+        else:
+            tokens, state = self.temporal_core(tokens, ssm_state=state)
         tokens = tokens.reshape(bsz, num_tokens, time, embed_dim).permute(0, 2, 1, 3)
         features = self.patchify.unpatchify(tokens, meta)
 

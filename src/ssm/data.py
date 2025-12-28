@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 import torch
@@ -338,5 +338,8 @@ class SSMClipDataset(Dataset):
             generator.manual_seed(int(self.cfg.corruption_seed) + int(index))
         return apply_corruption(rho_seq, self.cfg.corruption, generator=generator)
 
-
-__all__ = ["SSMSequence", "SSMClipDataset", "SSMClipDatasetConfig"]
+__all__ = [
+    "SSMSequence",
+    "SSMClipDataset",
+    "SSMClipDatasetConfig",
+]
