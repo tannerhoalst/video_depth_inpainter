@@ -6,6 +6,7 @@ import argparse
 from pathlib import Path
 
 import torch
+from tqdm import tqdm
 
 from ssm import SSMClipDataset, SSMClipDatasetConfig, SSMRefiner, SSMRefinerConfig, SSMSequence
 from ssm.metrics import compute_metrics
@@ -49,11 +50,17 @@ def main() -> None:
         use_precomputed_ssm=args.use_precomputed_ssm,
     )
     dataset = SSMClipDataset(seq, cfg)
-    batch = dataset[0]
+    for _ in tqdm(range(1), desc="Loading clip"):
+        batch = dataset[0]
+    batch = {k: (v.unsqueeze(0) if isinstance(v, torch.Tensor) else v) for k, v in batch.items()}
     batch = {k: (v.to(device) if isinstance(v, torch.Tensor) else v) for k, v in batch.items()}
 
     model = SSMRefiner(SSMRefinerConfig()).to(device)
-    ckpt = torch.load(args.checkpoint, map_location="cpu")
+    if hasattr(torch.serialization, "safe_globals"):
+        with torch.serialization.safe_globals([SSMRefinerConfig]):
+            ckpt = torch.load(args.checkpoint, map_location="cpu")
+    else:
+        ckpt = torch.load(args.checkpoint, map_location="cpu")
     model.load_state_dict(ckpt["model"], strict=False)
     model.eval()
 

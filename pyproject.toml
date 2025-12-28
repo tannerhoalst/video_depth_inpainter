@@ -19,6 +19,7 @@ dependencies = [
     "imageio>=2.37.0",
     "scipy>=1.15.0",
     "ninja>=1.13.0",
+    "tqdm>=4.67.1",
     "transformers @ git+https://github.com/huggingface/transformers",
     "xformers @ git+https://github.com/facebookresearch/xformers.git@main",
 

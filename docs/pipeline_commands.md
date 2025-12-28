@@ -9,6 +9,8 @@ pip install --no-build-isolation -U --pre --extra-index-url https://download.pyt
 
 #when reinstalling a certain package, eg:
 pip install --force-reinstall --no-deps "video-mamba @ git+https://github.com/tannerhoalst/VideoMamba@main"
+#example two:
+python -m pip install --no-build-isolation -e ".[dev]"
 
 source get_pretrained_models.sh
 ```
@@ -219,23 +221,11 @@ python scripts/ssm/train_ssm_refiner.py \
   --batch-size 1 \
   --lr 2e-4 \
   --clip-len 1000000 \
+  --chunk-len 128 \
+  --amp \
+  --amp-dtype bf16 \
   --use-precomputed-ssm \
   --save-dir checkpoints/ssm
-```
-`--clip-len` is set large to cover full sequences; adjust if memory is limited.
-Checkpointing is enabled by default; pass `--no-checkpoint-temporal` to disable.
-Full-sequence training runs with `batch-size 1`.
-
-Train (single sequence quick test):
-```shell
-source .venv/bin/activate
-
-python scripts/ssm/train_ssm_refiner.py \
-  --seq-dir /mnt/vrdata/depth_ground_truth/hypersim_prepared_cam00/ai_001_001_cam_00 \
-  --epochs 1 \
-  --batch-size 1 \
-  --clip-len 1000000 \
-  --use-precomputed-ssm
 ```
 
 Evaluate (full-sequence inference metrics):

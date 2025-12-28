@@ -110,22 +110,25 @@ def forward_warp(
     idx = (v_int * out_w + u_int).reshape(bsz, -1)
     z_flat = z.reshape(bsz, -1)
     value_flat = value_prev.reshape(bsz, -1)
+    scatter_dtype = value_flat.dtype
+    if z_flat.dtype != scatter_dtype:
+        z_flat = z_flat.to(scatter_dtype)
 
     idx = torch.where(valid_proj.reshape(bsz, -1), idx, torch.zeros_like(idx))
     z_flat = torch.where(valid_proj.reshape(bsz, -1), z_flat, torch.full_like(z_flat, float("inf")))
     value_flat = torch.where(valid_proj.reshape(bsz, -1), value_flat, torch.zeros_like(value_flat))
 
-    min_z = torch.full((bsz, out_h * out_w), float("inf"), device=device, dtype=dtype)
+    min_z = torch.full((bsz, out_h * out_w), float("inf"), device=device, dtype=scatter_dtype)
     min_z = min_z.scatter_reduce(1, idx, z_flat, reduce="amin", include_self=True)
     z_min_at_idx = min_z.gather(1, idx)
     keep = z_flat <= (z_min_at_idx + occlusion_tol)
 
     value_kept = torch.where(keep, value_flat, torch.zeros_like(value_flat))
-    out = torch.zeros((bsz, out_h * out_w), device=device, dtype=dtype)
+    out = torch.zeros((bsz, out_h * out_w), device=device, dtype=scatter_dtype)
     out = out.scatter_reduce(1, idx, value_kept, reduce="amax", include_self=True)
 
-    mask = torch.zeros((bsz, out_h * out_w), device=device, dtype=dtype)
-    mask = mask.scatter_reduce(1, idx, keep.float(), reduce="amax", include_self=True)
+    mask = torch.zeros((bsz, out_h * out_w), device=device, dtype=scatter_dtype)
+    mask = mask.scatter_reduce(1, idx, keep.to(scatter_dtype), reduce="amax", include_self=True)
 
     out = out.reshape(bsz, 1, out_h, out_w)
     mask = mask.reshape(bsz, 1, out_h, out_w)

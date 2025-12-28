@@ -9,6 +9,7 @@ from typing import Dict, List
 
 import torch
 from torch.utils.data import ConcatDataset, DataLoader
+from tqdm import tqdm
 
 from ssm import (
     SSMClipDataset,
@@ -31,6 +32,19 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--batch-size", type=int, default=1)
     p.add_argument("--lr", type=float, default=2e-4)
     p.add_argument("--clip-len", type=int, default=1_000_000)
+    p.add_argument(
+        "--chunk-len",
+        type=int,
+        default=0,
+        help="Chunk length for truncated BPTT (0 disables chunking).",
+    )
+    p.add_argument("--amp", action="store_true", help="Enable automatic mixed precision.")
+    p.add_argument(
+        "--amp-dtype",
+        choices=["fp16", "bf16"],
+        default="bf16",
+        help="AMP dtype to use when --amp is set.",
+    )
     p.add_argument("--save-dir", type=Path, default=Path("checkpoints/ssm"))
     p.add_argument("--device", type=str, default="cuda" if torch.cuda.is_available() else "cpu")
     p.add_argument(
@@ -137,6 +151,9 @@ def main() -> None:
     model = SSMRefiner(model_cfg).to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr)
     loss_cfg = SSMLossConfig()
+    use_amp = args.amp and device.type == "cuda"
+    amp_dtype = torch.bfloat16 if args.amp_dtype == "bf16" else torch.float16
+    scaler = torch.amp.GradScaler("cuda", enabled=use_amp and amp_dtype == torch.float16)
 
     def loss_fn(*, rho_final, delta_rho_guided, batch):
         conf_depth = batch["conf_depth"]
@@ -178,16 +195,25 @@ def main() -> None:
 
     for epoch in range(args.epochs):
         running = {}
-        for batch in loader:
-            batch = {k: (v.to(device) if isinstance(v, torch.Tensor) else v) for k, v in batch.items()}
+        loader_iter = tqdm(loader, total=len(loader), desc=f"Epoch {epoch+1}/{args.epochs}")
+        for step, batch in enumerate(loader_iter, start=1):
             losses = train_step(
                 model,
                 batch,
                 loss_fn,
                 optimizer,
+                chunk_len=args.chunk_len if args.chunk_len > 0 else None,
+                device=device,
+                use_amp=use_amp,
+                amp_dtype=amp_dtype,
+                scaler=scaler,
             )
             for k, v in losses.items():
                 running[k] = running.get(k, 0.0) + float(v.detach().cpu())
+            if step % 5 == 0 or step == len(loader):
+                denom = max(1, step)
+                summary = {k: v / denom for k, v in running.items()}
+                loader_iter.set_postfix({k: f"{v:.4f}" for k, v in summary.items()})
         denom = max(1, len(loader))
         summary = {k: v / denom for k, v in running.items()}
         print(f"Epoch {epoch+1}/{args.epochs}: {summary}")
