@@ -31,7 +31,6 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--epochs", type=int, default=5)
     p.add_argument("--batch-size", type=int, default=1)
     p.add_argument("--lr", type=float, default=2e-4)
-    p.add_argument("--clip-len", type=int, default=1_000_000)
     p.add_argument(
         "--chunk-len",
         type=int,
@@ -127,8 +126,9 @@ def main() -> None:
                 edge_jitter_std=args.corrupt_edge_std,
                 breathing_std=args.corrupt_breathing_std,
             )
+        clip_len = 1_000_000
         cfg = SSMClipDatasetConfig(
-            clip_len=args.clip_len,
+            clip_len=clip_len,
             stride=1,
             random_start=False,
             include_depth_gt=not args.real_video,

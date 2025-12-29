@@ -220,15 +220,25 @@ class TemporalMambaCore(nn.Module):
         return states
 
     def forward(
-        self, x: torch.Tensor, ssm_state: Optional[Sequence[torch.Tensor]] = None
+        self,
+        x: torch.Tensor,
+        ssm_state: Optional[Sequence[torch.Tensor]] = None,
+        inference_params: Optional[object] = None,
     ) -> Tuple[torch.Tensor, Optional[Sequence[torch.Tensor]]]:
+        if inference_params is not None and ssm_state is not None:
+            raise ValueError("Provide either inference_params or ssm_state, not both.")
         residual = None
         hidden_states = x
         for idx, layer in enumerate(self.layers):
-            layer_state = self._get_layer_state(ssm_state, idx)
-            hidden_states, residual = layer(
-                hidden_states, residual, inference_params=None, ssm_state=layer_state
-            )
+            if inference_params is not None:
+                hidden_states, residual = layer(
+                    hidden_states, residual, inference_params=inference_params, ssm_state=None
+                )
+            else:
+                layer_state = self._get_layer_state(ssm_state, idx)
+                hidden_states, residual = layer(
+                    hidden_states, residual, inference_params=None, ssm_state=layer_state
+                )
         if not self.fused_add_norm:
             if residual is None:
                 residual = hidden_states
@@ -337,7 +347,10 @@ class SSMRefiner(nn.Module):
         inputs: SSMInputs,
         ssm_state: Optional[Sequence[torch.Tensor]] = None,
         return_state: bool = False,
+        inference_params: Optional[object] = None,
     ) -> SSMRefinerOutput | Tuple[SSMRefinerOutput, Optional[Sequence[torch.Tensor]]]:
+        if inference_params is not None and (return_state or ssm_state is not None):
+            raise ValueError("inference_params is mutually exclusive with ssm_state/return_state.")
         x_low, pack = self._pack_inputs(inputs)
         bsz, time, _, height_low, width_low = x_low.shape
 
@@ -349,8 +362,8 @@ class SSMRefiner(nn.Module):
         bsz, time, num_tokens, embed_dim = tokens.shape
         tokens = tokens.permute(0, 2, 1, 3).reshape(bsz * num_tokens, time, embed_dim)
 
-        state = ssm_state
-        if state is None and return_state:
+        state = ssm_state if inference_params is None else None
+        if state is None and return_state and inference_params is None:
             state = self.temporal_core.init_ssm_state(
                 batch_size=bsz * num_tokens,
                 device=tokens.device,
@@ -363,12 +376,13 @@ class SSMRefiner(nn.Module):
             and torch.is_grad_enabled()
             and state is None
             and not return_state
+            and inference_params is None
         )
         if use_checkpoint:
             tokens = self._checkpoint(lambda x: self.temporal_core(x, ssm_state=None)[0], tokens)
             state = None
         else:
-            tokens, state = self.temporal_core(tokens, ssm_state=state)
+            tokens, state = self.temporal_core(tokens, ssm_state=state, inference_params=inference_params)
         tokens = tokens.reshape(bsz, num_tokens, time, embed_dim).permute(0, 2, 1, 3)
         features = self.patchify.unpatchify(tokens, meta)
 

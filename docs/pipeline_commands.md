@@ -216,24 +216,51 @@ python scripts/ssm/build_ssm_manifests.py \
   --out-prefix hypersim_ssm
 
 python scripts/ssm/train_ssm_refiner.py \
-  --manifest manifests/ssm/hypersim_ssm_train.json \
-  --epochs 5 \
+  --seq-dir /mnt/vrdata/depth_ground_truth/hypersim_prepared_cam00/ai_055_007_cam_00 \
+  --epochs 1 \
   --batch-size 1 \
-  --lr 2e-4 \
-  --clip-len 1000000 \
-  --chunk-len 128 \
+  --chunk-len 0 \
   --amp \
   --amp-dtype bf16 \
   --use-precomputed-ssm \
   --save-dir checkpoints/ssm
 ```
 
-Evaluate (full-sequence inference metrics):
+Train (streaming windows with state carry):
+```shell
+source .venv/bin/activate
+
+python scripts/ssm/train_ssm_refiner_streaming.py \
+  --seq-dir /mnt/vrdata/depth_ground_truth/hypersim_prepared_cam00/ai_055_007_cam_00 \
+  --epochs 1 \
+  --batch-size 1 \
+  --chunk-len 0 \
+  --amp \
+  --amp-dtype bf16 \
+  --use-precomputed-ssm \
+  --save-dir checkpoints/ssm
+```
+The streaming trainer auto-sizes the window from available GPU memory (probe on the first sequence).
+
+Evaluate (streaming inference metrics):
 ```shell
 source .venv/bin/activate
 
 python scripts/ssm/eval_ssm_refiner.py \
   --seq-dir /mnt/vrdata/depth_ground_truth/hypersim_prepared_cam00/ai_001_001_cam_00 \
   --checkpoint checkpoints/ssm/ssm_refiner_epoch_001.pt \
-  --use-precomputed-ssm
+  --use-precomputed-ssm \
+  --device cuda \
+  --streaming
+```
+
+Determinism check (streaming vs full-sequence):
+```shell
+source .venv/bin/activate
+
+python scripts/ssm/check_ssm_streaming_determinism.py \
+  --seq-dir /mnt/vrdata/depth_ground_truth/hypersim_prepared_cam00/ai_001_001_cam_00 \
+  --checkpoint checkpoints/ssm/ssm_refiner_epoch_001.pt \
+  --use-precomputed-ssm \
+  --device cuda
 ```

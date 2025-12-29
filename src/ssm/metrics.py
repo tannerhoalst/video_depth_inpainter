@@ -28,6 +28,39 @@ def temporal_stability(rho_pred: Tensor, mask: Optional[Tensor] = None) -> Tenso
     return (diff * m).sum() / denom
 
 
+def motion_compensated_temporal_stability(
+    rho_pred: Tensor,
+    depth_ref: Tensor,
+    poses: Tensor,
+    K: Tensor,
+    *,
+    mask: Optional[Tensor] = None,
+    m_covis_prev: Optional[Tensor] = None,
+    occlusion_tol: float = 0.01,
+    min_depth: float = 1e-4,
+) -> Tensor:
+    if rho_pred.shape[1] < 2:
+        return rho_pred.new_tensor(0.0)
+    warped = _compute_temporal_warp(
+        rho_pred,
+        depth_ref,
+        poses,
+        K,
+        occlusion_tol=occlusion_tol,
+        min_depth=min_depth,
+    )
+    diff = (rho_pred[:, 1:] - warped[:, 1:]).abs()
+    w = None
+    if mask is not None:
+        w = mask[:, 1:]
+    if m_covis_prev is not None:
+        w = m_covis_prev[:, 1:] if w is None else w * m_covis_prev[:, 1:]
+    if w is None:
+        return diff.mean()
+    denom = w.sum().clamp_min(1.0)
+    return (diff * w).sum() / denom
+
+
 def drift_metric(rho_pred: Tensor, mask: Optional[Tensor] = None) -> Tensor:
     if mask is None:
         mask = torch.ones_like(rho_pred)
@@ -47,6 +80,32 @@ def edge_boiling(rho_pred: Tensor, rgb: Tensor, edge_tau: float = 0.05, edge_del
     return (delta * m_stable).sum() / denom
 
 
+def _compute_temporal_warp(
+    value_seq: Tensor,
+    depth_seq: Tensor,
+    poses: Tensor,
+    K: Tensor,
+    occlusion_tol: float = 0.01,
+    min_depth: float = 1e-4,
+) -> Tensor:
+    _, time, _, _ = value_seq.shape
+    warped = torch.zeros_like(value_seq)
+    for t in range(1, time):
+        T_prev_to_curr = relative_transform(poses[:, t - 1], poses[:, t])
+        value_prev = value_seq[:, t - 1 : t]
+        depth_prev = depth_seq[:, t - 1 : t]
+        warp, _ = forward_warp(
+            value_prev,
+            depth_prev,
+            T_prev_to_curr,
+            K,
+            occlusion_tol=occlusion_tol,
+            min_depth=min_depth,
+        )
+        warped[:, t : t + 1] = warp
+    return warped
+
+
 def compute_metrics(
     rho_pred: Tensor,
     rho_gt: Optional[Tensor] = None,
@@ -54,11 +113,22 @@ def compute_metrics(
     rgb: Optional[Tensor] = None,
     poses: Optional[Tensor] = None,
     K: Optional[Tensor] = None,
+    depth_ref: Optional[Tensor] = None,
+    m_covis_prev: Optional[Tensor] = None,
 ) -> Dict[str, Tensor]:
     metrics: Dict[str, Tensor] = {}
     if rho_gt is not None:
         metrics["mae_rho"] = mae_rho(rho_pred, rho_gt, mask)
     metrics["temporal_stability"] = temporal_stability(rho_pred, mask)
+    if poses is not None and K is not None and depth_ref is not None:
+        metrics["temporal_stability_mc"] = motion_compensated_temporal_stability(
+            rho_pred,
+            depth_ref,
+            poses,
+            K,
+            mask=mask,
+            m_covis_prev=m_covis_prev,
+        )
     metrics["drift"] = drift_metric(rho_pred, mask)
     if rgb is not None:
         metrics["edge_boiling"] = edge_boiling(rho_pred, rgb)
@@ -105,6 +175,7 @@ __all__ = [
     "compute_metrics",
     "mae_rho",
     "temporal_stability",
+    "motion_compensated_temporal_stability",
     "drift_metric",
     "edge_boiling",
     "warp_artifact_metrics",

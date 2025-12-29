@@ -52,3 +52,46 @@
   - New folder + script.
   - Any minimal helper functions or reuse of existing code.
   - Update docstring/comments if needed.
+
+
+
+________________________________________________________________________________________________________
+
+
+
+  Remaining work / improvements to hit objectives
+- Add motion‑compensated temporal stability metric (goal 1/2) and baseline comparisons (Depth Pro, EMA).
+- Add state decay + reset logic (goal 4/10).
+
+
+Implement a streaming dataset + new script scripts/ssm/train_ssm_refiner_streaming.py, keep full‑sequence in the existing script, and remove --clip-len
+
+________________________________________________________________________________________________________
+
+q: 
+so if we train on clips that are only 100 frames, or approximatly 3.x seconds, do you think that will still be able to generalize 
+to longer clips, when we want to run video depth estimation on clips that are multiple minutes? or should i look into finding longer 
+datasets?
+
+a:
+Short clips can still generalize to long videos for local temporal refinement (flicker reduction, residual correction) because most cues are short‑range. But long‑run stability (drift, slow bias, state
+  saturation) is not guaranteed if you never train on long sequences.
+
+  What to expect with 100‑frame training:
+
+  - Good at short‑term smoothing and motion consistency.
+  - Risk of long‑term drift or state “memory effects” over minutes.
+
+  You don’t necessarily need longer GT datasets, but you should add long real‑video self‑training (Stage 3 in docs/ssm_todo.md) to teach stability over minutes:
+
+  - Use unlabeled long clips.
+  - Losses: L_static, L_edge_static, strong anchor/res‑gate.
+  - This specifically targets edge boiling and drift over long runs.
+
+  So: training on 100‑frame Hypersim is fine for core behavior, but I’d still add long real‑video self‑training and long‑run evals before trusting multi‑minute outputs. If you want, I can help set up a
+  long‑clip evaluation script or a self‑training loop that streams through real footage.
+
+
+
+  __________________________________________________________________________________________________________
+

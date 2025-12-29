@@ -49,6 +49,27 @@ class SSMClipDatasetConfig:
     device: Optional[torch.device] = None
 
 
+@dataclass
+class SSMStreamingDatasetConfig:
+    window_len: int = 16
+    stride: int = 1
+    max_samples: Optional[int] = None
+    confidence_subdir: str = "labels"
+    confidence_prefix: str = "mono"
+    rho_diff_scale: float = 0.1
+    occlusion_tol: float = 0.01
+    min_depth: float = 1e-4
+    include_rgb: bool = True
+    include_depth_gt: bool = True
+    include_masks: bool = True
+    compute_r_warp: bool = True
+    compute_f_flicker: bool = True
+    use_precomputed_ssm: bool = False
+    corruption: Optional[SSMCorruptionConfig] = None
+    corruption_seed: Optional[int] = None
+    device: Optional[torch.device] = None
+
+
 def _list_rgb(rgb_dir: Path) -> List[Path]:
     exts = {".png", ".jpg", ".jpeg"}
     files = sorted([p for p in rgb_dir.iterdir() if p.suffix.lower() in exts])
@@ -338,8 +359,48 @@ class SSMClipDataset(Dataset):
             generator.manual_seed(int(self.cfg.corruption_seed) + int(index))
         return apply_corruption(rho_seq, self.cfg.corruption, generator=generator)
 
+
+class SSMStreamingDataset(SSMClipDataset):
+    """Returns sequential windows with sequence metadata for streaming training."""
+
+    def __init__(self, seq: SSMSequence, cfg: SSMStreamingDatasetConfig) -> None:
+        self.streaming_cfg = cfg
+        clip_cfg = SSMClipDatasetConfig(
+            clip_len=cfg.window_len,
+            stride=cfg.stride,
+            random_start=False,
+            max_samples=cfg.max_samples,
+            confidence_subdir=cfg.confidence_subdir,
+            confidence_prefix=cfg.confidence_prefix,
+            rho_diff_scale=cfg.rho_diff_scale,
+            occlusion_tol=cfg.occlusion_tol,
+            min_depth=cfg.min_depth,
+            include_rgb=cfg.include_rgb,
+            include_depth_gt=cfg.include_depth_gt,
+            include_masks=cfg.include_masks,
+            compute_r_warp=cfg.compute_r_warp,
+            compute_f_flicker=cfg.compute_f_flicker,
+            use_precomputed_ssm=cfg.use_precomputed_ssm,
+            corruption=cfg.corruption,
+            corruption_seed=cfg.corruption_seed,
+            device=cfg.device,
+        )
+        super().__init__(seq, clip_cfg)
+        self.sequence_id = seq.name
+        self.window_len = self.clip_len
+
+    def __getitem__(self, idx: int) -> Dict[str, torch.Tensor]:
+        sample = super().__getitem__(idx)
+        start = int(sample["index_start"].item())
+        sample["sequence_id"] = self.sequence_id
+        sample["is_start"] = torch.tensor(start == 0, dtype=torch.bool)
+        return sample
+
+
 __all__ = [
     "SSMSequence",
     "SSMClipDataset",
     "SSMClipDatasetConfig",
+    "SSMStreamingDataset",
+    "SSMStreamingDatasetConfig",
 ]

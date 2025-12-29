@@ -7,9 +7,9 @@ Core approach:
 - We refine temporally to reduce flicker and correct errors, but keep a strict do-no-harm posture via confidence-weighted anchoring and residual gating.
 - Supervised training uses Hypersim GT depth with motion-compensated temporal losses.
 - A small self-training stage on unlabeled real video improves generalization without heavy machinery.
-- Long-video consistency uses overlap stitching + keyframe re-anchoring + state hygiene.
+- Long-video consistency uses streaming state carry + keyframe re-anchoring + state hygiene (decay).
 
-We use VideoMamba as the temporal SSM backbone, and modify it to support true streaming by plumbing an ssm_state through selective_scan.
+We use VideoMamba as the temporal SSM backbone, and modify it to support true streaming by carrying SSM + conv state across frames.
 
 ---
 
@@ -19,7 +19,7 @@ Goals:
 1) Reduce flicker without ghosting.
 2) Correct errors where temporal evidence supports it.
 3) Preserve metric scale and avoid low-frequency drift (breathing).
-4) Streaming inference on long videos with chunking and state carry.
+4) Streaming inference on long videos with continuous state carry (frame-by-frame or fixed chunk sizes), no overlap or mid-sequence resets in the core path.
 5) Improve VR warping quality downstream (fewer artifacts, less edge boiling).
 
 Constraints:
@@ -98,19 +98,21 @@ No GT needed.
 
 ## 3. Data loader design (stream-safe)
 
-Mode A: windowed warmup (debug-only)
+Mode A: windowed warmup (Stage 1)
 - sample clips of length T_clip = 8–16
 - reset state per clip
 - backprop through clip
 
 Mode B: true streaming (required; core architecture behavior)
 - iterate trajectories in order (per-sequence streaming)
-- chunk length T_chunk = 16–32 with overlap T_overlap = 8
+- process frame-by-frame or in fixed chunk sizes for throughput; carry state across boundaries without overlap or mid-sequence reset
 - maintain per-trajectory state dict:
   state[trajectory_id] = ssm_state
-- detach state between chunks (truncated BPTT)
-- reset state on trajectory boundary or discontinuity
+- detach state only at trajectory boundaries
+- reset state on trajectory boundary (cut/discontinuity reset is a future extension)
 - allow periodic state decay to stabilize long sequences
+- implementation: `SSMStreamingDataset` + `scripts/ssm/train_ssm_refiner_streaming.py` (auto-sized windows)
+- auto window sizing: probe GPU memory and pick the largest window that fits (caps at sequence length)
 
 Key requirement:
 - never mix state across unrelated sequences.
@@ -141,7 +143,7 @@ X_low_t = concat[
 ]  -> (B,8,H_low,W_low)
 
 Definitions:
-- ê_u_low_t: normalize/clamp to [0,1] (percentile or fixed scale)
+- ê_u_low_t: normalize/clamp to [0,1] using percentile scaling
 - ê_u represents expected reprojection error severity and should bias the SSM toward conservative updates when large, even if covisible.
 - r_warp_low_t = |ρ_pro_low_t − W_{t-1→t}(ρ_pro_low_{t-1})|
 - r_warp uses poses + intrinsics; compute at low-res for speed
@@ -154,6 +156,7 @@ Definitions:
 
 ### 4.3 Temporal core: VideoMamba over time
 Recommendation: patchify spatially, then apply Mamba along T per patch token.
+Note: state size scales with N_patches × C, so prefer larger patches (e.g., 16×16 or 32×32) to keep memory bounded.
 
 Pipeline:
 1) Patchify F_t into tokens:
@@ -162,17 +165,13 @@ Pipeline:
    tokens: (B, T, N_patches, C_feat)
 3) Reshape:
    (B*N_patches, T, C_feat)
-4) Run temporal Mamba with state carry across chunks:
-   (y_tokens, ssm_state_out) = VideoMamba(tokens, ssm_state_in)
+4) Run temporal Mamba with state carry across frames/chunks:
+   (y_tokens, state_out) = VideoMamba(tokens, inference_params or ssm_state)
 5) Reshape back to per-frame feature maps.
 
 ### 4.4 Residual head and safety clamp
 Per frame:
 - Δρ_low_t = Head(F_temporal_t) -> (B,1,H_low,W_low)
-
-Optional flicker bias (soft permission to correct):
-- Δρ_low_t = Δρ_low_t · (1 + κ · f_flicker_low_t)
-- κ ~ 0.3-0.5
 
 Clamp to prevent catastrophic corrections:
 - Δρ_low_t = tanh(Δρ_low_t / s) * s
@@ -180,7 +179,7 @@ Choose s based on expected max correction in ρ-space.
 
 ### 4.5 Guided upsampling (differentiable)
 - upsample Δρ_low to full-res
-- apply guided filter / deep guided filtering using RGB/Y edges
+ - apply guided filter using RGB/Y edges (differentiable); detach guidance inputs to prevent gradient leakage
 - output Δρ_guided
 
 ---
@@ -197,12 +196,10 @@ L_total = L_gt
         + λ_drift L_drift
         + λ_smooth L_smooth
         + λ_edge_align L_edge_align
-        + λ_overlap L_overlap
         + λ_edge_static L_edge_static
 
 ### 5.1 Ground truth accuracy
 L_gt = mean( m_gt · |ρ_final − ρ_gt| )
-Optionally use Huber.
 
 ### 5.2 Motion-compensated temporal consistency (required)
 Avoid naive per-pixel temporal diffs; use warping and covisibility.
@@ -215,20 +212,17 @@ Define flicker-aware weights:
 w_temp = m_covis · clamp(1 + γ · f_flicker_t, 1, w_max)
 γ small (e.g., 0.5), w_max ~ 2
 
-Option A (simple):
-L_temp = mean( w_temp · |ρ_final_t − ρ_prev_warp| )
-
-Option B (match GT temporal behavior; safer):
+Temporal loss (match GT temporal behavior; requires poses/intrinsics already used for warps):
 L_temp = mean( w_temp · |(ρ_final_t − ρ_prev_warp) − (ρ_gt_t − ρ_gt_prev_warp)| )
-
-Use option B if you have poses/intrinsics.
 
 ### 5.3 Confidence-weighted teacher anchor (do no harm)
 Preserve Depth Pro where it is likely correct.
 
 Let w_anchor = stopgrad(c_final_full).
 
-L_anchor = mean( m_gt · w_anchor · |ρ_final − ρ_pro| )
+Low-frequency anchor (avoid double-counting with residual gate):
+- define blur(·) as a fixed low-pass filter
+- L_anchor = mean( m_gt · w_anchor · |blur(ρ_final) − blur(ρ_pro)| )
 
 ### 5.4 Residual gating (make corrections explicitly confidence-shaped)
 If Depth Pro is accurate, residual should be near zero.
@@ -243,8 +237,8 @@ Penalize low-frequency bias on trusted pixels.
 Trusted mask:
 m_trust = stopgrad(c_final > 0.8) · m_gt
 
-Per-frame trusted mean:
-μ_t = mean(m_trust · ρ_final) / (mean(m_trust)+ε)
+Per-frame trusted statistic (robust to near-camera heavy tails):
+μ_t = trimmed_mean(ρ_final | m_trust, drop top/bottom 5%)
 
 Low-frequency drift loss (Δ frames apart):
 L_drift = |μ_t − μ_{t-Δ}|^2
@@ -310,29 +304,16 @@ Usage:
 
 ## 7. Long-video consistency (VDA-like behavior, low scope)
 
-### 7.1 Overlap chunking + stitching (inference)
-Process long videos with overlap:
-- T_chunk = 32, T_overlap = 8
-
-For overlap region, blend outputs between consecutive chunks with a ramp α(s):
-ρ_out = α(s)·ρ_chunkA + (1−α(s))·ρ_chunkB
-
-Prevents boundary flicker at chunk edges.
+### 7.1 Streaming inference with state carry (inference)
+Process long videos by carrying state frame-by-frame or in fixed chunk sizes for throughput:
+- state is continuous across the full sequence (no overlap or mid-sequence reset in the core path)
 
 ### 7.2 Keyframe re-anchoring (prevents state drift)
 Every K frames (e.g., K=120), apply a keyframe anchor:
 ρ_final(t_k) ← lerp(ρ_final(t_k), ρ_pro(t_k), w_key)
-where w_key = stopgrad(c_final) or (c_final > 0.8)
+where w_key = stopgrad(c_final)
 
 Re-locks to a trusted metric reference periodically.
-
-### 7.3 Overlap consistency loss (training)
-Simulate chunking during training:
-- run the same clip in two overlapping chunks
-- enforce overlap agreement:
-L_overlap = mean( m_gt · |ρ_overlap_A − ρ_overlap_B| )
-
-Trains away chunk boundary artifacts.
 
 ---
 
@@ -351,6 +332,7 @@ Keep corruption mild.
 ## 9. Training plan (staged)
 
 Stage 1: supervised windowed training (Hypersim)
+Intent: short GT clips → learn correctness + motion-aware temporal refinement.
 - T_clip = 8–16, no cross-clip state
 - losses:
   - L_gt + L_temp + L_anchor + L_res_gate + L_drift + L_smooth + L_edge_align
@@ -358,31 +340,44 @@ Stage 1: supervised windowed training (Hypersim)
 - include structured corruption
 
 Stage 2: supervised streaming training (Hypersim) [required]
-- T_chunk=16–32 with overlap
-- per-trajectory state dict + truncated BPTT
-- add L_overlap
+Intent: short GT clips → learn correctness + motion-aware temporal refinement.
+- stream sequences with continuous state carry
+- per-trajectory state dict; no overlap or mid-sequence resets in the core path
 - keep anchors and residual gating strong to prevent over-correction
 
-Stage 3: unlabeled real-video self-training (domain gap closure)
-Dataset: long real clips, no GT.
+Stage 3: long-sequence stability training (domain gap closure)
+Intent: long clips → learn long-run temporal stability (flicker/edge-boil suppression, drift control).
+Dataset: InteriorNet or similar long sequences with GT depth; camera intrinsics/poses are not available.
+Therefore:
+- r_warp defaults to zeros
+- motion-compensated L_temp (GT-warp temporal loss) is disabled entirely; r_warp is zeroed and unused
+Precompute per frame:
+- Depth Pro ρ_pro
+- confidence maps ĉ_depth, ĉ_covis, ê_u, f_flicker, c_final (via ConfidenceNet)
+L_temp + r_warp enforce motion-compensated temporal consistency; without poses, Stage 3 focuses on safe stability losses that do not smear motion.
 f_flicker is predicted by ConfidenceNet and treated as a soft cue; it is not assumed to be perfectly accurate and is always combined with anchor and residual gating.
 
-Real-video losses:
-- L_static = mean( m_static · |ρ_final_t − ρ_final_{t-1}| )
-- L_edge_static (stable edges): mean( m_edge_stable · |gρ_final_t − gρ_final_{t-1}| )
+Stage 3 losses (no poses required):
+- L_gt = mean( m_gt · |ρ_final − ρ_gt| )
 - L_anchor_real = mean( stopgrad(c_final) · |ρ_final − ρ_pro| )
 - L_res_gate_real = mean( stopgrad(c_final) · |Δρ_guided| )
+- L_static = mean( m_static · |ρ_final_t − ρ_final_{t-1}| )
+- L_edge_static (stable edges): mean( m_edge_stable · |gρ_final_t − gρ_final_{t-1}| )
+- L_drift (trusted mean stability)
 
-Total real-video loss:
-L_real = λ_static L_static
-       + λ_edge_static L_edge_static
-       + λ_anchor_real L_anchor_real
-       + λ_res_gate_real L_res_gate_real
+Total Stage 3 loss:
+L_stage3 = λ_gt L_gt
+        + λ_anchor_real L_anchor_real
+        + λ_res_gate_real L_res_gate_real
+        + λ_static L_static
+        + λ_edge_static L_edge_static
+        + λ_drift L_drift
 
 Goal:
-- teach stability under real compression/noise
-- prevent hallucination with strong anchor and residual gating
-- suppress edge boiling explicitly
+- stability over minutes, not necessarily motion-compensated correction
+- reduce flicker and edge boil where RGB is stable
+- limit long-run drift and over-corrections
+- adapt to real-video noise/compression
 
 ---
 
@@ -394,8 +389,7 @@ Per frame:
 - confidence maps ĉ_depth_t, ĉ_covis_t, ê_u_t, f_flicker_t, c_final_t
 
 Loop:
-- process in chunks with overlap stitching
-- carry ssm_state across chunks
+- process frame-by-frame or in fixed chunk sizes with continuous state carry
 - apply keyframe re-anchoring every K frames
 
 State hygiene:
@@ -403,7 +397,7 @@ State hygiene:
   ssm_state ← (1−β)·ssm_state
   β ~ 0.05, R ~ 256–512
 
-Reset state on:
+Reset state on (future extension):
 - scene cut
 - discontinuity
 - manual resets if needed
@@ -413,23 +407,20 @@ Reset state on:
 ## 11. VideoMamba state plumbing plan (implementation)
 
 Goal:
-- VideoMamba.forward(x, ssm_state=None) returns (y, ssm_state_out)
-- chunked inference matches full-sequence inference
+- VideoMamba.forward(x, inference_params=...) carries conv + SSM state
+- streaming inference matches full-sequence inference
 
 Steps:
-1) locate selective_scan call (math kernel)
-2) verify kernel supports initial_state and returns final_state
-3) add ssm_state plumbing:
-   - top-level forward takes ssm_state
-   - pass through wrapper blocks to selective_scan(initial_state=ssm_state)
-   - return final_state back up
-4) ensure state shape matches token batching:
+1) use inference_params cache to hold conv + SSM state
+2) pass inference_params through wrapper blocks
+3) ensure state shape matches token batching:
    - if using (B*N_patches, T, C) tokens, state is per token stream
-5) detach state between chunks during training
-6) determinism test:
+4) detach state at trajectory boundaries during training; if memory forces chunking, use the Future extensions plan
+5) determinism test:
    - run a sequence in one shot
-   - run same sequence chunked with state carry
+   - run same sequence streamed with state carry
    - outputs match within tolerance
+   - script: `scripts/ssm/check_ssm_streaming_determinism.py`
 
 ---
 
@@ -441,10 +432,12 @@ Baselines:
 
 Metrics:
 - MAE in ρ-space (masked)
-- motion-compensated temporal stability (Hypersim)
-- chunk boundary error (overlap A vs overlap B)
+- motion-compensated temporal stability (Hypersim, `temporal_stability_mc`)
 - drift metric: variance of μ_t over long sequences
 - edge boiling metric: mean(|gρ_final_t − gρ_final_{t-1}|) on stable edges
+
+Qualitative evaluation:
+- per-frame error curves (Depth Pro vs refined vs EMA) to visualize stability and corrections over time
 
 Downstream VR proxy:
 - warp artifact proxy: hole area, disocclusion artifacts
@@ -453,6 +446,14 @@ Downstream VR proxy:
 Confidence alignment:
 - verify high ĉ_depth / ĉ_covis regions get small |Δρ|
 - verify low c_final regions are treated conservatively
+
+## 13. Future extensions (only if needed)
+
+- Memory-constrained training: chunked truncated BPTT with state resets between chunks
+- Overlap blending + L_overlap to suppress chunk boundary artifacts when chunked training is used
+- Chunk boundary error metric for overlap-based training runs
+- Cut/discontinuity detection to trigger automatic state resets
+- Flicker-biased residual boost: Δρ_low_t = Δρ_low_t · (1 + κ · f_flicker_low_t), κ ~ 0.3-0.5
 
 ---
 
@@ -480,20 +481,22 @@ Losses
 - [ ] low-frequency drift loss L_drift
 - [ ] edge-aware residual smoothness L_smooth
 - [ ] no-new-edges loss L_edge_align
-- [ ] overlap consistency loss L_overlap
 - [ ] stable-edge loss L_edge_static (real-video critical)
 
 Training
 - [ ] Stage 1 supervised (windowed)
-- [ ] Stage 2 supervised (streaming + overlap)
-- [ ] Stage 3 real-video self-training (static mask + stable edges + anchor)
+- [ ] Stage 2 supervised (streaming, continuous state carry)
+ - [ ] Stage 3 long-sequence stability training (InteriorNet or similar; no poses)
 
 Runtime
-- [ ] chunking with overlap blending
+- [ ] streaming state carry (frame-by-frame or fixed chunk sizes, continuous state)
 - [ ] keyframe re-anchoring every K frames
-- [ ] periodic state decay
-- [ ] reset logic at cuts/discontinuities
+- [x] periodic state decay + interval-based resets
+
+Evaluation
+- [x] motion-compensated temporal stability metric + baseline comparisons (Depth Pro, EMA)
+- [ ] per-frame Depth Pro vs refined quality curves (and EMA)
 
 Engineering
-- [ ] VideoMamba selective_scan ssm_state plumbing
-- [ ] chunked vs full-sequence determinism test
+- [ ] VideoMamba inference_params conv + SSM state plumbing
+- [x] streamed vs full-sequence determinism test
