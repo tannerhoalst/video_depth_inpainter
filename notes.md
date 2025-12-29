@@ -95,3 +95,8 @@ Short clips can still generalize to long videos for local temporal refinement (f
 
   __________________________________________________________________________________________________________
 
+things left to implement:
+
+interiornet dataset download and prep scripts
+
+qualitative inference comparsions in the evaluation ending
