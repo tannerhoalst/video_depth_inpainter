@@ -14,6 +14,8 @@ Notes:
 - Calibrate depth confidence using an acceptable pixel reprojection tolerance δu_tol (not a guessed sigma).
 - Covisibility is temporal (t-1 -> t), not left-right stereo visibility.
   - If you want higher confidence mass, increase δu_tol (less strict) and/or increase covis_band_px.
+- Auxiliary reprojection regression (ê_u) is the primary geometry-violation severity signal for SSM gating.
+- Tie sigma_rho to pixel density (δu_tol and focal length) so confidence tracks the display and sensor scale.
 
 Future extension (optional):
 - ĉ_stereo(x,t) in [0,1]: is stereo/warp measurement reliable (texture + disparity regime)
@@ -29,7 +31,7 @@ Depth Pro:
 - D_pro(x,t): depth in meters
 - ρ_pro(x,t) = 1 / (D_pro(x,t) + ε)
 
-Ground truth (Hypersim or other GT):
+Ground truth (Hypersim, TartanAir v2, or other GT):
 - D_gt(x,t): GT depth in meters
 - ρ_gt(x,t) = 1 / (D_gt(x,t) + ε)
 
@@ -57,23 +59,25 @@ Targets:
 
 ---
 
-## Phase 1 — Data setup (Hypersim-only)
+## Phase 1 — Data setup (Hypersim + TartanAir v2)
 
 Primary goal: high-quality visuals with reliable GT depth and poses. Stereo data is not required.
+Use Hypersim for clean indoor GT and TartanAir v2 for longer sequences and domain gap coverage.
 
 Use multiple scenes to reduce overfitting:
-- Train: many Hypersim scenes
-- Test: held-out scenes
+- Train: many Hypersim scenes + TartanAir v2 trajectories
+- Test: held-out scenes/envs per dataset
 
-Required folders per scene:
-- image_<prefix>/
-- depth_<prefix>/ (GT depth)
-- intrinsics K (per scene)
-- baseline B (virtual constant ok; used only for sigma_rho / E_u scaling)
-- camera poses (for covisibility masks)
+Required folders per sequence (prepared):
+- image/ (RGB frames)
+- depth/ (GT depth)
+- K.npy (3x3 intrinsics)
+- poses.npy (T_wc per frame; required for covisibility masks)
+- baseline B (virtual constant ok for monocular; used only for sigma_rho / E_u scaling)
 
 Optional (future stereo head only):
 - image_right/
+- real baseline if known (e.g., left-right in TartanAir v2)
 
 ---
 
@@ -99,6 +103,7 @@ Goal: compute m_covis_prev(x,t) = whether pixel x in frame t is warpable from t-
 Compute using GT depth + relative pose + intrinsics:
 - in-bounds after projection
 - visible under z-buffer test (not occluded)
+- strict frustum check for t-1 -> t: if the source leaves frame t-1 or the target projects out of frame t, it is not covisible (avoid edge "flying pixels")
 
 Store:
 - geometry/masks/<prefix>_m_covis_prev_t.npy
@@ -168,7 +173,7 @@ File naming convention (labels + masks):
 
 We avoid optical flow at inference. Use 3 frames (t-1, t, t+1).
 
-Recommended features (C_in = 10):
+Recommended features (C_in = 10 base):
 1) ρ_norm_t
 2) gρ_t = |∇ρ_t|
 3) ρ_diff_prev = |ρ_t - ρ_{t-1}| / (|ρ_t| + ε)
@@ -179,6 +184,11 @@ Recommended features (C_in = 10):
 8) Y_diff_next = |Y'_{t+1} - Y'_t|
 9) gρ_{t-1}
 10) gρ_{t+1}
+Optional global context (add for radial bias / FOV effects):
+11) x_norm (pixel x coordinate normalized to [-1, 1], x_norm = 2 * (x / (W - 1)) - 1)
+12) y_norm (pixel y coordinate normalized to [-1, 1], y_norm = 2 * (y / (H - 1)) - 1)
+13) r_norm = sqrt(x_norm^2 + y_norm^2) / sqrt(2)
+If you add CoordConv channels, update C_in accordingly (12 or 13).
 
 Normalization:
 - ρ_norm_t = clamp(ρ_t / ρ_scale, 0, 1), tune ρ_scale from depth range
@@ -186,6 +196,7 @@ Normalization:
   Y' = (Y - μ_local) / (σ_local + ε)
 Notes:
 - Depth diffs are normalized by |ρ_t| + ε for scale robustness.
+- CoordConv channels are static per resolution; generate once per size to avoid per-frame overhead.
 
 ---
 
@@ -217,7 +228,9 @@ Compute per frame t at the SSM's low resolution:
 
 Notes:
 - r_warp uses poses + intrinsics; compute at low-res for speed.
+- r_warp must ignore pixels that violate the t-1 -> t frustum/in-bounds check even if the z-buffer passes.
 - Keep an unweighted r_warp_raw for debugging if needed.
+- For no-pose evaluation (Stage 3 real-video), zero r_warp_low or mask it out to avoid inference-time crashes.
 - Normalize e_u by a percentile or fixed scale, then clamp to [0,1].
 - Lock u_scale at train time (e.g., 95th percentile of E_u) and reuse at inference.
 - Set ρdiff_scale from a training percentile of |ρ_diff_prev_low|.
@@ -246,6 +259,9 @@ Edge-aware smoothness (confidence maps):
 L_smooth = mean( |∇ĉ_depth| * exp(-α gY_t) )
          + mean( |∇ĉ_covis| * exp(-α gY_t) )
 Suggested α: 10 (tune)
+Notes:
+- If α is too high, confidence can copy image texture edges (mask-like behavior on flat but textured regions).
+- Monitor grad_norm of ĉ_depth during training; if it spikes with image texture, lower α or reduce λ_smooth.
 
 Conservative prior regularization:
 p0_depth = 0.5
@@ -278,15 +294,16 @@ Script: scripts/train_confidence_net.py (enable --augment)
 
 ---
 
-## Phase 8b — Training strategy (Hypersim-only)
+## Phase 8b — Training strategy (Hypersim + TartanAir v2)
 
-- Single-stage Hypersim training for ĉ_depth + ĉ_covis (+ ê_u).
-- Use a virtual baseline (e.g., 0.065 m) to keep sigma_rho / E_u numeric; not used at runtime.
-- Split scenes into train/val/test to avoid leakage.
+- Pretrain on Hypersim for clean indoor supervision, then mix/fine-tune with TartanAir v2 for domain gap reduction.
+- Use a virtual baseline (e.g., 0.065 m) to keep sigma_rho / E_u numeric for monocular data.
+- Keep dataset-specific splits (no scene/env leakage).
+- Log grad_norm for confidence heads; watch for texture-copied confidence maps when tuning α and λ_smooth.
 
 Optional future extension (stereo head):
 - Add ĉ_stereo with texture + disparity regime targets.
-- Train on a stereo dataset (e.g., TartanAir V2) with real baseline.
+- Train on a stereo dataset (TartanAir v2 left/right) with real baseline if available.
 - Use per-dataset loss gating so stereo loss only applies where labels exist.
 
 ---
@@ -333,17 +350,20 @@ Notes:
 
 Data
 - [ ] Hypersim loader: RGB, GT depth, intrinsics, baseline, poses
+- [ ] TartanAir v2 loader: RGB, GT depth, intrinsics, poses (baseline optional)
 - [ ] Precompute Depth Pro depth/inv-depth
 - [ ] Build valid GT masks m_gt
 - [ ] Precompute covisibility masks m_covis_prev
+- [ ] Enforce strict t-1 -> t frustum/in-bounds checks in covisibility + r_warp
 
 Labels
 - [ ] Calibrate sigma_rho from δu_tol, f, B
 - [ ] Generate c*_depth, c*_covis, E_u targets
 
 Model
-- [ ] Implement feature stack (C_in=10)
+- [ ] Implement feature stack (C_in=10 base)
 - [ ] Implement ConfidenceNet (+ ê_u)
+- [ ] Add CoordConv channels (x_norm, y_norm, r_norm) to address radial bias
 
 Train/Eval
 - [x] Train with augmentations
@@ -352,6 +372,7 @@ Train/Eval
 - [x] Reliability + sparsification plots (matplotlib)
 - [x] Temperature scaling calibration
 - [x] Integrate runtime gating: c_final = ĉ_depth * ĉ_covis
+- [ ] Track grad_norm of ĉ_depth and tune α/λ_smooth to avoid texture-copy artifacts
 
 Future extension
 - [ ] Add ĉ_stereo head + labels (requires stereo dataset)

@@ -79,6 +79,28 @@ python scripts/data_prep_hypersim/prepare_hypersim.py \
 ```
 Recommended dataset size: 40-80 total Hypersim scenes split across train/val/test to balance diversity and disk usage.
 
+Data prep (TartanAir v2, longer sequences):
+```shell
+source .venv/bin/activate
+
+python scripts/data_prep_tartanairv2/download.py \
+  --root /mnt/vrdata/depth_ground_truth/tartanairv2 \
+  --env ArchVizTinyHouseDay \
+  --difficulty easy \
+  --modalities image,depth \
+  --cameras lcam_front \
+  --unzip \
+  --num-workers 4
+
+python scripts/data_prep_tartanairv2/prepare_tartanairv2.py \
+  --tartanair-root /mnt/vrdata/depth_ground_truth/tartanairv2 \
+  --out-root /mnt/vrdata/depth_ground_truth/tartanairv2_prepared \
+  --camera-name lcam_front \
+  --difficulty easy \
+  --stride 1 \
+  --workers 4
+```
+
 Precompute (corpus of prepared sequences):
 ```shell
 source .venv/bin/activate
@@ -118,6 +140,30 @@ python scripts/confidence/precompute_confidence_corpus.py \
 # --fail-fast
 ```
 
+Precompute (TartanAir v2 sequences):
+```shell
+source .venv/bin/activate
+
+python scripts/confidence/precompute_confidence_corpus.py \
+  --root /mnt/vrdata/depth_ground_truth/tartanairv2_prepared \
+  --pattern "*" \
+  --workers 4 \
+  --prefix mono \
+  --delta-u-tol 1.5 \
+  --lowres-factor 4 \
+  --covis-band-px 12 \
+  --covis-smooth-eps 0.02 \
+  --u-scale-percentile 95 \
+  --u-scale-max-samples 2000000 \
+  --seed 0 \
+  --gpu-id 0 \
+  --precision auto \
+  --occlusion-tol 0.01 \
+  --min-depth 0.0001 \
+  --eps 1e-8 \
+  --skip-existing
+```
+
 Build manifest (Hypersim):
 ```shell
 source .venv/bin/activate
@@ -127,6 +173,16 @@ python scripts/build_stage_manifests.py \
   --hypersim-root /mnt/vrdata/depth_ground_truth/hypersim_prepared_cam00 \
   --split-json /mnt/vrdata/depth_ground_truth/hypersim/splits/hypersim_80_scenes.json \
   --out-prefix hypersim
+```
+
+Build manifest (TartanAir v2):
+```shell
+source .venv/bin/activate
+
+python scripts/data_prep_tartanairv2/build_confidence_manifests.py \
+  --out-dir manifests/confidence \
+  --tartanair-root /mnt/vrdata/depth_ground_truth/tartanairv2_prepared \
+  --out-prefix tartanairv2
 ```
 
 Train (Hypersim):
@@ -187,6 +243,61 @@ Note: --ause-max-pixels only affects AUSE/curves; ECE/Brier/VR/hist are streamin
 
 SSM refiner pipeline commands
 
+Data prep (TartanAir v2, long sequences for Stage 3):
+```shell
+source .venv/bin/activate
+
+python scripts/data_prep_tartanairv2/download.py \
+  --root /mnt/vrdata/depth_ground_truth/tartanairv2 \
+  --env ArchVizTinyHouseDay \
+  --difficulty easy \
+  --modalities image,depth \
+  --cameras lcam_front \
+  --unzip \
+  --num-workers 4
+
+# Optional: download everything (large).
+# python scripts/data_prep_tartanairv2/download.py \
+#   --root /mnt/vrdata/depth_ground_truth/tartanairv2 \
+#   --all \
+#   --unzip \
+#   --num-workers 8
+
+# Optional: resample to a standardized pinhole camera (writes image_lcam_custom0_pinhole/, depth_lcam_custom0_pinhole/).
+# python scripts/data_prep_tartanairv2/customize.py \
+#   --root /mnt/vrdata/depth_ground_truth/tartanairv2 \
+#   --env ArchVizTinyHouseDay \
+#   --difficulty easy \
+#   --trajectory-id P000 \
+#   --modality image,depth \
+#   --model pinhole \
+#   --raw-side left \
+#   --width 640 --height 640 \
+#   --fx 320 --fy 320 --cx 320 --cy 320 \
+#   --num-workers 4 \
+#   --device cuda
+
+python scripts/data_prep_tartanairv2/prepare_tartanairv2.py \
+  --tartanair-root /mnt/vrdata/depth_ground_truth/tartanairv2 \
+  --out-root /mnt/vrdata/depth_ground_truth/tartanairv2_prepared \
+  --camera-name lcam_front \
+  --difficulty easy \
+  --stride 1 \
+  --workers 4
+
+# If using the customized pinhole output, set --camera-name lcam_custom0_pinhole.
+```
+
+Build manifest (TartanAir v2):
+```shell
+source .venv/bin/activate
+
+python scripts/data_prep_tartanairv2/build_ssm_manifests.py \
+  --out-dir manifests/ssm \
+  --tartanair-root /mnt/vrdata/depth_ground_truth/tartanairv2_prepared \
+  --out-prefix tartanairv2_ssm
+```
+
 Precompute SSM inputs (per prepared sequence, optional but recommended):
 ```shell
 source .venv/bin/activate
@@ -205,7 +316,7 @@ python scripts/ssm/precompute_ssm_inputs.py \
 This writes to `<seq>/ssm/` and is consumed only when you pass `--use-precomputed-ssm` at train/eval time.
 `--compute-c-final` is optional and not required for training.
 
-Train (supervised Hypersim):
+Train (streaming windows with state carry):
 ```shell
 source .venv/bin/activate
 
@@ -214,21 +325,6 @@ python scripts/ssm/build_ssm_manifests.py \
   --hypersim-root /mnt/vrdata/depth_ground_truth/hypersim_prepared_cam00 \
   --split-json /mnt/vrdata/depth_ground_truth/hypersim/splits/hypersim_80_scenes.json \
   --out-prefix hypersim_ssm
-
-python scripts/ssm/train_ssm_refiner.py \
-  --seq-dir /mnt/vrdata/depth_ground_truth/hypersim_prepared_cam00/ai_055_007_cam_00 \
-  --epochs 1 \
-  --batch-size 1 \
-  --chunk-len 0 \
-  --amp \
-  --amp-dtype bf16 \
-  --use-precomputed-ssm \
-  --save-dir checkpoints/ssm
-```
-
-Train (streaming windows with state carry):
-```shell
-source .venv/bin/activate
 
 python scripts/ssm/train_ssm_refiner_streaming.py \
   --seq-dir /mnt/vrdata/depth_ground_truth/hypersim_prepared_cam00/ai_055_007_cam_00 \

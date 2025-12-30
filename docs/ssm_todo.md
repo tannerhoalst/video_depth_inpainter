@@ -26,7 +26,7 @@ Constraints:
 - Depth Pro is frozen.
 - Refinement is residual on inverse depth ρ.
 - Confidence maps gate correction strength and anchoring.
-- Only residual is guided-upsampled, never the full depth.
+- Only the residual is learned-upsampled, never the full depth.
 
 ---
 
@@ -42,7 +42,7 @@ Per pixel x and time t:
 - RGB_t, Y_t
 - gY_t = |∇Y_t| (image edge magnitude)
 - gρ_final_t = |∇ρ_final_t| (depth edge magnitude)
-- gΔρ_t = |∇Δρ_guided_t| (residual edge magnitude)
+- gΔρ_t = |∇Δρ_up_t| (residual edge magnitude)
 
 Confidence (from confidence_todo.md):
 - ĉ_depth(x,t)
@@ -59,8 +59,8 @@ Masks:
 
 Refiner output:
 - Δρ_low(x,t): low-res residual
-- Δρ_guided(x,t): guided-upsampled residual (full-res)
-- ρ_final = ρ_pro + Δρ_guided
+- Δρ_up(x,t): learned-upsampled residual (full-res)
+- ρ_final = ρ_pro + Δρ_up
 - D_final = 1/(ρ_final+ε)
 
 ---
@@ -84,26 +84,16 @@ Scripts:
 - scripts/confidence/precompute_confidence_sequence.py (Depth Pro + m_covis + labels)
 - scripts/confidence/precompute_dataset_geometry.py (geometry-only)
 
-### 2.2 Unlabeled real video dataset (small, for self-training)
-- A folder of long real clips (your VR footage + any allowed clips)
-- For each frame:
-  - RGB_t
-  - Depth Pro output ρ_pro_t
-  - confidence maps (ĉ_depth, ĉ_covis, ê_u, f_flicker; run ConfidenceNet)
-  - poses (required for r_warp)
-
-No GT needed.
+### 2.2 Unlabeled real video dataset (small, for evaluation only)
+- A folder of long real clips (your VR footage).
+- Used strictly for qualitative evaluation (visual checks) to verify stability learned on TartanAir generalizes.
+- No training is performed on this data due to lack of camera poses.
 
 ---
 
 ## 3. Data loader design (stream-safe)
 
-Mode A: windowed warmup (Stage 1)
-- sample clips of length T_clip = 8–16
-- reset state per clip
-- backprop through clip
-
-Mode B: true streaming (required; core architecture behavior)
+True streaming (Stage 1; required)
 - iterate trajectories in order (per-sequence streaming)
 - process frame-by-frame or in fixed chunk sizes for throughput; carry state across boundaries without overlap or mid-sequence reset
 - maintain per-trajectory state dict:
@@ -126,8 +116,8 @@ High-level:
 - spatial encoder -> features F_t
 - temporal VideoMamba core integrates over time with streaming state
 - residual head predicts Δρ_low_t
-- guided upsampling produces Δρ_guided_t
-- output ρ_final_t = ρ_pro_t + Δρ_guided_t
+- learned convex upsampling produces Δρ_up_t
+- output ρ_final_t = ρ_pro_t + Δρ_up_t
 
 ### 4.1 Low-res input pack (8ch)
 
@@ -144,6 +134,7 @@ X_low_t = concat[
 
 Definitions:
 - ê_u_low_t: normalize/clamp to [0,1] using percentile scaling
+- Cap ê_u to a functionally relevant max (e.g., 10 px) before scaling so outliers do not skew inputs.
 - ê_u represents expected reprojection error severity and should bias the SSM toward conservative updates when large, even if covisible.
 - r_warp_low_t = |ρ_pro_low_t − W_{t-1→t}(ρ_pro_low_{t-1})|
 - r_warp uses poses + intrinsics; compute at low-res for speed
@@ -177,10 +168,30 @@ Clamp to prevent catastrophic corrections:
 - Δρ_low_t = tanh(Δρ_low_t / s) * s
 Choose s based on expected max correction in ρ-space.
 
-### 4.5 Guided upsampling (differentiable)
-- upsample Δρ_low to full-res
- - apply guided filter using RGB/Y edges (differentiable); detach guidance inputs to prevent gradient leakage
-- output Δρ_guided
+### 4.5 Learned convex upsampling (RAFT-style)
+Goal: recover full-res Δρ_up without texture-copy artifacts from fixed guided filters.
+
+Inputs:
+- F_temporal_t (low-res features, H_low x W_low)
+- Optional RGB encoder early features Frgb_t (stride 1 or 2) or a downsampled variant to H_low x W_low
+
+Mask predictor head:
+- Output 1: Δρ_low_t (1 x H_low x W_low) — coarse residual
+- Output 2: upsample_mask_t ((s*s*9) x H_low x W_low), where s = H/H_low (default 8)
+  - Each low-res cell predicts an s x s grid of 3x3 mixing weights (9 per high-res pixel)
+  - For s=8, the mask channel count is 64*9 = 576
+  - Ensure the mask head includes a hidden layer (e.g., 256ch) before projecting to the high-dimensional mask space
+
+Convex combination (differentiable op):
+- Softmax the 9 weights for each high-res pixel so they sum to 1
+- Unfold Δρ_low_t into 3x3 neighborhoods
+- For each high-res pixel p, take the weighted sum of its 3x3 low-res neighbors
+- Δρ_up_t[p] = sum_i (weights_i * neighbor_i)
+
+Notes:
+- Guarantees local-range outputs (no extreme hallucinations).
+- Sharp edges are possible by concentrating weight on a single neighbor.
+- Use `unfold` or a small custom CUDA kernel; unfold is fast enough for inference.
 
 ---
 
@@ -211,6 +222,9 @@ Warp operator using GT geometry:
 Define flicker-aware weights:
 w_temp = m_covis · clamp(1 + γ · f_flicker_t, 1, w_max)
 γ small (e.g., 0.5), w_max ~ 2
+Notes:
+- Do not suppress warp-aligned motion: if the warp explains the change (r_warp is low), avoid extra smoothing even if f_flicker is high.
+- f_flicker is a soft cue; m_covis and warp consistency are the primary gates.
 
 Temporal loss (match GT temporal behavior; requires poses/intrinsics already used for warps):
 L_temp = mean( w_temp · |(ρ_final_t − ρ_prev_warp) − (ρ_gt_t − ρ_gt_prev_warp)| )
@@ -227,7 +241,9 @@ Low-frequency anchor (avoid double-counting with residual gate):
 ### 5.4 Residual gating (make corrections explicitly confidence-shaped)
 If Depth Pro is accurate, residual should be near zero.
 
-L_res_gate = mean( m_gt · stopgrad(c_final_full) · |Δρ_guided| )
+L_res_gate = mean( m_gt · stopgrad(c_final_full) · |Δρ_up| )
+Notes:
+- If the model under-corrects, relax this term by lowering λ_res_gate or squaring confidence (stopgrad(c_final_full)^2) to reduce the penalty in mid-confidence regions.
 
 This complements L_anchor and protects fine detail.
 
@@ -247,17 +263,17 @@ Choose Δ like 16 or 32.
 ### 5.6 Edge-aware smoothness on residual
 Prefer smoothing Δρ, not full ρ.
 
-L_smooth = mean( |∇Δρ_guided| · exp(−α gY_full) )
+L_smooth = mean( |∇Δρ_up| · exp(−α gY_full) )
 α ~ 10.
 
-### 5.7 Edge alignment / no-new-edges loss (keeps guided upsampling honest)
+### 5.7 Edge alignment / no-new-edges loss (keeps learned upsampling honest)
 Penalize residual edges in flat RGB regions (prevents halos and spurious boundaries).
 
 Flat-region mask:
 m_flat = 1 where gY_full < τ_flat else 0
 
 Then:
-L_edge_align = mean( m_flat · |∇Δρ_guided| )
+L_edge_align = mean( m_flat · |∇Δρ_up| )
 
 Suggested start:
 - τ_flat = 0.03 (tune per luminance scaling)
@@ -270,12 +286,17 @@ Motion-compensated L_temp prevents smoothing real motion under known camera moti
 For real video self-training (no GT/poses), add stability only where the world is stable.
 
 ### 6.1 Static-region mask (real-video)
-m_static = 1 where:
-- |Y_t − Y_{t-1}| < τ_Y
-- |gY_t − gY_{t-1}| < τ_edge_change
+Goal: detect static geometry to enforce strict temporal consistency L_static when poses are unreliable or unavailable (fallback to L_temp).
+Also handle true static regions under lighting changes (e.g., moving shadows).
+m_static = 1 where (pick one, or combine):
+- SSIM(Y_t, Y_{t-1}) > τ_ssim (robust to illumination changes)
+- feature distance < τ_feat using a shallow encoder (e.g., frozen VGG/ResNet features)
+- fallback luminance heuristic: |Y_t − Y_{t-1}| < τ_Y and |gY_t − gY_{t-1}| < τ_edge_change
 Else 0
 
 Suggested start:
+- τ_ssim = 0.9
+- τ_feat = 0.1 (normalize feature distance)
 - τ_Y = 0.02
 - τ_edge_change = 0.02
 
@@ -297,7 +318,7 @@ L_edge_static = mean( m_edge_stable · |gρ_final_t − gρ_final_{t-1}| )
 Where gρ_final_t = |∇ρ_final_t|.
 
 Usage:
-- In real-video self-training: use a meaningful weight (this is the main anti-boil term).
+- In Stage 2 (TartanAir): use a meaningful weight (this is the main Sim-to-Real anti-boil term).
 - In supervised training: use a small weight (e.g., λ_edge_static=0.05) as a regularizer (helps shimmer).
 
 ---
@@ -331,42 +352,49 @@ Keep corruption mild.
 
 ## 9. Training plan (staged)
 
-Stage 1: supervised windowed training (Hypersim)
-Intent: short GT clips → learn correctness + motion-aware temporal refinement.
-- T_clip = 8–16, no cross-clip state
-- losses:
-  - L_gt + L_temp + L_anchor + L_res_gate + L_drift + L_smooth + L_edge_align
-  - L_edge_static (small weight, e.g., λ_edge_static=0.05)
-- include structured corruption
-
-Stage 2: supervised streaming training (Hypersim) [required]
-Intent: short GT clips → learn correctness + motion-aware temporal refinement.
-- stream sequences with continuous state carry
+Stage 1: supervised streaming training (Hypersim) [required]
+Intent: teach true streaming behavior + state carry on clean GT data.
+- stream sequences with continuous state carry (no overlap/mid-sequence resets)
 - per-trajectory state dict; no overlap or mid-sequence resets in the core path
-- keep anchors and residual gating strong to prevent over-correction
+- use longer windows/chunks (auto-sized) to expose long context
+- keep L_gt/L_temp/L_anchor strong; modestly increase drift/edge stability if needed
+- focus on matching streaming inference behavior (state decay + keyframe anchoring optional)
+- add state dropout: randomly zero SSM state with prob p (e.g., 0.1) at random timesteps to harden recovery
 
-Stage 3: long-sequence stability training (domain gap closure)
-Intent: long clips → learn long-run temporal stability (flicker/edge-boil suppression, drift control).
-Dataset: InteriorNet or similar long sequences with GT depth; camera intrinsics/poses are not available.
+Stage 2: long-sequence stability training (domain gap closure)
+Intent: long clips → learn long-run stability and domain robustness (flicker/edge-boil suppression, drift control).
+Dataset: TartanAir v2 long sequences with GT depth plus camera intrinsics and poses.
+Benefit: still high-quality videos with depth GT, but also has intrinsics (similar to Hypersim) and longer sequences.
 Therefore:
-- r_warp defaults to zeros
-- motion-compensated L_temp (GT-warp temporal loss) is disabled entirely; r_warp is zeroed and unused
+- r_warp is computed from poses + intrinsics (no zero defaults)
+- motion-compensated L_temp (GT-warp temporal loss) is enabled
+- m_covis can be computed and used for temporal weighting
+Compared to Stage 1:
+- use much longer sequences (hundreds–thousands of frames)
+- increase λ_static/λ_edge_static/λ_drift relative to λ_gt
+- optionally add compression/exposure jitter to mimic real video
 Precompute per frame:
 - Depth Pro ρ_pro
 - confidence maps ĉ_depth, ĉ_covis, ê_u, f_flicker, c_final (via ConfidenceNet)
-L_temp + r_warp enforce motion-compensated temporal consistency; without poses, Stage 3 focuses on safe stability losses that do not smear motion.
+- m_covis_{t-1→t} masks and any warp inputs needed for r_warp/L_temp
+L_temp + r_warp enforce motion-compensated temporal consistency; emphasize stability losses to suppress flicker/edge boil without smearing real motion.
 f_flicker is predicted by ConfidenceNet and treated as a soft cue; it is not assumed to be perfectly accurate and is always combined with anchor and residual gating.
 
-Stage 3 losses (no poses required):
+Stage 3: real-video qualitative evaluation (no training)
+Intent: visually verify stability/generalization on real VR footage without poses.
+
+Stage 2 losses (poses available):
 - L_gt = mean( m_gt · |ρ_final − ρ_gt| )
+- L_temp (motion-compensated) as in Stage 1
 - L_anchor_real = mean( stopgrad(c_final) · |ρ_final − ρ_pro| )
-- L_res_gate_real = mean( stopgrad(c_final) · |Δρ_guided| )
+- L_res_gate_real = mean( stopgrad(c_final) · |Δρ_up| )
 - L_static = mean( m_static · |ρ_final_t − ρ_final_{t-1}| )
 - L_edge_static (stable edges): mean( m_edge_stable · |gρ_final_t − gρ_final_{t-1}| )
 - L_drift (trusted mean stability)
 
-Total Stage 3 loss:
-L_stage3 = λ_gt L_gt
+Total Stage 2 loss:
+L_stage2 = λ_gt L_gt
+        + λ_temp L_temp
         + λ_anchor_real L_anchor_real
         + λ_res_gate_real L_res_gate_real
         + λ_static L_static
@@ -374,7 +402,7 @@ L_stage3 = λ_gt L_gt
         + λ_drift L_drift
 
 Goal:
-- stability over minutes, not necessarily motion-compensated correction
+- stability over minutes with motion-compensated correction (but lower weight on per-frame L_gt)
 - reduce flicker and edge boil where RGB is stable
 - limit long-run drift and over-corrections
 - adapt to real-video noise/compression
@@ -421,6 +449,9 @@ Steps:
    - run same sequence streamed with state carry
    - outputs match within tolerance
    - script: `scripts/ssm/check_ssm_streaming_determinism.py`
+Notes:
+- Ensure conv_state is cached and restored alongside ssm_state; missing conv_state causes chunk-boundary glitches.
+- On the first frame of a stream, explicitly initialize inference_params to zeros; do not pass None (it may disable stateful mode).
 
 ---
 
@@ -464,14 +495,15 @@ Data
 - [ ] Precompute Depth Pro outputs (ρ_pro)
 - [ ] Precompute confidence maps (ĉ_depth, ĉ_covis, ê_u, f_flicker, c_final)
 - [ ] Compute m_gt and m_covis masks
-- [ ] Collect unlabeled real long clips
+- [ ] Collect unlabeled real long clips (evaluation only)
+- [ ] Build SSIM/feature-based m_static for Stage 2 regularization
 
 Model
 - [ ] Feature builder X_low_t (8ch pack)
 - [ ] Spatial encoder
 - [ ] Patchify + temporal VideoMamba core (stateful)
 - [ ] Residual head with clamp
-- [ ] Differentiable guided upsampling
+- [ ] Learned convex upsampling (RAFT-style)
 
 Losses
 - [ ] L_gt (ρ-space)
@@ -481,12 +513,12 @@ Losses
 - [ ] low-frequency drift loss L_drift
 - [ ] edge-aware residual smoothness L_smooth
 - [ ] no-new-edges loss L_edge_align
-- [ ] stable-edge loss L_edge_static (real-video critical)
+- [ ] stable-edge loss L_edge_static (Sim-to-Real critical)
 
 Training
-- [ ] Stage 1 supervised (windowed)
-- [ ] Stage 2 supervised (streaming, continuous state carry)
- - [ ] Stage 3 long-sequence stability training (InteriorNet or similar; no poses)
+- [ ] Stage 1 supervised (streaming, continuous state carry)
+- [ ] Stage 2 long-sequence stability training (TartanAir v2; poses+intrinsics available)
+- [ ] Add state dropout during training to harden state recovery
 
 Runtime
 - [ ] streaming state carry (frame-by-frame or fixed chunk sizes, continuous state)
@@ -496,7 +528,9 @@ Runtime
 Evaluation
 - [x] motion-compensated temporal stability metric + baseline comparisons (Depth Pro, EMA)
 - [ ] per-frame Depth Pro vs refined quality curves (and EMA)
+- [ ] qualitative real-video stability review (no poses)
 
 Engineering
 - [ ] VideoMamba inference_params conv + SSM state plumbing
 - [x] streamed vs full-sequence determinism test
+- [ ] Cap ê_u input (e.g., 10 px) before scaling to avoid outlier skew
