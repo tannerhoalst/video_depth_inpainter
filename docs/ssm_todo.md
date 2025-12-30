@@ -89,6 +89,11 @@ Scripts:
 - Used strictly for qualitative evaluation (visual checks) to verify stability learned on TartanAir generalizes.
 - No training is performed on this data due to lack of camera poses.
 
+### 2.3 Supervised Sim-to-Real dataset: TartanAir v2
+- Used for Stage 2 (long-sequence stability).
+- Contains: RGB, GT depth, poses, intrinsics.
+- Critical: unlike real video, this dataset allows r_warp and L_temp because poses are known, so the model learns stability mechanisms before evaluation on real footage.
+
 ---
 
 ## 3. Data loader design (stream-safe)
