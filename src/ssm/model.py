@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
 from typing import Optional, Sequence, Tuple
 
 import torch
@@ -10,7 +11,7 @@ from torch.utils import checkpoint as ckpt
 from timm.layers import DropPath
 
 from .config import SSMRefinerConfig
-from .guided_upsample import BilinearUpsampler, GuidedFilterConfig, GuidedFilterUpsampler
+from .guided_upsample import BilinearUpsampler, ConvexUpsampler, GuidedFilterConfig, GuidedFilterUpsampler
 
 try:
     from models.videomamba.videomamba import RMSNorm, create_block, layer_norm_fn, rms_norm_fn
@@ -35,6 +36,8 @@ class SSMInputs:
     luma: Optional[torch.Tensor] = None
     luma_grad: Optional[torch.Tensor] = None
     r_warp: Optional[torch.Tensor] = None
+    r_warp_low: Optional[torch.Tensor] = None
+    u_scale: Optional[torch.Tensor] = None
 
     def slice_time(self, start: int, end: int) -> "SSMInputs":
         def _slice(value: Optional[torch.Tensor]) -> Optional[torch.Tensor]:
@@ -52,6 +55,8 @@ class SSMInputs:
             luma=_slice(self.luma),
             luma_grad=_slice(self.luma_grad),
             r_warp=_slice(self.r_warp),
+            r_warp_low=_slice(self.r_warp_low),
+            u_scale=self.u_scale,
         )
 
 
@@ -59,7 +64,7 @@ class SSMInputs:
 class SSMRefinerOutput:
     rho_final: torch.Tensor
     delta_rho_low: torch.Tensor
-    delta_rho_guided: torch.Tensor
+    delta_rho_up: torch.Tensor
 
 
 class SpatialEncoder(nn.Module):
@@ -260,25 +265,44 @@ class TemporalMambaCore(nn.Module):
 
 
 class ResidualHead(nn.Module):
-    def __init__(self, in_channels: int, clamp_scale: float, flicker_bias: float) -> None:
+    def __init__(
+        self,
+        in_channels: int,
+        clamp_scale: float,
+        flicker_bias: float,
+        mask_channels: int = 0,
+        mask_hidden_channels: int = 256,
+    ) -> None:
         super().__init__()
         norm_groups = 8 if in_channels % 8 == 0 else 1
-        self.net = nn.Sequential(
+        self.delta_net = nn.Sequential(
             nn.Conv2d(in_channels, in_channels, kernel_size=3, padding=1),
             nn.GroupNorm(norm_groups, in_channels),
             nn.SiLU(),
             nn.Conv2d(in_channels, 1, kernel_size=3, padding=1),
         )
+        self.mask_net = None
+        if mask_channels > 0:
+            hidden = mask_hidden_channels
+            self.mask_net = nn.Sequential(
+                nn.Conv2d(in_channels, hidden, kernel_size=3, padding=1),
+                nn.GroupNorm(8 if hidden % 8 == 0 else 1, hidden),
+                nn.SiLU(),
+                nn.Conv2d(hidden, mask_channels, kernel_size=1),
+            )
         self.clamp_scale = clamp_scale
         self.flicker_bias = flicker_bias
 
-    def forward(self, x: torch.Tensor, flicker: Optional[torch.Tensor] = None) -> torch.Tensor:
-        delta = self.net(x)
+    def forward(
+        self, x: torch.Tensor, flicker: Optional[torch.Tensor] = None
+    ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
+        delta = self.delta_net(x)
         if flicker is not None and self.flicker_bias != 0.0:
             delta = delta * (1.0 + self.flicker_bias * flicker)
         if self.clamp_scale > 0:
             delta = torch.tanh(delta / self.clamp_scale) * self.clamp_scale
-        return delta
+        mask = self.mask_net(x) if self.mask_net is not None else None
+        return delta, mask
 
 
 class SSMRefiner(nn.Module):
@@ -305,12 +329,20 @@ class SSMRefiner(nn.Module):
             residual_in_fp32=config.residual_in_fp32,
             bimamba=config.bimamba,
         )
+        upsample_mode = config.guided_upsample_mode
+        mask_channels = 0
+        if upsample_mode == "convex":
+            mask_channels = config.low_res_factor * config.low_res_factor * 9
         self.residual_head = ResidualHead(
             in_channels=config.spatial_channels,
             clamp_scale=config.clamp_scale,
             flicker_bias=config.flicker_bias,
+            mask_channels=mask_channels,
+            mask_hidden_channels=config.mask_hidden_channels,
         )
-        if config.guided_upsample_mode == "guided":
+        if upsample_mode == "convex":
+            self.guided_upsampler = ConvexUpsampler(config.low_res_factor)
+        elif upsample_mode == "guided":
             gf_cfg = GuidedFilterConfig(
                 radius=config.guided_filter_radius,
                 eps=config.guided_filter_eps,
@@ -318,7 +350,7 @@ class SSMRefiner(nn.Module):
             )
             self.guided_upsampler = GuidedFilterUpsampler(gf_cfg)
         else:
-            self.guided_upsampler = BilinearUpsampler(mode=config.guided_upsample_mode)
+            self.guided_upsampler = BilinearUpsampler(mode=upsample_mode)
 
     @staticmethod
     def _checkpoint(fn, *args):
@@ -388,24 +420,32 @@ class SSMRefiner(nn.Module):
 
         features = features.reshape(bsz * time, features.shape[2], height_low, width_low)
         flicker_low = pack["f_flicker_low"].reshape(bsz * time, 1, height_low, width_low)
-        delta_low = self.residual_head(features, flicker=flicker_low)
+        delta_low, up_mask = self.residual_head(features, flicker=flicker_low)
         delta_low = delta_low.reshape(bsz, time, 1, height_low, width_low)
 
-        guide_full = pack["luma_full"]
-        guide_low = pack["luma_low"]
-        if isinstance(self.guided_upsampler, GuidedFilterUpsampler):
-            delta_guided = self.guided_upsampler(delta_low, guide_full, guide_low)
+        if isinstance(self.guided_upsampler, ConvexUpsampler):
+            if up_mask is None:
+                raise ValueError("Convex upsampling requires a predicted mask.")
+            up_mask = up_mask.reshape(bsz, time, -1, height_low, width_low)
+            delta_up = self.guided_upsampler(delta_low, up_mask)
+            if delta_up.shape[-2:] != (height, width):
+                delta_up = delta_up[..., :height, :width]
         else:
-            delta_guided = self.guided_upsampler(delta_low, guide_full)
+            guide_full = pack["luma_full"]
+            guide_low = pack["luma_low"]
+            if isinstance(self.guided_upsampler, GuidedFilterUpsampler):
+                delta_up = self.guided_upsampler(delta_low, guide_full, guide_low)
+            else:
+                delta_up = self.guided_upsampler(delta_low, guide_full)
         rho_source = inputs.rho_pro
         if rho_source.dim() == 5:
             rho_source = rho_source[:, :, 0]
-        rho_final = rho_source + delta_guided[:, :, 0]
+        rho_final = rho_source + delta_up[:, :, 0]
 
         output = SSMRefinerOutput(
             rho_final=rho_final,
             delta_rho_low=delta_low,
-            delta_rho_guided=delta_guided,
+            delta_rho_up=delta_up,
         )
         if return_state or ssm_state is not None:
             return output, state
@@ -419,8 +459,8 @@ class SSMRefiner(nn.Module):
         f_flicker = self._ensure_5d(inputs.f_flicker)
 
         bsz, time, _, height, width = rho_pro.shape
-        height_low = max(1, height // self.config.low_res_factor)
-        width_low = max(1, width // self.config.low_res_factor)
+        height_low = max(1, math.ceil(height / self.config.low_res_factor))
+        width_low = max(1, math.ceil(width / self.config.low_res_factor))
 
         rho_low = self._resize_tensor(rho_pro, (height_low, width_low))
         conf_depth_low = self._resize_tensor(conf_depth, (height_low, width_low))
@@ -428,10 +468,26 @@ class SSMRefiner(nn.Module):
         err_u_low = self._resize_tensor(err_u, (height_low, width_low))
         f_flicker_low = self._resize_tensor(f_flicker, (height_low, width_low))
 
-        err_u_low = self._normalize_clip(err_u_low, self.config.err_u_clip)
+        if self.config.err_u_clip > 0:
+            err_u_low = torch.clamp(err_u_low, max=self.config.err_u_clip)
+        if inputs.u_scale is not None:
+            scale = inputs.u_scale.to(device=err_u_low.device, dtype=err_u_low.dtype)
+            if scale.dim() == 0:
+                scale = scale.view(1, 1, 1, 1, 1)
+            elif scale.dim() == 1:
+                scale = scale.view(-1, 1, 1, 1, 1)
+            elif scale.dim() == 2 and scale.shape[1] == 1:
+                scale = scale.view(-1, 1, 1, 1, 1)
+            err_u_low = torch.clamp(err_u_low / (scale + 1e-8), 0.0, 1.0)
+        else:
+            err_u_low = self._normalize_clip(err_u_low, self.config.err_u_clip)
         f_flicker_low = self._normalize_clip(f_flicker_low, self.config.flicker_clip)
 
-        if inputs.r_warp is None:
+        if inputs.r_warp_low is not None:
+            r_warp_low = self._ensure_5d(inputs.r_warp_low)
+            if (r_warp_low.shape[-2], r_warp_low.shape[-1]) != (height_low, width_low):
+                r_warp_low = self._resize_tensor(r_warp_low, (height_low, width_low))
+        elif inputs.r_warp is None:
             r_warp_low = torch.zeros_like(rho_low)
         else:
             r_warp_low = self._resize_tensor(

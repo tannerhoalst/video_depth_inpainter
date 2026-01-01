@@ -1,8 +1,10 @@
 """Precompute covisibility masks m_covis for a frame sequence using GT depth and poses.
 
 Outputs (per docs):
-- masks/m_covis_prev_XXXXXX.npy : covisible pixels in frame t when warping from t-1 → t.
-- optionally masks/m_covis_next_XXXXXX.npy : covisible pixels in frame t when warping from t+1 → t.
+- masks/<prefix>_m_covis_prev_XXXXXX.npy : covisible pixels in frame t when warping from t-1 → t.
+- optionally masks/<prefix>_m_covis_next_XXXXXX.npy : covisible pixels in frame t when warping from t+1 → t.
+- vis/<prefix>_vis_disc_prev_XXXXXX.npy : visibility discontinuity mask from z-buffer (if enabled).
+- vis/<prefix>_vis_disc_next_XXXXXX.npy : same for t+1 → t (if enabled).
 """
 
 import argparse
@@ -27,6 +29,11 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--out-dir", type=Path, required=True, help="Root output directory (masks/ will be created inside).")
     p.add_argument("--prefix", default="mono", help="Filename prefix, e.g., mono.")
     p.add_argument("--also-next", action="store_true", help="Also compute m_covis_next (t → t+1).")
+    p.add_argument(
+        "--no-vis-discontinuity",
+        action="store_true",
+        help="Disable saving visibility discontinuity masks.",
+    )
     p.add_argument("--occlusion-tol", type=float, default=0.01, help="Meters. Allowance for z-buffer test (default 1 cm).")
     p.add_argument("--min-depth", type=float, default=1e-4, help="Clamp invalid/non-positive depth.")
     return p.parse_args()
@@ -145,7 +152,8 @@ def project_and_mask(
     depth_curr: np.ndarray,
     K: np.ndarray,
     occlusion_tol: float,
-) -> np.ndarray:
+    return_vis: bool = False,
+) -> Tuple[np.ndarray, Optional[np.ndarray]]:
     H, W = depth_curr.shape
     R = T_prev_to_curr[:3, :3]
     t = T_prev_to_curr[:3, 3:4]
@@ -154,7 +162,8 @@ def project_and_mask(
     z = xyz_curr[2]
     valid_z = np.isfinite(z) & (z > 0)
     if not np.any(valid_z):
-        return np.zeros((H, W), dtype=np.uint8)
+        vis = np.zeros((H, W), dtype=np.uint8) if return_vis else None
+        return np.zeros((H, W), dtype=np.uint8), vis
 
     z_valid = z[valid_z]
     x = xyz_curr[0, valid_z] / (z_valid + 1e-8)
@@ -162,12 +171,14 @@ def project_and_mask(
     u = K[0, 0] * x + K[0, 2]
     v = K[1, 1] * y + K[1, 2]
 
+    in_bounds_float = (u >= 0.0) & (u <= (W - 1)) & (v >= 0.0) & (v <= (H - 1))
     u_int = np.round(u).astype(np.int32)
     v_int = np.round(v).astype(np.int32)
-
-    in_bounds = (u_int >= 0) & (u_int < W) & (v_int >= 0) & (v_int < H)
+    in_bounds_int = (u_int >= 0) & (u_int < W) & (v_int >= 0) & (v_int < H)
+    in_bounds = in_bounds_float & in_bounds_int
     if not np.any(in_bounds):
-        return np.zeros((H, W), dtype=np.uint8)
+        vis = np.zeros((H, W), dtype=np.uint8) if return_vis else None
+        return np.zeros((H, W), dtype=np.uint8), vis
 
     u_int = u_int[in_bounds]
     v_int = v_int[in_bounds]
@@ -183,7 +194,17 @@ def project_and_mask(
 
     mask_flat = np.zeros_like(depth_curr_flat, dtype=np.uint8)
     mask_flat[flat_idx[visible]] = 1
-    return mask_flat.reshape(H, W)
+    vis_disc = None
+    if return_vis:
+        if flat_idx.size > 0:
+            hit_count = np.zeros_like(depth_curr_flat, dtype=np.int32)
+            np.add.at(hit_count, flat_idx, 1)
+            vis_count = np.zeros_like(depth_curr_flat, dtype=np.int32)
+            np.add.at(vis_count, flat_idx[visible], 1)
+            vis_disc = (hit_count > vis_count).astype(np.uint8)
+        else:
+            vis_disc = np.zeros_like(depth_curr_flat, dtype=np.uint8)
+    return mask_flat.reshape(H, W), vis_disc.reshape(H, W) if vis_disc is not None else None
 
 
 def compute_covisibility(
@@ -193,14 +214,26 @@ def compute_covisibility(
     K: np.ndarray,
     min_depth: float,
     occlusion_tol: float,
-) -> np.ndarray:
+    return_vis: bool = False,
+) -> Tuple[np.ndarray, Optional[np.ndarray]]:
     K_inv = np.linalg.inv(K)
     xyz_prev, _ = backproject(depth_prev, K_inv, min_depth)
-    mask = project_and_mask(xyz_prev, T_prev_to_curr, depth_curr, K, occlusion_tol)
+    mask, vis_disc = project_and_mask(
+        xyz_prev,
+        T_prev_to_curr,
+        depth_curr,
+        K,
+        occlusion_tol,
+        return_vis=return_vis,
+    )
     valid_curr = np.isfinite(depth_curr) & (depth_curr > min_depth)
     if not np.any(valid_curr):
-        return np.zeros_like(mask, dtype=np.uint8)
-    return (mask * valid_curr.astype(np.uint8)).astype(np.uint8)
+        vis = np.zeros_like(mask, dtype=np.uint8) if return_vis else None
+        return np.zeros_like(mask, dtype=np.uint8), vis
+    mask = (mask * valid_curr.astype(np.uint8)).astype(np.uint8)
+    if vis_disc is not None:
+        vis_disc = (vis_disc * valid_curr.astype(np.uint8)).astype(np.uint8)
+    return (mask, vis_disc) if return_vis else (mask, None)
 
 
 # ---------- Main ----------
@@ -214,6 +247,11 @@ def main() -> None:
 
     out_masks = args.out_dir / "masks"
     out_masks.mkdir(parents=True, exist_ok=True)
+    out_vis = None
+    save_vis = not args.no_vis_discontinuity
+    if save_vis:
+        out_vis = args.out_dir / "vis"
+        out_vis.mkdir(parents=True, exist_ok=True)
 
     if poses is None:
         raise SystemExit("Poses are required to compute covisibility masks.")
@@ -227,28 +265,34 @@ def main() -> None:
         depth_curr = load_depth(depth_files[i]).astype(np.float32)
         T_prev_to_curr = compute_rel(poses[i - 1], poses[i])
 
-        m_prev = compute_covisibility(
+        m_prev, vis_prev = compute_covisibility(
             depth_prev,
             depth_curr,
             T_prev_to_curr,
             K,
             min_depth=args.min_depth,
             occlusion_tol=args.occlusion_tol,
+            return_vis=save_vis,
         )
         np.save(out_masks / f"{args.prefix}_m_covis_prev_{i:06d}.npy", m_prev)
+        if save_vis and out_vis is not None and vis_prev is not None:
+            np.save(out_vis / f"{args.prefix}_vis_disc_prev_{i:06d}.npy", vis_prev)
 
         if args.also_next and i < len(depth_files) - 1:
             T_next_to_curr = compute_rel(poses[i + 1], poses[i])
             depth_next = load_depth(depth_files[i + 1]).astype(np.float32)
-            m_next = compute_covisibility(
+            m_next, vis_next = compute_covisibility(
                 depth_next,
                 depth_curr,
                 T_next_to_curr,
                 K,
                 min_depth=args.min_depth,
                 occlusion_tol=args.occlusion_tol,
+                return_vis=save_vis,
             )
             np.save(out_masks / f"{args.prefix}_m_covis_next_{i:06d}.npy", m_next)
+            if save_vis and out_vis is not None and vis_next is not None:
+                np.save(out_vis / f"{args.prefix}_vis_disc_next_{i:06d}.npy", vis_next)
 
         if i % 20 == 0:
             print(f"Processed {i}/{len(depth_files)-1} masks", end="\r")

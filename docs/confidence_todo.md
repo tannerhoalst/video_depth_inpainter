@@ -17,10 +17,6 @@ Notes:
 - Auxiliary reprojection regression (ê_u) is the primary geometry-violation severity signal for SSM gating.
 - Tie sigma_rho to pixel density (δu_tol and focal length) so confidence tracks the display and sensor scale.
 
-Future extension (optional):
-- ĉ_stereo(x,t) in [0,1]: is stereo/warp measurement reliable (texture + disparity regime)
-- If added back: c_final = ĉ_depth * ĉ_covis * ĉ_stereo
-
 ---
 
 ## 0. Notation
@@ -75,10 +71,6 @@ Required folders per sequence (prepared):
 - poses.npy (T_wc per frame; required for covisibility masks)
 - baseline B (virtual constant ok for monocular; used only for sigma_rho / E_u scaling)
 
-Optional (future stereo head only):
-- image_right/
-- real baseline if known (e.g., left-right in TartanAir v2)
-
 ---
 
 ## Phase 2 — Precompute Depth Pro predictions
@@ -103,7 +95,7 @@ Goal: compute m_covis_prev(x,t) = whether pixel x in frame t is warpable from t-
 Compute using GT depth + relative pose + intrinsics:
 - in-bounds after projection
 - visible under z-buffer test (not occluded)
-- strict frustum check for t-1 -> t: if the source leaves frame t-1 or the target projects out of frame t, it is not covisible (avoid edge "flying pixels")
+- strict frustum check for t-1 -> t: require projected float coords to be inside [0..W-1, 0..H-1] before rounding (avoid edge "flying pixels")
 
 Store:
 - geometry/masks/<prefix>_m_covis_prev_t.npy
@@ -146,10 +138,12 @@ Use GT geometry mask:
 - c*_covis(x,t) = m_covis_prev(x,t)  (base binary mask)
 Softening near boundaries (thin-structure aware):
 - Build a boundary band from z-buffer visibility and/or depth discontinuities.
+- Use inverse-depth gradients with a quantile threshold to detect depth edges.
 - Set c*_covis in [0,1] via distance transform from the occlusion boundary.
 Use boundary band = 2 low-res pixels. If labels are full-res with downsample factor s,
 set covis_band_px = 2 * s (e.g., s=4 -> covis_band_px=8).
   - Larger covis_band_px = softer labels = higher confidence mass.
+  - In scripts, covis_band_px < 0 auto-uses 2 * lowres_factor (set 0 to disable).
 
 Save:
 - labels/c_covis_t.npy
@@ -301,11 +295,6 @@ Script: scripts/train_confidence_net.py (enable --augment)
 - Keep dataset-specific splits (no scene/env leakage).
 - Log grad_norm for confidence heads; watch for texture-copied confidence maps when tuning α and λ_smooth.
 
-Optional future extension (stereo head):
-- Add ĉ_stereo with texture + disparity regime targets.
-- Train on a stereo dataset (TartanAir v2 left/right) with real baseline if available.
-- Use per-dataset loss gating so stereo loss only applies where labels exist.
-
 ---
 
 ## Phase 9 — Evaluation
@@ -349,21 +338,21 @@ Notes:
 ## TODO checklist
 
 Data
-- [ ] Hypersim loader: RGB, GT depth, intrinsics, baseline, poses
-- [ ] TartanAir v2 loader: RGB, GT depth, intrinsics, poses (baseline optional)
-- [ ] Precompute Depth Pro depth/inv-depth
-- [ ] Build valid GT masks m_gt
-- [ ] Precompute covisibility masks m_covis_prev
-- [ ] Enforce strict t-1 -> t frustum/in-bounds checks in covisibility + r_warp
+- [x] Hypersim loader: RGB, GT depth, intrinsics, baseline, poses
+- [x] TartanAir v2 loader: RGB, GT depth, intrinsics, poses (baseline optional)
+- [x] Precompute Depth Pro depth/inv-depth
+- [x] Build valid GT masks m_gt
+- [x] Precompute covisibility masks m_covis_prev
+- [x] Enforce strict t-1 -> t frustum/in-bounds checks in covisibility + r_warp
 
 Labels
-- [ ] Calibrate sigma_rho from δu_tol, f, B
-- [ ] Generate c*_depth, c*_covis, E_u targets
+- [x] Calibrate sigma_rho from δu_tol, f, B
+- [x] Generate c*_depth, c*_covis, E_u targets
 
 Model
-- [ ] Implement feature stack (C_in=10 base)
-- [ ] Implement ConfidenceNet (+ ê_u)
-- [ ] Add CoordConv channels (x_norm, y_norm, r_norm) to address radial bias
+- [x] Implement feature stack (C_in=10 base)
+- [x] Implement ConfidenceNet (+ ê_u)
+- [x] Add CoordConv channels (x_norm, y_norm, r_norm) to address radial bias
 
 Train/Eval
 - [x] Train with augmentations
@@ -372,7 +361,4 @@ Train/Eval
 - [x] Reliability + sparsification plots (matplotlib)
 - [x] Temperature scaling calibration
 - [x] Integrate runtime gating: c_final = ĉ_depth * ĉ_covis
-- [ ] Track grad_norm of ĉ_depth and tune α/λ_smooth to avoid texture-copy artifacts
-
-Future extension
-- [ ] Add ĉ_stereo head + labels (requires stereo dataset)
+- [x] Track grad_norm of ĉ_depth and tune α/λ_smooth to avoid texture-copy artifacts

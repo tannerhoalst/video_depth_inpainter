@@ -21,8 +21,14 @@ from ssm import (
     SSMStreamingDatasetConfig,
 )
 from ssm.corruption import SSMCorruptionConfig
-from ssm.losses import compute_real_video_losses, compute_supervised_losses
+from ssm.losses import compute_supervised_losses
+from ssm.runtime import init_inference_params
 from ssm.training import build_inputs_from_batch, _detach_state
+
+try:  # optional dependency for conv-state streaming
+    from mamba_ssm.utils.generation import InferenceParams
+except ImportError:  # pragma: no cover - handled by runtime configuration
+    InferenceParams = None
 
 
 def parse_args() -> argparse.Namespace:
@@ -52,16 +58,39 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Disable temporal-core checkpointing (enabled by default).",
     )
-    p.add_argument("--real-video", action="store_true", help="Use real-video losses (no GT).")
     p.add_argument("--confidence-subdir", default="labels")
     p.add_argument("--confidence-prefix", default="mono")
     p.add_argument("--use-precomputed-ssm", action="store_true", help="Load r_warp/f_flicker from seq/ssm.")
+    p.add_argument(
+        "--r-warp-downsample",
+        choices=["bilinear", "max_pool", "percentile", "multiscale"],
+        default="bilinear",
+        help="Downsample mode for r_warp when computing low-res inputs.",
+    )
+    p.add_argument(
+        "--r-warp-percentile",
+        type=float,
+        default=0.9,
+        help="Percentile for r_warp pooling when using percentile modes.",
+    )
+    p.add_argument(
+        "--r-warp-multiscale-pool",
+        choices=["max_pool", "percentile"],
+        default="max_pool",
+        help="Pooling mode used for full-res r_warp in multiscale mode.",
+    )
     p.add_argument("--corrupt-inputs", action="store_true")
     p.add_argument("--corruption-seed", type=int)
     p.add_argument("--corrupt-scale-std", type=float, default=0.05)
     p.add_argument("--corrupt-bias-std", type=float, default=0.02)
     p.add_argument("--corrupt-edge-std", type=float, default=0.02)
     p.add_argument("--corrupt-breathing-std", type=float, default=0.02)
+    p.add_argument("--state-dropout-prob", type=float, default=0.0)
+    p.add_argument(
+        "--no-inference-params",
+        action="store_true",
+        help="Disable inference_params streaming (conv-state carry).",
+    )
     return p.parse_args()
 
 
@@ -167,21 +196,103 @@ def _extract_is_start(is_start_value) -> bool:
     return bool(is_start_value)
 
 
+def _maybe_state_dropout(state, prob: float):
+    if prob <= 0.0:
+        return state
+    if torch.rand(1).item() < prob:
+        return None
+    return state
+
+
+def _zero_inference_state(inference_params: "InferenceParams") -> None:
+    if inference_params is None:
+        return
+    kv = getattr(inference_params, "key_value_memory_dict", None)
+    if not kv:
+        return
+    for value in kv.values():
+        if isinstance(value, (list, tuple)) and len(value) == 2:
+            conv_state, ssm_state = value
+            if torch.is_tensor(conv_state):
+                conv_state.zero_()
+            if torch.is_tensor(ssm_state):
+                ssm_state.zero_()
+        elif torch.is_tensor(value):
+            value.zero_()
+
+
+def _maybe_inference_dropout(inference_params: "InferenceParams", prob: float) -> "InferenceParams":
+    if prob <= 0.0 or inference_params is None:
+        return inference_params
+    if torch.rand(1).item() < prob:
+        _zero_inference_state(inference_params)
+    return inference_params
+
+
+def _detach_inference_state(inference_params: "InferenceParams") -> "InferenceParams":
+    if inference_params is None:
+        return inference_params
+    kv = getattr(inference_params, "key_value_memory_dict", None)
+    if not kv:
+        return inference_params
+    for value in kv.values():
+        if isinstance(value, (list, tuple)) and len(value) == 2:
+            conv_state, ssm_state = value
+            if torch.is_tensor(conv_state):
+                conv_state.detach_()
+            if torch.is_tensor(ssm_state):
+                ssm_state.detach_()
+        elif torch.is_tensor(value):
+            value.detach_()
+    return inference_params
+
+
+def _init_inference_state(
+    model: SSMRefiner, batch: Dict[str, torch.Tensor], max_seqlen: int
+) -> "InferenceParams":
+    inputs = build_inputs_from_batch(batch)
+    return init_inference_params(model, inputs, max_seqlen=max_seqlen)
+
+
+def _forward_streaming_frames(
+    model: SSMRefiner,
+    inputs,
+    inference_params: "InferenceParams",
+) -> tuple[torch.Tensor, torch.Tensor, "InferenceParams"]:
+    time = inputs.rho_pro.shape[1]
+    rho_frames = []
+    delta_frames = []
+    for t in range(time):
+        frame_inputs = inputs.slice_time(t, t + 1)
+        out = model(frame_inputs, inference_params=inference_params)
+        rho_frames.append(out.rho_final)
+        delta_frames.append(out.delta_rho_up)
+        inference_params.seqlen_offset += 1
+    rho_final = torch.cat(rho_frames, dim=1)
+    delta_rho_up = torch.cat(delta_frames, dim=1)
+    return rho_final, delta_rho_up, inference_params
+
+
 def _make_streaming_cfg(
     args: argparse.Namespace,
     *,
     window_len: int,
     corruption: Optional[SSMCorruptionConfig],
+    low_res_factor: int,
 ) -> SSMStreamingDatasetConfig:
     return SSMStreamingDatasetConfig(
         window_len=window_len,
-        stride=1,
-        include_depth_gt=not args.real_video,
+        stride=max(1, window_len),
+        include_depth_gt=True,
         confidence_subdir=args.confidence_subdir,
         confidence_prefix=args.confidence_prefix,
         use_precomputed_ssm=args.use_precomputed_ssm,
         corruption=corruption,
         corruption_seed=args.corruption_seed,
+        r_warp_lowres_factor=low_res_factor,
+        r_warp_downsample=args.r_warp_downsample,
+        r_warp_pool_percentile=args.r_warp_percentile,
+        r_warp_multiscale_pool=args.r_warp_multiscale_pool,
     )
 
 
@@ -208,8 +319,14 @@ def _probe_peak_memory(
     use_amp: bool,
     amp_dtype: torch.dtype,
     scaler: Optional[torch.amp.GradScaler],
+    use_inference_params: bool,
 ) -> int:
-    cfg = _make_streaming_cfg(args, window_len=window_len, corruption=None)
+    cfg = _make_streaming_cfg(
+        args,
+        window_len=window_len,
+        corruption=None,
+        low_res_factor=model.config.low_res_factor,
+    )
     dataset = SSMStreamingDataset(seq, cfg)
     sample = _add_batch_dim(dataset[0])
     batch = _move_batch_to_device(sample, device)
@@ -225,12 +342,16 @@ def _probe_peak_memory(
     )
     with autocast_ctx:
         inputs = build_inputs_from_batch(batch)
-        out, _ = model(inputs, ssm_state=None, return_state=True)
-        losses = loss_fn(
-            rho_final=out.rho_final,
-            delta_rho_guided=out.delta_rho_guided,
-            batch=batch,
-        )
+        if use_inference_params:
+            inference_params = init_inference_params(model, inputs, max_seqlen=window_len)
+            rho_final, delta_rho_up, _ = _forward_streaming_frames(
+                model, inputs, inference_params
+            )
+        else:
+            out, _ = model(inputs, ssm_state=None, return_state=True)
+            rho_final = out.rho_final
+            delta_rho_up = out.delta_rho_up
+        losses = loss_fn(rho_final=rho_final, delta_rho_up=delta_rho_up, batch=batch)
         total = losses["total"]
     if scaler is not None and use_amp and amp_dtype == torch.float16:
         scaler.scale(total).backward()
@@ -259,8 +380,14 @@ def _auto_window_len(
     use_amp: bool,
     amp_dtype: torch.dtype,
     scaler: Optional[torch.amp.GradScaler],
+    use_inference_params: bool,
 ) -> int:
-    base_cfg = _make_streaming_cfg(args, window_len=1, corruption=None)
+    base_cfg = _make_streaming_cfg(
+        args,
+        window_len=1,
+        corruption=None,
+        low_res_factor=model.config.low_res_factor,
+    )
     base_dataset = SSMStreamingDataset(seq, base_cfg)
     n_frames = base_dataset.n_frames
     if device.type != "cuda":
@@ -280,6 +407,7 @@ def _auto_window_len(
         use_amp=use_amp,
         amp_dtype=amp_dtype,
         scaler=scaler,
+        use_inference_params=use_inference_params,
     )
     if l2 == l1:
         return l1
@@ -294,6 +422,7 @@ def _auto_window_len(
         use_amp=use_amp,
         amp_dtype=amp_dtype,
         scaler=scaler,
+        use_inference_params=use_inference_params,
     )
     if peak2 <= peak1:
         return min(n_frames, max(l2, args.chunk_len if args.chunk_len > 0 else l2))
@@ -328,40 +457,35 @@ def main() -> None:
         if use_amp
         else contextlib.nullcontext()
     )
+    use_inference_params = not args.no_inference_params
+    if use_inference_params and InferenceParams is None:
+        print("InferenceParams unavailable; falling back to SSM-state streaming.")
+        use_inference_params = False
 
-    def loss_fn(*, rho_final, delta_rho_guided, batch):
+    def loss_fn(*, rho_final, delta_rho_up, batch):
         conf_depth = batch["conf_depth"]
         conf_covis = batch["conf_covis"]
         c_final = conf_depth * conf_covis
-        if args.real_video:
-            losses = compute_real_video_losses(
-                rho_final=rho_final,
-                rho_pro=batch["rho_pro"],
-                delta_rho_guided=delta_rho_guided,
-                rgb=batch["rgb"],
-                c_final=c_final,
-                cfg=loss_cfg,
-            )
-        else:
-            depth_gt = batch["depth_gt"]
-            rho_gt = torch.zeros_like(depth_gt)
-            valid = depth_gt > 0
-            rho_gt[valid] = 1.0 / (depth_gt[valid] + 1e-8)
-            losses = compute_supervised_losses(
-                rho_final=rho_final,
-                rho_pro=batch["rho_pro"],
-                rho_gt=rho_gt,
-                depth_gt=depth_gt,
-                delta_rho_guided=delta_rho_guided,
-                rgb=batch["rgb"],
-                c_final=c_final,
-                m_gt=batch.get("m_gt"),
-                m_covis_prev=batch.get("m_covis_prev"),
-                f_flicker=batch.get("f_flicker"),
-                poses=batch.get("poses"),
-                K=batch.get("K"),
-                cfg=loss_cfg,
-            )
+        depth_gt = batch["depth_gt"]
+        rho_gt = torch.zeros_like(depth_gt)
+        valid = depth_gt > 0
+        rho_gt[valid] = 1.0 / (depth_gt[valid] + 1e-8)
+        losses = compute_supervised_losses(
+            rho_final=rho_final,
+            rho_pro=batch["rho_pro"],
+            rho_gt=rho_gt,
+            depth_gt=depth_gt,
+            delta_rho_up=delta_rho_up,
+            rgb=batch["rgb"],
+            c_final=c_final,
+            m_gt=batch.get("m_gt"),
+            m_covis_prev=batch.get("m_covis_prev"),
+            f_flicker=batch.get("f_flicker"),
+            r_warp=batch.get("r_warp"),
+            poses=batch.get("poses"),
+            K=batch.get("K"),
+            cfg=loss_cfg,
+        )
 
         return losses
 
@@ -375,6 +499,7 @@ def main() -> None:
         use_amp=use_amp,
         amp_dtype=amp_dtype,
         scaler=scaler,
+        use_inference_params=use_inference_params,
     )
     print(f"Auto window_len={window_len}")
 
@@ -389,7 +514,12 @@ def main() -> None:
                 edge_jitter_std=args.corrupt_edge_std,
                 breathing_std=args.corrupt_breathing_std,
             )
-        cfg = _make_streaming_cfg(args, window_len=window_len, corruption=corruption)
+        cfg = _make_streaming_cfg(
+            args,
+            window_len=window_len,
+            corruption=corruption,
+            low_res_factor=model_cfg.low_res_factor,
+        )
         datasets.append(SSMStreamingDataset(seq, cfg))
 
     dataset = datasets[0] if len(datasets) == 1 else ConcatDataset(datasets)
@@ -401,9 +531,10 @@ def main() -> None:
 
     args.save_dir.mkdir(parents=True, exist_ok=True)
 
-    def train_window(batch: Dict[str, torch.Tensor], state):
+    def train_window_ssm_state(batch: Dict[str, torch.Tensor], state):
         model.train()
         optimizer.zero_grad(set_to_none=True)
+        state = _maybe_state_dropout(state, args.state_dropout_prob)
         if not args.chunk_len or args.chunk_len <= 0:
             batch = _move_batch_to_device(batch, device)
             with autocast_ctx:
@@ -411,7 +542,7 @@ def main() -> None:
                 out, state = model(inputs, ssm_state=state, return_state=True)
                 losses = loss_fn(
                     rho_final=out.rho_final,
-                    delta_rho_guided=out.delta_rho_guided,
+                    delta_rho_up=out.delta_rho_up,
                     batch=batch,
                 )
                 total = losses["total"]
@@ -430,6 +561,7 @@ def main() -> None:
         for start in range(0, time, args.chunk_len):
             end = min(time, start + args.chunk_len)
             weight = float(end - start) / max(1, time)
+            state = _maybe_state_dropout(state, args.state_dropout_prob)
             chunk = _slice_batch_time(batch, start, end)
             chunk = _move_batch_to_device(chunk, device)
             with autocast_ctx:
@@ -437,7 +569,7 @@ def main() -> None:
                 out, state = model(inputs, ssm_state=state, return_state=True)
                 losses = loss_fn(
                     rho_final=out.rho_final,
-                    delta_rho_guided=out.delta_rho_guided,
+                    delta_rho_up=out.delta_rho_up,
                     batch=chunk,
                 )
                 total = losses["total"] * weight
@@ -458,6 +590,78 @@ def main() -> None:
         else:
             optimizer.step()
         return total_losses, state
+
+    def train_window_inference(batch: Dict[str, torch.Tensor], state):
+        model.train()
+        optimizer.zero_grad(set_to_none=True)
+        time = batch["rho_pro"].shape[1]
+        if state is None:
+            state = _init_inference_state(model, batch, max_seqlen=time)
+
+        if not args.chunk_len or args.chunk_len <= 0:
+            state = _maybe_inference_dropout(state, args.state_dropout_prob)
+            batch = _move_batch_to_device(batch, device)
+            with autocast_ctx:
+                inputs = build_inputs_from_batch(batch)
+                rho_final, delta_rho_up, state = _forward_streaming_frames(
+                    model, inputs, state
+                )
+                losses = loss_fn(
+                    rho_final=rho_final,
+                    delta_rho_up=delta_rho_up,
+                    batch=batch,
+                )
+                total = losses["total"]
+            if scaler is not None and use_amp and amp_dtype == torch.float16:
+                scaler.scale(total).backward()
+                scaler.step(optimizer)
+                scaler.update()
+            else:
+                total.backward()
+                optimizer.step()
+            state = _detach_inference_state(state)
+            return {k: v.detach() for k, v in losses.items()}, state
+
+        total_losses: Dict[str, torch.Tensor] = {}
+        for start in range(0, time, args.chunk_len):
+            end = min(time, start + args.chunk_len)
+            weight = float(end - start) / max(1, time)
+            state = _maybe_inference_dropout(state, args.state_dropout_prob)
+            chunk = _slice_batch_time(batch, start, end)
+            chunk = _move_batch_to_device(chunk, device)
+            with autocast_ctx:
+                inputs = build_inputs_from_batch(chunk)
+                rho_final, delta_rho_up, state = _forward_streaming_frames(
+                    model, inputs, state
+                )
+                losses = loss_fn(
+                    rho_final=rho_final,
+                    delta_rho_up=delta_rho_up,
+                    batch=chunk,
+                )
+                total = losses["total"] * weight
+            if scaler is not None and use_amp and amp_dtype == torch.float16:
+                scaler.scale(total).backward()
+            else:
+                total.backward()
+            state = _detach_inference_state(state)
+            for key, value in losses.items():
+                if key in total_losses:
+                    total_losses[key] = total_losses[key] + value.detach() * weight
+                else:
+                    total_losses[key] = value.detach() * weight
+
+        if scaler is not None and use_amp and amp_dtype == torch.float16:
+            scaler.step(optimizer)
+            scaler.update()
+        else:
+            optimizer.step()
+        return total_losses, state
+
+    def train_window(batch: Dict[str, torch.Tensor], state):
+        if use_inference_params:
+            return train_window_inference(batch, state)
+        return train_window_ssm_state(batch, state)
 
     for epoch in range(args.epochs):
         running: Dict[str, float] = {}

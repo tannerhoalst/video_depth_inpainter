@@ -26,12 +26,18 @@ class SSMRefinerConfig:
 
     clamp_scale: float = 0.1
     flicker_bias: float = 0.3
-    err_u_clip: float = 1.0
+    err_u_clip: float = 10.0
     flicker_clip: float = 1.0
 
-    guided_upsample_mode: str = "guided"
+    guided_upsample_mode: str = "convex"
+    mask_hidden_channels: int = 256
     guided_filter_radius: int = 4
     guided_filter_eps: float = 1e-3
     guided_filter_pad: str = "reflect"
+    r_warp_soft: float = 0.02
+    res_gate_power: float = 1.0
+    static_mask_mode: str = "ssim"  # "luma" | "ssim"
+    static_tau_ssim: float = 0.9
+    static_window: int = 7
     luma_weights: Tuple[float, float, float] = (0.2989, 0.5870, 0.1140)
     temporal_checkpoint: bool = False

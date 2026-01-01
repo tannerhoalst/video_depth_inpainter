@@ -17,6 +17,19 @@ def mae_rho(rho_pred: Tensor, rho_gt: Tensor, mask: Optional[Tensor] = None) -> 
     return (diff * mask).sum() / denom
 
 
+def _masked_mean_per_frame(values: Tensor, mask: Optional[Tensor] = None) -> Tensor:
+    if mask is None:
+        return values.mean(dim=(0, 2, 3))
+    mask = mask.to(dtype=values.dtype)
+    denom = mask.sum(dim=(0, 2, 3)).clamp_min(1.0)
+    return (values * mask).sum(dim=(0, 2, 3)) / denom
+
+
+def per_frame_mae_rho(rho_pred: Tensor, rho_gt: Tensor, mask: Optional[Tensor] = None) -> Tensor:
+    diff = (rho_pred - rho_gt).abs()
+    return _masked_mean_per_frame(diff, mask)
+
+
 def temporal_stability(rho_pred: Tensor, mask: Optional[Tensor] = None) -> Tensor:
     if rho_pred.shape[1] < 2:
         return rho_pred.new_tensor(0.0)
@@ -26,6 +39,15 @@ def temporal_stability(rho_pred: Tensor, mask: Optional[Tensor] = None) -> Tenso
     m = mask[:, 1:]
     denom = m.sum().clamp_min(1.0)
     return (diff * m).sum() / denom
+
+
+def per_frame_temporal_stability(rho_pred: Tensor, mask: Optional[Tensor] = None) -> Tensor:
+    if rho_pred.shape[1] < 2:
+        return rho_pred.new_zeros((rho_pred.shape[1],))
+    diff = (rho_pred[:, 1:] - rho_pred[:, :-1]).abs()
+    mask_t = mask[:, 1:] if mask is not None else None
+    curve = _masked_mean_per_frame(diff, mask_t)
+    return torch.cat([curve.new_zeros(1), curve], dim=0)
 
 
 def motion_compensated_temporal_stability(
@@ -61,6 +83,37 @@ def motion_compensated_temporal_stability(
     return (diff * w).sum() / denom
 
 
+def per_frame_motion_compensated_stability(
+    rho_pred: Tensor,
+    depth_ref: Tensor,
+    poses: Tensor,
+    K: Tensor,
+    *,
+    mask: Optional[Tensor] = None,
+    m_covis_prev: Optional[Tensor] = None,
+    occlusion_tol: float = 0.01,
+    min_depth: float = 1e-4,
+) -> Tensor:
+    if rho_pred.shape[1] < 2:
+        return rho_pred.new_zeros((rho_pred.shape[1],))
+    warped = _compute_temporal_warp(
+        rho_pred,
+        depth_ref,
+        poses,
+        K,
+        occlusion_tol=occlusion_tol,
+        min_depth=min_depth,
+    )
+    diff = (rho_pred - warped).abs()
+    w = mask
+    if m_covis_prev is not None:
+        w = m_covis_prev if w is None else w * m_covis_prev
+    diff = diff[:, 1:]
+    w = w[:, 1:] if w is not None else None
+    curve = _masked_mean_per_frame(diff, w)
+    return torch.cat([curve.new_zeros(1), curve], dim=0)
+
+
 def drift_metric(rho_pred: Tensor, mask: Optional[Tensor] = None) -> Tensor:
     if mask is None:
         mask = torch.ones_like(rho_pred)
@@ -78,6 +131,20 @@ def edge_boiling(rho_pred: Tensor, rgb: Tensor, edge_tau: float = 0.05, edge_del
     delta = (g_rho[:, 1:] - g_rho[:, :-1]).abs()
     denom = m_stable.sum().clamp_min(1.0)
     return (delta * m_stable).sum() / denom
+
+
+def per_frame_edge_boiling(
+    rho_pred: Tensor, rgb: Tensor, edge_tau: float = 0.05, edge_delta_tau: float = 0.02
+) -> Tensor:
+    if rho_pred.shape[1] < 2:
+        return rho_pred.new_zeros((rho_pred.shape[1],))
+    g_y = _grad_mag(_luma_from_rgb(rgb))
+    g_rho = _grad_mag(rho_pred)
+    m_edge = (g_y > edge_tau).float()
+    m_stable = m_edge[:, 1:] * (g_y[:, 1:] - g_y[:, :-1]).abs().lt(edge_delta_tau).float()
+    delta = (g_rho[:, 1:] - g_rho[:, :-1]).abs()
+    curve = _masked_mean_per_frame(delta, m_stable)
+    return torch.cat([curve.new_zeros(1), curve], dim=0)
 
 
 def _compute_temporal_warp(
@@ -174,9 +241,13 @@ def warp_artifact_metrics(
 __all__ = [
     "compute_metrics",
     "mae_rho",
+    "per_frame_mae_rho",
     "temporal_stability",
+    "per_frame_temporal_stability",
     "motion_compensated_temporal_stability",
+    "per_frame_motion_compensated_stability",
     "drift_metric",
     "edge_boiling",
+    "per_frame_edge_boiling",
     "warp_artifact_metrics",
 ]

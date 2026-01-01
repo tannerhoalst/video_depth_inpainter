@@ -77,6 +77,16 @@ def edge_aware_smoothness(pred: torch.Tensor, guide_g: torch.Tensor, alpha: floa
     return loss
 
 
+def spatial_grad_norm(pred: torch.Tensor) -> torch.Tensor:
+    """Mean gradient magnitude of a confidence map."""
+    gx = pred[..., :, 1:] - pred[..., :, :-1]
+    gy = pred[..., 1:, :] - pred[..., :-1, :]
+    gx = F.pad(gx, (0, 1, 0, 0))
+    gy = F.pad(gy, (0, 0, 0, 1))
+    grad = torch.sqrt(gx * gx + gy * gy + 1e-12)
+    return grad.mean()
+
+
 def prior_reg(pred: torch.Tensor, target_val: float, mask: torch.Tensor, weight_map: torch.Tensor) -> torch.Tensor:
     mask = mask.float()
     if mask.dim() == 3:
@@ -149,6 +159,8 @@ def forward_loss(
         + args.lambda_smooth * loss_smooth
         + (args.lambda_prior * prior_weight) * loss_prior
     )
+    with torch.no_grad():
+        grad_norm_depth = spatial_grad_norm(out["c_depth"].detach())
 
     return {
         "total": total,
@@ -157,6 +169,7 @@ def forward_loss(
         "eu": loss_eu,
         "smooth": loss_smooth,
         "prior": loss_prior,
+        "grad_norm_depth": grad_norm_depth,
     }
 
 
@@ -179,8 +192,12 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--cy", type=float)
     p.add_argument("--baseline", type=float)
     p.add_argument("--sigma-rho", type=Path, help="Optional explicit sigma_rho path; otherwise meta lookup.")
+    p.add_argument("--u-scale-path", type=Path, help="Optional u_scale path (overrides labels/meta).")
+    p.add_argument("--u-scale", type=float, help="Optional fixed u_scale value (overrides labels/meta).")
     p.add_argument("--rho-scale", type=float, default=2.0)
     p.add_argument("--lowres-factor", type=float, default=1.0)
+    p.add_argument("--coordconv", action="store_true", help="Add x_norm/y_norm CoordConv channels.")
+    p.add_argument("--coordconv-r", action="store_true", help="Add r_norm CoordConv channel (implies --coordconv).")
     p.add_argument("--batch-size", type=int, default=4)
     p.add_argument("--batches-per-epoch", type=int, help="When using --manifest, number of batches per epoch.")
     p.add_argument(
@@ -264,6 +281,10 @@ def create_dataset(args: argparse.Namespace) -> ConfidenceDataset:
         include_rgb_seq=True,
         include_inv_seq=True,
         sigma_rho_path=args.sigma_rho,
+        u_scale_path=args.u_scale_path,
+        u_scale_value=args.u_scale,
+        add_coord_channels=bool(args.coordconv or args.coordconv_r),
+        add_coord_r=bool(args.coordconv_r),
         appearance_augment=appearance_augment,
     )
     return ConfidenceDataset(cfg)
@@ -292,6 +313,13 @@ def create_multi_dataset_and_sampler(
     for s in sequences:
         dataset_key = str(s.get("dataset", "dataset"))
         sequence_key = str(s.get("name") or s.get("env") or s.get("sequence") or "seq")
+        u_scale_value = None
+        u_scale_path = None
+        if s.get("u_scale") is not None:
+            if isinstance(s["u_scale"], (int, float)):
+                u_scale_value = float(s["u_scale"])
+            else:
+                u_scale_path = Path(s["u_scale"])
 
         cfg = ConfidenceDatasetConfig(
             rgb_dir=Path(s["rgb_dir"]),
@@ -310,7 +338,10 @@ def create_multi_dataset_and_sampler(
             include_inv_seq=True,
             sigma_rho_path=Path(s["sigma_rho"]) if s.get("sigma_rho") else None,
             delta_u_tol=float(s["delta_u_tol"]) if s.get("delta_u_tol") is not None else None,
-            u_scale_path=Path(s["u_scale"]) if s.get("u_scale") else None,
+            u_scale_path=u_scale_path,
+            u_scale_value=u_scale_value,
+            add_coord_channels=bool(s.get("coordconv", args.coordconv) or s.get("coordconv_r", args.coordconv_r)),
+            add_coord_r=bool(s.get("coordconv_r", args.coordconv_r)),
             appearance_augment=appearance_augment,
         )
         if cfg.intrinsics_path is None and cfg.intrinsics is None:
@@ -365,7 +396,9 @@ def main() -> None:
             drop_last=True,
         )
 
-    model = ConfidenceNet(ConfidenceNetConfig(in_channels=10)).to(device)
+    coordconv = bool(args.coordconv or args.coordconv_r)
+    in_channels = 10 + (2 if coordconv else 0) + (1 if args.coordconv_r else 0)
+    model = ConfidenceNet(ConfidenceNetConfig(in_channels=in_channels)).to(device)
 
     optim = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
     amp_device = "cuda" if device.type == "cuda" else "cpu"
@@ -411,7 +444,8 @@ def main() -> None:
                     f"c {losses['covis'].item():.4f} "
                     f"eu {losses['eu'].item():.4f} "
                     f"sm {losses['smooth'].item():.4f} "
-                    f"pr {losses['prior'].item():.4f}"
+                    f"pr {losses['prior'].item():.4f} "
+                    f"gn {losses['grad_norm_depth'].item():.4f}"
                 )
                 print(msg)
             global_step += 1

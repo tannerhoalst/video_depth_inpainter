@@ -11,12 +11,42 @@ Given inverse depth and RGB for frames (t-1, t, t+1), produce the 10-channel ten
 8) Y_diff_next
 9) g_rho_prev
 10) g_rho_next
+
+Optional CoordConv channels:
+11) x_norm ([-1, 1])
+12) y_norm ([-1, 1])
+13) r_norm (optional)
 """
 
 from __future__ import annotations
 
 import torch
 import torch.nn.functional as F
+
+_COORD_CACHE = {}
+
+
+def _coord_channels(
+    height: int, width: int, device: torch.device, dtype: torch.dtype, include_r: bool
+) -> torch.Tensor:
+    key = (height, width, device.type, device.index, dtype, include_r)
+    cached = _COORD_CACHE.get(key)
+    if cached is not None:
+        return cached
+    denom_x = max(1, width - 1)
+    denom_y = max(1, height - 1)
+    xs = torch.arange(width, device=device, dtype=dtype) / float(denom_x)
+    ys = torch.arange(height, device=device, dtype=dtype) / float(denom_y)
+    x_norm = xs * 2.0 - 1.0
+    y_norm = ys * 2.0 - 1.0
+    grid_y, grid_x = torch.meshgrid(y_norm, x_norm, indexing="ij")
+    coords = [grid_x, grid_y]
+    if include_r:
+        r_norm = torch.sqrt(grid_x * grid_x + grid_y * grid_y) / (2.0**0.5)
+        coords.append(r_norm)
+    stacked = torch.stack(coords, dim=0)
+    _COORD_CACHE[key] = stacked
+    return stacked
 
 
 def luminance(rgb: torch.Tensor) -> torch.Tensor:
@@ -74,8 +104,10 @@ def build_confidence_feature_stack(
     rgb_next: torch.Tensor,
     rho_scale: float = 2.0,
     local_norm_ksize: int = 5,
+    add_coord_channels: bool = False,
+    add_coord_r: bool = False,
 ) -> torch.Tensor:
-    """Return 10xHxW feature tensor for center frame t."""
+    """Return feature tensor for center frame t."""
     rho_norm_t = torch.clamp(inv_t / rho_scale, 0.0, 1.0)
 
     g_rho_t = grad_mag(inv_t)
@@ -115,6 +147,15 @@ def build_confidence_feature_stack(
         ],
         dim=0,
     )
+    if add_coord_channels or add_coord_r:
+        coords = _coord_channels(
+            height=inv_t.shape[-2],
+            width=inv_t.shape[-1],
+            device=inv_t.device,
+            dtype=inv_t.dtype,
+            include_r=add_coord_r,
+        )
+        features = torch.cat([features, coords], dim=0)
     return features.float()
 
 

@@ -30,6 +30,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--gt-depth-dir", type=Path, required=True, help="Directory with GT depth files.")
     p.add_argument("--mgt-dir", type=Path, help="Directory with m_gt masks (optional; otherwise computed from GT).")
     p.add_argument("--mcovis-dir", type=Path, required=True, help="Directory with covisibility masks.")
+    p.add_argument("--vis-dir", type=Path, help="Optional directory with visibility discontinuity masks.")
     p.add_argument("--out-dir", type=Path, required=True, help="Root directory to write labels/ and meta/.")
     p.add_argument("--prefix", default="mono", help="Filename prefix used in saved files.")
 
@@ -48,18 +49,30 @@ def parse_args() -> argparse.Namespace:
         default=1.0,
         help="Downsample factor for runtime gating; δu_tol is scaled by 1/lowres-factor.",
     )
+    p.add_argument(
+        "--strictness-scale",
+        type=float,
+        default=1.0,
+        help="Scales delta-u-tol and covis-band-px for ablations (e.g., 0.75 stricter, 1.25 looser).",
+    )
     p.add_argument("--eps", type=float, default=1e-8, help="Epsilon to avoid divide by zero.")
     p.add_argument(
         "--covis-band-px",
         type=float,
-        default=12.0,
-        help="Boundary band width (pixels) for soft covis labels; <=0 disables band.",
+        default=-1.0,
+        help="Boundary band width (pixels) for soft covis labels; <0 uses 2*lowres-factor, 0 disables.",
     )
     p.add_argument(
         "--covis-smooth-eps",
         type=float,
         default=0.02,
         help="Label smoothing epsilon used when covis band is disabled.",
+    )
+    p.add_argument(
+        "--covis-depth-edge-quantile",
+        type=float,
+        default=0.9,
+        help="Quantile for inverse-depth edge threshold in covis boundary (0 disables).",
     )
     p.add_argument(
         "--u-scale-percentile",
@@ -73,6 +86,7 @@ def parse_args() -> argparse.Namespace:
         default=2_000_000,
         help="Max E_u samples for u_scale estimation; <=0 uses all values.",
     )
+    p.add_argument("--u-scale", type=float, help="Optional fixed u_scale value (skips percentile estimation).")
     p.add_argument("--seed", type=int, default=0, help="Random seed for u_scale sampling.")
     return p.parse_args()
 
@@ -123,14 +137,56 @@ def load_intrinsics(args: argparse.Namespace) -> np.ndarray:
 # -------- Label computation --------
 
 
-def soften_covis(mask: np.ndarray, band_px: float, smooth_eps: float) -> np.ndarray:
+def _depth_edge_mask(
+    depth: np.ndarray,
+    m_gt: np.ndarray,
+    quantile: float,
+    eps: float,
+) -> np.ndarray:
+    if quantile <= 0.0:
+        return np.zeros_like(depth, dtype=bool)
+    valid = (m_gt > 0.5) & np.isfinite(depth) & (depth > 0)
+    if not np.any(valid):
+        return np.zeros_like(depth, dtype=bool)
+    rho = np.zeros_like(depth, dtype=np.float32)
+    rho[valid] = 1.0 / (depth[valid] + eps)
+    dx = np.zeros_like(rho, dtype=np.float32)
+    dy = np.zeros_like(rho, dtype=np.float32)
+    dx[:, 1:] = np.abs(rho[:, 1:] - rho[:, :-1])
+    dy[1:, :] = np.abs(rho[1:, :] - rho[:-1, :])
+    grad = np.sqrt(dx * dx + dy * dy)
+    vals = grad[valid]
+    if vals.size == 0:
+        return np.zeros_like(depth, dtype=bool)
+    thresh = float(np.quantile(vals, np.clip(quantile, 0.0, 1.0)))
+    if not np.isfinite(thresh) or thresh <= 0.0:
+        return np.zeros_like(depth, dtype=bool)
+    return grad >= thresh
+
+
+def soften_covis(
+    mask: np.ndarray,
+    band_px: float,
+    smooth_eps: float,
+    depth: Optional[np.ndarray],
+    m_gt: np.ndarray,
+    depth_edge_quantile: float,
+    eps: float,
+    vis_discontinuity: Optional[np.ndarray],
+) -> np.ndarray:
     mask_bool = mask > 0.5
     if band_px > 0 and (mask_bool.all() or (~mask_bool).all()):
         return mask.astype(np.float32)
     if band_px > 0:
-        dist_in = ndi.distance_transform_edt(mask_bool)
-        dist_out = ndi.distance_transform_edt(~mask_bool)
-        signed = dist_in - dist_out
+        boundary = mask_bool ^ ndi.binary_erosion(mask_bool)
+        if vis_discontinuity is not None:
+            boundary |= vis_discontinuity > 0.5
+        if depth is not None and depth_edge_quantile > 0:
+            boundary |= _depth_edge_mask(depth, m_gt, depth_edge_quantile, eps)
+        if not np.any(boundary):
+            return mask.astype(np.float32)
+        dist = ndi.distance_transform_edt(~boundary)
+        signed = dist * (mask_bool.astype(np.float32) * 2.0 - 1.0)
         scaled = np.clip(signed / float(band_px), -1.0, 1.0)
         soft = 0.5 + 0.5 * scaled
         return soft.astype(np.float32)
@@ -152,8 +208,15 @@ def main() -> None:
     eps = args.eps
 
     lowres_factor = max(args.lowres_factor, eps)
-    delta_u_tol = args.delta_u_tol / lowres_factor
+    strictness_scale = max(args.strictness_scale, eps)
+    delta_u_tol = (args.delta_u_tol / lowres_factor) * strictness_scale
     sigma_rho = delta_u_tol / (fx * B + eps)
+    if args.covis_band_px < 0:
+        covis_band_px = max(1.0, 2.0 * lowres_factor)
+    else:
+        covis_band_px = args.covis_band_px
+    if covis_band_px > 0:
+        covis_band_px *= strictness_scale
 
     labels_dir = args.out_dir / "labels"
     meta_dir = args.out_dir / "meta"
@@ -162,10 +225,17 @@ def main() -> None:
 
     np.save(meta_dir / f"{args.prefix}_sigma_rho.npy", np.array([sigma_rho], dtype=np.float32))
 
+    vis_dir = args.vis_dir
+    if vis_dir is None:
+        candidate = args.mcovis_dir.parent / "vis"
+        if candidate.exists():
+            vis_dir = candidate
+
+    collect_u_scale = args.u_scale is None
     rng = np.random.default_rng(args.seed)
     eu_samples: List[np.ndarray] = []
     samples_per_frame: Optional[int] = None
-    if args.u_scale_max_samples is not None and args.u_scale_max_samples > 0:
+    if collect_u_scale and args.u_scale_max_samples is not None and args.u_scale_max_samples > 0:
         samples_per_frame = max(1, int(args.u_scale_max_samples) // max(1, n))
 
     for idx, rgb_path in enumerate(rgb_paths):
@@ -218,29 +288,47 @@ def main() -> None:
         else:
             raise FileNotFoundError(f"Missing covisibility mask: {mc_path}")
 
-        c_covis = soften_covis(c_covis, args.covis_band_px, args.covis_smooth_eps)
+        vis_disc = None
+        if vis_dir is not None:
+            vis_path = vis_dir / f"{args.prefix}_vis_disc_prev_{idx:06d}.npy"
+            if vis_path.exists():
+                vis_disc = np.load(vis_path).astype(np.uint8)
+
+        c_covis = soften_covis(
+            c_covis,
+            covis_band_px,
+            args.covis_smooth_eps,
+            depth_gt,
+            m_gt,
+            args.covis_depth_edge_quantile,
+            eps,
+            vis_disc,
+        )
 
         # Save
         np.save(labels_dir / f"{args.prefix}_c_depth_{idx:06d}.npy", c_depth)
         np.save(labels_dir / f"{args.prefix}_c_covis_{idx:06d}.npy", c_covis)
         np.save(labels_dir / f"{args.prefix}_e_u_{idx:06d}.npy", E_u.astype(np.float32))
 
-        valid_eu = E_u[m_gt > 0]
-        if valid_eu.size:
-            if samples_per_frame is None:
-                eu_samples.append(valid_eu.reshape(-1))
-            else:
-                flat = valid_eu.reshape(-1)
-                if flat.size > samples_per_frame:
-                    take = rng.choice(flat.size, size=samples_per_frame, replace=False)
-                    eu_samples.append(flat[take])
+        if collect_u_scale:
+            valid_eu = E_u[m_gt > 0]
+            if valid_eu.size:
+                if samples_per_frame is None:
+                    eu_samples.append(valid_eu.reshape(-1))
                 else:
-                    eu_samples.append(flat)
+                    flat = valid_eu.reshape(-1)
+                    if flat.size > samples_per_frame:
+                        take = rng.choice(flat.size, size=samples_per_frame, replace=False)
+                        eu_samples.append(flat[take])
+                    else:
+                        eu_samples.append(flat)
 
         if (idx + 1) % 20 == 0:
             print(f"Processed {idx+1}/{n} frames", end="\r")
 
-    if eu_samples:
+    if args.u_scale is not None:
+        u_scale = float(args.u_scale)
+    elif eu_samples:
         all_eu = np.concatenate(eu_samples, axis=0)
         u_scale = float(np.percentile(all_eu, args.u_scale_percentile))
     else:

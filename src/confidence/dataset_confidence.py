@@ -67,7 +67,10 @@ class ConfidenceDatasetConfig:
     delta_u_tol: Optional[float] = None  # used only if sigma_rho not provided
     lowres_factor: float = 1.0
     u_scale_path: Optional[Path] = None
+    u_scale_value: Optional[float] = None
     local_norm_ksize: int = 5
+    add_coord_channels: bool = False
+    add_coord_r: bool = False
     appearance_augment: Optional[Callable[[Sequence[torch.Tensor]], Sequence[torch.Tensor]]] = None
     transform: Optional[Callable[[Dict[str, torch.Tensor]], Dict[str, torch.Tensor]]] = None
     device: Optional[torch.device] = None  # if set, tensors moved here
@@ -116,10 +119,12 @@ class ConfidenceDataset(Dataset):
             rgb_next=rgb_seq[2],
             rho_scale=self.cfg.rho_scale,
             local_norm_ksize=self.cfg.local_norm_ksize,
+            add_coord_channels=self.cfg.add_coord_channels,
+            add_coord_r=self.cfg.add_coord_r,
         )
 
         sample: Dict[str, torch.Tensor] = {
-            "features": feats,  # 10xHxW
+            "features": feats,
             "labels_c_depth": labels["c_depth"],
             "labels_c_covis": labels["c_covis"],
             "labels_e_u": labels["e_u"],
@@ -241,6 +246,8 @@ class ConfidenceDataset(Dataset):
         raise FileNotFoundError("sigma_rho not found; provide sigma_rho_path or delta_u_tol.")
 
     def _load_u_scale(self) -> float:
+        if self.cfg.u_scale_value is not None:
+            return float(self.cfg.u_scale_value)
         if self.cfg.u_scale_path and self.cfg.u_scale_path.exists():
             arr = np.load(self.cfg.u_scale_path)
             return float(arr.reshape(-1)[0])

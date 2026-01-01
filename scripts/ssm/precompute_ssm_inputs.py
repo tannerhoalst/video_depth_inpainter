@@ -19,6 +19,11 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--compute-r-warp", action="store_true")
     p.add_argument("--compute-f-flicker", action="store_true")
     p.add_argument("--compute-c-final", action="store_true")
+    p.add_argument(
+        "--save-r-warp-raw",
+        action="store_true",
+        help="Also save unweighted r_warp_raw (before covis weighting).",
+    )
     p.add_argument("--occlusion-tol", type=float, default=0.01)
     p.add_argument("--min-depth", type=float, default=1e-4)
     return p.parse_args()
@@ -85,7 +90,7 @@ def forward_warp_rho(
     K: np.ndarray,
     occlusion_tol: float,
     min_depth: float,
-) -> np.ndarray:
+) -> Tuple[np.ndarray, np.ndarray]:
     H, W = depth_prev.shape
     u, v = np.meshgrid(np.arange(W, dtype=np.float32), np.arange(H, dtype=np.float32))
     ones = np.ones_like(u)
@@ -106,13 +111,14 @@ def forward_warp_rho(
     u_proj = K[0, 0] * x + K[0, 2]
     v_proj = K[1, 1] * y + K[1, 2]
 
+    in_bounds_float = (u_proj >= 0.0) & (u_proj <= (W - 1)) & (v_proj >= 0.0) & (v_proj <= (H - 1))
     u_int = np.round(u_proj).astype(np.int32)
     v_int = np.round(v_proj).astype(np.int32)
-    in_bounds = (u_int >= 0) & (u_int < W) & (v_int >= 0) & (v_int < H)
-    keep = valid.reshape(-1) & valid_z & in_bounds
+    in_bounds_int = (u_int >= 0) & (u_int < W) & (v_int >= 0) & (v_int < H)
+    keep = valid.reshape(-1) & valid_z & in_bounds_float & in_bounds_int
 
     if not np.any(keep):
-        return np.zeros_like(rho_prev, dtype=np.float32)
+        return np.zeros_like(rho_prev, dtype=np.float32), np.zeros_like(rho_prev, dtype=np.uint8)
 
     idx = v_int[keep] * W + u_int[keep]
     z_keep = z_curr[keep]
@@ -124,7 +130,9 @@ def forward_warp_rho(
 
     out = np.zeros(H * W, dtype=np.float32)
     np.maximum.at(out, idx[visible], rho_keep[visible])
-    return out.reshape(H, W)
+    mask = np.zeros(H * W, dtype=np.uint8)
+    mask[idx[visible]] = 1
+    return out.reshape(H, W), mask.reshape(H, W)
 
 
 def main() -> None:
@@ -177,7 +185,7 @@ def main() -> None:
             valid = rho_prev > 0
             depth_prev[valid] = 1.0 / (rho_prev[valid] + 1e-8)
             T_prev_to_curr = compute_rel(poses[idx - 1], poses[idx])
-            rho_warp = forward_warp_rho(
+            rho_warp, warp_mask = forward_warp_rho(
                 rho_prev,
                 depth_prev,
                 T_prev_to_curr,
@@ -186,6 +194,11 @@ def main() -> None:
                 min_depth=args.min_depth,
             )
             r_warp = np.abs(rho - rho_warp)
+            r_warp = np.where(warp_mask > 0, r_warp, 0.0)
+            if args.save_r_warp_raw:
+                np.save(out_dir / f"{args.prefix}_r_warp_raw_{idx:06d}.npy", r_warp.astype(np.float32))
+            c_covis_prev = load_conf(conf_dir, args.prefix, "c_covis", idx - 1)
+            r_warp = r_warp * c_covis_prev
             np.save(out_dir / f"{args.prefix}_r_warp_{idx:06d}.npy", r_warp.astype(np.float32))
         elif args.compute_r_warp and idx == 0:
             np.save(out_dir / f"{args.prefix}_r_warp_{idx:06d}.npy", np.zeros_like(rho, dtype=np.float32))

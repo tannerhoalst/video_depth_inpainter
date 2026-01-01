@@ -46,13 +46,13 @@ What it does (per sequence):
 - Computes covisibility masks from GT depth + poses (unless --no-geometry).
 - Builds confidence labels:
   - c_depth from inverse-depth error and --delta-u-tol.
-  - c_covis softened by --covis-band-px.
+  - c_covis softened by --covis-band-px (<0 auto-uses 2*lowres-factor) and depth-edge banding.
   - e_u reprojection error proxy (pixels).
 - Stores metadata like sigma_rho and u_scale (percentile scale for e_u).
 
 Why it matters:
 - This is where you control label strictness and label smoothness.
-- Any changes to --delta-u-tol, --covis-band-px, or --lowres-factor require re-running this step.
+- Any changes to --delta-u-tol, --covis-band-px, --covis-depth-edge-quantile, or --lowres-factor require re-running this step.
 
 Outputs (per sequence):
 - depthpro/mono_depth_*.npy and depthpro/invdepth/mono_invdepth_*.npy (plus depthpro/m_gt masks)

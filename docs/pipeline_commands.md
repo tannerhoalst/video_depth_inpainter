@@ -112,8 +112,9 @@ python scripts/confidence/precompute_confidence_corpus.py \
   --prefix mono \
   --delta-u-tol 1.5 \
   --lowres-factor 4 \
-  --covis-band-px 12 \
+  --covis-band-px -1 \
   --covis-smooth-eps 0.02 \
+  --covis-depth-edge-quantile 0.9 \
   --u-scale-percentile 95 \
   --u-scale-max-samples 2000000 \
   --seed 0 \
@@ -124,8 +125,8 @@ python scripts/confidence/precompute_confidence_corpus.py \
   --eps 1e-8 \
   --skip-existing
 
-# lowres-factor=4; covis-band-px=12 corresponds to 3 low-res pixels.
-# If c_final mass is too low, loosen labels further: increase --delta-u-tol and/or --covis-band-px.
+# covis-band-px=-1 auto-uses 2 * lowres-factor (so 8 px when lowres-factor=4).
+# If c_final mass is too low, loosen labels further: increase --delta-u-tol and/or set a larger --covis-band-px.
 # If DepthPro/geometry are already computed, you can relabel only:
 #   --no-depthpro --no-geometry
 
@@ -151,8 +152,9 @@ python scripts/confidence/precompute_confidence_corpus.py \
   --prefix mono \
   --delta-u-tol 1.5 \
   --lowres-factor 4 \
-  --covis-band-px 12 \
+  --covis-band-px -1 \
   --covis-smooth-eps 0.02 \
+  --covis-depth-edge-quantile 0.9 \
   --u-scale-percentile 95 \
   --u-scale-max-samples 2000000 \
   --seed 0 \

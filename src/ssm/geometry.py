@@ -102,10 +102,11 @@ def forward_warp(
     u_proj = fx * x + cx
     v_proj = fy * y + cy
 
+    in_bounds_float = (u_proj >= 0.0) & (u_proj <= (out_w - 1)) & (v_proj >= 0.0) & (v_proj <= (out_h - 1))
     u_int = u_proj.round().long()
     v_int = v_proj.round().long()
-    in_bounds = (u_int >= 0) & (u_int < out_w) & (v_int >= 0) & (v_int < out_h)
-    valid_proj = valid & valid_z & in_bounds
+    in_bounds_int = (u_int >= 0) & (u_int < out_w) & (v_int >= 0) & (v_int < out_h)
+    valid_proj = valid & valid_z & in_bounds_float & in_bounds_int
 
     idx = (v_int * out_w + u_int).reshape(bsz, -1)
     z_flat = z.reshape(bsz, -1)
@@ -150,7 +151,7 @@ def compute_r_warp(
     depth_prev = torch.zeros_like(rho_prev)
     valid = rho_prev > 0
     depth_prev[valid] = 1.0 / (rho_prev[valid] + 1e-8)
-    rho_prev_warp, _ = forward_warp(
+    rho_prev_warp, valid = forward_warp(
         rho_prev,
         depth_prev,
         T_prev_to_curr,
@@ -158,4 +159,6 @@ def compute_r_warp(
         occlusion_tol=occlusion_tol,
         min_depth=min_depth,
     )
-    return (rho_curr - rho_prev_warp).abs()
+    r_warp = (rho_curr - rho_prev_warp).abs()
+    r_warp = torch.where(valid > 0, r_warp, torch.zeros_like(r_warp))
+    return r_warp

@@ -37,8 +37,12 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--cx", type=float)
     p.add_argument("--cy", type=float)
     p.add_argument("--baseline", type=float)
+    p.add_argument("--u-scale-path", type=Path, help="Optional u_scale path (overrides labels/meta).")
+    p.add_argument("--u-scale", type=float, help="Optional fixed u_scale value (overrides labels/meta).")
     p.add_argument("--rho-scale", type=float, default=2.0)
     p.add_argument("--lowres-factor", type=float, default=1.0)
+    p.add_argument("--coordconv", action="store_true", help="Add x_norm/y_norm CoordConv channels.")
+    p.add_argument("--coordconv-r", action="store_true", help="Add r_norm CoordConv channel (implies --coordconv).")
     p.add_argument("--batch-size", type=int, default=2)
     p.add_argument("--num-workers", type=int, default=2)
     p.add_argument("--device", default="cuda")
@@ -114,8 +118,12 @@ def _create_dataset(args: argparse.Namespace) -> ConfidenceDataset:
         mcovis_dir=args.mcovis_dir,
         rho_scale=args.rho_scale,
         lowres_factor=args.lowres_factor,
+        u_scale_path=args.u_scale_path,
+        u_scale_value=args.u_scale,
         include_rgb_seq=True,
         include_inv_seq=True,
+        add_coord_channels=bool(args.coordconv or args.coordconv_r),
+        add_coord_r=bool(args.coordconv_r),
     )
     return ConfidenceDataset(cfg)
 
@@ -126,6 +134,13 @@ def _create_multi_dataset(args: argparse.Namespace) -> MultiSequenceConfidenceDa
     for s in sequences:
         dataset_key = str(s.get("dataset", "dataset"))
         sequence_key = str(s.get("name") or s.get("env") or s.get("sequence") or "seq")
+        u_scale_value = None
+        u_scale_path = None
+        if s.get("u_scale") is not None:
+            if isinstance(s["u_scale"], (int, float)):
+                u_scale_value = float(s["u_scale"])
+            else:
+                u_scale_path = Path(s["u_scale"])
         cfg = ConfidenceDatasetConfig(
             rgb_dir=Path(s["rgb_dir"]),
             depthpro_dir=Path(s["depthpro_dir"]),
@@ -139,9 +154,12 @@ def _create_multi_dataset(args: argparse.Namespace) -> MultiSequenceConfidenceDa
             prefix=str(s.get("prefix", "mono")),
             rho_scale=float(s.get("rho_scale", args.rho_scale)),
             lowres_factor=float(s.get("lowres_factor", 1.0)),
-            u_scale_path=Path(s["u_scale"]) if s.get("u_scale") else None,
+            u_scale_path=u_scale_path,
+            u_scale_value=u_scale_value,
             include_rgb_seq=True,
             include_inv_seq=True,
+            add_coord_channels=bool(s.get("coordconv", args.coordconv) or s.get("coordconv_r", args.coordconv_r)),
+            add_coord_r=bool(s.get("coordconv_r", args.coordconv_r)),
         )
         wrapped.append((ConfidenceDataset(cfg), SequenceMeta(dataset_key=dataset_key, sequence_key=sequence_key)))
     return MultiSequenceConfidenceDataset(wrapped)
@@ -389,7 +407,9 @@ def main() -> None:
 
     with torch.serialization.safe_globals([ConfidenceNetConfig]):
         ckpt = torch.load(args.ckpt, map_location=device, weights_only=False)
-    model = ConfidenceNet(ConfidenceNetConfig(in_channels=10)).to(device)
+    coordconv = bool(args.coordconv or args.coordconv_r)
+    in_channels = 10 + (2 if coordconv else 0) + (1 if args.coordconv_r else 0)
+    model = ConfidenceNet(ConfidenceNetConfig(in_channels=in_channels)).to(device)
     model.load_state_dict(ckpt["model"])
     model.eval()
 
@@ -415,6 +435,18 @@ def main() -> None:
     brier_depth = StreamingBrier()
     brier_covis = StreamingBrier()
     reservoir = ReservoirSampler(max_pixels, rng)
+    per_dataset: Dict[str, Dict[str, object]] = {}
+    dataset_keys: Optional[List[str]] = None
+    if isinstance(dataset, MultiSequenceConfidenceDataset):
+        dataset_keys = list(dataset.dataset_keys)
+        for key in dataset_keys:
+            per_dataset[key] = {
+                "ece_depth": StreamingECE(args.plot_bins),
+                "ece_covis": StreamingECE(args.plot_bins),
+                "brier_depth": StreamingBrier(),
+                "brier_covis": StreamingBrier(),
+                "pixels": 0,
+            }
 
     hist_edges = None
     hist_counts = None
@@ -473,6 +505,21 @@ def main() -> None:
             ece_covis.update(c_covis_np, labels_c_covis_np, mask)
             brier_depth.update(c_depth_np, labels_c_depth_np, mask)
             brier_covis.update(c_covis_np, labels_c_covis_np, mask)
+            dataset_ids = batch.get("dataset_id")
+            if dataset_ids is not None and per_dataset and dataset_keys is not None:
+                ids_np = dataset_ids.detach().cpu().numpy().reshape(-1)
+                for did in np.unique(ids_np):
+                    key = dataset_keys[int(did)]
+                    sel = ids_np == did
+                    mask_sel = mask[sel]
+                    if not mask_sel.any():
+                        continue
+                    per = per_dataset[key]
+                    per["ece_depth"].update(c_depth_np[sel], labels_c_depth_np[sel], mask_sel)
+                    per["ece_covis"].update(c_covis_np[sel], labels_c_covis_np[sel], mask_sel)
+                    per["brier_depth"].update(c_depth_np[sel], labels_c_depth_np[sel], mask_sel)
+                    per["brier_covis"].update(c_covis_np[sel], labels_c_covis_np[sel], mask_sel)
+                    per["pixels"] = int(per["pixels"]) + int(mask_sel.sum())
 
             # VR proxy gating stats
             c_final_np = c_final.detach().cpu().numpy()
@@ -542,6 +589,7 @@ def main() -> None:
 
     metrics: Dict[str, object] = {}
     ece_stats: Dict[str, List[Dict[str, float]]] = {}
+    per_dataset_stats: Dict[str, Dict[str, List[Dict[str, float]]]] = {}
     erho = None
     unc_depth = None
     tgts_eu = None
@@ -571,6 +619,21 @@ def main() -> None:
                 "E_rho": ause(erho, unc_depth, mask_flat),
                 "E_u": ause(tgts_eu, preds_eu, mask_flat),
             }
+        if per_dataset:
+            per_dataset_metrics: Dict[str, Dict[str, object]] = {}
+            for key, per in per_dataset.items():
+                ece_depth_val, stats_depth = per["ece_depth"].compute()
+                ece_covis_val, stats_covis = per["ece_covis"].compute()
+                per_dataset_metrics[key] = {
+                    "ece": {"c_depth": ece_depth_val, "c_covis": ece_covis_val},
+                    "brier": {
+                        "c_depth": per["brier_depth"].compute(),
+                        "c_covis": per["brier_covis"].compute(),
+                    },
+                    "pixels": int(per["pixels"]),
+                }
+                per_dataset_stats[key] = {"c_depth": stats_depth, "c_covis": stats_covis}
+            metrics["per_dataset"] = per_dataset_metrics
 
     if total_count > 0:
         metrics["vr_proxy"] = {
@@ -628,6 +691,25 @@ def main() -> None:
         plot_dir = args.plot_dir
         _plot_reliability(ece_stats["c_depth"], plot_dir / "reliability_c_depth.png", "c_depth", args.plot_bins)
         _plot_reliability(ece_stats["c_covis"], plot_dir / "reliability_c_covis.png", "c_covis", args.plot_bins)
+    if args.plot_dir and per_dataset_stats:
+        base = args.plot_dir / "datasets"
+        for key, stats in per_dataset_stats.items():
+            safe_key = str(key).replace("/", "_").replace(" ", "_")
+            ds_dir = base / safe_key
+            if stats.get("c_depth"):
+                _plot_reliability(
+                    stats["c_depth"],
+                    ds_dir / "reliability_c_depth.png",
+                    f"c_depth ({key})",
+                    args.plot_bins,
+                )
+            if stats.get("c_covis"):
+                _plot_reliability(
+                    stats["c_covis"],
+                    ds_dir / "reliability_c_covis.png",
+                    f"c_covis ({key})",
+                    args.plot_bins,
+                )
 
     if args.plot_dir and hist_counts is not None and hist_counts.sum() > 0:
         plot_dir = args.plot_dir

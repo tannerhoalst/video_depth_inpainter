@@ -1,16 +1,18 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 import torch
 from PIL import Image
+from torch.nn import functional as F
 from torch.utils.data import Dataset
 
 from .corruption import SSMCorruptionConfig, apply_corruption
-from .geometry import compute_r_warp, relative_transform
+from .geometry import compute_r_warp, relative_transform, scale_intrinsics
 
 
 @dataclass
@@ -43,6 +45,10 @@ class SSMClipDatasetConfig:
     include_masks: bool = True
     compute_r_warp: bool = True
     compute_f_flicker: bool = True
+    r_warp_lowres_factor: Optional[int] = None
+    r_warp_downsample: str = "bilinear"
+    r_warp_pool_percentile: float = 0.9
+    r_warp_multiscale_pool: str = "max_pool"
     use_precomputed_ssm: bool = False
     corruption: Optional[SSMCorruptionConfig] = None
     corruption_seed: Optional[int] = None
@@ -64,6 +70,10 @@ class SSMStreamingDatasetConfig:
     include_masks: bool = True
     compute_r_warp: bool = True
     compute_f_flicker: bool = True
+    r_warp_lowres_factor: Optional[int] = None
+    r_warp_downsample: str = "bilinear"
+    r_warp_pool_percentile: float = 0.9
+    r_warp_multiscale_pool: str = "max_pool"
     use_precomputed_ssm: bool = False
     corruption: Optional[SSMCorruptionConfig] = None
     corruption_seed: Optional[int] = None
@@ -120,11 +130,12 @@ class SSMClipDataset(Dataset):
         self.conf_dir = seq.confidence_dir / cfg.confidence_subdir
         self.geometry_dir = seq.geometry_dir
         self.ssm_dir = self._resolve_ssm_dir(seq) if cfg.use_precomputed_ssm else None
+        self.u_scale = self._load_u_scale()
 
         self.K = None
         if seq.K_path and seq.K_path.exists():
             self.K = np.load(seq.K_path).astype(np.float32)
-        self.poses = _load_pose_array(seq.poses_path) if seq.poses_path else None
+        self.poses = _load_pose_array(seq.poses_path) if (seq.poses_path and seq.poses_path.exists()) else None
 
         if not cfg.random_start:
             self.starts = list(range(0, self.n_frames - self.clip_len + 1, cfg.stride))
@@ -183,7 +194,7 @@ class SSMClipDataset(Dataset):
         err_u_t = torch.stack(err_u, dim=0)
 
         f_flicker_t = self._resolve_f_flicker(ids, rho_pro_t, conf_covis_t, f_flicker)
-        r_warp_t = self._resolve_r_warp(ids, rho_pro_t, r_warp)
+        r_warp_t, r_warp_low_t = self._resolve_r_warp(ids, rho_pro_t, conf_covis_t, r_warp)
 
         rho_pro_t = self._maybe_corrupt_rho(rho_pro_t, idx)
 
@@ -194,8 +205,11 @@ class SSMClipDataset(Dataset):
             "err_u": err_u_t,
             "f_flicker": f_flicker_t,
             "r_warp": r_warp_t,
+            "r_warp_low": r_warp_low_t,
             "index_start": torch.tensor(start, dtype=torch.int32),
         }
+        if self.u_scale is not None:
+            sample["u_scale"] = torch.tensor(self.u_scale, dtype=torch.float32)
 
         if self.cfg.include_rgb:
             sample["rgb"] = torch.stack(rgb, dim=0)  # Tx3xHxW
@@ -287,6 +301,14 @@ class SSMClipDataset(Dataset):
             return None
         return _to_tensor(np.load(path).astype(np.float32))
 
+    def _load_u_scale(self) -> Optional[float]:
+        meta_dir = self.seq.confidence_dir / "meta"
+        path = meta_dir / f"{self.seq.prefix}_u_scale.npy"
+        if path.exists():
+            arr = np.load(path)
+            return float(arr.reshape(-1)[0])
+        return None
+
     def _resolve_f_flicker(
         self,
         ids: List[int],
@@ -310,22 +332,41 @@ class SSMClipDataset(Dataset):
         self,
         ids: List[int],
         rho_seq: torch.Tensor,
+        c_covis: torch.Tensor,
         precomputed: List[Optional[torch.Tensor]],
-    ) -> torch.Tensor:
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
         if not self.cfg.compute_r_warp:
-            return torch.zeros_like(rho_seq)
+            height_low, width_low = self._lowres_size(rho_seq.shape[-2], rho_seq.shape[-1])
+            low = torch.zeros((rho_seq.shape[0], height_low, width_low), dtype=rho_seq.dtype)
+            return torch.zeros_like(rho_seq), low
         needs_compute = any(v is None for v in precomputed)
+        height, width = rho_seq.shape[-2], rho_seq.shape[-1]
+        height_low, width_low = self._lowres_size(height, width)
+        r_warp_full = torch.zeros_like(rho_seq)
+        r_warp_low = None
+        mode = str(self.cfg.r_warp_downsample).lower()
         if needs_compute and self.K is not None and self.poses is not None:
-            computed = self._compute_r_warp(ids, rho_seq)
-        else:
-            computed = torch.zeros_like(rho_seq)
-        out = []
-        for i, frame_idx in enumerate(ids):
-            if precomputed and precomputed[i] is not None:
-                out.append(precomputed[i])
+            if mode == "bilinear":
+                r_warp_low = self._compute_r_warp_low(ids, rho_seq, c_covis, height_low, width_low)
+                r_warp_full = self._resize_hw(r_warp_low, (height, width))
             else:
-                out.append(computed[i])
-        return torch.stack(out, dim=0)
+                r_warp_full = self._compute_r_warp_full(ids, rho_seq, c_covis)
+
+        if precomputed:
+            out = []
+            for i, frame_idx in enumerate(ids):
+                if precomputed[i] is not None:
+                    out.append(precomputed[i])
+                else:
+                    out.append(r_warp_full[i])
+            r_warp_full = torch.stack(out, dim=0)
+            r_warp_low = None
+        if r_warp_low is None:
+            r_warp_low = self._downsample_r_warp(r_warp_full, height_low, width_low)
+        if mode == "multiscale" and self.K is not None and self.poses is not None:
+            r_warp_low_alt = self._compute_r_warp_low(ids, rho_seq, c_covis, height_low, width_low)
+            r_warp_low = torch.maximum(r_warp_low, r_warp_low_alt)
+        return r_warp_full, r_warp_low
 
     def _compute_f_flicker(self, rho_seq: torch.Tensor, c_covis: torch.Tensor) -> torch.Tensor:
         diffs = torch.zeros_like(rho_seq)
@@ -334,8 +375,16 @@ class SSMClipDataset(Dataset):
         flicker = torch.clamp(diffs / scale, 0.0, 1.0)
         return flicker * c_covis
 
-    def _compute_r_warp(self, ids: List[int], rho_seq: torch.Tensor) -> torch.Tensor:
+    def _compute_r_warp_full(
+        self,
+        ids: List[int],
+        rho_seq: torch.Tensor,
+        c_covis: torch.Tensor,
+    ) -> torch.Tensor:
         r_warp = torch.zeros_like(rho_seq)
+        c_covis_prev = torch.zeros_like(c_covis)
+        c_covis_prev[1:] = c_covis[:-1]
+
         K = torch.from_numpy(self.K.copy()).float()
         poses = torch.from_numpy(self.poses[ids]).float()
         for t in range(1, len(ids)):
@@ -348,7 +397,102 @@ class SSMClipDataset(Dataset):
                 occlusion_tol=self.cfg.occlusion_tol,
                 min_depth=self.cfg.min_depth,
             ).squeeze(0).squeeze(0)
+            r_warp[t] = r_warp[t] * c_covis_prev[t]
         return r_warp
+
+    def _compute_r_warp_low(
+        self,
+        ids: List[int],
+        rho_seq: torch.Tensor,
+        c_covis: torch.Tensor,
+        height_low: int,
+        width_low: int,
+    ) -> torch.Tensor:
+        r_warp = torch.zeros((rho_seq.shape[0], height_low, width_low), dtype=rho_seq.dtype)
+        height, width = rho_seq.shape[-2], rho_seq.shape[-1]
+        rho_low = self._resize_hw(rho_seq, (height_low, width_low))
+        c_covis_low = self._resize_hw(c_covis, (height_low, width_low))
+        c_covis_prev = torch.zeros_like(c_covis_low)
+        c_covis_prev[1:] = c_covis_low[:-1]
+
+        K = torch.from_numpy(self.K.copy()).float()
+        if (height_low, width_low) != (height, width):
+            scale_y = height_low / float(height)
+            scale_x = width_low / float(width)
+            K = scale_intrinsics(K, scale_y=scale_y, scale_x=scale_x)
+        poses = torch.from_numpy(self.poses[ids]).float()
+        for t in range(1, len(ids)):
+            T_prev_to_curr = relative_transform(poses[t - 1], poses[t])
+            r_warp[t] = compute_r_warp(
+                rho_low[t - 1].unsqueeze(0),
+                rho_low[t].unsqueeze(0),
+                T_prev_to_curr,
+                K,
+                occlusion_tol=self.cfg.occlusion_tol,
+                min_depth=self.cfg.min_depth,
+            ).squeeze(0).squeeze(0)
+            r_warp[t] = r_warp[t] * c_covis_prev[t]
+        return r_warp
+
+    def _downsample_r_warp(self, r_warp_full: torch.Tensor, height_low: int, width_low: int) -> torch.Tensor:
+        mode = str(self.cfg.r_warp_downsample).lower()
+        if mode == "bilinear":
+            return self._resize_hw(r_warp_full, (height_low, width_low))
+        if mode in {"max_pool", "max"}:
+            return self._pool_r_warp(r_warp_full, (height_low, width_low), mode="max_pool")
+        if mode in {"percentile", "quantile"}:
+            return self._pool_r_warp(r_warp_full, (height_low, width_low), mode="percentile")
+        if mode == "multiscale":
+            pool_mode = str(self.cfg.r_warp_multiscale_pool).lower()
+            return self._pool_r_warp(r_warp_full, (height_low, width_low), mode=pool_mode)
+        raise ValueError(f"Unsupported r_warp_downsample mode: {self.cfg.r_warp_downsample}")
+
+    def _pool_r_warp(
+        self,
+        r_warp_full: torch.Tensor,
+        size: Tuple[int, int],
+        mode: str,
+    ) -> torch.Tensor:
+        x4d = r_warp_full.unsqueeze(1)
+        if mode == "max_pool":
+            pooled = F.adaptive_max_pool2d(x4d, output_size=size)
+            return pooled.squeeze(1)
+        if mode == "percentile":
+            return self._percentile_pool(x4d, size)
+        raise ValueError(f"Unsupported r_warp pool mode: {mode}")
+
+    def _percentile_pool(self, x4d: torch.Tensor, size: Tuple[int, int]) -> torch.Tensor:
+        factor = self.cfg.r_warp_lowres_factor or 1
+        if factor <= 1:
+            return x4d.squeeze(1)
+        height, width = x4d.shape[-2:]
+        pad_h = (factor - (height % factor)) % factor
+        pad_w = (factor - (width % factor)) % factor
+        if pad_h or pad_w:
+            x4d = F.pad(x4d, (0, pad_w, 0, pad_h), mode="replicate")
+        unfold = F.unfold(x4d, kernel_size=factor, stride=factor)
+        q = float(np.clip(self.cfg.r_warp_pool_percentile, 0.0, 1.0))
+        pooled = torch.quantile(unfold, q, dim=1)
+        out_h = int(math.ceil(height / float(factor)))
+        out_w = int(math.ceil(width / float(factor)))
+        pooled = pooled.view(x4d.shape[0], out_h, out_w)
+        if (out_h, out_w) != size:
+            pooled = F.interpolate(pooled.unsqueeze(1), size=size, mode="bilinear", align_corners=False).squeeze(1)
+        return pooled
+
+    def _lowres_size(self, height: int, width: int) -> Tuple[int, int]:
+        factor = self.cfg.r_warp_lowres_factor
+        if factor is None or factor <= 1:
+            return height, width
+        return max(1, int(math.ceil(height / float(factor)))), max(1, int(math.ceil(width / float(factor))))
+
+    @staticmethod
+    def _resize_hw(x: torch.Tensor, size: Tuple[int, int]) -> torch.Tensor:
+        if x.dim() != 3:
+            raise ValueError("Expected tensor shaped (T,H,W) for resize.")
+        x4d = x.unsqueeze(1)
+        x4d = F.interpolate(x4d, size=size, mode="bilinear", align_corners=False)
+        return x4d.squeeze(1)
 
     def _maybe_corrupt_rho(self, rho_seq: torch.Tensor, index: int) -> torch.Tensor:
         if self.cfg.corruption is None or not self.cfg.corruption.enable:
@@ -380,6 +524,10 @@ class SSMStreamingDataset(SSMClipDataset):
             include_masks=cfg.include_masks,
             compute_r_warp=cfg.compute_r_warp,
             compute_f_flicker=cfg.compute_f_flicker,
+            r_warp_lowres_factor=cfg.r_warp_lowres_factor,
+            r_warp_downsample=cfg.r_warp_downsample,
+            r_warp_pool_percentile=cfg.r_warp_pool_percentile,
+            r_warp_multiscale_pool=cfg.r_warp_multiscale_pool,
             use_precomputed_ssm=cfg.use_precomputed_ssm,
             corruption=cfg.corruption,
             corruption_seed=cfg.corruption_seed,

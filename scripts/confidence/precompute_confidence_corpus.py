@@ -24,10 +24,18 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--prefix", default="mono")
     p.add_argument("--delta-u-tol", type=float, default=1.5)
     p.add_argument("--lowres-factor", type=float, default=1.0)
-    p.add_argument("--covis-band-px", type=float, default=12.0)
+    p.add_argument(
+        "--strictness-scale",
+        type=float,
+        default=1.0,
+        help="Scales delta-u-tol and covis-band-px for ablations.",
+    )
+    p.add_argument("--covis-band-px", type=float, default=-1.0)
     p.add_argument("--covis-smooth-eps", type=float, default=0.02)
+    p.add_argument("--covis-depth-edge-quantile", type=float, default=0.9)
     p.add_argument("--u-scale-percentile", type=float, default=95.0)
     p.add_argument("--u-scale-max-samples", type=int, default=2_000_000)
+    p.add_argument("--u-scale", type=float, help="Optional fixed u_scale (skips percentile estimation).")
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--also-next", action="store_true")
     p.add_argument("--no-depthpro", action="store_true")
@@ -69,10 +77,14 @@ def main() -> None:
             str(args.delta_u_tol),
             "--lowres-factor",
             str(args.lowres_factor),
+            "--strictness-scale",
+            str(args.strictness_scale),
             "--covis-band-px",
             str(args.covis_band_px),
             "--covis-smooth-eps",
             str(args.covis_smooth_eps),
+            "--covis-depth-edge-quantile",
+            str(args.covis_depth_edge_quantile),
             "--u-scale-percentile",
             str(args.u_scale_percentile),
             "--u-scale-max-samples",
@@ -106,6 +118,8 @@ def main() -> None:
             cmd.append("--compile")
         if args.no_save_invdepth:
             cmd.append("--no-save-invdepth")
+        if args.u_scale is not None:
+            cmd += ["--u-scale", str(args.u_scale)]
         subprocess.run(cmd, check=True)
 
     failures: List[Tuple[str, str]] = []

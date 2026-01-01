@@ -55,25 +55,57 @@
 
 
 
-_____________________________________________________________________________
+  ___________________________________________________________________________
 
 
+also please ensure that all the scripts that we are using, use the tqdm progress bar to print the current progress of the script
 
-  Remaining work / improvements to hit objectives
-- Add motion‑compensated temporal stability metric (goal 1/2) and baseline comparisons (Depth Pro, EMA).
-- Add state decay + reset logic (goal 4/10).
+rather than just using simple print statements or whatever. this is a much more professional approach, and it also looks much better. 
 
 
   ___________________________________________________________________________
 
 
-things left to implement:
+docs/ssm_todo.md
 
-interiornet dataset download and prep scripts
+  - Use differentiable conv+SSM state in training: switch scripts/ssm/train_ssm_refiner_streaming.py and src/
+    ssm/model.py to call VideoMamba with state=(conv_state, ssm_state) and return_state=True, rather than
+    inference_params. This preserves temporal gradients across chunks and keeps train/infer parity.
+  - Chunk‑level fused/scan training path: avoid per‑frame Python loops by adding a chunked streaming forward
+    that accepts (state_in, x_chunk) and returns (y_chunk, state_out) in one call. This is mainly a
+    performance/throughput upgrade.
+  - Evaluation curves pipeline: keep NPZ outputs, but add an optional plotting/aggregation step (per‑sequence
+    curves + dataset summary) for regression tracking.
 
-qualitative inference comparsions in the evaluation ending
+
+
+
+so would you say the codebase implementation is now in completete alignment with docs/confidence_todo.md ?
+
+do you think the way it has been implmeented is the "best way possible" or are there still some improvements that could be made to this?
+
+
+
+
+
+
+
 
 
   ___________________________________________________________________________
 
+
+
+
+
+remaining improvements that can be made to the videomamba repo: 
+
+  - Testing: add small unit tests around streaming state (Mamba + VideoMamba), and run
+    in CI.
+  - CI/CD: minimal GitHub Actions for lint/test, plus a reproducibility smoke test.
+  - Type hints: tighten typing on public APIs and state structures to reduce misuse.
+  - Docs: add a short “streaming training” section in README.md with examples + expected
+    tensor shapes.
+  - Determinism: seed control + torch/cudnn determinism flags in training scripts.
+  - Performance: optional fused kernels gating + profile notes for chunk size tradeoffs.
 

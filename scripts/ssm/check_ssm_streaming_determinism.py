@@ -20,6 +20,24 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--device", type=str, default="cuda" if torch.cuda.is_available() else "cpu")
     p.add_argument("--confidence-subdir", default="labels")
     p.add_argument("--use-precomputed-ssm", action="store_true", help="Load r_warp/f_flicker from seq/ssm.")
+    p.add_argument(
+        "--r-warp-downsample",
+        choices=["bilinear", "max_pool", "percentile", "multiscale"],
+        default="bilinear",
+        help="Downsample mode for r_warp when computing low-res inputs.",
+    )
+    p.add_argument(
+        "--r-warp-percentile",
+        type=float,
+        default=0.9,
+        help="Percentile for r_warp pooling when using percentile modes.",
+    )
+    p.add_argument(
+        "--r-warp-multiscale-pool",
+        choices=["max_pool", "percentile"],
+        default="max_pool",
+        help="Pooling mode used for full-res r_warp in multiscale mode.",
+    )
     p.add_argument("--keyframe-interval", type=int, default=0)
     p.add_argument("--keyframe-weight", type=float, default=0.8)
     p.add_argument("--max-abs-tol", type=float, default=1e-3)
@@ -34,7 +52,16 @@ def parse_args() -> argparse.Namespace:
     return p.parse_args()
 
 
-def _load_batch(seq_dir: Path, confidence_subdir: str, use_precomputed_ssm: bool, device: torch.device):
+def _load_batch(
+    seq_dir: Path,
+    confidence_subdir: str,
+    use_precomputed_ssm: bool,
+    r_warp_downsample: str,
+    r_warp_percentile: float,
+    r_warp_multiscale_pool: str,
+    device: torch.device,
+    low_res_factor: int,
+):
     seq = SSMSequence(
         name=seq_dir.name,
         rgb_dir=seq_dir / "image",
@@ -53,6 +80,10 @@ def _load_batch(seq_dir: Path, confidence_subdir: str, use_precomputed_ssm: bool
         random_start=False,
         confidence_subdir=confidence_subdir,
         use_precomputed_ssm=use_precomputed_ssm,
+        r_warp_lowres_factor=low_res_factor,
+        r_warp_downsample=r_warp_downsample,
+        r_warp_pool_percentile=r_warp_percentile,
+        r_warp_multiscale_pool=r_warp_multiscale_pool,
     )
     dataset = SSMClipDataset(seq, cfg)
     batch = dataset[0]
@@ -65,11 +96,21 @@ def main() -> None:
     args = parse_args()
     device = torch.device(args.device)
 
-    batch = _load_batch(args.seq_dir, args.confidence_subdir, args.use_precomputed_ssm, device)
+    model_cfg = SSMRefinerConfig()
+    batch = _load_batch(
+        args.seq_dir,
+        args.confidence_subdir,
+        args.use_precomputed_ssm,
+        args.r_warp_downsample,
+        args.r_warp_percentile,
+        args.r_warp_multiscale_pool,
+        device,
+        model_cfg.low_res_factor,
+    )
     inputs = build_inputs_from_batch(batch)
     c_final = batch["conf_depth"] * batch["conf_covis"]
 
-    model = SSMRefiner(SSMRefinerConfig()).to(device)
+    model = SSMRefiner(model_cfg).to(device)
     if hasattr(torch.serialization, "safe_globals"):
         with torch.serialization.safe_globals([SSMRefinerConfig]):
             ckpt = torch.load(args.checkpoint, map_location="cpu")

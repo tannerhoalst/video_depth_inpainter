@@ -18,6 +18,8 @@ def build_inputs_from_batch(batch: Dict[str, Tensor]) -> SSMInputs:
         f_flicker=batch["f_flicker"],
         rgb=batch.get("rgb"),
         r_warp=batch.get("r_warp"),
+        r_warp_low=batch.get("r_warp_low"),
+        u_scale=batch.get("u_scale"),
     )
 
 
@@ -90,11 +92,11 @@ def train_step(
 
             out = model(inputs)
             rho_final = out.rho_final
-            delta_rho_guided = out.delta_rho_guided
+            delta_rho_up = out.delta_rho_up
 
             losses = loss_fn(
                 rho_final=rho_final,
-                delta_rho_guided=delta_rho_guided,
+                delta_rho_up=delta_rho_up,
                 batch=batch,
             )
 
@@ -123,11 +125,11 @@ def train_step(
             inputs = build_inputs_from_batch(chunk)
             out, state = model(inputs, ssm_state=state, return_state=True)
             rho_final = out.rho_final
-            delta_rho_guided = out.delta_rho_guided
+            delta_rho_up = out.delta_rho_up
 
             losses = loss_fn(
                 rho_final=rho_final,
-                delta_rho_guided=delta_rho_guided,
+                delta_rho_up=delta_rho_up,
                 batch=chunk,
             )
 
@@ -162,10 +164,10 @@ def eval_step(
     with torch.no_grad():
         out = model(inputs)
         rho_final = out.rho_final
-        delta_rho_guided = out.delta_rho_guided
+        delta_rho_up = out.delta_rho_up
         losses = loss_fn(
             rho_final=rho_final,
-            delta_rho_guided=delta_rho_guided,
+            delta_rho_up=delta_rho_up,
             batch=batch,
         )
     return losses

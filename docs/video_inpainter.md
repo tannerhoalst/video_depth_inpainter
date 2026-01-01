@@ -1,4 +1,4 @@
-(Video frames, masks, depth, depth confidence (ĉ_depth, ĉ_covis, ĉ_stereo))
+(Video frames, masks, depth, depth confidence (ĉ_depth, ĉ_covis))
         ↓
 Temporal SSM (Video Mamba)
         ↓

@@ -68,3 +68,32 @@ class BilinearUpsampler(nn.Module):
         delta = delta_low.reshape(bsz * time, 1, delta_low.shape[-2], delta_low.shape[-1])
         delta_up = F.interpolate(delta, size=(height, width), mode=self.mode, align_corners=False)
         return delta_up.reshape(bsz, time, 1, height, width)
+
+
+class ConvexUpsampler(nn.Module):
+    """RAFT-style convex upsampling using predicted mixing weights."""
+
+    def __init__(self, up_factor: int) -> None:
+        super().__init__()
+        if up_factor < 1:
+            raise ValueError("up_factor must be >= 1.")
+        self.up_factor = up_factor
+
+    def forward(self, delta_low: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+        bsz, time, _, height_low, width_low = delta_low.shape
+        s = self.up_factor
+        expected = s * s * 9
+        if mask.shape[2] != expected:
+            raise ValueError(f"Expected mask channels {expected}, got {mask.shape[2]}.")
+
+        delta = delta_low.reshape(bsz * time, 1, height_low, width_low)
+        mask = mask.reshape(bsz * time, expected, height_low, width_low)
+        mask = mask.view(bsz * time, 9, s, s, height_low, width_low)
+        mask = torch.softmax(mask, dim=1)
+
+        neighbors = F.unfold(delta, kernel_size=3, padding=1)
+        neighbors = neighbors.view(bsz * time, 9, 1, height_low, width_low)
+        up = (mask * neighbors).sum(dim=1)
+        up = up.permute(0, 3, 4, 1, 2).contiguous()
+        up = up.view(bsz * time, height_low * s, width_low * s)
+        return up.view(bsz, time, 1, height_low * s, width_low * s)

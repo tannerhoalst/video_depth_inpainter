@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
 from typing import Optional, Sequence, Tuple
 
 import torch
@@ -63,11 +64,19 @@ def _init_inference_params(model: SSMRefiner, inputs: SSMInputs, max_seqlen: int
         raise ImportError("mamba_ssm is required for streaming inference.") from _INFERENCE_ERROR
     rho_pro = inputs.rho_pro
     height, width = rho_pro.shape[-2:]
-    height_low = max(1, height // model.config.low_res_factor)
-    width_low = max(1, width // model.config.low_res_factor)
+    height_low = max(1, math.ceil(height / model.config.low_res_factor))
+    width_low = max(1, math.ceil(width / model.config.low_res_factor))
     grid_h, grid_w = model.patchify.grid_size(height_low, width_low)
     batch_size = rho_pro.shape[0] * grid_h * grid_w
     return InferenceParams(max_seqlen=max_seqlen, max_batch_size=batch_size)
+
+
+def init_inference_params(
+    model: SSMRefiner, inputs: SSMInputs, max_seqlen: Optional[int] = None
+) -> "InferenceParams":
+    if max_seqlen is None:
+        max_seqlen = inputs.rho_pro.shape[1]
+    return _init_inference_params(model, inputs, max_seqlen=max_seqlen)
 
 
 def _apply_state_decay(value: object, factor: float) -> None:
@@ -143,4 +152,4 @@ def refine_sequence_streaming(
     return torch.cat(outputs, dim=1), inference_params
 
 
-__all__ = ["SSMRuntimeConfig", "refine_sequence", "refine_sequence_streaming"]
+__all__ = ["SSMRuntimeConfig", "init_inference_params", "refine_sequence", "refine_sequence_streaming"]
