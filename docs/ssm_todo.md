@@ -162,7 +162,7 @@ Pipeline:
 3) Reshape:
    (B*N_patches, T, C_feat)
 4) Run temporal Mamba with state carry across frames/chunks:
-   (y_tokens, state_out) = VideoMamba(tokens, inference_params or ssm_state)
+   (y_tokens, state_out) = VideoMamba(tokens, state=(conv_state, ssm_state), return_state=True)
 5) Reshape back to per-frame feature maps.
 
 ### 4.4 Residual head and safety clamp
@@ -422,7 +422,7 @@ Per frame:
 - confidence maps ĉ_depth_t, ĉ_covis_t, ê_u_t, f_flicker_t, c_final_t
 
 Loop:
-- process frame-by-frame or in fixed chunk sizes with continuous state carry
+- process in fixed chunk sizes with continuous state carry (no per-frame Python loops)
 - apply keyframe re-anchoring every K frames
 
 State hygiene:
@@ -440,23 +440,22 @@ Reset state on (future extension):
 ## 11. VideoMamba state plumbing plan (implementation)
 
 Goal:
-- VideoMamba.forward(x, inference_params=...) carries conv + SSM state
-- streaming inference matches full-sequence inference
+- VideoMamba.forward(x, state=(conv_state, ssm_state), return_state=True) carries conv + SSM state
+- streaming inference (chunked) matches full-sequence inference
 
 Steps:
-1) use inference_params cache to hold conv + SSM state
-2) pass inference_params through wrapper blocks
+1) pass explicit state=(conv_state, ssm_state) through wrapper blocks
 3) ensure state shape matches token batching:
    - if using (B*N_patches, T, C) tokens, state is per token stream
 4) detach state at trajectory boundaries during training; if memory forces chunking, use the Future extensions plan
 5) determinism test:
    - run a sequence in one shot
-   - run same sequence streamed with state carry
+   - run same sequence streamed with chunked state carry
    - outputs match within tolerance
    - script: `scripts/ssm/check_ssm_streaming_determinism.py`
 Notes:
 - Ensure conv_state is cached and restored alongside ssm_state; missing conv_state causes chunk-boundary glitches.
-- On the first frame of a stream, explicitly initialize inference_params to zeros; do not pass None (it may disable stateful mode).
+- On the first chunk of a stream, explicitly initialize the state to zeros; do not pass None.
 
 ---
 
@@ -474,6 +473,7 @@ Metrics:
 
 Qualitative evaluation:
 - per-frame error curves (Depth Pro vs refined vs EMA) to visualize stability and corrections over time
+- aggregate/plot per-sequence curves + dataset summary for regression tracking
 
 Downstream VR proxy:
 - warp artifact proxy: hole area, disocclusion artifacts
@@ -526,16 +526,17 @@ Training
 - [ ] Add state dropout during training to harden state recovery
 
 Runtime
-- [ ] streaming state carry (frame-by-frame or fixed chunk sizes, continuous state)
+- [x] streaming state carry (chunked, continuous state)
 - [ ] keyframe re-anchoring every K frames
 - [x] periodic state decay + interval-based resets
 
 Evaluation
 - [x] motion-compensated temporal stability metric + baseline comparisons (Depth Pro, EMA)
-- [ ] per-frame Depth Pro vs refined quality curves (and EMA)
+- [x] per-frame Depth Pro vs refined quality curves (and EMA)
+- [x] optional curves plotting + dataset summary (regression tracking)
 - [ ] qualitative real-video stability review (no poses)
 
 Engineering
-- [ ] VideoMamba inference_params conv + SSM state plumbing
-- [x] streamed vs full-sequence determinism test
+- [x] VideoMamba stateful conv + SSM streaming (chunked)
+- [x] streamed vs full-sequence determinism test (stateful)
 - [ ] Cap ê_u input (e.g., 10 px) before scaling to avoid outlier skew

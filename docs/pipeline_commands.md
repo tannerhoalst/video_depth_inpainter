@@ -245,7 +245,7 @@ Note: --ause-max-pixels only affects AUSE/curves; ECE/Brier/VR/hist are streamin
 
 SSM refiner pipeline commands
 
-Data prep (TartanAir v2, long sequences for Stage 3):
+Data prep (TartanAir v2, long sequences for Stage 2):
 ```shell
 source .venv/bin/activate
 
@@ -336,11 +336,15 @@ python scripts/ssm/train_ssm_refiner_streaming.py \
   --amp \
   --amp-dtype bf16 \
   --use-precomputed-ssm \
+  --corrupt-inputs \
+  --corruption-seed 0 \
+  --state-dropout-prob 0.1 \
   --save-dir checkpoints/ssm
 ```
 The streaming trainer auto-sizes the window from available GPU memory (probe on the first sequence).
+Keep --chunk-len 0 for full temporal gradients; increase only when memory constrained.
 
-Evaluate (streaming inference metrics):
+Evaluate (streaming inference metrics + curves):
 ```shell
 source .venv/bin/activate
 
@@ -349,10 +353,26 @@ python scripts/ssm/eval_ssm_refiner.py \
   --checkpoint checkpoints/ssm/ssm_refiner_epoch_001.pt \
   --use-precomputed-ssm \
   --device cuda \
-  --streaming
+  --streaming \
+  --streaming-chunk-len 64 \
+  --curves-out reports/ssm/ai_001_001_cam_00_curves.npz \
+  --keyframe-interval 120 \
+  --keyframe-weight 0.8 \
+  --state-decay 0.05 \
+  --state-decay-interval 256
 ```
 
-Determinism check (streaming vs full-sequence):
+Aggregate/plot curves (per-sequence + dataset summary):
+```shell
+source .venv/bin/activate
+
+python scripts/ssm/plot_ssm_curves.py \
+  --curves-dir reports/ssm \
+  --plot-dir reports/ssm/curve_plots \
+  --summary-dir reports/ssm/curve_summary
+```
+
+Determinism check (full-sequence vs state-streaming):
 ```shell
 source .venv/bin/activate
 
@@ -360,5 +380,24 @@ python scripts/ssm/check_ssm_streaming_determinism.py \
   --seq-dir /mnt/vrdata/depth_ground_truth/hypersim_prepared_cam00/ai_001_001_cam_00 \
   --checkpoint checkpoints/ssm/ssm_refiner_epoch_001.pt \
   --use-precomputed-ssm \
-  --device cuda
+  --device cuda \
+  --streaming-chunk-len 64
+```
+
+Benchmark sweep (determinism/throughput/memory + regression metrics):
+```shell
+source .venv/bin/activate
+
+python scripts/ssm/benchmark_streaming.py \
+  --checkpoint checkpoints/ssm/ssm_refiner_epoch_001.pt \
+  --manifest manifests/ssm/hypersim_ssm_val.json \
+  --device cuda \
+  --use-precomputed-ssm \
+  --determinism-chunks 1,4,16,64,0 \
+  --throughput-chunks 1,4,16,64,0 \
+  --state-decay 0.05 \
+  --state-decay-interval 256 \
+  --state-reset-interval 0 \
+  --curves-out-dir reports/ssm/benchmarks/curves \
+  --output-dir reports/ssm/benchmarks
 ```

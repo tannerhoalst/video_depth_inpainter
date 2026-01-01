@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import math
-from typing import Optional, Sequence, Tuple
+from typing import Any, Optional, Sequence, Tuple
 
 import torch
 from torch import nn
@@ -194,8 +194,8 @@ class TemporalMambaCore(nn.Module):
         self.drop_path = DropPath(drop_path_rate) if drop_path_rate > 0 else nn.Identity()
 
     def _get_layer_state(
-        self, ssm_state: Optional[Sequence[torch.Tensor]], layer_idx: int
-    ) -> Optional[torch.Tensor]:
+        self, ssm_state: Optional[Sequence[Any]], layer_idx: int
+    ) -> Optional[Any]:
         if ssm_state is None:
             return None
         if isinstance(ssm_state, dict):
@@ -204,32 +204,41 @@ class TemporalMambaCore(nn.Module):
             layer_state = ssm_state[layer_idx]
         else:
             raise TypeError("ssm_state must be a list, tuple, or dict indexed by layer id")
-        if isinstance(layer_state, (list, tuple)) and len(layer_state) == 2:
-            return layer_state[1]
         return layer_state
+
+    @staticmethod
+    def _move_state(value: Any, device: Optional[torch.device], dtype: Optional[torch.dtype]) -> Any:
+        if torch.is_tensor(value):
+            return value.to(device=device or value.device, dtype=dtype or value.dtype)
+        if isinstance(value, dict):
+            return {key: TemporalMambaCore._move_state(val, device, dtype) for key, val in value.items()}
+        if isinstance(value, list):
+            return [TemporalMambaCore._move_state(val, device, dtype) for val in value]
+        if isinstance(value, tuple):
+            return tuple(TemporalMambaCore._move_state(val, device, dtype) for val in value)
+        return value
 
     def init_ssm_state(
         self,
         batch_size: int,
         device: Optional[torch.device] = None,
         dtype: Optional[torch.dtype] = None,
-    ) -> Sequence[torch.Tensor]:
+    ) -> Sequence[Any]:
         states = []
         for layer in self.layers:
             _, layer_state = layer.allocate_inference_cache(
                 batch_size, max_seqlen=1, dtype=dtype
             )
-            if device is not None:
-                layer_state = layer_state.to(device=device)
+            layer_state = self._move_state(layer_state, device, dtype)
             states.append(layer_state)
         return states
 
     def forward(
         self,
         x: torch.Tensor,
-        ssm_state: Optional[Sequence[torch.Tensor]] = None,
+        ssm_state: Optional[Sequence[Any]] = None,
         inference_params: Optional[object] = None,
-    ) -> Tuple[torch.Tensor, Optional[Sequence[torch.Tensor]]]:
+    ) -> Tuple[torch.Tensor, Optional[Sequence[Any]]]:
         if inference_params is not None and ssm_state is not None:
             raise ValueError("Provide either inference_params or ssm_state, not both.")
         residual = None
@@ -365,7 +374,7 @@ class SSMRefiner(nn.Module):
         low_res_shape: Tuple[int, int],
         device: Optional[torch.device] = None,
         dtype: Optional[torch.dtype] = None,
-    ) -> Sequence[torch.Tensor]:
+    ) -> Sequence[Any]:
         height_low, width_low = low_res_shape
         grid_h, grid_w = self.patchify.grid_size(height_low, width_low)
         return self.temporal_core.init_ssm_state(
@@ -377,10 +386,10 @@ class SSMRefiner(nn.Module):
     def forward(
         self,
         inputs: SSMInputs,
-        ssm_state: Optional[Sequence[torch.Tensor]] = None,
+        ssm_state: Optional[Sequence[Any]] = None,
         return_state: bool = False,
         inference_params: Optional[object] = None,
-    ) -> SSMRefinerOutput | Tuple[SSMRefinerOutput, Optional[Sequence[torch.Tensor]]]:
+    ) -> SSMRefinerOutput | Tuple[SSMRefinerOutput, Optional[Sequence[Any]]]:
         if inference_params is not None and (return_state or ssm_state is not None):
             raise ValueError("inference_params is mutually exclusive with ssm_state/return_state.")
         x_low, pack = self._pack_inputs(inputs)
@@ -450,6 +459,13 @@ class SSMRefiner(nn.Module):
         if return_state or ssm_state is not None:
             return output, state
         return output
+
+    def forward_streaming(
+        self,
+        inputs: SSMInputs,
+        state: Optional[Sequence[Any]] = None,
+    ) -> Tuple[SSMRefinerOutput, Optional[Sequence[Any]]]:
+        return self.forward(inputs, ssm_state=state, return_state=True)
 
     def _pack_inputs(self, inputs: SSMInputs) -> Tuple[torch.Tensor, dict]:
         rho_pro = self._ensure_5d(inputs.rho_pro)

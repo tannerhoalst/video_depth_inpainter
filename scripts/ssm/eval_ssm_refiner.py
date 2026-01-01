@@ -64,6 +64,12 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--keyframe-interval", type=int, default=120)
     p.add_argument("--keyframe-weight", type=float, default=0.8)
     p.add_argument(
+        "--streaming-chunk-len",
+        type=int,
+        default=0,
+        help="Chunk length for streaming inference (0 uses full sequence chunks).",
+    )
+    p.add_argument(
         "--state-decay",
         type=float,
         default=0.0,
@@ -192,6 +198,7 @@ def main() -> None:
         state_decay=args.state_decay,
         state_decay_interval=args.state_decay_interval,
         state_reset_interval=args.state_reset_interval,
+        streaming_chunk_len=args.streaming_chunk_len,
     )
     c_final = batch["conf_depth"] * batch["conf_covis"]
     if args.streaming:
@@ -264,6 +271,7 @@ def main() -> None:
             "state_decay": args.state_decay,
             "state_decay_interval": args.state_decay_interval,
             "state_reset_interval": args.state_reset_interval,
+            "streaming_chunk_len": args.streaming_chunk_len,
         },
         "baselines": {
             "ema_alpha": args.ema_alpha,

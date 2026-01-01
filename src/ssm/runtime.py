@@ -2,20 +2,12 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import math
-from typing import Optional, Sequence, Tuple
+from typing import Any, Optional, Sequence, Tuple
 
 import torch
 from torch import Tensor
 
 from .model import SSMInputs, SSMRefiner
-
-try:  # pragma: no cover - optional dependency via VideoMamba
-    from mamba_ssm.utils.generation import InferenceParams
-except ImportError as exc:  # pragma: no cover - handled at runtime
-    InferenceParams = None
-    _INFERENCE_ERROR = exc
-else:
-    _INFERENCE_ERROR = None
 
 
 @dataclass
@@ -25,6 +17,7 @@ class SSMRuntimeConfig:
     state_decay: float = 0.0
     state_decay_interval: int = 0
     state_reset_interval: int = 0
+    streaming_chunk_len: int = 0
 
 
 def refine_sequence(
@@ -33,8 +26,8 @@ def refine_sequence(
     cfg: SSMRuntimeConfig,
     *,
     c_final: Optional[Tensor] = None,
-    ssm_state: Optional[Sequence[Tensor]] = None,
-) -> Tuple[Tensor, Optional[Sequence[Tensor]]]:
+    ssm_state: Optional[Sequence[Any]] = None,
+) -> Tuple[Tensor, Optional[Sequence[Any]]]:
     model.eval()
     with torch.no_grad():
         if ssm_state is not None:
@@ -59,24 +52,24 @@ def refine_sequence(
     return rho_final, state
 
 
-def _init_inference_params(model: SSMRefiner, inputs: SSMInputs, max_seqlen: int) -> "InferenceParams":
-    if InferenceParams is None:
-        raise ImportError("mamba_ssm is required for streaming inference.") from _INFERENCE_ERROR
+def _low_res_shape(model: SSMRefiner, inputs: SSMInputs) -> Tuple[int, int]:
     rho_pro = inputs.rho_pro
     height, width = rho_pro.shape[-2:]
     height_low = max(1, math.ceil(height / model.config.low_res_factor))
     width_low = max(1, math.ceil(width / model.config.low_res_factor))
-    grid_h, grid_w = model.patchify.grid_size(height_low, width_low)
-    batch_size = rho_pro.shape[0] * grid_h * grid_w
-    return InferenceParams(max_seqlen=max_seqlen, max_batch_size=batch_size)
+    return height_low, width_low
 
 
-def init_inference_params(
-    model: SSMRefiner, inputs: SSMInputs, max_seqlen: Optional[int] = None
-) -> "InferenceParams":
-    if max_seqlen is None:
-        max_seqlen = inputs.rho_pro.shape[1]
-    return _init_inference_params(model, inputs, max_seqlen=max_seqlen)
+def _init_streaming_state(
+    model: SSMRefiner,
+    inputs: SSMInputs,
+    *,
+    device: torch.device,
+    dtype: torch.dtype,
+) -> Sequence[Any]:
+    low_res_shape = _low_res_shape(model, inputs)
+    batch_size = inputs.rho_pro.shape[0]
+    return model.init_ssm_state(batch_size, low_res_shape, device=device, dtype=dtype)
 
 
 def _apply_state_decay(value: object, factor: float) -> None:
@@ -90,23 +83,19 @@ def _apply_state_decay(value: object, factor: float) -> None:
             _apply_state_decay(v, factor)
 
 
-def _decay_inference_params(inference_params: "InferenceParams", decay: float) -> None:
+def _decay_streaming_state(state: Optional[Sequence[Any]], decay: float) -> None:
     if decay <= 0.0:
         return
-    factor = 1.0 - decay
-    try:
-        values = vars(inference_params).values()
-    except TypeError:
-        values = []
-        for name in dir(inference_params):
-            if name.startswith("_"):
-                continue
-            value = getattr(inference_params, name, None)
-            if callable(value):
-                continue
-            values.append(value)
-    for value in values:
-        _apply_state_decay(value, factor)
+    if state is None:
+        return
+    _apply_state_decay(state, 1.0 - decay)
+
+
+def _next_boundary(start: int, end: int, interval: int) -> int:
+    if interval <= 0:
+        return end
+    next_idx = ((start // interval) + 1) * interval
+    return min(end, next_idx)
 
 
 def refine_sequence_streaming(
@@ -115,10 +104,8 @@ def refine_sequence_streaming(
     cfg: SSMRuntimeConfig,
     *,
     c_final: Optional[Tensor] = None,
-    inference_params: Optional["InferenceParams"] = None,
-) -> Tuple[Tensor, Optional["InferenceParams"]]:
-    if InferenceParams is None:
-        raise ImportError("mamba_ssm is required for streaming inference.") from _INFERENCE_ERROR
+    ssm_state: Optional[Sequence[Any]] = None,
+) -> Tuple[Tensor, Optional[Sequence[Any]]]:
     model.eval()
     rho_pro = inputs.rho_pro
     if rho_pro.dim() == 5:
@@ -127,29 +114,41 @@ def refine_sequence_streaming(
         c_final = c_final[:, :, 0]
 
     time = rho_pro.shape[1]
-    if inference_params is None:
-        inference_params = _init_inference_params(model, inputs, max_seqlen=time)
+    if ssm_state is None:
+        ssm_state = _init_streaming_state(
+            model, inputs, device=rho_pro.device, dtype=rho_pro.dtype
+        )
 
     outputs = []
+    chunk_len = cfg.streaming_chunk_len if cfg.streaming_chunk_len > 0 else time
+    frame_idx = 0
     with torch.no_grad():
-        for t in range(time):
-            frame_inputs = inputs.slice_time(t, t + 1)
-            out = model(frame_inputs, inference_params=inference_params)
-            rho_frame = out.rho_final
-            if cfg.keyframe_interval > 0 and (t % cfg.keyframe_interval == 0):
-                if c_final is not None:
-                    w = c_final[:, t].clamp(0.0, 1.0)
-                else:
-                    w = torch.full_like(rho_frame[:, 0], cfg.keyframe_weight)
-                rho_frame[:, 0] = rho_frame[:, 0] * (1.0 - w) + rho_pro[:, t] * w
-            outputs.append(rho_frame)
-            inference_params.seqlen_offset += 1
-            if cfg.state_reset_interval > 0 and (t + 1) % cfg.state_reset_interval == 0:
-                inference_params = _init_inference_params(model, inputs, max_seqlen=time)
-            elif cfg.state_decay_interval > 0 and (t + 1) % cfg.state_decay_interval == 0:
-                _decay_inference_params(inference_params, cfg.state_decay)
+        while frame_idx < time:
+            end_idx = min(frame_idx + chunk_len, time)
+            end_idx = _next_boundary(frame_idx, end_idx, cfg.state_decay_interval)
+            end_idx = _next_boundary(frame_idx, end_idx, cfg.state_reset_interval)
+            chunk_inputs = inputs.slice_time(frame_idx, end_idx)
+            out, ssm_state = model.forward_streaming(chunk_inputs, ssm_state)
+            rho_chunk = out.rho_final
+            if cfg.keyframe_interval > 0:
+                first_k = ((frame_idx + cfg.keyframe_interval - 1) // cfg.keyframe_interval) * cfg.keyframe_interval
+                for k in range(first_k, end_idx, cfg.keyframe_interval):
+                    rel = k - frame_idx
+                    if c_final is not None:
+                        w = c_final[:, k].clamp(0.0, 1.0)
+                    else:
+                        w = torch.full_like(rho_chunk[:, rel], cfg.keyframe_weight)
+                    rho_chunk[:, rel] = rho_chunk[:, rel] * (1.0 - w) + rho_pro[:, k] * w
+            outputs.append(rho_chunk)
+            frame_idx = end_idx
+            if cfg.state_reset_interval > 0 and frame_idx % cfg.state_reset_interval == 0:
+                ssm_state = _init_streaming_state(
+                    model, inputs, device=rho_pro.device, dtype=rho_pro.dtype
+                )
+            elif cfg.state_decay_interval > 0 and frame_idx % cfg.state_decay_interval == 0:
+                _decay_streaming_state(ssm_state, cfg.state_decay)
 
-    return torch.cat(outputs, dim=1), inference_params
+    return torch.cat(outputs, dim=1), ssm_state
 
 
-__all__ = ["SSMRuntimeConfig", "init_inference_params", "refine_sequence", "refine_sequence_streaming"]
+__all__ = ["SSMRuntimeConfig", "refine_sequence", "refine_sequence_streaming"]

@@ -22,13 +22,7 @@ from ssm import (
 )
 from ssm.corruption import SSMCorruptionConfig
 from ssm.losses import compute_supervised_losses
-from ssm.runtime import init_inference_params
 from ssm.training import build_inputs_from_batch, _detach_state
-
-try:  # optional dependency for conv-state streaming
-    from mamba_ssm.utils.generation import InferenceParams
-except ImportError:  # pragma: no cover - handled by runtime configuration
-    InferenceParams = None
 
 
 def parse_args() -> argparse.Namespace:
@@ -86,11 +80,6 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--corrupt-edge-std", type=float, default=0.02)
     p.add_argument("--corrupt-breathing-std", type=float, default=0.02)
     p.add_argument("--state-dropout-prob", type=float, default=0.0)
-    p.add_argument(
-        "--no-inference-params",
-        action="store_true",
-        help="Disable inference_params streaming (conv-state carry).",
-    )
     return p.parse_args()
 
 
@@ -204,75 +193,6 @@ def _maybe_state_dropout(state, prob: float):
     return state
 
 
-def _zero_inference_state(inference_params: "InferenceParams") -> None:
-    if inference_params is None:
-        return
-    kv = getattr(inference_params, "key_value_memory_dict", None)
-    if not kv:
-        return
-    for value in kv.values():
-        if isinstance(value, (list, tuple)) and len(value) == 2:
-            conv_state, ssm_state = value
-            if torch.is_tensor(conv_state):
-                conv_state.zero_()
-            if torch.is_tensor(ssm_state):
-                ssm_state.zero_()
-        elif torch.is_tensor(value):
-            value.zero_()
-
-
-def _maybe_inference_dropout(inference_params: "InferenceParams", prob: float) -> "InferenceParams":
-    if prob <= 0.0 or inference_params is None:
-        return inference_params
-    if torch.rand(1).item() < prob:
-        _zero_inference_state(inference_params)
-    return inference_params
-
-
-def _detach_inference_state(inference_params: "InferenceParams") -> "InferenceParams":
-    if inference_params is None:
-        return inference_params
-    kv = getattr(inference_params, "key_value_memory_dict", None)
-    if not kv:
-        return inference_params
-    for value in kv.values():
-        if isinstance(value, (list, tuple)) and len(value) == 2:
-            conv_state, ssm_state = value
-            if torch.is_tensor(conv_state):
-                conv_state.detach_()
-            if torch.is_tensor(ssm_state):
-                ssm_state.detach_()
-        elif torch.is_tensor(value):
-            value.detach_()
-    return inference_params
-
-
-def _init_inference_state(
-    model: SSMRefiner, batch: Dict[str, torch.Tensor], max_seqlen: int
-) -> "InferenceParams":
-    inputs = build_inputs_from_batch(batch)
-    return init_inference_params(model, inputs, max_seqlen=max_seqlen)
-
-
-def _forward_streaming_frames(
-    model: SSMRefiner,
-    inputs,
-    inference_params: "InferenceParams",
-) -> tuple[torch.Tensor, torch.Tensor, "InferenceParams"]:
-    time = inputs.rho_pro.shape[1]
-    rho_frames = []
-    delta_frames = []
-    for t in range(time):
-        frame_inputs = inputs.slice_time(t, t + 1)
-        out = model(frame_inputs, inference_params=inference_params)
-        rho_frames.append(out.rho_final)
-        delta_frames.append(out.delta_rho_up)
-        inference_params.seqlen_offset += 1
-    rho_final = torch.cat(rho_frames, dim=1)
-    delta_rho_up = torch.cat(delta_frames, dim=1)
-    return rho_final, delta_rho_up, inference_params
-
-
 def _make_streaming_cfg(
     args: argparse.Namespace,
     *,
@@ -319,7 +239,6 @@ def _probe_peak_memory(
     use_amp: bool,
     amp_dtype: torch.dtype,
     scaler: Optional[torch.amp.GradScaler],
-    use_inference_params: bool,
 ) -> int:
     cfg = _make_streaming_cfg(
         args,
@@ -342,15 +261,9 @@ def _probe_peak_memory(
     )
     with autocast_ctx:
         inputs = build_inputs_from_batch(batch)
-        if use_inference_params:
-            inference_params = init_inference_params(model, inputs, max_seqlen=window_len)
-            rho_final, delta_rho_up, _ = _forward_streaming_frames(
-                model, inputs, inference_params
-            )
-        else:
-            out, _ = model(inputs, ssm_state=None, return_state=True)
-            rho_final = out.rho_final
-            delta_rho_up = out.delta_rho_up
+        out, _ = model.forward_streaming(inputs, None)
+        rho_final = out.rho_final
+        delta_rho_up = out.delta_rho_up
         losses = loss_fn(rho_final=rho_final, delta_rho_up=delta_rho_up, batch=batch)
         total = losses["total"]
     if scaler is not None and use_amp and amp_dtype == torch.float16:
@@ -380,7 +293,6 @@ def _auto_window_len(
     use_amp: bool,
     amp_dtype: torch.dtype,
     scaler: Optional[torch.amp.GradScaler],
-    use_inference_params: bool,
 ) -> int:
     base_cfg = _make_streaming_cfg(
         args,
@@ -407,7 +319,6 @@ def _auto_window_len(
         use_amp=use_amp,
         amp_dtype=amp_dtype,
         scaler=scaler,
-        use_inference_params=use_inference_params,
     )
     if l2 == l1:
         return l1
@@ -422,7 +333,6 @@ def _auto_window_len(
         use_amp=use_amp,
         amp_dtype=amp_dtype,
         scaler=scaler,
-        use_inference_params=use_inference_params,
     )
     if peak2 <= peak1:
         return min(n_frames, max(l2, args.chunk_len if args.chunk_len > 0 else l2))
@@ -457,10 +367,6 @@ def main() -> None:
         if use_amp
         else contextlib.nullcontext()
     )
-    use_inference_params = not args.no_inference_params
-    if use_inference_params and InferenceParams is None:
-        print("InferenceParams unavailable; falling back to SSM-state streaming.")
-        use_inference_params = False
 
     def loss_fn(*, rho_final, delta_rho_up, batch):
         conf_depth = batch["conf_depth"]
@@ -499,7 +405,6 @@ def main() -> None:
         use_amp=use_amp,
         amp_dtype=amp_dtype,
         scaler=scaler,
-        use_inference_params=use_inference_params,
     )
     print(f"Auto window_len={window_len}")
 
@@ -539,7 +444,7 @@ def main() -> None:
             batch = _move_batch_to_device(batch, device)
             with autocast_ctx:
                 inputs = build_inputs_from_batch(batch)
-                out, state = model(inputs, ssm_state=state, return_state=True)
+                out, state = model.forward_streaming(inputs, state)
                 losses = loss_fn(
                     rho_final=out.rho_final,
                     delta_rho_up=out.delta_rho_up,
@@ -566,7 +471,7 @@ def main() -> None:
             chunk = _move_batch_to_device(chunk, device)
             with autocast_ctx:
                 inputs = build_inputs_from_batch(chunk)
-                out, state = model(inputs, ssm_state=state, return_state=True)
+                out, state = model.forward_streaming(inputs, state)
                 losses = loss_fn(
                     rho_final=out.rho_final,
                     delta_rho_up=out.delta_rho_up,
@@ -591,76 +496,7 @@ def main() -> None:
             optimizer.step()
         return total_losses, state
 
-    def train_window_inference(batch: Dict[str, torch.Tensor], state):
-        model.train()
-        optimizer.zero_grad(set_to_none=True)
-        time = batch["rho_pro"].shape[1]
-        if state is None:
-            state = _init_inference_state(model, batch, max_seqlen=time)
-
-        if not args.chunk_len or args.chunk_len <= 0:
-            state = _maybe_inference_dropout(state, args.state_dropout_prob)
-            batch = _move_batch_to_device(batch, device)
-            with autocast_ctx:
-                inputs = build_inputs_from_batch(batch)
-                rho_final, delta_rho_up, state = _forward_streaming_frames(
-                    model, inputs, state
-                )
-                losses = loss_fn(
-                    rho_final=rho_final,
-                    delta_rho_up=delta_rho_up,
-                    batch=batch,
-                )
-                total = losses["total"]
-            if scaler is not None and use_amp and amp_dtype == torch.float16:
-                scaler.scale(total).backward()
-                scaler.step(optimizer)
-                scaler.update()
-            else:
-                total.backward()
-                optimizer.step()
-            state = _detach_inference_state(state)
-            return {k: v.detach() for k, v in losses.items()}, state
-
-        total_losses: Dict[str, torch.Tensor] = {}
-        for start in range(0, time, args.chunk_len):
-            end = min(time, start + args.chunk_len)
-            weight = float(end - start) / max(1, time)
-            state = _maybe_inference_dropout(state, args.state_dropout_prob)
-            chunk = _slice_batch_time(batch, start, end)
-            chunk = _move_batch_to_device(chunk, device)
-            with autocast_ctx:
-                inputs = build_inputs_from_batch(chunk)
-                rho_final, delta_rho_up, state = _forward_streaming_frames(
-                    model, inputs, state
-                )
-                losses = loss_fn(
-                    rho_final=rho_final,
-                    delta_rho_up=delta_rho_up,
-                    batch=chunk,
-                )
-                total = losses["total"] * weight
-            if scaler is not None and use_amp and amp_dtype == torch.float16:
-                scaler.scale(total).backward()
-            else:
-                total.backward()
-            state = _detach_inference_state(state)
-            for key, value in losses.items():
-                if key in total_losses:
-                    total_losses[key] = total_losses[key] + value.detach() * weight
-                else:
-                    total_losses[key] = value.detach() * weight
-
-        if scaler is not None and use_amp and amp_dtype == torch.float16:
-            scaler.step(optimizer)
-            scaler.update()
-        else:
-            optimizer.step()
-        return total_losses, state
-
     def train_window(batch: Dict[str, torch.Tensor], state):
-        if use_inference_params:
-            return train_window_inference(batch, state)
         return train_window_ssm_state(batch, state)
 
     for epoch in range(args.epochs):

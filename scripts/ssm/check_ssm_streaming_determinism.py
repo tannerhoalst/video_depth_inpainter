@@ -40,6 +40,12 @@ def parse_args() -> argparse.Namespace:
     )
     p.add_argument("--keyframe-interval", type=int, default=0)
     p.add_argument("--keyframe-weight", type=float, default=0.8)
+    p.add_argument(
+        "--streaming-chunk-len",
+        type=int,
+        default=0,
+        help="Chunk length for streaming inference (0 uses full sequence chunks).",
+    )
     p.add_argument("--max-abs-tol", type=float, default=1e-3)
     p.add_argument("--mean-abs-tol", type=float, default=1e-4)
     p.add_argument("--out", type=Path, help="Write JSON to this path.")
@@ -122,6 +128,7 @@ def main() -> None:
     runtime_cfg = SSMRuntimeConfig(
         keyframe_interval=args.keyframe_interval,
         keyframe_weight=args.keyframe_weight,
+        streaming_chunk_len=args.streaming_chunk_len,
     )
     rho_full, _ = refine_sequence(model, inputs, runtime_cfg, c_final=c_final)
     rho_stream, _ = refine_sequence_streaming(model, inputs, runtime_cfg, c_final=c_final)
@@ -140,6 +147,7 @@ def main() -> None:
         "runtime": {
             "keyframe_interval": args.keyframe_interval,
             "keyframe_weight": args.keyframe_weight,
+            "streaming_chunk_len": args.streaming_chunk_len,
         },
         "tolerances": {
             "mean_abs": args.mean_abs_tol,

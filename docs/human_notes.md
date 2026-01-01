@@ -65,19 +65,13 @@ rather than just using simple print statements or whatever. this is a much more 
 
   ___________________________________________________________________________
 
+can you please help me implement the following tasks, for the codebase that pertains to this document: docs/ssm_todo.md
+  Remaining gaps (not blockers, but “best‑in‑class” polish):
 
-docs/ssm_todo.md
-
-  - Use differentiable conv+SSM state in training: switch scripts/ssm/train_ssm_refiner_streaming.py and src/
-    ssm/model.py to call VideoMamba with state=(conv_state, ssm_state) and return_state=True, rather than
-    inference_params. This preserves temporal gradients across chunks and keeps train/infer parity.
-  - Chunk‑level fused/scan training path: avoid per‑frame Python loops by adding a chunked streaming forward
-    that accepts (state_in, x_chunk) and returns (y_chunk, state_out) in one call. This is mainly a
-    performance/throughput upgrade.
-  - Evaluation curves pipeline: keep NPZ outputs, but add an optional plotting/aggregation step (per‑sequence
-    curves + dataset summary) for regression tracking.
-
-
+  - More automated CI‑style regression tracking (e.g., store benchmark artifacts + compare against baseline
+    thresholds).
+  - A small benchmark README or Makefile target to standardize runs.
+  - Optional profiling/trace capture (Nsight or torch.profiler) for deeper kernel‑level analysis.
 
 
 so would you say the codebase implementation is now in completete alignment with docs/confidence_todo.md ?
