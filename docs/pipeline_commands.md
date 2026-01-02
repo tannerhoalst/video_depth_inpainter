@@ -83,9 +83,20 @@ Data prep (TartanAir v2, longer sequences; optional but recommended for domain g
 ```shell
 source .venv/bin/activate
 
+# Smoke test (single env to verify pipeline):
 python scripts/data_prep_tartanairv2/download.py \
   --root /mnt/vrdata/depth_ground_truth/tartanairv2 \
   --env ArchVizTinyHouseDay \
+  --difficulty easy \
+  --modalities image,depth \
+  --cameras lcam_front \
+  --unzip \
+  --num-workers 4
+
+# Full training (curated multi-env subset for diversity):
+python scripts/data_prep_tartanairv2/download.py \
+  --root /mnt/vrdata/depth_ground_truth/tartanairv2 \
+  --env ArchVizTinyHouseDay,Downtown,ModernCityDowntown,ForestEnv,GreatMarsh,ConstructionSite,AbandonedFactory,OldTownSummer \
   --difficulty easy \
   --modalities image,depth \
   --cameras lcam_front \
@@ -363,9 +374,20 @@ Data prep (TartanAir v2):
 ```shell
 source .venv/bin/activate
 
+# Smoke test (single env to verify pipeline):
 python scripts/data_prep_tartanairv2/download.py \
   --root /mnt/vrdata/depth_ground_truth/tartanairv2 \
   --env ArchVizTinyHouseDay \
+  --difficulty easy \
+  --modalities image,depth \
+  --cameras lcam_front \
+  --unzip \
+  --num-workers 4
+
+# Full training (curated multi-env subset for diversity):
+python scripts/data_prep_tartanairv2/download.py \
+  --root /mnt/vrdata/depth_ground_truth/tartanairv2 \
+  --env ArchVizTinyHouseDay,Downtown,ModernCityDowntown,ForestEnv,GreatMarsh,ConstructionSite,AbandonedFactory,OldTownSummer \
   --difficulty easy \
   --modalities image,depth \
   --cameras lcam_front \
