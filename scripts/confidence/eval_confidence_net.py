@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import argparse
+import csv
+import hashlib
 import json
 import random
 import sys
@@ -71,6 +73,11 @@ def parse_args() -> argparse.Namespace:
     )
     p.add_argument("--out", type=Path, help="Write metrics JSON to this path.")
     p.add_argument("--curves-out", type=Path, help="Optional NPZ output for curves.")
+    p.add_argument(
+        "--per-seq-csv",
+        type=Path,
+        help="Write per-sequence summary CSV (requires --manifest).",
+    )
     p.add_argument("--plot-dir", type=Path, help="Write reliability and sparsification plots here.")
     p.add_argument("--plot-bins", type=int, default=15)
     p.add_argument("--hist-bins", type=int, default=50, help="Histogram bins for c_final.")
@@ -86,6 +93,18 @@ def _load_manifest_sequences(path: Path) -> List[dict]:
     if isinstance(data, dict) and "sequences" in data and isinstance(data["sequences"], list):
         return data["sequences"]
     raise ValueError("Manifest must be a list of sequences or a dict with a 'sequences' list.")
+
+
+def _file_sha256(path: Optional[Path]) -> Optional[str]:
+    if path is None:
+        return None
+    if not path.exists():
+        return None
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
 
 
 def _validate_single_dataset_args(args: argparse.Namespace) -> None:
@@ -447,6 +466,18 @@ def main() -> None:
                 "brier_covis": StreamingBrier(),
                 "pixels": 0,
             }
+    per_sequence: Dict[int, Dict[str, object]] = {}
+    sequence_names: Dict[int, Tuple[str, str]] = {}
+    if isinstance(dataset, MultiSequenceConfidenceDataset):
+        for seq_id, meta in enumerate(dataset._meta):  # type: ignore[attr-defined]
+            sequence_names[seq_id] = (meta.dataset_key, meta.sequence_key)
+            per_sequence[seq_id] = {
+                "ece_depth": StreamingECE(args.plot_bins),
+                "ece_covis": StreamingECE(args.plot_bins),
+                "brier_depth": StreamingBrier(),
+                "brier_covis": StreamingBrier(),
+                "pixels": 0,
+            }
 
     hist_edges = None
     hist_counts = None
@@ -515,6 +546,20 @@ def main() -> None:
                     if not mask_sel.any():
                         continue
                     per = per_dataset[key]
+                    per["ece_depth"].update(c_depth_np[sel], labels_c_depth_np[sel], mask_sel)
+                    per["ece_covis"].update(c_covis_np[sel], labels_c_covis_np[sel], mask_sel)
+                    per["brier_depth"].update(c_depth_np[sel], labels_c_depth_np[sel], mask_sel)
+                    per["brier_covis"].update(c_covis_np[sel], labels_c_covis_np[sel], mask_sel)
+                    per["pixels"] = int(per["pixels"]) + int(mask_sel.sum())
+            sequence_ids = batch.get("sequence_id")
+            if sequence_ids is not None and per_sequence:
+                seq_np = sequence_ids.detach().cpu().numpy().reshape(-1)
+                for sid in np.unique(seq_np):
+                    sel = seq_np == sid
+                    mask_sel = mask[sel]
+                    if not mask_sel.any():
+                        continue
+                    per = per_sequence[int(sid)]
                     per["ece_depth"].update(c_depth_np[sel], labels_c_depth_np[sel], mask_sel)
                     per["ece_covis"].update(c_covis_np[sel], labels_c_covis_np[sel], mask_sel)
                     per["brier_depth"].update(c_depth_np[sel], labels_c_depth_np[sel], mask_sel)
@@ -634,6 +679,24 @@ def main() -> None:
                 }
                 per_dataset_stats[key] = {"c_depth": stats_depth, "c_covis": stats_covis}
             metrics["per_dataset"] = per_dataset_metrics
+        if per_sequence:
+            per_sequence_metrics: Dict[str, Dict[str, object]] = {}
+            for seq_id, per in per_sequence.items():
+                dataset_key, sequence_key = sequence_names.get(seq_id, ("dataset", f"seq_{seq_id}"))
+                name_key = f"{dataset_key}:{sequence_key}"
+                ece_depth_val, _ = per["ece_depth"].compute()
+                ece_covis_val, _ = per["ece_covis"].compute()
+                per_sequence_metrics[name_key] = {
+                    "dataset": dataset_key,
+                    "ece": {"c_depth": ece_depth_val, "c_covis": ece_covis_val},
+                    "brier": {
+                        "c_depth": per["brier_depth"].compute(),
+                        "c_covis": per["brier_covis"].compute(),
+                    },
+                    "pixels": int(per["pixels"]),
+                    "sequence": sequence_key,
+                }
+            metrics["per_sequence"] = per_sequence_metrics
 
     if total_count > 0:
         metrics["vr_proxy"] = {
@@ -714,6 +777,46 @@ def main() -> None:
     if args.plot_dir and hist_counts is not None and hist_counts.sum() > 0:
         plot_dir = args.plot_dir
         _plot_histogram(hist_edges, hist_counts, plot_dir / "hist_c_final.png", "c_final")
+
+    metrics["run_metadata"] = {
+        "checkpoint": {"path": str(args.ckpt), "sha256": _file_sha256(args.ckpt)},
+        "manifest": {
+            "path": str(args.manifest) if args.manifest else None,
+            "sha256": _file_sha256(args.manifest) if args.manifest else None,
+        },
+        "calibration": {
+            "path": str(args.calibration) if args.calibration else None,
+            "sha256": _file_sha256(args.calibration) if args.calibration else None,
+        },
+    }
+
+    per_seq_csv = args.per_seq_csv
+    if per_seq_csv is None and args.out and metrics.get("per_sequence"):
+        per_seq_csv = args.out.with_name(f"{args.out.stem}_per_sequence.csv")
+    if per_seq_csv and metrics.get("per_sequence"):
+        per_seq_csv.parent.mkdir(parents=True, exist_ok=True)
+        rows = []
+        per_sequence_metrics = metrics.get("per_sequence", {})
+        for sequence_key in sorted(per_sequence_metrics.keys()):
+            entry = per_sequence_metrics[sequence_key]
+            rows.append(
+                {
+                    "dataset": entry.get("dataset"),
+                    "sequence": entry.get("sequence"),
+                    "sequence_key": sequence_key,
+                    "pixels": entry.get("pixels"),
+                    "ece_c_depth": entry.get("ece", {}).get("c_depth"),
+                    "ece_c_covis": entry.get("ece", {}).get("c_covis"),
+                    "brier_c_depth": entry.get("brier", {}).get("c_depth"),
+                    "brier_c_covis": entry.get("brier", {}).get("c_covis"),
+                }
+            )
+        if rows:
+            fieldnames = list(rows[0].keys())
+            with per_seq_csv.open("w", newline="") as fh:
+                writer = csv.DictWriter(fh, fieldnames=fieldnames)
+                writer.writeheader()
+                writer.writerows(rows)
 
     if args.out:
         args.out.parent.mkdir(parents=True, exist_ok=True)

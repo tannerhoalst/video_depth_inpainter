@@ -50,7 +50,7 @@ Bullet Points for your Resume:
 
  - Solved "Identity Collapse" using a synthetic noise injection strategy and self-distillation, reducing temporal flicker energy (Eflicker​) by X% while maintaining <1% metric error.
 
-ConfidenceNet pipeline commands
+ConfidenceNet pipeline commands (linear runbook)
 
 Data prep (Hypersim scenes):
 ```shell
@@ -79,7 +79,7 @@ python scripts/data_prep_hypersim/prepare_hypersim.py \
 ```
 Recommended dataset size: 40-80 total Hypersim scenes split across train/val/test to balance diversity and disk usage.
 
-Data prep (TartanAir v2, longer sequences):
+Data prep (TartanAir v2, longer sequences; optional but recommended for domain gap coverage):
 ```shell
 source .venv/bin/activate
 
@@ -101,7 +101,7 @@ python scripts/data_prep_tartanairv2/prepare_tartanairv2.py \
   --workers 4
 ```
 
-Precompute (corpus of prepared sequences):
+Precompute (Hypersim corpus: DepthPro + geometry + confidence labels; required before training):
 ```shell
 source .venv/bin/activate
 
@@ -141,7 +141,7 @@ python scripts/confidence/precompute_confidence_corpus.py \
 # --fail-fast
 ```
 
-Precompute (TartanAir v2 sequences):
+Precompute (TartanAir v2 corpus; optional):
 ```shell
 source .venv/bin/activate
 
@@ -177,7 +177,7 @@ python scripts/build_stage_manifests.py \
   --out-prefix hypersim
 ```
 
-Build manifest (TartanAir v2):
+Build manifest (TartanAir v2; optional):
 ```shell
 source .venv/bin/activate
 
@@ -232,6 +232,7 @@ python scripts/confidence/eval_confidence_net.py \
   --plot-dir reports/confidence/plots \
   --curves-out reports/confidence/curves.npz \
   --out reports/confidence/metrics.json \
+  --per-seq-csv reports/confidence/metrics_per_sequence.csv \
   --c-final-sweep-steps 19 \
   --c-final-target-warp 0.1 \
   --eu-log-eps 1e-3 \
@@ -241,64 +242,13 @@ python scripts/confidence/eval_confidence_net.py \
 Note: --ause-max-pixels only affects AUSE/curves; ECE/Brier/VR/hist are streaming-exact.
 
 
+SSM refiner pipeline commands (linear runbook)
 
+Prereqs:
+- Run the ConfidenceNet precompute steps above on the same sequences (DepthPro + geometry + confidence labels).
+- Optional: precompute SSM inputs (r_warp/f_flicker) per sequence for faster training/eval.
 
-SSM refiner pipeline commands
-
-Data prep (TartanAir v2, long sequences for Stage 2):
-```shell
-source .venv/bin/activate
-
-python scripts/data_prep_tartanairv2/download.py \
-  --root /mnt/vrdata/depth_ground_truth/tartanairv2 \
-  --env ArchVizTinyHouseDay \
-  --difficulty easy \
-  --modalities image,depth \
-  --cameras lcam_front \
-  --unzip \
-  --num-workers 4
-
-# Optional: download everything (large).
-# python scripts/data_prep_tartanairv2/download.py \
-#   --root /mnt/vrdata/depth_ground_truth/tartanairv2 \
-#   --all \
-#   --unzip \
-#   --num-workers 8
-
-# Optional: resample to a standardized pinhole camera (writes image_lcam_custom0_pinhole/, depth_lcam_custom0_pinhole/).
-# python scripts/data_prep_tartanairv2/customize.py \
-#   --root /mnt/vrdata/depth_ground_truth/tartanairv2 \
-#   --env ArchVizTinyHouseDay \
-#   --difficulty easy \
-#   --trajectory-id P000 \
-#   --modality image,depth \
-#   --model pinhole \
-#   --raw-side left \
-#   --width 640 --height 640 \
-#   --fx 320 --fy 320 --cx 320 --cy 320 \
-#   --num-workers 4 \
-#   --device cuda
-
-python scripts/data_prep_tartanairv2/prepare_tartanairv2.py \
-  --tartanair-root /mnt/vrdata/depth_ground_truth/tartanairv2 \
-  --out-root /mnt/vrdata/depth_ground_truth/tartanairv2_prepared \
-  --camera-name lcam_front \
-  --difficulty easy \
-  --stride 1 \
-  --workers 4
-
-# If using the customized pinhole output, set --camera-name lcam_custom0_pinhole.
-```
-
-Build manifest (TartanAir v2):
-```shell
-source .venv/bin/activate
-
-python scripts/data_prep_tartanairv2/build_ssm_manifests.py \
-  --out-dir manifests/ssm \
-  --tartanair-root /mnt/vrdata/depth_ground_truth/tartanairv2_prepared \
-  --out-prefix tartanairv2_ssm
-```
+Stage 1 (Hypersim, supervised streaming):
 
 Precompute SSM inputs (per prepared sequence, optional but recommended):
 ```shell
@@ -318,7 +268,7 @@ python scripts/ssm/precompute_ssm_inputs.py \
 This writes to `<seq>/ssm/` and is consumed only when you pass `--use-precomputed-ssm` at train/eval time.
 `--compute-c-final` is optional and not required for training.
 
-Train (streaming windows with state carry):
+Build manifest (Hypersim):
 ```shell
 source .venv/bin/activate
 
@@ -327,6 +277,11 @@ python scripts/ssm/build_ssm_manifests.py \
   --hypersim-root /mnt/vrdata/depth_ground_truth/hypersim_prepared_cam00 \
   --split-json /mnt/vrdata/depth_ground_truth/hypersim/splits/hypersim_80_scenes.json \
   --out-prefix hypersim_ssm
+```
+
+Train (streaming windows with state carry):
+```shell
+source .venv/bin/activate
 
 python scripts/ssm/train_ssm_refiner_streaming.py \
   --seq-dir /mnt/vrdata/depth_ground_truth/hypersim_prepared_cam00/ai_055_007_cam_00 \
@@ -401,3 +356,78 @@ python scripts/ssm/benchmark_streaming.py \
   --curves-out-dir reports/ssm/benchmarks/curves \
   --output-dir reports/ssm/benchmarks
 ```
+
+Stage 2 (TartanAir v2, long sequences; optional but recommended for long-run stability):
+
+Data prep (TartanAir v2):
+```shell
+source .venv/bin/activate
+
+python scripts/data_prep_tartanairv2/download.py \
+  --root /mnt/vrdata/depth_ground_truth/tartanairv2 \
+  --env ArchVizTinyHouseDay \
+  --difficulty easy \
+  --modalities image,depth \
+  --cameras lcam_front \
+  --unzip \
+  --num-workers 4
+
+# Optional: download everything (large).
+# python scripts/data_prep_tartanairv2/download.py \
+#   --root /mnt/vrdata/depth_ground_truth/tartanairv2 \
+#   --all \
+#   --unzip \
+#   --num-workers 8
+
+# Optional: resample to a standardized pinhole camera (writes image_lcam_custom0_pinhole/, depth_lcam_custom0_pinhole/).
+# python scripts/data_prep_tartanairv2/customize.py \
+#   --root /mnt/vrdata/depth_ground_truth/tartanairv2 \
+#   --env ArchVizTinyHouseDay \
+#   --difficulty easy \
+#   --trajectory-id P000 \
+#   --modality image,depth \
+#   --model pinhole \
+#   --raw-side left \
+#   --width 640 --height 640 \
+#   --fx 320 --fy 320 --cx 320 --cy 320 \
+#   --num-workers 4 \
+#   --device cuda
+
+python scripts/data_prep_tartanairv2/prepare_tartanairv2.py \
+  --tartanair-root /mnt/vrdata/depth_ground_truth/tartanairv2 \
+  --out-root /mnt/vrdata/depth_ground_truth/tartanairv2_prepared \
+  --camera-name lcam_front \
+  --difficulty easy \
+  --stride 1 \
+  --workers 4
+
+# If using the customized pinhole output, set --camera-name lcam_custom0_pinhole.
+```
+
+Build manifest (TartanAir v2):
+```shell
+source .venv/bin/activate
+
+python scripts/data_prep_tartanairv2/build_ssm_manifests.py \
+  --out-dir manifests/ssm \
+  --tartanair-root /mnt/vrdata/depth_ground_truth/tartanairv2_prepared \
+  --out-prefix tartanairv2_ssm
+```
+
+Precompute SSM inputs (TartanAir v2 sequences; optional but recommended):
+```shell
+source .venv/bin/activate
+
+python scripts/ssm/precompute_ssm_inputs.py \
+  --seq-dir /mnt/vrdata/depth_ground_truth/tartanairv2_prepared/<sequence_name> \
+  --prefix mono \
+  --confidence-subdir labels \
+  --rho-diff-scale 0.1 \
+  --compute-r-warp \
+  --compute-f-flicker \
+  --compute-c-final \
+  --occlusion-tol 0.01 \
+  --min-depth 0.0001
+```
+
+Stage 2 training uses the same `train_ssm_refiner_streaming.py` script; swap `--seq-dir` or pass a TartanAir manifest.

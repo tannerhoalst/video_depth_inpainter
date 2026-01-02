@@ -318,6 +318,7 @@ Use --plot-dir for reliability diagrams + sparsification curves (requires matplo
 Notes:
 - Use a held-out validation split for calibration and a separate test split for evaluation.
 - AUSE/curves use a fixed-size reservoir (see --ause-max-pixels); streaming metrics (ECE/Brier/VR/hist) are exact.
+- Eval JSON includes run metadata (ckpt/manifest/calibration hashes); per-sequence CSV summaries are supported.
 
 ---
 
