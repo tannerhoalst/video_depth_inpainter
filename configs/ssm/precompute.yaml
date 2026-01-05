@@ -1,0 +1,13 @@
+root:
+  - /mnt/vrdata/depth_ground_truth/hypersim_prepared_cam00
+  - /mnt/vrdata/depth_ground_truth/tartanairv2_prepared
+pattern: "*"
+workers: 4
+prefix: mono
+confidence_subdir: labels
+rho_diff_scale: 0.1
+compute_r_warp: true
+compute_f_flicker: true
+compute_c_final: false
+occlusion_tol: 0.01
+min_depth: 0.0001

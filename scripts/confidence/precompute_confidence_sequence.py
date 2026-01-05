@@ -29,6 +29,12 @@ def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Precompute ConfidenceNet data for a single sequence.")
     p.add_argument("--seq-dir", type=Path, required=True, help="Prepared sequence root directory.")
     p.add_argument("--prefix", default="mono")
+    p.add_argument(
+        "--baseline-default",
+        type=float,
+        default=0.065,
+        help="Fallback baseline (meters) when baseline.txt is missing.",
+    )
     p.add_argument("--delta-u-tol", type=float, default=1.5)
     p.add_argument("--lowres-factor", type=float, default=1.0)
     p.add_argument(
@@ -72,10 +78,11 @@ def _run(cmd: List[str], dry_run: bool) -> None:
     subprocess.run(cmd, check=True)
 
 
-def _read_baseline(seq_dir: Path) -> float:
+def _read_baseline(seq_dir: Path, baseline_default: float) -> float:
     p = seq_dir / "baseline.txt"
     if not p.exists():
-        raise FileNotFoundError(f"Missing baseline.txt in {seq_dir}")
+        print(f"[warn] Missing baseline.txt in {seq_dir}; using baseline_default={baseline_default}")
+        return float(baseline_default)
     return float(p.read_text().strip().split()[0])
 
 
@@ -97,7 +104,7 @@ def main() -> None:
     if not intrinsics.exists():
         raise SystemExit(f"Missing {intrinsics}")
 
-    baseline = _read_baseline(seq_dir)
+    baseline = _read_baseline(seq_dir, args.baseline_default)
 
     depthpro_dir = seq_dir / "depthpro"
     geometry_out = seq_dir / "geometry"

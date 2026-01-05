@@ -1,0 +1,13 @@
+manifest: manifests/ssm/hypersim_tartanair_ssm_val.json
+checkpoint: checkpoints/ssm/ssm_refiner_epoch_005.pt
+use_precomputed_ssm: true
+device: cuda
+streaming: true
+streaming_chunk_len: 64
+keyframe_interval: 120
+keyframe_weight: 0.8
+state_decay: 0.05
+state_decay_interval: 256
+weight_by: frames
+out: reports/ssm/metrics_val.json
+per_seq_out: reports/ssm/metrics_val_per_sequence.json

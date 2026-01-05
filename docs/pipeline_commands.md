@@ -58,11 +58,11 @@ source .venv/bin/activate
 
 python scripts/data_prep_hypersim/improved_hypersim_download.py \
   --root /mnt/vrdata/depth_ground_truth/hypersim \
-  --total-scenes 80 \
+  --total-scenes 100 \
   --val-scenes 10 \
   --test-scenes 10 \
   --skip-existing-scenes \
-  --split-out /mnt/vrdata/depth_ground_truth/hypersim/splits/hypersim_80_scenes.json
+  --split-out /mnt/vrdata/depth_ground_truth/hypersim/splits/hypersim_100_scenes.json
 
 # Splits are written to the JSON above plus train.txt/val.txt/test.txt in the same folder.
 # The script excludes known missing cam_00 scenes and can replace any missing cam_00 entries to keep counts.
@@ -77,23 +77,12 @@ python scripts/data_prep_hypersim/prepare_hypersim.py \
   --workers 4 \
   --skip-existing
 ```
-Recommended dataset size: 40-80 total Hypersim scenes split across train/val/test to balance diversity and disk usage.
+Recommended dataset size: 40-100 total Hypersim scenes split across train/val/test to balance diversity and disk usage.
 
-Data prep (TartanAir v2, longer sequences; optional but recommended for domain gap coverage):
+Data prep (TartanAir v2, longer sequences):
 ```shell
 source .venv/bin/activate
 
-# Smoke test (single env to verify pipeline):
-python scripts/data_prep_tartanairv2/download.py \
-  --root /mnt/vrdata/depth_ground_truth/tartanairv2 \
-  --env ArchVizTinyHouseDay \
-  --difficulty easy \
-  --modalities image,depth \
-  --cameras lcam_front \
-  --unzip \
-  --num-workers 4
-
-# Full training (curated multi-env subset for diversity):
 python scripts/data_prep_tartanairv2/download.py \
   --root /mnt/vrdata/depth_ground_truth/tartanairv2 \
   --env ArchVizTinyHouseDay,Downtown,ModernCityDowntown,ForestEnv,GreatMarsh,ConstructionSite,AbandonedFactory,OldTownSummer \
@@ -112,15 +101,17 @@ python scripts/data_prep_tartanairv2/prepare_tartanairv2.py \
   --workers 4
 ```
 
-Precompute (Hypersim corpus: DepthPro + geometry + confidence labels; required before training):
+Precompute (Hypersim + TartanAir v2 corpus: DepthPro + geometry + confidence labels; required before training):
 ```shell
 source .venv/bin/activate
 
 python scripts/confidence/precompute_confidence_corpus.py \
   --root /mnt/vrdata/depth_ground_truth/hypersim_prepared_cam00 \
+         /mnt/vrdata/depth_ground_truth/tartanairv2_prepared \
   --pattern "*" \
   --workers 4 \
   --prefix mono \
+  --baseline-default 0.065 \
   --delta-u-tol 1.5 \
   --lowres-factor 4 \
   --covis-band-px -1 \
@@ -133,8 +124,7 @@ python scripts/confidence/precompute_confidence_corpus.py \
   --precision auto \
   --occlusion-tol 0.01 \
   --min-depth 0.0001 \
-  --eps 1e-8 \
-  --skip-existing
+  --eps 1e-8 
 
 # covis-band-px=-1 auto-uses 2 * lowres-factor (so 8 px when lowres-factor=4).
 # If c_final mass is too low, loosen labels further: increase --delta-u-tol and/or set a larger --covis-band-px.
@@ -150,60 +140,30 @@ python scripts/confidence/precompute_confidence_corpus.py \
 # --no-labels
 # --dry-run
 # --fail-fast
+# Omit the TartanAir root if you only want Hypersim.
+# Use --baseline-default if your prepared sequences do not include baseline.txt.
 ```
 
-Precompute (TartanAir v2 corpus; optional):
+Build manifest (Hypersim + TartanAir v2):
 ```shell
 source .venv/bin/activate
 
-python scripts/confidence/precompute_confidence_corpus.py \
-  --root /mnt/vrdata/depth_ground_truth/tartanairv2_prepared \
-  --pattern "*" \
-  --workers 4 \
-  --prefix mono \
-  --delta-u-tol 1.5 \
-  --lowres-factor 4 \
-  --covis-band-px -1 \
-  --covis-smooth-eps 0.02 \
-  --covis-depth-edge-quantile 0.9 \
-  --u-scale-percentile 95 \
-  --u-scale-max-samples 2000000 \
-  --seed 0 \
-  --gpu-id 0 \
-  --precision auto \
-  --occlusion-tol 0.01 \
-  --min-depth 0.0001 \
-  --eps 1e-8 \
-  --skip-existing
-```
-
-Build manifest (Hypersim):
-```shell
-source .venv/bin/activate
-
-python scripts/build_stage_manifests.py \
+python scripts/build_confidence_manifest.py \
   --out-dir manifests/confidence \
+  --out-prefix hypersim_tartanair \
   --hypersim-root /mnt/vrdata/depth_ground_truth/hypersim_prepared_cam00 \
-  --split-json /mnt/vrdata/depth_ground_truth/hypersim/splits/hypersim_80_scenes.json \
-  --out-prefix hypersim
-```
-
-Build manifest (TartanAir v2; optional):
-```shell
-source .venv/bin/activate
-
-python scripts/data_prep_tartanairv2/build_confidence_manifests.py \
-  --out-dir manifests/confidence \
+  --hypersim-split-json /mnt/vrdata/depth_ground_truth/hypersim/splits/hypersim_100_scenes.json \
   --tartanair-root /mnt/vrdata/depth_ground_truth/tartanairv2_prepared \
-  --out-prefix tartanairv2
+  --tartanair-split-default train
 ```
 
-Train (Hypersim):
+Train (Hypersim + TartanAir v2):
 ```shell
 source .venv/bin/activate
 
 python scripts/train_confidence_net.py \
-  --manifest manifests/confidence/hypersim_train.json \
+  --manifest manifests/confidence/hypersim_tartanair_train.json \
+  --dataset-weights "hypersim=1.0,tartanairv2=1.0" \
   --batch-size 4 --epochs 5 --lr 1e-3 \
   --lambda-eu 1.0 \
   --lambda-smooth 0.02 \
@@ -222,7 +182,7 @@ source .venv/bin/activate
 
 python scripts/confidence/calibrate_confidence_net.py \
   --ckpt checkpoints/confidence/confnet_epoch004.pt \
-  --manifest manifests/confidence/hypersim_val.json \
+  --manifest manifests/confidence/hypersim_tartanair_val.json \
   --out calibrations/confidence.json \
   --eu-log-eps 1e-3 \
   --covis-calibration isotonic \
@@ -238,7 +198,7 @@ source .venv/bin/activate
 
 python scripts/confidence/eval_confidence_net.py \
   --ckpt checkpoints/confidence/confnet_epoch004.pt \
-  --manifest manifests/confidence/hypersim_test.json \
+  --manifest manifests/confidence/hypersim_tartanair_test.json \
   --calibration calibrations/confidence.json \
   --plot-dir reports/confidence/plots \
   --curves-out reports/confidence/curves.npz \
@@ -257,27 +217,16 @@ SSM refiner pipeline commands (linear runbook)
 
 Prereqs:
 - Run the ConfidenceNet precompute steps above on the same sequences (DepthPro + geometry + confidence labels).
-- Optional: precompute SSM inputs (r_warp/f_flicker) per sequence for faster training/eval.
 
-Stage 1 (Hypersim, supervised streaming):
-
-Precompute SSM inputs (per prepared sequence, optional but recommended):
+Precompute SSM inputs (corpus-level, optional but recommended):
 ```shell
 source .venv/bin/activate
 
-python scripts/ssm/precompute_ssm_inputs.py \
-  --seq-dir /mnt/vrdata/depth_ground_truth/hypersim_prepared_cam00/ai_001_001_cam_00 \
-  --prefix mono \
-  --confidence-subdir labels \
-  --rho-diff-scale 0.1 \
-  --compute-r-warp \
-  --compute-f-flicker \
-  --compute-c-final \
-  --occlusion-tol 0.01 \
-  --min-depth 0.0001
+python scripts/ssm/precompute_ssm_corpus.py \
+  --config configs/ssm/precompute.yaml
 ```
 This writes to `<seq>/ssm/` and is consumed only when you pass `--use-precomputed-ssm` at train/eval time.
-`--compute-c-final` is optional and not required for training.
+Edit `configs/ssm/precompute.yaml` to point at your prepared roots and precompute flags.
 
 Build manifest (Hypersim):
 ```shell
@@ -286,170 +235,72 @@ source .venv/bin/activate
 python scripts/ssm/build_ssm_manifests.py \
   --out-dir manifests/ssm \
   --hypersim-root /mnt/vrdata/depth_ground_truth/hypersim_prepared_cam00 \
-  --split-json /mnt/vrdata/depth_ground_truth/hypersim/splits/hypersim_80_scenes.json \
+  --split-json /mnt/vrdata/depth_ground_truth/hypersim/splits/hypersim_100_scenes.json \
   --out-prefix hypersim_ssm
 ```
+This script is Hypersim-only; TartanAir v2 is added later via the joint manifest step.
 
-Train (streaming windows with state carry):
+Reuse the prepared TartanAir v2 data from the ConfidenceNet section; no re-download needed here.
+
+Build TartanAir v2 splits (train/val/test):
+```shell
+source .venv/bin/activate
+
+python scripts/data_prep_tartanairv2/build_splits.py \
+  --root /mnt/vrdata/depth_ground_truth/tartanairv2_prepared \
+  --val-fraction 0.1 \
+  --test-fraction 0.1 \
+  --seed 0 \
+  --out /mnt/vrdata/depth_ground_truth/tartanairv2_prepared/splits/tartanairv2_splits.json
+```
+
+Build joint manifests (Hypersim + TartanAir v2; recommended to avoid forgetting):
+```shell
+source .venv/bin/activate
+
+python scripts/ssm/build_joint_ssm_manifest.py \
+  --manifests manifests/ssm/hypersim_ssm_train.json \
+  --tartanair-root /mnt/vrdata/depth_ground_truth/tartanairv2_prepared \
+  --tartanair-split-json /mnt/vrdata/depth_ground_truth/tartanairv2_prepared/splits/tartanairv2_splits.json \
+  --tartanair-split train \
+  --dataset-weights "hypersim=1.0,tartanairv2=1.0" \
+  --out manifests/ssm/hypersim_tartanair_ssm_train.json \
+  --shuffle-seed 0
+
+python scripts/ssm/build_joint_ssm_manifest.py \
+  --manifests manifests/ssm/hypersim_ssm_val.json \
+  --tartanair-root /mnt/vrdata/depth_ground_truth/tartanairv2_prepared \
+  --tartanair-split-json /mnt/vrdata/depth_ground_truth/tartanairv2_prepared/splits/tartanairv2_splits.json \
+  --tartanair-split val \
+  --out manifests/ssm/hypersim_tartanair_ssm_val.json \
+  --shuffle-seed 0
+
+python scripts/ssm/build_joint_ssm_manifest.py \
+  --manifests manifests/ssm/hypersim_ssm_test.json \
+  --tartanair-root /mnt/vrdata/depth_ground_truth/tartanairv2_prepared \
+  --tartanair-split-json /mnt/vrdata/depth_ground_truth/tartanairv2_prepared/splits/tartanairv2_splits.json \
+  --tartanair-split test \
+  --out manifests/ssm/hypersim_tartanair_ssm_test.json \
+  --shuffle-seed 0
+```
+Note: ConfidenceNet manifests are not schema-compatible with SSM; use the SSM manifests as inputs here.
+`--dataset-weights` balances the joint train manifest by repeating sequences per dataset ratio.
+
+Train (joint Hypersim + TartanAir v2, multi-sequence):
 ```shell
 source .venv/bin/activate
 
 python scripts/ssm/train_ssm_refiner_streaming.py \
-  --seq-dir /mnt/vrdata/depth_ground_truth/hypersim_prepared_cam00/ai_055_007_cam_00 \
-  --epochs 1 \
-  --batch-size 1 \
-  --chunk-len 0 \
-  --amp \
-  --amp-dtype bf16 \
-  --use-precomputed-ssm \
-  --corrupt-inputs \
-  --corruption-seed 0 \
-  --state-dropout-prob 0.1 \
-  --save-dir checkpoints/ssm
+  --config configs/ssm/train.yaml
 ```
-The streaming trainer auto-sizes the window from available GPU memory (probe on the first sequence).
-Keep --chunk-len 0 for full temporal gradients; increase only when memory constrained.
+Prefer joint training over sequential fine-tuning unless you explicitly want domain adaptation.
+Edit `configs/ssm/train.yaml` if you change manifest paths or training hyperparameters.
 
-Evaluate (streaming inference metrics + curves):
+Evaluate (manifest-driven):
 ```shell
 source .venv/bin/activate
 
 python scripts/ssm/eval_ssm_refiner.py \
-  --seq-dir /mnt/vrdata/depth_ground_truth/hypersim_prepared_cam00/ai_001_001_cam_00 \
-  --checkpoint checkpoints/ssm/ssm_refiner_epoch_001.pt \
-  --use-precomputed-ssm \
-  --device cuda \
-  --streaming \
-  --streaming-chunk-len 64 \
-  --curves-out reports/ssm/ai_001_001_cam_00_curves.npz \
-  --keyframe-interval 120 \
-  --keyframe-weight 0.8 \
-  --state-decay 0.05 \
-  --state-decay-interval 256
+  --config configs/ssm/eval.yaml
 ```
-
-Aggregate/plot curves (per-sequence + dataset summary):
-```shell
-source .venv/bin/activate
-
-python scripts/ssm/plot_ssm_curves.py \
-  --curves-dir reports/ssm \
-  --plot-dir reports/ssm/curve_plots \
-  --summary-dir reports/ssm/curve_summary
-```
-
-Determinism check (full-sequence vs state-streaming):
-```shell
-source .venv/bin/activate
-
-python scripts/ssm/check_ssm_streaming_determinism.py \
-  --seq-dir /mnt/vrdata/depth_ground_truth/hypersim_prepared_cam00/ai_001_001_cam_00 \
-  --checkpoint checkpoints/ssm/ssm_refiner_epoch_001.pt \
-  --use-precomputed-ssm \
-  --device cuda \
-  --streaming-chunk-len 64
-```
-
-Benchmark sweep (determinism/throughput/memory + regression metrics):
-```shell
-source .venv/bin/activate
-
-python scripts/ssm/benchmark_streaming.py \
-  --checkpoint checkpoints/ssm/ssm_refiner_epoch_001.pt \
-  --manifest manifests/ssm/hypersim_ssm_val.json \
-  --device cuda \
-  --use-precomputed-ssm \
-  --determinism-chunks 1,4,16,64,0 \
-  --throughput-chunks 1,4,16,64,0 \
-  --state-decay 0.05 \
-  --state-decay-interval 256 \
-  --state-reset-interval 0 \
-  --curves-out-dir reports/ssm/benchmarks/curves \
-  --output-dir reports/ssm/benchmarks
-```
-
-Stage 2 (TartanAir v2, long sequences; optional but recommended for long-run stability):
-
-Data prep (TartanAir v2):
-```shell
-source .venv/bin/activate
-
-# Smoke test (single env to verify pipeline):
-python scripts/data_prep_tartanairv2/download.py \
-  --root /mnt/vrdata/depth_ground_truth/tartanairv2 \
-  --env ArchVizTinyHouseDay \
-  --difficulty easy \
-  --modalities image,depth \
-  --cameras lcam_front \
-  --unzip \
-  --num-workers 4
-
-# Full training (curated multi-env subset for diversity):
-python scripts/data_prep_tartanairv2/download.py \
-  --root /mnt/vrdata/depth_ground_truth/tartanairv2 \
-  --env ArchVizTinyHouseDay,Downtown,ModernCityDowntown,ForestEnv,GreatMarsh,ConstructionSite,AbandonedFactory,OldTownSummer \
-  --difficulty easy \
-  --modalities image,depth \
-  --cameras lcam_front \
-  --unzip \
-  --num-workers 4
-
-# Optional: download everything (large).
-# python scripts/data_prep_tartanairv2/download.py \
-#   --root /mnt/vrdata/depth_ground_truth/tartanairv2 \
-#   --all \
-#   --unzip \
-#   --num-workers 8
-
-# Optional: resample to a standardized pinhole camera (writes image_lcam_custom0_pinhole/, depth_lcam_custom0_pinhole/).
-# python scripts/data_prep_tartanairv2/customize.py \
-#   --root /mnt/vrdata/depth_ground_truth/tartanairv2 \
-#   --env ArchVizTinyHouseDay \
-#   --difficulty easy \
-#   --trajectory-id P000 \
-#   --modality image,depth \
-#   --model pinhole \
-#   --raw-side left \
-#   --width 640 --height 640 \
-#   --fx 320 --fy 320 --cx 320 --cy 320 \
-#   --num-workers 4 \
-#   --device cuda
-
-python scripts/data_prep_tartanairv2/prepare_tartanairv2.py \
-  --tartanair-root /mnt/vrdata/depth_ground_truth/tartanairv2 \
-  --out-root /mnt/vrdata/depth_ground_truth/tartanairv2_prepared \
-  --camera-name lcam_front \
-  --difficulty easy \
-  --stride 1 \
-  --workers 4
-
-# If using the customized pinhole output, set --camera-name lcam_custom0_pinhole.
-```
-
-Build manifest (TartanAir v2):
-```shell
-source .venv/bin/activate
-
-python scripts/data_prep_tartanairv2/build_ssm_manifests.py \
-  --out-dir manifests/ssm \
-  --tartanair-root /mnt/vrdata/depth_ground_truth/tartanairv2_prepared \
-  --out-prefix tartanairv2_ssm
-```
-
-Precompute SSM inputs (TartanAir v2 sequences; optional but recommended):
-```shell
-source .venv/bin/activate
-
-python scripts/ssm/precompute_ssm_inputs.py \
-  --seq-dir /mnt/vrdata/depth_ground_truth/tartanairv2_prepared/<sequence_name> \
-  --prefix mono \
-  --confidence-subdir labels \
-  --rho-diff-scale 0.1 \
-  --compute-r-warp \
-  --compute-f-flicker \
-  --compute-c-final \
-  --occlusion-tol 0.01 \
-  --min-depth 0.0001
-```
-
-Stage 2 training uses the same `train_ssm_refiner_streaming.py` script; swap `--seq-dir` or pass a TartanAir manifest.
+Edit `configs/ssm/eval.yaml` to switch between val/test manifests or checkpoints.

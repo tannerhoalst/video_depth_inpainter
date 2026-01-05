@@ -5,9 +5,11 @@ from __future__ import annotations
 import argparse
 import contextlib
 import json
+import random
 from pathlib import Path
 from typing import Dict, List, Optional
 
+import numpy as np
 import torch
 from torch.utils.data import ConcatDataset, DataLoader
 from tqdm import tqdm
@@ -23,10 +25,17 @@ from ssm import (
 from ssm.corruption import SSMCorruptionConfig
 from ssm.losses import compute_supervised_losses
 from ssm.training import build_inputs_from_batch, _detach_state
+from ssm.config_io import load_config
 
 
 def parse_args() -> argparse.Namespace:
+    pre = argparse.ArgumentParser(add_help=False)
+    pre.add_argument("--config", type=Path, help="Optional YAML/JSON config.")
+    pre_args, _ = pre.parse_known_args()
+    defaults = load_config(pre_args.config)
+
     p = argparse.ArgumentParser(description="Train the VideoMamba SSM refiner (streaming).")
+    p.add_argument("--config", type=Path, help="Optional YAML/JSON config.")
     p.add_argument("--manifest", type=Path, help="JSON manifest with per-sequence entries.")
     p.add_argument("--seq-dir", type=Path, help="Single sequence root (alternative to manifest).")
     p.add_argument("--epochs", type=int, default=5)
@@ -80,6 +89,9 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--corrupt-edge-std", type=float, default=0.02)
     p.add_argument("--corrupt-breathing-std", type=float, default=0.02)
     p.add_argument("--state-dropout-prob", type=float, default=0.0)
+    p.add_argument("--seed", type=int, help="Random seed for reproducibility.")
+    if defaults:
+        p.set_defaults(**defaults)
     return p.parse_args()
 
 
@@ -351,6 +363,12 @@ def _auto_window_len(
 
 def main() -> None:
     args = parse_args()
+    if args.seed is not None:
+        random.seed(args.seed)
+        np.random.seed(args.seed)
+        torch.manual_seed(args.seed)
+        if torch.cuda.is_available():
+            torch.cuda.manual_seed_all(args.seed)
     device = torch.device(args.device)
 
     sequences = _build_sequences(args)
@@ -526,6 +544,7 @@ def main() -> None:
             "model": model.state_dict(),
             "epoch": epoch + 1,
             "config": model_cfg,
+            "train_args": vars(args),
         }
         torch.save(ckpt, args.save_dir / f"ssm_refiner_epoch_{epoch+1:03d}.pt")
 

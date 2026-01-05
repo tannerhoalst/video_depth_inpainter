@@ -1,0 +1,13 @@
+manifest: manifests/ssm/hypersim_tartanair_ssm_train.json
+epochs: 5
+batch_size: 1
+lr: 2e-4
+chunk_len: 0
+amp: true
+amp_dtype: bf16
+use_precomputed_ssm: true
+corrupt_inputs: true
+corruption_seed: 0
+state_dropout_prob: 0.1
+save_dir: checkpoints/ssm
+seed: 0

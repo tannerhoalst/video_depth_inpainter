@@ -15,7 +15,15 @@ from typing import List, Tuple
 
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Precompute ConfidenceNet data for all sequences under a root.")
-    p.add_argument("--root", type=Path, required=True, help="Directory containing per-sequence folders.")
+    p.add_argument(
+        "--root",
+        "--roots",
+        dest="roots",
+        type=Path,
+        nargs="+",
+        required=True,
+        help="One or more directories containing per-sequence folders.",
+    )
     p.add_argument("--pattern", type=str, default="*", help="Glob pattern to select sequences.")
     p.add_argument("--workers", type=int, default=4)
     p.add_argument("--skip-existing", action="store_true")
@@ -41,6 +49,12 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--no-depthpro", action="store_true")
     p.add_argument("--no-geometry", action="store_true")
     p.add_argument("--no-labels", action="store_true")
+    p.add_argument(
+        "--baseline-default",
+        type=float,
+        default=0.065,
+        help="Fallback baseline (meters) when baseline.txt is missing.",
+    )
     p.add_argument("--gpu-id", type=int, default=0)
     p.add_argument(
         "--precision",
@@ -57,10 +71,6 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> None:
     args = parse_args()
-    seq_dirs = [p for p in sorted(args.root.glob(args.pattern)) if p.is_dir()]
-    if not seq_dirs:
-        raise SystemExit(f"No sequence dirs under {args.root} matching {args.pattern}")
-
     repo_root = Path(__file__).resolve().parents[2]
     seq_script = repo_root / "scripts" / "confidence" / "precompute_confidence_sequence.py"
     py = sys.executable
@@ -73,6 +83,8 @@ def main() -> None:
             str(seq_dir),
             "--prefix",
             str(args.prefix),
+            "--baseline-default",
+            str(args.baseline_default),
             "--delta-u-tol",
             str(args.delta_u_tol),
             "--lowres-factor",
@@ -123,23 +135,39 @@ def main() -> None:
         subprocess.run(cmd, check=True)
 
     failures: List[Tuple[str, str]] = []
-    total = len(seq_dirs)
+    total_sequences = 0
 
-    with futures.ThreadPoolExecutor(max_workers=max(1, int(args.workers))) as ex:
-        fut_map = {ex.submit(run_one, d): d for d in seq_dirs}
-        done = 0
-        for fut in futures.as_completed(fut_map):
-            done += 1
-            d = fut_map[fut]
-            try:
-                fut.result()
-            except Exception as exc:  # noqa: BLE001
-                failures.append((d.name, repr(exc)))
-                print(f"[error] {d}: {exc}")
-                if args.fail_fast:
-                    break
-            if done % 10 == 0 or done == total:
-                print(f"Progress: {done}/{total}")
+    for root in args.roots:
+        seq_dirs = [p for p in sorted(root.glob(args.pattern)) if p.is_dir()]
+        if not seq_dirs:
+            failures.append((str(root), f"No sequence dirs under {root} matching {args.pattern}"))
+            print(f"[error] No sequence dirs under {root} matching {args.pattern}")
+            if args.fail_fast:
+                break
+            continue
+
+        total = len(seq_dirs)
+        total_sequences += total
+        print(f"Processing {total} sequences under {root}")
+
+        with futures.ThreadPoolExecutor(max_workers=max(1, int(args.workers))) as ex:
+            fut_map = {ex.submit(run_one, d): d for d in seq_dirs}
+            done = 0
+            for fut in futures.as_completed(fut_map):
+                done += 1
+                d = fut_map[fut]
+                try:
+                    fut.result()
+                except Exception as exc:  # noqa: BLE001
+                    failures.append((str(d), repr(exc)))
+                    print(f"[error] {d}: {exc}")
+                    if args.fail_fast:
+                        break
+                if done % 10 == 0 or done == total:
+                    print(f"Progress ({root}): {done}/{total}")
+
+        if args.fail_fast and failures:
+            break
 
     if failures:
         print(f"Finished with {len(failures)} failures (showing up to 20):")
@@ -147,7 +175,7 @@ def main() -> None:
             print(f"  - {name}: {err}")
         raise SystemExit(1)
 
-    print(f"Finished preprocessing {total} sequences under {args.root}")
+    print(f"Finished preprocessing {total_sequences} sequences under {len(args.roots)} root(s)")
 
 
 if __name__ == "__main__":
