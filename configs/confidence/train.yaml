@@ -1,0 +1,14 @@
+manifest: manifests/confidence/hypersim_tartanair_train.json
+dataset_weights: "hypersim=1.0,tartanairv2=1.0"
+batch_size: 4
+epochs: 5
+lr: 0.001
+lambda_eu: 1.0
+lambda_smooth: 0.02
+lambda_prior: 0.01
+augment: true
+depth_loss: bce
+eu_log_eps: 0.001
+prior_anneal_epochs: 5
+save_dir: checkpoints/confidence
+seed: 0

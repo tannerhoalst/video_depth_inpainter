@@ -1,0 +1,21 @@
+roots:
+  - /mnt/vrdata/depth_ground_truth/hypersim_prepared_cam00
+  - /mnt/vrdata/depth_ground_truth/tartanairv2_prepared
+pattern: "*"
+workers: 4
+prefix: mono
+baseline_default: 0.065
+delta_u_tol: 1.5
+lowres_factor: 4
+strictness_scale: 1.0
+covis_band_px: -1
+covis_smooth_eps: 0.02
+covis_depth_edge_quantile: 0.9
+u_scale_percentile: 95
+u_scale_max_samples: 2000000
+seed: 0
+gpu_id: 0
+precision: auto
+occlusion_tol: 0.01
+min_depth: 0.0001
+eps: 1e-8

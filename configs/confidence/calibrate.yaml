@@ -1,0 +1,8 @@
+ckpt: checkpoints/confidence/confnet_epoch004.pt
+manifest: manifests/confidence/hypersim_tartanair_val.json
+out: calibrations/confidence.json
+eu_log_eps: 0.001
+covis_calibration: isotonic
+max_pixels: 3000000
+log_interval: 20
+seed: 0

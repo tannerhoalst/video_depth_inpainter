@@ -1,5 +1,6 @@
 """Dataset utilities for confidence training."""
 
+from .collate import safe_collate
 from .multi_sampler import MultiDatasetSequenceBatchSampler, MultiSequenceConfidenceDataset, SequenceMeta
 from .hypersim import HypersimSequence, HypersimFrameDataset, build_splits as hypersim_splits
 from .tartanairv2 import TartanAirSequence, TartanAirFrameDataset, build_splits as tartanair_splits
@@ -18,4 +19,5 @@ __all__ = [
     "MultiDatasetSequenceBatchSampler",
     "MultiSequenceConfidenceDataset",
     "SequenceMeta",
+    "safe_collate",
 ]

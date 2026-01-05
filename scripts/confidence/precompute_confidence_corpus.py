@@ -12,16 +12,23 @@ import sys
 from pathlib import Path
 from typing import List, Tuple
 
+from confidence.config_io import load_config
+
 
 def parse_args() -> argparse.Namespace:
+    pre = argparse.ArgumentParser(add_help=False)
+    pre.add_argument("--config", type=Path, help="Optional YAML/JSON config.")
+    pre_args, _ = pre.parse_known_args()
+    defaults = load_config(pre_args.config)
+
     p = argparse.ArgumentParser(description="Precompute ConfidenceNet data for all sequences under a root.")
+    p.add_argument("--config", type=Path, help="Optional YAML/JSON config.")
     p.add_argument(
         "--root",
         "--roots",
         dest="roots",
         type=Path,
         nargs="+",
-        required=True,
         help="One or more directories containing per-sequence folders.",
     )
     p.add_argument("--pattern", type=str, default="*", help="Glob pattern to select sequences.")
@@ -66,11 +73,15 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--occlusion-tol", type=float, default=0.01)
     p.add_argument("--min-depth", type=float, default=1e-4)
     p.add_argument("--eps", type=float, default=1e-8)
+    if defaults:
+        p.set_defaults(**defaults)
     return p.parse_args()
 
 
 def main() -> None:
     args = parse_args()
+    if not args.roots:
+        raise SystemExit("Provide --root/--roots (or set roots in --config).")
     repo_root = Path(__file__).resolve().parents[2]
     seq_script = repo_root / "scripts" / "confidence" / "precompute_confidence_sequence.py"
     py = sys.executable

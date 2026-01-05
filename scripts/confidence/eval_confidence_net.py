@@ -16,16 +16,24 @@ import torch
 from torch.utils.data import DataLoader
 
 from confidence.dataset_confidence import ConfidenceDataset, ConfidenceDatasetConfig
+from confidence.data.collate import safe_collate
 from confidence.data.multi_sampler import MultiSequenceConfidenceDataset, SequenceMeta
 from confidence.network.confidence_net import ConfidenceNet, ConfidenceNetConfig
 from confidence.utils.conf_calibration import apply_calibration
 from confidence.utils.conf_metrics import ause, sparsification_curve
 from confidence.utils.runtime_gating import compute_c_final
+from confidence.config_io import load_config
 
 
 def parse_args() -> argparse.Namespace:
+    pre = argparse.ArgumentParser(add_help=False)
+    pre.add_argument("--config", type=Path, help="Optional YAML/JSON config.")
+    pre_args, _ = pre.parse_known_args()
+    defaults = load_config(pre_args.config)
+
     p = argparse.ArgumentParser(description="Evaluate ConfidenceNet metrics.")
-    p.add_argument("--ckpt", type=Path, required=True, help="Checkpoint to evaluate.")
+    p.add_argument("--config", type=Path, help="Optional YAML/JSON config.")
+    p.add_argument("--ckpt", type=Path, help="Checkpoint to evaluate.")
     p.add_argument("--manifest", type=Path, help="Manifest for multi-sequence evaluation.")
     p.add_argument("--rgb-dir", type=Path)
     p.add_argument("--depthpro-dir", type=Path)
@@ -83,6 +91,8 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--hist-bins", type=int, default=50, help="Histogram bins for c_final.")
     p.add_argument("--log-interval", type=int, default=50, help="Print progress every N batches.")
     p.add_argument("--seed", type=int, help="Random seed for sampling.")
+    if defaults:
+        p.set_defaults(**defaults)
     return p.parse_args()
 
 
@@ -408,16 +418,30 @@ class ReservoirSampler:
 
 def main() -> None:
     args = parse_args()
+    if args.ckpt is None:
+        raise SystemExit("Provide --ckpt (or set ckpt in --config).")
     device = torch.device(args.device if torch.cuda.is_available() else "cpu")
     dtype_map = {"fp32": torch.float32, "bf16": torch.bfloat16, "fp16": torch.float16}
     amp_dtype = dtype_map[args.precision]
 
     if args.manifest:
         dataset = _create_multi_dataset(args)
-        loader = DataLoader(dataset, batch_size=args.batch_size, shuffle=False, num_workers=args.num_workers)
+        loader = DataLoader(
+            dataset,
+            batch_size=args.batch_size,
+            shuffle=False,
+            num_workers=args.num_workers,
+            collate_fn=safe_collate,
+        )
     else:
         dataset = _create_dataset(args)
-        loader = DataLoader(dataset, batch_size=args.batch_size, shuffle=False, num_workers=args.num_workers)
+        loader = DataLoader(
+            dataset,
+            batch_size=args.batch_size,
+            shuffle=False,
+            num_workers=args.num_workers,
+            collate_fn=safe_collate,
+        )
 
     try:
         total_batches = len(loader)
@@ -458,13 +482,23 @@ def main() -> None:
     dataset_keys: Optional[List[str]] = None
     if isinstance(dataset, MultiSequenceConfidenceDataset):
         dataset_keys = list(dataset.dataset_keys)
-        for key in dataset_keys:
+        for idx, key in enumerate(dataset_keys):
+            dataset_seed = None if args.seed is None else int(args.seed) + idx + 1
             per_dataset[key] = {
                 "ece_depth": StreamingECE(args.plot_bins),
                 "ece_covis": StreamingECE(args.plot_bins),
                 "brier_depth": StreamingBrier(),
                 "brier_covis": StreamingBrier(),
                 "pixels": 0,
+                "total_count": 0,
+                "warp_count": 0,
+                "eu_warp_sum": 0.0,
+                "eu_nowarp_sum": 0.0,
+                "eu_warp_count": 0,
+                "eu_nowarp_count": 0,
+                "covis_warp_sum": 0.0,
+                "covis_warp_count": 0,
+                "reservoir": ReservoirSampler(max_pixels, np.random.default_rng(dataset_seed)),
             }
     per_sequence: Dict[int, Dict[str, object]] = {}
     sequence_names: Dict[int, Tuple[str, str]] = {}
@@ -531,6 +565,8 @@ def main() -> None:
             labels_c_depth_np = labels_c_depth.detach().cpu().numpy()
             labels_c_covis_np = labels_c_covis.detach().cpu().numpy()
             labels_eu_np = labels_eu.detach().cpu().numpy()
+            c_final_np = c_final.detach().cpu().numpy()
+            covis_np = labels_c_covis_np
 
             ece_depth.update(c_depth_np, labels_c_depth_np, mask)
             ece_covis.update(c_covis_np, labels_c_covis_np, mask)
@@ -551,6 +587,38 @@ def main() -> None:
                     per["brier_depth"].update(c_depth_np[sel], labels_c_depth_np[sel], mask_sel)
                     per["brier_covis"].update(c_covis_np[sel], labels_c_covis_np[sel], mask_sel)
                     per["pixels"] = int(per["pixels"]) + int(mask_sel.sum())
+                    per["total_count"] = int(per["total_count"]) + int(mask_sel.sum())
+
+                    c_final_sel = c_final_np[sel]
+                    e_u_sel = e_u_np[sel]
+                    covis_sel = covis_np[sel]
+                    warp_mask = (c_final_sel >= args.c_final_threshold) & mask_sel
+                    per["warp_count"] = int(per["warp_count"]) + int(warp_mask.sum())
+                    if warp_mask.any():
+                        per["eu_warp_sum"] = float(per["eu_warp_sum"]) + float(e_u_sel[warp_mask].sum())
+                        per["eu_warp_count"] = int(per["eu_warp_count"]) + int(warp_mask.sum())
+                        per["covis_warp_sum"] = float(per["covis_warp_sum"]) + float(covis_sel[warp_mask].sum())
+                        per["covis_warp_count"] = int(per["covis_warp_count"]) + int(warp_mask.sum())
+                    nowarp_mask = mask_sel & (~warp_mask)
+                    if nowarp_mask.any():
+                        per["eu_nowarp_sum"] = float(per["eu_nowarp_sum"]) + float(e_u_sel[nowarp_mask].sum())
+                        per["eu_nowarp_count"] = int(per["eu_nowarp_count"]) + int(nowarp_mask.sum())
+
+                    if per["reservoir"].capacity > 0:
+                        K_np = batch["K"].detach().cpu().numpy()
+                        baseline_np = batch["baseline"].detach().cpu().numpy()
+                        for b in np.where(sel)[0]:
+                            mask_b = mask[b]
+                            if not mask_b.any():
+                                continue
+                            cd_b = c_depth_np[b][mask_b]
+                            unc_b = 1.0 - cd_b
+                            teu_b = labels_eu_np[b][mask_b]
+                            eu_b = e_u_np[b][mask_b]
+                            fx = float(K_np[b, 0, 0])
+                            B = float(baseline_np[b])
+                            erho_b = teu_b / (fx * B + 1e-8)
+                            per["reservoir"].update(erho_b, unc_b, teu_b, eu_b)
             sequence_ids = batch.get("sequence_id")
             if sequence_ids is not None and per_sequence:
                 seq_np = sequence_ids.detach().cpu().numpy().reshape(-1)
@@ -567,8 +635,6 @@ def main() -> None:
                     per["pixels"] = int(per["pixels"]) + int(mask_sel.sum())
 
             # VR proxy gating stats
-            c_final_np = c_final.detach().cpu().numpy()
-            covis_np = labels_c_covis_np
             if hist_counts is not None and hist_edges is not None:
                 if mask.any():
                     hist_counts += np.histogram(c_final_np[mask], bins=hist_edges)[0]
@@ -669,7 +735,7 @@ def main() -> None:
             for key, per in per_dataset.items():
                 ece_depth_val, stats_depth = per["ece_depth"].compute()
                 ece_covis_val, stats_covis = per["ece_covis"].compute()
-                per_dataset_metrics[key] = {
+                entry: Dict[str, object] = {
                     "ece": {"c_depth": ece_depth_val, "c_covis": ece_covis_val},
                     "brier": {
                         "c_depth": per["brier_depth"].compute(),
@@ -677,6 +743,28 @@ def main() -> None:
                     },
                     "pixels": int(per["pixels"]),
                 }
+                total = int(per.get("total_count", 0))
+                if total > 0:
+                    entry["vr_proxy"] = {
+                        "c_final_threshold": float(args.c_final_threshold),
+                        "warp_fraction": float(per["warp_count"]) / float(total),
+                        "mean_eu_warp": float(per["eu_warp_sum"]) / float(max(1, per["eu_warp_count"])),
+                        "mean_eu_nowarp": float(per["eu_nowarp_sum"]) / float(max(1, per["eu_nowarp_count"])),
+                        "mean_covis_in_warp": float(per["covis_warp_sum"])
+                        / float(max(1, per["covis_warp_count"])),
+                    }
+                reservoir_ds = per.get("reservoir")
+                if reservoir_ds is not None and reservoir_ds.size > 0:
+                    erho_ds = reservoir_ds.erho[: reservoir_ds.size]
+                    unc_depth_ds = reservoir_ds.unc_depth[: reservoir_ds.size]
+                    tgts_eu_ds = reservoir_ds.tgts_eu[: reservoir_ds.size]
+                    preds_eu_ds = reservoir_ds.preds_eu[: reservoir_ds.size]
+                    mask_flat = np.ones_like(erho_ds, dtype=bool)
+                    entry["ause"] = {
+                        "E_rho": ause(erho_ds, unc_depth_ds, mask_flat),
+                        "E_u": ause(tgts_eu_ds, preds_eu_ds, mask_flat),
+                    }
+                per_dataset_metrics[key] = entry
                 per_dataset_stats[key] = {"c_depth": stats_depth, "c_covis": stats_covis}
             metrics["per_dataset"] = per_dataset_metrics
         if per_sequence:

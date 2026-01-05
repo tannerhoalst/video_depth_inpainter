@@ -34,7 +34,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--config", type=Path, help="Optional YAML/JSON config.")
     p.add_argument("--seq-dir", type=Path, help="Prepared sequence directory.")
     p.add_argument("--manifest", type=Path, help="Manifest JSON listing sequences.")
-    p.add_argument("--checkpoint", type=Path, required=True)
+    p.add_argument("--checkpoint", type=Path)
     p.add_argument("--device", type=str, default="cuda" if torch.cuda.is_available() else "cpu")
     p.add_argument("--confidence-subdir", default="labels")
     p.add_argument("--use-precomputed-ssm", action="store_true", help="Load r_warp/f_flicker from seq/ssm.")
@@ -365,6 +365,8 @@ def _evaluate_sequence(
 
 def main() -> None:
     args = parse_args()
+    if args.checkpoint is None:
+        raise SystemExit("Provide --checkpoint (or set checkpoint in --config).")
     if not args.seq_dir and not args.manifest:
         raise SystemExit("Provide --seq-dir or --manifest.")
     if args.manifest and args.curves_out:

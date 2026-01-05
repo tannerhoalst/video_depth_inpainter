@@ -1,0 +1,10 @@
+ckpt: checkpoints/confidence/confnet_epoch004.pt
+manifest: manifests/confidence/hypersim_tartanair_test.json
+calibration: calibrations/confidence.json
+out: reports/confidence/metrics.json
+per_seq_csv: reports/confidence/metrics_per_sequence.csv
+c_final_sweep_steps: 19
+c_final_target_warp: 0.1
+eu_log_eps: 0.001
+ause_max_pixels: 3000000
+seed: 0

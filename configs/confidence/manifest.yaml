@@ -1,0 +1,8 @@
+out_dir: manifests/confidence
+out_prefix: hypersim_tartanair
+hypersim_root: /mnt/vrdata/depth_ground_truth/hypersim_prepared_cam00
+hypersim_split_json: /mnt/vrdata/depth_ground_truth/hypersim/splits/hypersim_100_scenes.json
+tartanair_root: /mnt/vrdata/depth_ground_truth/tartanairv2_prepared
+tartanair_split_json: /mnt/vrdata/depth_ground_truth/tartanairv2_prepared/splits/tartanairv2_splits.json
+baseline_hypersim_default: 0.065
+baseline_tartanair_default: 0.065

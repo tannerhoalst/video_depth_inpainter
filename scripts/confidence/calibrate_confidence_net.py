@@ -14,14 +14,22 @@ import torch
 from torch.utils.data import DataLoader
 
 from confidence.dataset_confidence import ConfidenceDataset, ConfidenceDatasetConfig
+from confidence.data.collate import safe_collate
 from confidence.data.multi_sampler import MultiSequenceConfidenceDataset, SequenceMeta
 from confidence.network.confidence_net import ConfidenceNet, ConfidenceNetConfig
 from confidence.utils.conf_calibration import fit_isotonic, fit_linear_scale, fit_temperature, logits_from_probs
+from confidence.config_io import load_config
 
 
 def parse_args() -> argparse.Namespace:
+    pre = argparse.ArgumentParser(add_help=False)
+    pre.add_argument("--config", type=Path, help="Optional YAML/JSON config.")
+    pre_args, _ = pre.parse_known_args()
+    defaults = load_config(pre_args.config)
+
     p = argparse.ArgumentParser(description="Calibrate ConfidenceNet outputs on a validation set.")
-    p.add_argument("--ckpt", type=Path, required=True)
+    p.add_argument("--config", type=Path, help="Optional YAML/JSON config.")
+    p.add_argument("--ckpt", type=Path)
     p.add_argument("--manifest", type=Path, help="Manifest for multi-sequence calibration.")
     p.add_argument("--rgb-dir", type=Path)
     p.add_argument("--depthpro-dir", type=Path)
@@ -59,8 +67,10 @@ def parse_args() -> argparse.Namespace:
         help="Optional reservoir size for approximate calibration (omit or 0 to stream full dataset).",
     )
     p.add_argument("--log-interval", type=int, default=50, help="Log progress every N batches.")
-    p.add_argument("--out", type=Path, required=True, help="Output JSON calibration file.")
+    p.add_argument("--out", type=Path, help="Output JSON calibration file.")
     p.add_argument("--seed", type=int, help="Random seed for sampling.")
+    if defaults:
+        p.set_defaults(**defaults)
     return p.parse_args()
 
 
@@ -260,16 +270,32 @@ def _update_temperature(temp: float, grad: float, hess: float, min_temp: float =
 
 def main() -> None:
     args = parse_args()
+    if args.ckpt is None:
+        raise SystemExit("Provide --ckpt (or set ckpt in --config).")
+    if args.out is None:
+        raise SystemExit("Provide --out (or set out in --config).")
     device = torch.device(args.device if torch.cuda.is_available() else "cpu")
     dtype_map = {"fp32": torch.float32, "bf16": torch.bfloat16, "fp16": torch.float16}
     amp_dtype = dtype_map[args.precision]
 
     if args.manifest:
         dataset = _create_multi_dataset(args)
-        loader = DataLoader(dataset, batch_size=args.batch_size, shuffle=False, num_workers=args.num_workers)
+        loader = DataLoader(
+            dataset,
+            batch_size=args.batch_size,
+            shuffle=False,
+            num_workers=args.num_workers,
+            collate_fn=safe_collate,
+        )
     else:
         dataset = _create_dataset(args)
-        loader = DataLoader(dataset, batch_size=args.batch_size, shuffle=False, num_workers=args.num_workers)
+        loader = DataLoader(
+            dataset,
+            batch_size=args.batch_size,
+            shuffle=False,
+            num_workers=args.num_workers,
+            collate_fn=safe_collate,
+        )
 
     with torch.serialization.safe_globals([ConfidenceNetConfig]):
         ckpt = torch.load(args.ckpt, map_location=device, weights_only=False)

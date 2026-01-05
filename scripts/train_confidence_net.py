@@ -28,6 +28,7 @@ from confidence.data.multi_sampler import (
 )
 from confidence.network.confidence_net import ConfidenceNet, ConfidenceNetConfig
 from confidence.utils.appearance_augment import AppearanceAugmentConfig, ConfidenceAppearanceAugment
+from confidence.config_io import load_config
 
 
 # ----------------- losses ----------------- #
@@ -177,7 +178,13 @@ def forward_loss(
 
 
 def parse_args() -> argparse.Namespace:
+    pre = argparse.ArgumentParser(add_help=False)
+    pre.add_argument("--config", type=Path, help="Optional YAML/JSON config.")
+    pre_args, _ = pre.parse_known_args()
+    defaults = load_config(pre_args.config)
+
     p = argparse.ArgumentParser(description="Train ConfidenceNet.")
+    p.add_argument("--config", type=Path, help="Optional YAML/JSON config.")
     p.add_argument("--manifest", type=Path, help="JSON manifest for multi-sequence/multi-dataset training.")
     p.add_argument("--rgb-dir", type=Path)
     p.add_argument("--depthpro-dir", type=Path)
@@ -231,6 +238,8 @@ def parse_args() -> argparse.Namespace:
         type=Path,
         help="Optional JSON file to override AppearanceAugmentConfig fields.",
     )
+    if defaults:
+        p.set_defaults(**defaults)
     return p.parse_args()
 
 
@@ -460,6 +469,7 @@ def main() -> None:
                 "epoch": epoch,
                 "global_step": global_step,
                 "config": model.cfg,
+                "train_args": vars(args),
             },
             ckpt_path,
         )

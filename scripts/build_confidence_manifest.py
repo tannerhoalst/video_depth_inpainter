@@ -9,10 +9,18 @@ import re
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from confidence.config_io import load_config
+
 
 def parse_args() -> argparse.Namespace:
+    pre = argparse.ArgumentParser(add_help=False)
+    pre.add_argument("--config", type=Path, help="Optional YAML/JSON config.")
+    pre_args, _ = pre.parse_known_args()
+    defaults = load_config(pre_args.config)
+
     p = argparse.ArgumentParser(description="Build a unified ConfidenceNet manifest.")
-    p.add_argument("--out-dir", type=Path, required=True)
+    p.add_argument("--config", type=Path, help="Optional YAML/JSON config.")
+    p.add_argument("--out-dir", type=Path)
     p.add_argument("--out-prefix", type=str, default="hypersim_tartanair", help="Output manifest name prefix.")
     p.add_argument("--include-incomplete", action="store_true")
 
@@ -41,6 +49,8 @@ def parse_args() -> argparse.Namespace:
         choices=["train", "val", "test", "none"],
         help="Split name for TartanAir v2 when no splits are provided.",
     )
+    if defaults:
+        p.set_defaults(**defaults)
     return p.parse_args()
 
 
@@ -172,6 +182,8 @@ def _ordered_splits(names: List[str]) -> List[str]:
 
 def main() -> None:
     args = parse_args()
+    if args.out_dir is None:
+        raise SystemExit("Provide --out-dir (or set out_dir in --config).")
     if args.hypersim_root is None and args.tartanair_root is None:
         raise SystemExit("Provide at least one of --hypersim-root or --tartanair-root.")
 

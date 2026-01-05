@@ -106,42 +106,20 @@ Precompute (Hypersim + TartanAir v2 corpus: DepthPro + geometry + confidence lab
 source .venv/bin/activate
 
 python scripts/confidence/precompute_confidence_corpus.py \
-  --root /mnt/vrdata/depth_ground_truth/hypersim_prepared_cam00 \
-         /mnt/vrdata/depth_ground_truth/tartanairv2_prepared \
-  --pattern "*" \
-  --workers 4 \
-  --prefix mono \
-  --baseline-default 0.065 \
-  --delta-u-tol 1.5 \
-  --lowres-factor 4 \
-  --covis-band-px -1 \
-  --covis-smooth-eps 0.02 \
-  --covis-depth-edge-quantile 0.9 \
-  --u-scale-percentile 95 \
-  --u-scale-max-samples 2000000 \
+  --config configs/confidence/precompute.yaml
+```
+Edit `configs/confidence/precompute.yaml` for roots, label strictness, and compute flags.
+
+Build TartanAir v2 splits (shared for ConfidenceNet + SSM):
+```shell
+source .venv/bin/activate
+
+python scripts/data_prep_tartanairv2/build_splits.py \
+  --root /mnt/vrdata/depth_ground_truth/tartanairv2_prepared \
+  --val-fraction 0.1 \
+  --test-fraction 0.1 \
   --seed 0 \
-  --gpu-id 0 \
-  --precision auto \
-  --occlusion-tol 0.01 \
-  --min-depth 0.0001 \
-  --eps 1e-8 
-
-# covis-band-px=-1 auto-uses 2 * lowres-factor (so 8 px when lowres-factor=4).
-# If c_final mass is too low, loosen labels further: increase --delta-u-tol and/or set a larger --covis-band-px.
-# If DepthPro/geometry are already computed, you can relabel only:
-#   --no-depthpro --no-geometry
-
-# Other toggles:
-# --also-next
-# --compile
-# --no-save-invdepth
-# --no-depthpro
-# --no-geometry
-# --no-labels
-# --dry-run
-# --fail-fast
-# Omit the TartanAir root if you only want Hypersim.
-# Use --baseline-default if your prepared sequences do not include baseline.txt.
+  --out /mnt/vrdata/depth_ground_truth/tartanairv2_prepared/splits/tartanairv2_splits.json
 ```
 
 Build manifest (Hypersim + TartanAir v2):
@@ -149,68 +127,38 @@ Build manifest (Hypersim + TartanAir v2):
 source .venv/bin/activate
 
 python scripts/build_confidence_manifest.py \
-  --out-dir manifests/confidence \
-  --out-prefix hypersim_tartanair \
-  --hypersim-root /mnt/vrdata/depth_ground_truth/hypersim_prepared_cam00 \
-  --hypersim-split-json /mnt/vrdata/depth_ground_truth/hypersim/splits/hypersim_100_scenes.json \
-  --tartanair-root /mnt/vrdata/depth_ground_truth/tartanairv2_prepared \
-  --tartanair-split-default train
+  --config configs/confidence/manifest.yaml
 ```
+Edit `configs/confidence/manifest.yaml` to point at your prepared roots and split JSONs.
 
 Train (Hypersim + TartanAir v2):
 ```shell
 source .venv/bin/activate
 
 python scripts/train_confidence_net.py \
-  --manifest manifests/confidence/hypersim_tartanair_train.json \
-  --dataset-weights "hypersim=1.0,tartanairv2=1.0" \
-  --batch-size 4 --epochs 5 --lr 1e-3 \
-  --lambda-eu 1.0 \
-  --lambda-smooth 0.02 \
-  --lambda-prior 0.01 \
-  --augment \
-  --depth-loss bce \
-  --eu-log-eps 1e-3 \
-  --prior-anneal-epochs 5 \
-  --save-dir checkpoints/confidence
+  --config configs/confidence/train.yaml
 ```
-If c_final mass is still low after retrain, try reducing --lambda-prior/--lambda-smooth in addition to loosening labels.
+Edit `configs/confidence/train.yaml` to tune dataset weights and loss terms.
 
 Calibrate (temperature scaling + e_u scale/bias):
 ```shell
 source .venv/bin/activate
 
 python scripts/confidence/calibrate_confidence_net.py \
-  --ckpt checkpoints/confidence/confnet_epoch004.pt \
-  --manifest manifests/confidence/hypersim_tartanair_val.json \
-  --out calibrations/confidence.json \
-  --eu-log-eps 1e-3 \
-  --covis-calibration isotonic \
-  --max-pixels 3000000 \
-  --log-interval 20 \
-  --seed 0
+  --config configs/confidence/calibrate.yaml
 ```
-Keep --eu-log-eps identical across train/calibrate/eval.
+Keep `eu_log_eps` identical across train/calibrate/eval.
+This writes `calibrations/confidence.json` by default (used in eval below).
 
-Evaluate (metrics + plots):
+Evaluate (metrics):
 ```shell
 source .venv/bin/activate
 
 python scripts/confidence/eval_confidence_net.py \
-  --ckpt checkpoints/confidence/confnet_epoch004.pt \
-  --manifest manifests/confidence/hypersim_tartanair_test.json \
-  --calibration calibrations/confidence.json \
-  --plot-dir reports/confidence/plots \
-  --curves-out reports/confidence/curves.npz \
-  --out reports/confidence/metrics.json \
-  --per-seq-csv reports/confidence/metrics_per_sequence.csv \
-  --c-final-sweep-steps 19 \
-  --c-final-target-warp 0.1 \
-  --eu-log-eps 1e-3 \
-  --ause-max-pixels 3000000 \
-  --seed 0
+  --config configs/confidence/eval.yaml
 ```
-Note: --ause-max-pixels only affects AUSE/curves; ECE/Brier/VR/hist are streaming-exact.
+Edit `configs/confidence/eval.yaml` to switch manifests, thresholds, and outputs.
+If you skip calibration, remove `calibration:` from the eval config.
 
 
 SSM refiner pipeline commands (linear runbook)
@@ -241,18 +189,7 @@ python scripts/ssm/build_ssm_manifests.py \
 This script is Hypersim-only; TartanAir v2 is added later via the joint manifest step.
 
 Reuse the prepared TartanAir v2 data from the ConfidenceNet section; no re-download needed here.
-
-Build TartanAir v2 splits (train/val/test):
-```shell
-source .venv/bin/activate
-
-python scripts/data_prep_tartanairv2/build_splits.py \
-  --root /mnt/vrdata/depth_ground_truth/tartanairv2_prepared \
-  --val-fraction 0.1 \
-  --test-fraction 0.1 \
-  --seed 0 \
-  --out /mnt/vrdata/depth_ground_truth/tartanairv2_prepared/splits/tartanairv2_splits.json
-```
+Use the TartanAir v2 splits generated above in the ConfidenceNet section.
 
 Build joint manifests (Hypersim + TartanAir v2; recommended to avoid forgetting):
 ```shell
@@ -304,3 +241,13 @@ python scripts/ssm/eval_ssm_refiner.py \
   --config configs/ssm/eval.yaml
 ```
 Edit `configs/ssm/eval.yaml` to switch between val/test manifests or checkpoints.
+
+ok i just ran the eval command again for the confidence module:
+
+python scripts/confidence/eval_confidence_net.py \
+  --config configs/confidence/eval.yaml
+
+can you review the output of this and tell me high strong the model is? are there any
+improvements that need to be made to the way we are doing training?
+
+are we ready to move onto the next stage, of training the ssm module?
