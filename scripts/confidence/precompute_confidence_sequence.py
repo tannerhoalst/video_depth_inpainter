@@ -5,7 +5,6 @@ Prepared sequence layout (as produced by scripts/data_prep_hypersim/prepare_hype
     image/                     # RGB frames
     depth/                     # GT depth (npy/npz/png)
     K.npy                      # 3x3 intrinsics
-    baseline.txt               # baseline meters (virtual constant ok)
     poses.npy                  # optional (N,4,4) camera-to-world (T_wc)
 
 This script writes into the same <seq>/ tree:
@@ -33,7 +32,7 @@ def parse_args() -> argparse.Namespace:
         "--baseline-default",
         type=float,
         default=0.065,
-        help="Fallback baseline (meters) when baseline.txt is missing.",
+        help="Baseline (meters) used for confidence label scaling.",
     )
     p.add_argument("--delta-u-tol", type=float, default=1.5)
     p.add_argument("--lowres-factor", type=float, default=1.0)
@@ -78,14 +77,6 @@ def _run(cmd: List[str], dry_run: bool) -> None:
     subprocess.run(cmd, check=True)
 
 
-def _read_baseline(seq_dir: Path, baseline_default: float) -> float:
-    p = seq_dir / "baseline.txt"
-    if not p.exists():
-        print(f"[warn] Missing baseline.txt in {seq_dir}; using baseline_default={baseline_default}")
-        return float(baseline_default)
-    return float(p.read_text().strip().split()[0])
-
-
 def main() -> None:
     args = parse_args()
     seq_dir = args.seq_dir
@@ -104,7 +95,7 @@ def main() -> None:
     if not intrinsics.exists():
         raise SystemExit(f"Missing {intrinsics}")
 
-    baseline = _read_baseline(seq_dir, args.baseline_default)
+    baseline = float(args.baseline_default)
 
     depthpro_dir = seq_dir / "depthpro"
     geometry_out = seq_dir / "geometry"

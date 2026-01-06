@@ -10,7 +10,7 @@ Expected per-sequence directory structure (you can create this via preprocessing
   <root>/<sequence_name>/
     image/                     # RGB frames
     K.npy
-    baseline.txt               # optional, float in meters
+    # baseline handled via --baseline-default
     depthpro/                  # DepthPro outputs (mono_depth_*.npy, invdepth/, m_gt/)
     geometry/masks/            # optional, mono_m_covis_prev_*.npy
     confidence/labels/         # label npys
@@ -30,7 +30,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--root", type=Path, required=True, help="Root directory containing per-sequence folders.")
     p.add_argument("--dataset", type=str, required=True, help="Dataset key, e.g. hypersim.")
     p.add_argument("--out", type=Path, required=True, help="Output manifest JSON path.")
-    p.add_argument("--baseline-default", type=float, help="Fallback baseline if baseline.txt missing.")
+    p.add_argument("--baseline-default", type=float, default=0.065, help="Baseline (meters) for all sequences.")
     p.add_argument("--pattern", type=str, default="*", help="Glob pattern for selecting sequence dirs.")
     p.add_argument(
         "--include-incomplete",
@@ -38,15 +38,6 @@ def parse_args() -> argparse.Namespace:
         help="Include sequences even if depthpro/labels folders are missing (not trainable yet).",
     )
     return p.parse_args()
-
-
-def _read_baseline(seq_dir: Path, default: Optional[float]) -> float:
-    p = seq_dir / "baseline.txt"
-    if p.exists():
-        return float(p.read_text().strip().split()[0])
-    if default is None:
-        raise ValueError(f"Missing baseline.txt in {seq_dir} and no --baseline-default provided.")
-    return float(default)
 
 
 def main() -> None:
@@ -85,7 +76,7 @@ def main() -> None:
             "labels_dir": str(labels_dir),
             "mcovis_dir": str(seq_dir / "geometry" / "masks"),
             "intrinsics_npy": str(intrinsics),
-            "baseline": _read_baseline(seq_dir, args.baseline_default),
+            "baseline": float(args.baseline_default),
             "prefix": "mono",
         }
         sequences.append(seq)

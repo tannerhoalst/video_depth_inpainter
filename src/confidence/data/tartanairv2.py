@@ -68,10 +68,7 @@ def build_splits(
             raise FileNotFoundError(f"Missing rgb/depth dir for sequence {seq_name}: {rgb_dir} {depth_dir}")
         if not K_path.exists():
             raise FileNotFoundError(f"Missing K.npy for sequence {seq_name}: {K_path}")
-        baseline_path = base / "baseline.txt"
         baseline = float(baseline_default)
-        if baseline_path.exists():
-            baseline = float(baseline_path.read_text().strip().split()[0])
         return TartanAirSequence(
             name=seq_name,
             rgb_dir=rgb_dir,

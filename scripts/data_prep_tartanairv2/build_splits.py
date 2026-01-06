@@ -38,7 +38,11 @@ def _group_key(name: str, mode: str) -> str:
 
 def main() -> None:
     args = parse_args()
-    seq_dirs = [p for p in sorted(args.root.glob(args.pattern)) if p.is_dir()]
+    seq_dirs = [
+        p
+        for p in sorted(args.root.glob(args.pattern))
+        if p.is_dir() and p.name not in {"splits"} and not p.name.startswith(".")
+    ]
     if not seq_dirs:
         raise SystemExit(f"No sequences found under {args.root} matching {args.pattern}")
 

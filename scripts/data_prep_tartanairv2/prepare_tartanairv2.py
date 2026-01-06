@@ -211,6 +211,9 @@ def _prepare_sequence(
     skip_existing: bool,
 ) -> None:
     if skip_existing and (out_dir / "image").exists() and (out_dir / "depth").exists() and (out_dir / "K.npy").exists():
+        baseline_path = out_dir / "baseline.txt"
+        if not baseline_path.exists():
+            baseline_path.write_text(f"{args.baseline}\n")
         return
 
     image_dir = seq_dir / f"image_{camera_name}"
@@ -273,6 +276,7 @@ def _prepare_sequence(
     K = _load_intrinsics(args, image_dir, img_paths[0])
     np.save(out_dir / "K.npy", K.astype(np.float32))
     np.save(out_dir / "poses.npy", poses.astype(np.float32))
+    (out_dir / "baseline.txt").write_text(f"{args.baseline}\n")
 
 
 def parse_args() -> argparse.Namespace:
@@ -297,6 +301,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--cx", type=float, help="Principal point cx (pixels).")
     p.add_argument("--cy", type=float, help="Principal point cy (pixels).")
     p.add_argument("--fov-x-deg", type=float, default=90.0, help="Fallback horizontal FOV (degrees).")
+    p.add_argument("--baseline", type=float, default=0.065, help="Baseline (meters) to store in baseline.txt.")
     return p.parse_args()
 
 

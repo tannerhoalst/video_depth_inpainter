@@ -26,13 +26,6 @@ def parse_args() -> argparse.Namespace:
     return p.parse_args()
 
 
-def _read_baseline(seq_dir: Path, default: float) -> float:
-    p = seq_dir / "baseline.txt"
-    if p.exists():
-        return float(p.read_text().strip().split()[0])
-    return float(default)
-
-
 def _sequence_entry(
     seq_dir: Path,
     baseline_default: float,
@@ -63,7 +56,7 @@ def _sequence_entry(
         "labels_dir": str(labels_dir),
         "mcovis_dir": str(seq_dir / "geometry" / "masks"),
         "intrinsics_npy": str(intr),
-        "baseline": _read_baseline(seq_dir, baseline_default),
+        "baseline": float(baseline_default),
         "prefix": "mono",
     }
 

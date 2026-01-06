@@ -103,3 +103,8 @@ remaining improvements that can be made to the videomamba repo:
   - Determinism: seed control + torch/cudnn determinism flags in training scripts.
   - Performance: optional fused kernels gating + profile notes for chunk size tradeoffs.
 
+___________________________________________________________________________
+
+can you explain what you mean by this: 
+
+ 3. Consider dataset‑specific calibration/thresholds: a single calibration seems to fit Hypersim but not TartanAir.

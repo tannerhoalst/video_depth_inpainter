@@ -116,6 +116,11 @@ def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Combine multiple SSM manifests into one.")
     p.add_argument("--out", type=Path, required=True, help="Output manifest path.")
     p.add_argument("--manifests", type=Path, nargs="+", help="Input manifest paths.")
+    p.add_argument(
+        "--splits",
+        type=str,
+        help="Comma-separated split names to expand {split} in --manifests/--out.",
+    )
     p.add_argument("--tartanair-root", type=Path, help="Prepared TartanAir v2 sequences root.")
     p.add_argument("--tartanair-pattern", type=str, default="*", help="Glob for TartanAir v2 sequences.")
     p.add_argument("--tartanair-split-json", type=Path, help="Optional split JSON for TartanAir v2.")
@@ -128,6 +133,11 @@ def parse_args() -> argparse.Namespace:
         help="Comma-separated dataset=weight ratios for balancing (e.g., hypersim=1,tartanairv2=2).",
     )
     p.add_argument(
+        "--dataset-weights-splits",
+        type=str,
+        help="Comma-separated split names to apply --dataset-weights to when using --splits.",
+    )
+    p.add_argument(
         "--dedupe-keys",
         type=str,
         default="dataset,name",
@@ -136,11 +146,17 @@ def parse_args() -> argparse.Namespace:
     return p.parse_args()
 
 
-def main() -> None:
-    args = parse_args()
+def _build_joint_manifest(
+    args: argparse.Namespace,
+    manifest_paths: Optional[List[Path]],
+    out_path: Path,
+    tartanair_split: Optional[str],
+    dataset_weights_value: Optional[str],
+) -> None:
+    dataset_weights_arg = args.dataset_weights if dataset_weights_value is None else dataset_weights_value
     seqs: List[Dict[str, Any]] = []
-    if args.manifests:
-        for path in args.manifests:
+    if manifest_paths:
+        for path in manifest_paths:
             seqs.extend(_load_manifest(path))
     if args.tartanair_root:
         tartanair = _load_tartanair_root(
@@ -151,11 +167,11 @@ def main() -> None:
             splits = payload.get("splits", {})
             if not isinstance(splits, dict):
                 raise SystemExit(f"Split JSON missing 'splits': {args.tartanair_split_json}")
-            if not args.tartanair_split:
+            if not tartanair_split:
                 raise SystemExit("Provide --tartanair-split when using --tartanair-split-json.")
-            names = splits.get(args.tartanair_split)
+            names = splits.get(tartanair_split)
             if not isinstance(names, list):
-                raise SystemExit(f"Split '{args.tartanair_split}' not found in {args.tartanair_split_json}.")
+                raise SystemExit(f"Split '{tartanair_split}' not found in {args.tartanair_split_json}.")
             by_name = {str(s.get("name", "")): s for s in tartanair}
             filtered: List[Dict[str, Any]] = []
             missing: List[str] = []
@@ -174,7 +190,7 @@ def main() -> None:
     keys = tuple(k.strip() for k in args.dedupe_keys.split(",") if k.strip())
     seqs = _dedupe(seqs, keys)
 
-    weights = _parse_dataset_weights(args.dataset_weights)
+    weights = _parse_dataset_weights(dataset_weights_arg)
     if weights:
         groups: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
         for seq in seqs:
@@ -195,18 +211,61 @@ def main() -> None:
 
     args.out.parent.mkdir(parents=True, exist_ok=True)
     meta: Dict[str, Any] = {}
-    if args.dataset_weights:
+    if dataset_weights_arg:
         meta["dataset_weights"] = weights
     if args.shuffle_seed is not None:
         meta["shuffle_seed"] = args.shuffle_seed
     if args.tartanair_split_json:
         meta["tartanair_split_json"] = str(args.tartanair_split_json)
-        meta["tartanair_split"] = args.tartanair_split
+        meta["tartanair_split"] = tartanair_split
     payload: Dict[str, Any] = {"sequences": seqs}
     if meta:
         payload["meta"] = meta
-    args.out.write_text(json.dumps(payload, indent=2))
-    print(f"Wrote {len(seqs)} sequences to {args.out}")
+    out_path.write_text(json.dumps(payload, indent=2))
+    print(f"Wrote {len(seqs)} sequences to {out_path}")
+
+
+def _parse_splits(value: Optional[str]) -> List[str]:
+    if not value:
+        return []
+    return [s.strip() for s in value.split(",") if s.strip()]
+
+
+def _expand_paths(paths: Optional[List[Path]], split: str) -> Optional[List[Path]]:
+    if not paths:
+        return None
+    return [Path(str(p).replace("{split}", split)) for p in paths]
+
+
+def _expand_value(value: Optional[str], split: str) -> Optional[str]:
+    if value is None:
+        return None
+    return value.replace("{split}", split)
+
+
+def main() -> None:
+    args = parse_args()
+    splits = _parse_splits(args.splits)
+    weights_splits = _parse_splits(args.dataset_weights_splits)
+    if splits:
+        out_template = str(args.out)
+        if "{split}" not in out_template and len(splits) > 1:
+            raise SystemExit("When using --splits, include {split} in --out.")
+        if args.manifests:
+            manifest_templates = [str(p) for p in args.manifests]
+            if len(splits) > 1 and not any("{split}" in p for p in manifest_templates):
+                raise SystemExit("When using --splits, include {split} in --manifests.")
+        for split in splits:
+            manifest_paths = _expand_paths(args.manifests, split)
+            out_path = Path(out_template.replace("{split}", split))
+            tartanair_split = _expand_value(args.tartanair_split, split)
+            if tartanair_split is None and args.tartanair_split_json:
+                tartanair_split = split
+            apply_weights = bool(args.dataset_weights) and (not weights_splits or split in weights_splits)
+            dataset_weights_value = args.dataset_weights if apply_weights else ""
+            _build_joint_manifest(args, manifest_paths, out_path, tartanair_split, dataset_weights_value)
+    else:
+        _build_joint_manifest(args, args.manifests, args.out, args.tartanair_split, None)
 
 
 if __name__ == "__main__":

@@ -12,6 +12,8 @@ import sys
 from pathlib import Path
 from typing import List, Tuple
 
+import json
+
 from confidence.config_io import load_config
 
 
@@ -60,7 +62,12 @@ def parse_args() -> argparse.Namespace:
         "--baseline-default",
         type=float,
         default=0.065,
-        help="Fallback baseline (meters) when baseline.txt is missing.",
+        help="Baseline (meters) used for confidence label scaling.",
+    )
+    p.add_argument(
+        "--baseline-by-root",
+        type=str,
+        help="Optional JSON or config mapping of root path -> baseline.",
     )
     p.add_argument("--gpu-id", type=int, default=0)
     p.add_argument(
@@ -86,7 +93,7 @@ def main() -> None:
     seq_script = repo_root / "scripts" / "confidence" / "precompute_confidence_sequence.py"
     py = sys.executable
 
-    def run_one(seq_dir: Path) -> None:
+    def run_one(seq_dir: Path, baseline_default: float) -> None:
         cmd: List[str] = [
             py,
             str(seq_script),
@@ -95,7 +102,7 @@ def main() -> None:
             "--prefix",
             str(args.prefix),
             "--baseline-default",
-            str(args.baseline_default),
+            str(baseline_default),
             "--delta-u-tol",
             str(args.delta_u_tol),
             "--lowres-factor",
@@ -148,6 +155,22 @@ def main() -> None:
     failures: List[Tuple[str, str]] = []
     total_sequences = 0
 
+    baseline_by_root = {}
+    if args.baseline_by_root:
+        if isinstance(args.baseline_by_root, str):
+            baseline_by_root = json.loads(args.baseline_by_root)
+        elif isinstance(args.baseline_by_root, dict):
+            baseline_by_root = dict(args.baseline_by_root)
+
+    def baseline_for_root(root: Path) -> float:
+        key = str(root)
+        if key in baseline_by_root:
+            return float(baseline_by_root[key])
+        resolved = str(root.resolve())
+        if resolved in baseline_by_root:
+            return float(baseline_by_root[resolved])
+        return float(args.baseline_default)
+
     for root in args.roots:
         seq_dirs = [p for p in sorted(root.glob(args.pattern)) if p.is_dir()]
         if not seq_dirs:
@@ -161,8 +184,9 @@ def main() -> None:
         total_sequences += total
         print(f"Processing {total} sequences under {root}")
 
+        baseline_default = baseline_for_root(root)
         with futures.ThreadPoolExecutor(max_workers=max(1, int(args.workers))) as ex:
-            fut_map = {ex.submit(run_one, d): d for d in seq_dirs}
+            fut_map = {ex.submit(run_one, d, baseline_default): d for d in seq_dirs}
             done = 0
             for fut in futures.as_completed(fut_map):
                 done += 1
