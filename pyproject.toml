@@ -58,7 +58,7 @@ cmake.args = [
     "-DCMAKE_CUDA_ARCHITECTURES=native",
     "-DCMAKE_BUILD_TYPE=Release",
 ]
-wheel.packages = ["depth_pro", "confidence", "ssm", "warping"]
+wheel.packages = ["depth_pro", "confidence", "ssm", "warping", "inpainter"]
 wheel.package-dir = "src"
 
 [tool.pyright]

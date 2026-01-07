@@ -393,6 +393,8 @@ class SSMRefiner(nn.Module):
         if inference_params is not None and (return_state or ssm_state is not None):
             raise ValueError("inference_params is mutually exclusive with ssm_state/return_state.")
         x_low, pack = self._pack_inputs(inputs)
+        rho_full = self._ensure_5d(inputs.rho_pro)
+        _, _, _, height, width = rho_full.shape
         bsz, time, _, height_low, width_low = x_low.shape
 
         x_low = x_low.reshape(bsz * time, x_low.shape[2], height_low, width_low)

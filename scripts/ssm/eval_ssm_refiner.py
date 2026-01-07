@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import pathlib
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
@@ -376,7 +377,9 @@ def main() -> None:
     model_cfg = SSMRefinerConfig()
     model = SSMRefiner(model_cfg).to(device)
     if hasattr(torch.serialization, "safe_globals"):
-        with torch.serialization.safe_globals([SSMRefinerConfig]):
+        with torch.serialization.safe_globals(
+            [SSMRefinerConfig, pathlib.PosixPath, pathlib.WindowsPath]
+        ):
             ckpt = torch.load(args.checkpoint, map_location="cpu")
     else:
         ckpt = torch.load(args.checkpoint, map_location="cpu")
