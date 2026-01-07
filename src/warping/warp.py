@@ -1,4 +1,4 @@
-from typing import Optional, Tuple
+from typing import Optional, Tuple, cast
 
 import torch
 from torch.autograd import Function
@@ -84,7 +84,10 @@ class ForwardWarpFunction(Function):
         return im1, conf1
 
     @staticmethod
-    def backward(ctx, grad_im1, grad_conf1):
+    def backward(ctx, *grad_outputs):
+        if not grad_outputs:
+            raise RuntimeError("forward_warp_cuda.backward requires grad outputs")
+        grad_im1 = grad_outputs[0]
         im0, flow = ctx.saved_tensors
 
         grad_im1 = grad_im1.contiguous()
@@ -116,7 +119,7 @@ class ForwardWarp(Module):
 
     def forward(self, im0: torch.Tensor, flow: torch.Tensor, 
                 confidence: Optional[torch.Tensor] = None, 
-                depth: Optional[torch.Tensor] = None) -> Tuple[torch.Tensor, torch.Tensor]:
+                depth: Optional[torch.Tensor] = None) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
         """
         Apply forward warping.
         
@@ -147,9 +150,8 @@ class ForwardWarp(Module):
                 device=im0.device, dtype=im0.dtype
             )
         
-        return ForwardWarpFunction.apply(
-            im0, flow, confidence, depth
-        )
+        outputs = ForwardWarpFunction.apply(im0, flow, confidence, depth)
+        return cast(Tuple[torch.Tensor, Optional[torch.Tensor]], outputs)
 
 
 class StereoWarp(Module):
