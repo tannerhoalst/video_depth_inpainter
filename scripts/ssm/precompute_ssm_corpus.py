@@ -30,6 +30,7 @@ def _load_manifest(path: Path) -> List[Path]:
 def _collect_roots(roots: Iterable[Path], pattern: str) -> List[Path]:
     seqs: List[Path] = []
     for root in roots:
+        root = Path(root)
         for seq in sorted(root.glob(pattern)):
             if not seq.is_dir():
                 continue
@@ -73,6 +74,8 @@ def _run_one(seq_dir: Path, cfg: PrecomputeSSMInputsConfig) -> Path:
 
 def main() -> None:
     args = _parse_args()
+    if args.root and isinstance(args.root, (str, Path)):
+        args.root = [args.root]
     seq_dirs: List[Path] = []
     if args.manifest:
         seq_dirs.extend(_load_manifest(args.manifest))

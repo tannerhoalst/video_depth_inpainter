@@ -105,9 +105,13 @@ def forward_warp_rho(
     u_proj = K[0, 0] * x + K[0, 2]
     v_proj = K[1, 1] * y + K[1, 2]
 
-    in_bounds_float = (u_proj >= 0.0) & (u_proj <= (W - 1)) & (v_proj >= 0.0) & (v_proj <= (H - 1))
-    u_int = np.round(u_proj).astype(np.int32)
-    v_int = np.round(v_proj).astype(np.int32)
+    valid_proj = np.isfinite(u_proj) & np.isfinite(v_proj)
+    in_bounds_float = valid_proj & (u_proj >= 0.0) & (u_proj <= (W - 1)) & (v_proj >= 0.0) & (v_proj <= (H - 1))
+    u_int = np.full(u_proj.shape, -1, dtype=np.int32)
+    v_int = np.full(v_proj.shape, -1, dtype=np.int32)
+    if np.any(in_bounds_float):
+        u_int[in_bounds_float] = np.round(u_proj[in_bounds_float]).astype(np.int32)
+        v_int[in_bounds_float] = np.round(v_proj[in_bounds_float]).astype(np.int32)
     in_bounds_int = (u_int >= 0) & (u_int < W) & (v_int >= 0) & (v_int < H)
     keep = valid.reshape(-1) & valid_z & in_bounds_float & in_bounds_int
 

@@ -10,7 +10,6 @@ dependencies = [
     # Core PyTorch/Vision/ML Stack
     "torch>=2.10.0.dev",
     "torchvision>=0.25.0.dev",
-    "torchaudio>=2.10.0.dev",
     "timm>=1.0.22",
     "numpy>=2.4.0",
     "pillow_heif>=1.1.1",
@@ -43,11 +42,24 @@ Homepage = "https://github.com/apple/ml-depth-pro"
 Repository = "https://github.com/tannerhoalst/depth"
 
 [build-system]
-requires = ["setuptools", "setuptools-scm"]
-build-backend = "setuptools.build_meta"
+requires = [
+    "scikit-build-core>=0.11.0",
+    "cmake>=4.2.1",
+    "ninja",
+    "torch>=2.1.0",
+    "packaging",
+]
+build-backend = "scikit_build_core.build"
 
-[tool.setuptools.packages.find]
-where = ["src"]
+[tool.scikit-build]
+cmake.minimum-version = "3.24"
+cmake.targets = ["forward_warp_cuda"]
+cmake.args = [
+    "-DCMAKE_CUDA_ARCHITECTURES=native",
+    "-DCMAKE_BUILD_TYPE=Release",
+]
+wheel.packages = ["depth_pro", "confidence", "ssm", "warping"]
+wheel.package-dir = "src"
 
 [tool.pyright]
 include = ["src"]

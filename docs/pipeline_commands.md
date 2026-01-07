@@ -5,8 +5,8 @@ python3 -m venv .venv
 source .venv/bin/activate
 
 # Install core deps (CUDA nightly).
-pip install ninja setuptools wheel packaging
-pip install --pre torch torchvision torchaudio --index-url https://download.pytorch.org/whl/nightly/cu130 -U
+pip install scikit-build-core cmake ninja packaging
+pip install --pre torch torchvision --index-url https://download.pytorch.org/whl/nightly/cu130 -U
 pip install --no-build-isolation -U --pre --extra-index-url https://download.pytorch.org/whl/nightly/cu130 -e .
 
 # When reinstalling a specific package:
@@ -21,7 +21,7 @@ source get_pretrained_models.sh
 Visualization:
 ```shell
 # Single image.
-python scripts/depth_infer.py \
+python scripts/visualization/depth_infer.py \
   /home/thoalst/Pictures/Screenshots/savannah-bond-4.jpg \
   --out /mnt/vrdata/depth_maps/depth_pro/savannah.png \
   --device cuda \
@@ -31,7 +31,7 @@ python scripts/depth_infer.py \
 # Video.
 LD_LIBRARY_PATH=/home/thoalst/ffmpeg-8.0/lib:/home/thoalst/ffmpeg-8.0/lib64:$LD_LIBRARY_PATH \
 PATH=/home/thoalst/ffmpeg-8.0/bin:$PATH \
-python scripts/video_depth_infer.py \
+python scripts/visualization/video_depth_infer.py \
   --video /home/thoalst/Videos/kendra.mp4 \
   --out-dir /mnt/vrdata/depth_maps/depth_pro \
   --format mp4 \
@@ -163,6 +163,8 @@ python scripts/confidence/eval_confidence_net.py \
   --config configs/confidence/eval.yaml
 ```
 
+
+
 SSM refiner pipeline commands:
 
 Prereqs:
@@ -267,3 +269,40 @@ Troubleshooting notes:
 # 5. Revisit the loss weighting / dataset balance.
 #    - Increase TartanAir weight, or run a short TartanAir-only finetune and compare metrics.
 ```
+
+
+python - <<'PY'
+import PyNvVideoCodec as nvc
+import numpy as np
+
+path = "/mnt/vrdata/clips/psexlaurenryan_8kvr265/psexlaurenryan_8kvr265_right_flat_2880x2688_h265_clip18.mp4"
+
+dec = nvc.CreateSimpleDecoder(
+    path,
+    outputColorType=nvc.OutputColorType.RGB,
+    useDeviceMemory=False
+)
+meta = dec.get_stream_metadata()
+print("meta:", "num_frames=", meta.num_frames, "width=", meta.width, "height=",
+meta.height, "avg_fps=", meta.average_fps)
+
+frame0 = dec[0]
+print("frame0 type:", type(frame0), "format:", frame0.format, "shape:",
+getattr(frame0, "shape", None), "dtype:", getattr(frame0, "dtype", None))
+
+try:
+    arr = np.frombuffer(frame0, dtype=np.uint8)
+    print("buffer ok:", arr.size)
+except Exception as e:
+    print("buffer fail:", e)
+
+try:
+    rgb = frame0.nv12_to_rgb()
+    print("nv12_to_rgb type:", type(rgb), "shape:", getattr(rgb, "shape", None),
+"dtype:", getattr(rgb, "dtype", None))
+except Exception as e:
+    print("nv12_to_rgb fail:", e)
+
+batch = dec.get_batch_frames_by_index([0, 1, 2])
+print("batch len:", len(batch), "batch[0] type:", type(batch[0]))
+PY
