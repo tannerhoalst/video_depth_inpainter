@@ -4,15 +4,23 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import pathlib
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 import torch
 from tqdm import tqdm
 
-from ssm import SSMClipDataset, SSMClipDatasetConfig, SSMRefiner, SSMRefinerConfig, SSMSequence
+from ssm import (
+    SSMClipDataset,
+    SSMClipDatasetConfig,
+    SSMInputs,
+    SSMRefiner,
+    SSMRefinerConfig,
+    SSMSequence,
+)
 from ssm.metrics import (
     compute_metrics,
     per_frame_edge_boiling,
@@ -20,7 +28,9 @@ from ssm.metrics import (
     per_frame_motion_compensated_stability,
     per_frame_temporal_stability,
 )
-from ssm.runtime import SSMRuntimeConfig, refine_sequence, refine_sequence_streaming
+from ssm.geometry import forward_warp, relative_transform
+from ssm.losses import _grad_mag, _luma_from_rgb
+from ssm.runtime import SSMRuntimeConfig, refine_sequence
 from ssm.training import build_inputs_from_batch
 from ssm.config_io import load_config
 
@@ -124,6 +134,508 @@ def temporal_ema(rho: torch.Tensor, alpha: float) -> torch.Tensor:
     return ema
 
 
+def _move_inputs_to_device(inputs: SSMInputs, device: torch.device) -> SSMInputs:
+    def _move(value: Optional[torch.Tensor]) -> Optional[torch.Tensor]:
+        if value is None:
+            return None
+        return value.to(device)
+
+    return SSMInputs(
+        rho_pro=_move(inputs.rho_pro),
+        conf_depth=_move(inputs.conf_depth),
+        conf_covis=_move(inputs.conf_covis),
+        err_u=_move(inputs.err_u),
+        f_flicker=_move(inputs.f_flicker),
+        rgb=_move(inputs.rgb),
+        luma=_move(inputs.luma),
+        luma_grad=_move(inputs.luma_grad),
+        r_warp=_move(inputs.r_warp),
+        r_warp_low=_move(inputs.r_warp_low),
+        u_scale=_move(inputs.u_scale),
+    )
+
+
+def _init_streaming_state(model: SSMRefiner, inputs: SSMInputs) -> Sequence[object]:
+    rho_pro = inputs.rho_pro
+    height, width = rho_pro.shape[-2:]
+    factor = max(1, int(model.config.low_res_factor))
+    height_low = max(1, int(math.ceil(height / float(factor))))
+    width_low = max(1, int(math.ceil(width / float(factor))))
+    batch_size = rho_pro.shape[0]
+    return model.init_ssm_state(
+        batch_size,
+        (height_low, width_low),
+        device=rho_pro.device,
+        dtype=rho_pro.dtype,
+    )
+
+
+def _apply_state_decay(value: object, factor: float) -> None:
+    if isinstance(value, torch.Tensor):
+        value.mul_(factor)
+    elif isinstance(value, dict):
+        for item in value.values():
+            _apply_state_decay(item, factor)
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            _apply_state_decay(item, factor)
+
+
+def _decay_streaming_state(state: Optional[Sequence[object]], decay: float) -> None:
+    if decay <= 0.0 or state is None:
+        return
+    _apply_state_decay(state, 1.0 - decay)
+
+
+def _next_boundary(start: int, end: int, interval: int) -> int:
+    if interval <= 0:
+        return end
+    next_idx = ((start // interval) + 1) * interval
+    return min(end, next_idx)
+
+
+def _masked_mean_per_frame(values: torch.Tensor, mask: Optional[torch.Tensor]) -> torch.Tensor:
+    if mask is None:
+        return values.mean(dim=(0, 2, 3))
+    mask = mask.to(dtype=values.dtype)
+    denom = mask.sum(dim=(0, 2, 3)).clamp_min(1.0)
+    return (values * mask).sum(dim=(0, 2, 3)) / denom
+
+
+def _slice_sample_time(
+    sample: Dict[str, torch.Tensor],
+    *,
+    offset: int,
+    total: int,
+) -> Dict[str, torch.Tensor]:
+    if offset <= 0:
+        return sample
+    sliced = {}
+    for key, value in sample.items():
+        if isinstance(value, torch.Tensor) and value.dim() >= 1 and value.shape[0] == total:
+            sliced[key] = value[offset:]
+        else:
+            sliced[key] = value
+    return sliced
+
+
+def _load_chunk(
+    dataset: SSMClipDataset,
+    *,
+    start: int,
+    end: int,
+) -> Dict[str, torch.Tensor]:
+    ids = list(range(start, end))
+    if not ids:
+        raise ValueError("Chunk is empty.")
+    context_offset = 1 if start > 0 else 0
+    ids_ctx = [start - 1] + ids if context_offset else ids
+
+    rho_pro = []
+    conf_depth = []
+    conf_covis = []
+    err_u = []
+    rgb = []
+    depth_gt = []
+    m_gt = []
+    m_covis_prev = []
+    r_warp = []
+    f_flicker = []
+
+    for frame_idx in ids_ctx:
+        rho_pro.append(dataset._load_invdepth(frame_idx))
+        conf_depth.append(dataset._load_conf("c_depth", frame_idx))
+        conf_covis.append(dataset._load_conf("c_covis", frame_idx))
+        err_u.append(dataset._load_conf("e_u", frame_idx))
+
+        if dataset.cfg.include_rgb:
+            rgb.append(dataset._load_rgb(frame_idx))
+
+        if dataset.cfg.include_depth_gt and dataset.seq.depth_gt_dir is not None:
+            depth_gt.append(dataset._load_depth_gt(frame_idx))
+            m_gt.append(dataset._load_m_gt(frame_idx, depth_gt[-1].shape[-2:]))
+
+        if dataset.cfg.include_masks:
+            m_covis_prev.append(dataset._load_m_covis_prev(frame_idx, rho_pro[-1].shape[-2:]))
+
+        if dataset.cfg.compute_r_warp:
+            r_warp.append(dataset._load_ssm("r_warp", frame_idx))
+        if dataset.cfg.compute_f_flicker:
+            f_flicker.append(dataset._load_ssm("f_flicker", frame_idx))
+
+    rho_pro_t = torch.stack(rho_pro, dim=0)
+    conf_depth_t = torch.stack(conf_depth, dim=0)
+    conf_covis_t = torch.stack(conf_covis, dim=0)
+    err_u_t = torch.stack(err_u, dim=0)
+
+    f_flicker_t = dataset._resolve_f_flicker(ids_ctx, rho_pro_t, conf_covis_t, f_flicker)
+    r_warp_t, r_warp_low_t = dataset._resolve_r_warp(ids_ctx, rho_pro_t, conf_covis_t, r_warp)
+
+    rho_pro_t = dataset._maybe_corrupt_rho(rho_pro_t, start)
+
+    sample: Dict[str, torch.Tensor] = {
+        "rho_pro": rho_pro_t,
+        "conf_depth": conf_depth_t,
+        "conf_covis": conf_covis_t,
+        "err_u": err_u_t,
+        "f_flicker": f_flicker_t,
+        "r_warp": r_warp_t,
+        "r_warp_low": r_warp_low_t,
+        "index_start": torch.tensor(start, dtype=torch.int32),
+    }
+    if dataset.u_scale is not None:
+        sample["u_scale"] = torch.tensor(dataset.u_scale, dtype=torch.float32)
+
+    if dataset.cfg.include_rgb:
+        sample["rgb"] = torch.stack(rgb, dim=0)
+    if dataset.cfg.include_depth_gt and depth_gt:
+        sample["depth_gt"] = torch.stack(depth_gt, dim=0)
+        sample["m_gt"] = torch.stack(m_gt, dim=0)
+    if dataset.cfg.include_masks and m_covis_prev:
+        sample["m_covis_prev"] = torch.stack(m_covis_prev, dim=0)
+
+    if dataset.K is not None:
+        sample["K"] = torch.from_numpy(dataset.K.copy()).float()
+    if dataset.poses is not None:
+        sample["poses"] = torch.from_numpy(dataset.poses[ids_ctx]).float()
+
+    sample = _slice_sample_time(sample, offset=context_offset, total=len(ids_ctx))
+    return sample
+
+
+def _ema_chunk(
+    rho: torch.Tensor,
+    alpha: float,
+    prev: Optional[torch.Tensor],
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    if rho.dim() == 5:
+        rho = rho[:, :, 0]
+    out = torch.zeros_like(rho)
+    for t in range(rho.shape[1]):
+        if prev is None:
+            prev = rho[:, t]
+        else:
+            prev = alpha * prev + (1.0 - alpha) * rho[:, t]
+        out[:, t] = prev
+    return out, prev
+
+
+class _StreamingMetrics:
+    def __init__(self, *, track_curves: bool) -> None:
+        self.track_curves = track_curves
+        self.mae_sum = 0.0
+        self.mae_denom = 0.0
+        self.temp_sum = 0.0
+        self.temp_denom = 0.0
+        self.mc_sum = 0.0
+        self.mc_denom = 0.0
+        self.edge_sum = 0.0
+        self.edge_denom = 0.0
+        self.hole_sum = 0.0
+        self.disocc_sum = 0.0
+        self.pair_count = 0
+        self.drift_sum: Optional[torch.Tensor] = None
+        self.drift_sum_sq: Optional[torch.Tensor] = None
+        self.drift_count = 0
+        self.prev_rho: Optional[torch.Tensor] = None
+        self.prev_g_rho: Optional[torch.Tensor] = None
+        self.prev_depth_pred: Optional[torch.Tensor] = None
+        self.has_rho_gt = False
+        self.has_rgb = False
+        self.has_motion = False
+        self.has_warp = False
+        self.curves: Dict[str, List[torch.Tensor]] = {}
+
+    def _append_curve(self, name: str, values: torch.Tensor) -> None:
+        if not self.track_curves:
+            return
+        self.curves.setdefault(name, []).append(values.detach().cpu())
+
+    def _weighted_mean(self, values: torch.Tensor, weight: Optional[torch.Tensor]) -> torch.Tensor:
+        if weight is None:
+            return values.mean()
+        denom = weight.sum().clamp_min(1.0)
+        return (values * weight).sum() / denom
+
+    def update(
+        self,
+        rho_pred: torch.Tensor,
+        *,
+        rho_gt: Optional[torch.Tensor] = None,
+        mask: Optional[torch.Tensor] = None,
+        rgb: Optional[torch.Tensor] = None,
+        g_y: Optional[torch.Tensor] = None,
+        prev_g_y: Optional[torch.Tensor] = None,
+        poses: Optional[torch.Tensor] = None,
+        K: Optional[torch.Tensor] = None,
+        depth_ref: Optional[torch.Tensor] = None,
+        m_covis_prev: Optional[torch.Tensor] = None,
+        prev_pose: Optional[torch.Tensor] = None,
+        prev_depth_ref: Optional[torch.Tensor] = None,
+    ) -> None:
+        if rho_pred.dim() == 5:
+            rho_pred = rho_pred[:, :, 0]
+        if rho_gt is not None and rho_gt.dim() == 5:
+            rho_gt = rho_gt[:, :, 0]
+        if mask is not None and mask.dim() == 5:
+            mask = mask[:, :, 0]
+        if m_covis_prev is not None and m_covis_prev.dim() == 5:
+            m_covis_prev = m_covis_prev[:, :, 0]
+
+        if rho_gt is not None:
+            self.has_rho_gt = True
+            diff = (rho_pred - rho_gt).abs()
+            if mask is None:
+                self.mae_sum += float(diff.sum())
+                self.mae_denom += float(diff.numel())
+            else:
+                self.mae_sum += float((diff * mask).sum())
+                self.mae_denom += float(mask.sum())
+            self._append_curve("mae_rho", _masked_mean_per_frame(diff, mask))
+
+        if mask is None:
+            denom = rho_pred.shape[-1] * rho_pred.shape[-2]
+            means = rho_pred.sum(dim=(-1, -2)) / float(denom)
+        else:
+            mask_f = mask.to(dtype=rho_pred.dtype)
+            denom = mask_f.sum(dim=(-1, -2)).clamp_min(1.0)
+            means = (rho_pred * mask_f).sum(dim=(-1, -2)) / denom
+        sum_means = means.sum(dim=1)
+        sum_means_sq = (means * means).sum(dim=1)
+        if self.drift_sum is None:
+            self.drift_sum = sum_means
+            self.drift_sum_sq = sum_means_sq
+        else:
+            self.drift_sum = self.drift_sum + sum_means
+            self.drift_sum_sq = self.drift_sum_sq + sum_means_sq
+        self.drift_count += rho_pred.shape[1]
+
+        curve_temp = []
+        if self.prev_rho is None:
+            if self.track_curves:
+                curve_temp.append(rho_pred.new_tensor(0.0))
+        else:
+            diff0 = (rho_pred[:, 0] - self.prev_rho).abs()
+            m0 = mask[:, 0] if mask is not None else None
+            if m0 is None:
+                self.temp_sum += float(diff0.sum())
+                self.temp_denom += float(diff0.numel())
+            else:
+                self.temp_sum += float((diff0 * m0).sum())
+                self.temp_denom += float(m0.sum())
+            if self.track_curves:
+                curve_temp.append(self._weighted_mean(diff0, m0))
+        if rho_pred.shape[1] > 1:
+            diff = (rho_pred[:, 1:] - rho_pred[:, :-1]).abs()
+            m = mask[:, 1:] if mask is not None else None
+            if m is None:
+                self.temp_sum += float(diff.sum())
+                self.temp_denom += float(diff.numel())
+            else:
+                self.temp_sum += float((diff * m).sum())
+                self.temp_denom += float(m.sum())
+            if self.track_curves:
+                curve_temp.append(_masked_mean_per_frame(diff, m))
+        if self.track_curves:
+            if len(curve_temp) == 1:
+                curve_vals = curve_temp[0].reshape(1)
+            else:
+                curve_vals = torch.cat([curve_temp[0].reshape(1), curve_temp[1]], dim=0)
+            self._append_curve("temporal_stability", curve_vals)
+
+        if poses is not None and K is not None and depth_ref is not None:
+            self.has_motion = True
+
+            def _mc_step(
+                prev_rho: torch.Tensor,
+                curr_rho: torch.Tensor,
+                prev_depth: torch.Tensor,
+                prev_pose_step: torch.Tensor,
+                curr_pose_step: torch.Tensor,
+                mask_step: Optional[torch.Tensor],
+                covis_step: Optional[torch.Tensor],
+            ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+                T_prev_to_curr = relative_transform(prev_pose_step, curr_pose_step)
+                warped, _ = forward_warp(
+                    prev_rho.unsqueeze(1),
+                    prev_depth.unsqueeze(1),
+                    T_prev_to_curr,
+                    K,
+                )
+                diff = (curr_rho - warped.squeeze(1)).abs()
+                w = mask_step
+                if covis_step is not None:
+                    w = covis_step if w is None else w * covis_step
+                if w is None:
+                    return diff.sum(), diff.new_tensor(float(diff.numel())), diff.mean()
+                denom = w.sum().clamp_min(1.0)
+                return (diff * w).sum(), denom, (diff * w).sum() / denom
+
+            mc_curve = []
+            if self.prev_rho is None or prev_pose is None or prev_depth_ref is None:
+                if self.track_curves:
+                    mc_curve.append(rho_pred.new_tensor(0.0))
+            else:
+                mask0 = mask[:, 0] if mask is not None else None
+                covis0 = m_covis_prev[:, 0] if m_covis_prev is not None else None
+                sum0, denom0, mean0 = _mc_step(
+                    self.prev_rho,
+                    rho_pred[:, 0],
+                    prev_depth_ref,
+                    prev_pose,
+                    poses[:, 0],
+                    mask0,
+                    covis0,
+                )
+                self.mc_sum += float(sum0)
+                self.mc_denom += float(denom0)
+                if self.track_curves:
+                    mc_curve.append(mean0)
+            for t in range(1, rho_pred.shape[1]):
+                mask_t = mask[:, t] if mask is not None else None
+                covis_t = m_covis_prev[:, t] if m_covis_prev is not None else None
+                sum_t, denom_t, mean_t = _mc_step(
+                    rho_pred[:, t - 1],
+                    rho_pred[:, t],
+                    depth_ref[:, t - 1],
+                    poses[:, t - 1],
+                    poses[:, t],
+                    mask_t,
+                    covis_t,
+                )
+                self.mc_sum += float(sum_t)
+                self.mc_denom += float(denom_t)
+                if self.track_curves:
+                    mc_curve.append(mean_t)
+            if self.track_curves:
+                self._append_curve("temporal_stability_mc", torch.stack(mc_curve, dim=0))
+
+        if rgb is not None:
+            self.has_rgb = True
+            if g_y is None:
+                g_y = _grad_mag(_luma_from_rgb(rgb))
+            g_rho = _grad_mag(rho_pred)
+
+            edge_curve = []
+            if self.prev_g_rho is None or prev_g_y is None:
+                if self.track_curves:
+                    edge_curve.append(rho_pred.new_tensor(0.0))
+            else:
+                m_edge = (g_y[:, 0] > 0.05).float()
+                m_stable = m_edge * (g_y[:, 0] - prev_g_y).abs().lt(0.02).float()
+                delta = (g_rho[:, 0] - self.prev_g_rho).abs()
+                self.edge_sum += float((delta * m_stable).sum())
+                self.edge_denom += float(m_stable.sum())
+                if self.track_curves:
+                    edge_curve.append(self._weighted_mean(delta, m_stable))
+
+            if g_y.shape[1] > 1:
+                m_edge = (g_y[:, 1:] > 0.05).float()
+                m_stable = m_edge * (g_y[:, 1:] - g_y[:, :-1]).abs().lt(0.02).float()
+                delta = (g_rho[:, 1:] - g_rho[:, :-1]).abs()
+                self.edge_sum += float((delta * m_stable).sum())
+                self.edge_denom += float(m_stable.sum())
+                if self.track_curves:
+                    edge_curve.append(_masked_mean_per_frame(delta, m_stable))
+
+            if self.track_curves:
+                if len(edge_curve) == 1:
+                    edge_vals = edge_curve[0].reshape(1)
+                else:
+                    edge_vals = torch.cat([edge_curve[0].reshape(1), edge_curve[1]], dim=0)
+                self._append_curve("edge_boiling", edge_vals)
+
+            self.prev_g_rho = g_rho[:, -1]
+
+        if poses is not None and K is not None:
+            self.has_warp = True
+            depth_pred = torch.zeros_like(rho_pred)
+            valid = rho_pred > 0
+            depth_pred[valid] = 1.0 / (rho_pred[valid] + 1e-8)
+
+            def _warp_step(
+                prev_depth: torch.Tensor,
+                curr_depth: torch.Tensor,
+                prev_pose_step: torch.Tensor,
+                curr_pose_step: torch.Tensor,
+            ) -> Tuple[torch.Tensor, torch.Tensor]:
+                T_prev_to_curr = relative_transform(prev_pose_step, curr_pose_step)
+                ones = torch.ones_like(prev_depth).unsqueeze(1)
+                _, mask = forward_warp(
+                    ones,
+                    prev_depth.unsqueeze(1),
+                    T_prev_to_curr,
+                    K,
+                )
+                curr_valid = (curr_depth.unsqueeze(1) > 1e-4).float()
+                holes = (1.0 - mask) * curr_valid
+                hole_ratio = holes.mean()
+                denom = curr_valid.sum().clamp_min(1.0)
+                disocc = holes.sum() / denom
+                return hole_ratio, disocc
+
+            if prev_pose is not None:
+                prev_depth_pred = self.prev_depth_pred
+                if prev_depth_pred is None and self.prev_rho is not None:
+                    prev_depth_pred = torch.zeros_like(self.prev_rho)
+                    valid_prev = self.prev_rho > 0
+                    prev_depth_pred[valid_prev] = 1.0 / (self.prev_rho[valid_prev] + 1e-8)
+                if prev_depth_pred is not None:
+                    hole_ratio, disocc = _warp_step(
+                        prev_depth_pred,
+                        depth_pred[:, 0],
+                        prev_pose,
+                        poses[:, 0],
+                    )
+                    self.hole_sum += float(hole_ratio)
+                    self.disocc_sum += float(disocc)
+                    self.pair_count += 1
+
+            for t in range(1, rho_pred.shape[1]):
+                hole_ratio, disocc = _warp_step(
+                    depth_pred[:, t - 1],
+                    depth_pred[:, t],
+                    poses[:, t - 1],
+                    poses[:, t],
+                )
+                self.hole_sum += float(hole_ratio)
+                self.disocc_sum += float(disocc)
+                self.pair_count += 1
+
+            self.prev_depth_pred = depth_pred[:, -1]
+
+        self.prev_rho = rho_pred[:, -1]
+
+    def finalize(self) -> Dict[str, float]:
+        metrics: Dict[str, float] = {}
+        if self.has_rho_gt:
+            metrics["mae_rho"] = self.mae_sum / max(self.mae_denom, 1.0)
+        metrics["temporal_stability"] = self.temp_sum / max(self.temp_denom, 1.0)
+        if self.has_motion:
+            metrics["temporal_stability_mc"] = self.mc_sum / max(self.mc_denom, 1.0)
+        if self.drift_sum is None or self.drift_sum_sq is None or self.drift_count < 2:
+            metrics["drift"] = 0.0
+        else:
+            n = float(self.drift_count)
+            var = (self.drift_sum_sq - (self.drift_sum * self.drift_sum) / n) / max(n - 1.0, 1.0)
+            metrics["drift"] = float(var.mean())
+        if self.has_rgb:
+            metrics["edge_boiling"] = self.edge_sum / max(self.edge_denom, 1.0)
+        if self.has_warp:
+            metrics["warp_hole_ratio"] = self.hole_sum / max(self.pair_count, 1)
+            metrics["disocclusion_ratio"] = self.disocc_sum / max(self.pair_count, 1)
+        return metrics
+
+    def finalize_curves(self, prefix: str) -> Dict[str, np.ndarray]:
+        if not self.track_curves:
+            return {}
+        out: Dict[str, np.ndarray] = {}
+        for name, segments in self.curves.items():
+            if segments:
+                out[f"{prefix}_{name}"] = torch.cat(segments, dim=0).cpu().numpy()
+        return out
+
+
 def _metrics_to_floats(metrics: dict) -> dict:
     return {k: float(v) for k, v in metrics.items()}
 
@@ -189,7 +701,7 @@ def _sequence_from_entry(entry: Dict[str, str]) -> SSMSequence:
     )
 
 
-def _evaluate_sequence(
+def _evaluate_sequence_streaming(
     seq: SSMSequence,
     args: argparse.Namespace,
     device: torch.device,
@@ -228,12 +740,6 @@ def _evaluate_sequence(
         r_warp_multiscale_pool=args.r_warp_multiscale_pool,
     )
     dataset = SSMClipDataset(seq, cfg)
-    for _ in tqdm(range(1), desc=f"Loading clip {seq.name}"):
-        batch = dataset[0]
-    batch = {k: (v.unsqueeze(0) if isinstance(v, torch.Tensor) else v) for k, v in batch.items()}
-    batch = {k: (v.to(device) if isinstance(v, torch.Tensor) else v) for k, v in batch.items()}
-
-    inputs = build_inputs_from_batch(batch)
     runtime_cfg = SSMRuntimeConfig(
         keyframe_interval=args.keyframe_interval,
         keyframe_weight=args.keyframe_weight,
@@ -242,11 +748,216 @@ def _evaluate_sequence(
         state_reset_interval=args.state_reset_interval,
         streaming_chunk_len=args.streaming_chunk_len,
     )
-    c_final = batch["conf_depth"] * batch["conf_covis"]
+
+    chunk_len = runtime_cfg.streaming_chunk_len if runtime_cfg.streaming_chunk_len > 0 else dataset.n_frames
+    track_curves = args.curves_out is not None
+    refined_metrics = _StreamingMetrics(track_curves=track_curves)
+    depthpro_metrics = _StreamingMetrics(track_curves=track_curves)
+    ema_metrics = _StreamingMetrics(track_curves=track_curves) if 0.0 < args.ema_alpha < 1.0 else None
+    ema_prev = None
+
+    prev_pose = None
+    prev_depth_ref = None
+    prev_g_y = None
+    state: Optional[Sequence[object]] = None
+    frame_idx = 0
+
+    model.eval()
+    with torch.no_grad():
+        while frame_idx < dataset.n_frames:
+            end_idx = min(frame_idx + chunk_len, dataset.n_frames)
+            end_idx = _next_boundary(frame_idx, end_idx, runtime_cfg.state_decay_interval)
+            end_idx = _next_boundary(frame_idx, end_idx, runtime_cfg.state_reset_interval)
+
+            batch = _load_chunk(dataset, start=frame_idx, end=end_idx)
+            batch = {k: (v.unsqueeze(0) if isinstance(v, torch.Tensor) else v) for k, v in batch.items()}
+            inputs = build_inputs_from_batch(batch)
+            inputs_gpu = _move_inputs_to_device(inputs, device)
+            if state is None:
+                state = _init_streaming_state(model, inputs_gpu)
+
+            out, state = model.forward_streaming(inputs_gpu, state)
+            rho_chunk = out.rho_final.detach().cpu()
+
+            chunk_rho_pro = batch["rho_pro"]
+            if chunk_rho_pro.dim() == 5:
+                chunk_rho_pro = chunk_rho_pro[:, :, 0]
+
+            if runtime_cfg.keyframe_interval > 0:
+                chunk_c_final = batch["conf_depth"] * batch["conf_covis"]
+                if chunk_c_final.dim() == 5:
+                    chunk_c_final = chunk_c_final[:, :, 0]
+                first_k = (
+                    (frame_idx + runtime_cfg.keyframe_interval - 1) // runtime_cfg.keyframe_interval
+                ) * runtime_cfg.keyframe_interval
+                for k in range(first_k, end_idx, runtime_cfg.keyframe_interval):
+                    rel = k - frame_idx
+                    w = chunk_c_final[:, rel].clamp(0.0, 1.0)
+                    rho_chunk[:, rel] = rho_chunk[:, rel] * (1.0 - w) + chunk_rho_pro[:, rel] * w
+
+            depth_gt = batch.get("depth_gt")
+            rho_gt = None
+            if depth_gt is not None:
+                rho_gt = torch.zeros_like(depth_gt)
+                valid = depth_gt > 0
+                rho_gt[valid] = 1.0 / (depth_gt[valid] + 1e-8)
+
+            mask = batch.get("m_gt")
+            rgb = batch.get("rgb")
+            poses = batch.get("poses")
+            K = batch.get("K")
+            m_covis_prev = batch.get("m_covis_prev")
+            g_y = _grad_mag(_luma_from_rgb(rgb)) if rgb is not None else None
+
+            refined_metrics.update(
+                rho_chunk,
+                rho_gt=rho_gt,
+                mask=mask,
+                rgb=rgb,
+                g_y=g_y,
+                prev_g_y=prev_g_y,
+                poses=poses,
+                K=K,
+                depth_ref=depth_gt,
+                m_covis_prev=m_covis_prev,
+                prev_pose=prev_pose,
+                prev_depth_ref=prev_depth_ref,
+            )
+            depthpro_metrics.update(
+                chunk_rho_pro,
+                rho_gt=rho_gt,
+                mask=mask,
+                rgb=rgb,
+                g_y=g_y,
+                prev_g_y=prev_g_y,
+                poses=poses,
+                K=K,
+                depth_ref=depth_gt,
+                m_covis_prev=m_covis_prev,
+                prev_pose=prev_pose,
+                prev_depth_ref=prev_depth_ref,
+            )
+            if ema_metrics is not None:
+                rho_ema, ema_prev = _ema_chunk(chunk_rho_pro, args.ema_alpha, ema_prev)
+                ema_metrics.update(
+                    rho_ema,
+                    rho_gt=rho_gt,
+                    mask=mask,
+                    rgb=rgb,
+                    g_y=g_y,
+                    prev_g_y=prev_g_y,
+                    poses=poses,
+                    K=K,
+                    depth_ref=depth_gt,
+                    m_covis_prev=m_covis_prev,
+                    prev_pose=prev_pose,
+                    prev_depth_ref=prev_depth_ref,
+                )
+
+            prev_pose = poses[:, -1] if poses is not None else None
+            prev_depth_ref = depth_gt[:, -1] if depth_gt is not None else None
+            prev_g_y = g_y[:, -1] if g_y is not None else None
+
+            frame_idx = end_idx
+            if runtime_cfg.state_reset_interval > 0 and frame_idx % runtime_cfg.state_reset_interval == 0:
+                state = _init_streaming_state(model, inputs_gpu)
+            elif runtime_cfg.state_decay_interval > 0 and frame_idx % runtime_cfg.state_decay_interval == 0:
+                _decay_streaming_state(state, runtime_cfg.state_decay)
+
+    metrics_refined = refined_metrics.finalize()
+    metrics_depthpro = depthpro_metrics.finalize()
+    metrics_ema = ema_metrics.finalize() if ema_metrics is not None else None
+
+    refined_out = _metrics_to_floats(metrics_refined)
+    payload: Dict[str, object] = {
+        "sequence": seq.name,
+        "metrics": {
+            "refined": refined_out,
+            "depthpro": _metrics_to_floats(metrics_depthpro),
+        },
+        "improvement_over_depthpro": {
+            key: _metrics_to_floats(metrics_depthpro)[key] - refined_out[key]
+            for key in refined_out
+            if key in _metrics_to_floats(metrics_depthpro)
+        },
+        "frames": int(dataset.n_frames),
+    }
+    if metrics_ema is not None:
+        payload["metrics"]["ema_rho_pro"] = _metrics_to_floats(metrics_ema)
+
+    if args.curves_out:
+        curves: Dict[str, object] = {"frame_index": np.arange(dataset.n_frames)}
+        curves.update(refined_metrics.finalize_curves("refined"))
+        curves.update(depthpro_metrics.finalize_curves("depthpro"))
+        if ema_metrics is not None:
+            curves.update(ema_metrics.finalize_curves("ema"))
+        curves_out = {
+            k: (v.detach().cpu().numpy() if torch.is_tensor(v) else v) for k, v in curves.items()
+        }
+        args.curves_out.parent.mkdir(parents=True, exist_ok=True)
+        np.savez(args.curves_out, **curves_out)
+        print(f"Wrote per-frame curves to {args.curves_out}")
+
+    return payload, int(dataset.n_frames)
+
+
+def _evaluate_sequence(
+    seq: SSMSequence,
+    args: argparse.Namespace,
+    device: torch.device,
+    model: SSMRefiner,
+    model_cfg: SSMRefinerConfig,
+) -> Tuple[Dict[str, object], int]:
     if args.streaming:
-        rho_final, _ = refine_sequence_streaming(model, inputs, runtime_cfg, c_final=c_final)
-    else:
-        rho_final, _ = refine_sequence(model, inputs, runtime_cfg, c_final=c_final)
+        return _evaluate_sequence_streaming(seq, args, device, model, model_cfg)
+
+    depth_gt_dir = seq.depth_gt_dir if (seq.depth_gt_dir and seq.depth_gt_dir.exists()) else None
+    geometry_dir = seq.geometry_dir if (seq.geometry_dir and seq.geometry_dir.exists()) else None
+    ssm_dir = seq.ssm_dir if (seq.ssm_dir and seq.ssm_dir.exists()) else None
+    K_path = seq.K_path if (seq.K_path and seq.K_path.exists()) else None
+    poses_path = seq.poses_path if (seq.poses_path and seq.poses_path.exists()) else None
+
+    seq = SSMSequence(
+        name=seq.name,
+        rgb_dir=seq.rgb_dir,
+        depthpro_dir=seq.depthpro_dir,
+        confidence_dir=seq.confidence_dir,
+        ssm_dir=ssm_dir,
+        geometry_dir=geometry_dir,
+        depth_gt_dir=depth_gt_dir,
+        K_path=K_path,
+        poses_path=poses_path,
+        prefix=seq.prefix,
+    )
+
+    cfg = SSMClipDatasetConfig(
+        clip_len=1_000_000,
+        stride=1,
+        random_start=False,
+        confidence_subdir=args.confidence_subdir,
+        use_precomputed_ssm=args.use_precomputed_ssm,
+        include_depth_gt=depth_gt_dir is not None,
+        r_warp_lowres_factor=model_cfg.low_res_factor,
+        r_warp_downsample=args.r_warp_downsample,
+        r_warp_pool_percentile=args.r_warp_percentile,
+        r_warp_multiscale_pool=args.r_warp_multiscale_pool,
+    )
+    dataset = SSMClipDataset(seq, cfg)
+    for _ in tqdm(range(1), desc=f"Loading clip {seq.name}"):
+        batch = dataset[0]
+    batch = {k: (v.unsqueeze(0) if isinstance(v, torch.Tensor) else v) for k, v in batch.items()}
+    runtime_cfg = SSMRuntimeConfig(
+        keyframe_interval=args.keyframe_interval,
+        keyframe_weight=args.keyframe_weight,
+        state_decay=args.state_decay,
+        state_decay_interval=args.state_decay_interval,
+        state_reset_interval=args.state_reset_interval,
+        streaming_chunk_len=args.streaming_chunk_len,
+    )
+    batch = {k: (v.to(device) if isinstance(v, torch.Tensor) else v) for k, v in batch.items()}
+    inputs = build_inputs_from_batch(batch)
+    c_final = batch["conf_depth"] * batch["conf_covis"]
+    rho_final, _ = refine_sequence(model, inputs, runtime_cfg, c_final=c_final)
 
     depth_gt = batch.get("depth_gt")
     rho_gt = None

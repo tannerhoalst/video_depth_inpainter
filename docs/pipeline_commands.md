@@ -226,4 +226,12 @@ python scripts/ssm/eval_ssm_refiner.py \
   --config configs/ssm/eval.yaml
 ```
 
+(.venv) thoalst@computer:/mnt/vrdata/ml-depth-pro$ python scripts/ssm/eval_ssm_refiner.py --config configs/ssm/eval.yaml
+Evaluating sequences: 100%|██████████████████████████| 26/26 [44:54<00:00, 103.62s/it]
+Wrote metrics to reports/ssm/metrics_val.json
+Wrote per-sequence metrics to reports/ssm/metrics_val_per_sequence.json
+(.venv) thoalst@computer:/mnt/vrdata/ml-depth-pro$ 
+
+
+
 
