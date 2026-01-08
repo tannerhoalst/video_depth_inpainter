@@ -66,18 +66,7 @@ python scripts/visualization/side_by_side_videos.py \
   --out-dir /mnt/vrdata/test
 ```
 
-Project Title:
-```shell
-# Temporal Refinement of Metric Depth for VR via State-Space Models (Mamba)
-```
 
-Bullet Points for your Resume:
-```shell
-# - Designed a modular pipeline to convert SOTA monocular depth (Depth Pro) into temporally stable video depth for VR, eliminating flicker while preserving metric scale.
-# - Engineered a custom "Confidence Discriminator" using depth accuracy + covisibility supervision to detect geometric anomalies in featureless regions (eg. white walls).
-# - Implemented a Mamba (SSM) residual generator with state-passing for infinite-context inference, outperforming standard sliding-window approaches.
-# - Solved "Identity Collapse" using a synthetic noise injection strategy and self-distillation, reducing temporal flicker energy (Eflicker) by X% while maintaining <1% metric error.
-```
 
 ConfidenceNet pipeline commands (linear runbook)
 
