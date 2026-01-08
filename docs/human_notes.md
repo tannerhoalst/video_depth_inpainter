@@ -217,3 +217,8 @@ python scripts/ssm/train_ssm_refiner_streaming.py --config configs/ssm/train_tun
 4. Evaluate the new trained ssm module: 
 
 python scripts/ssm/eval_ssm_refiner.py --config configs/ssm/eval.yaml
+
+
+___________________________________________________________________________
+
+ensure that we have tests for the confidence. (currently we only have tests for the confidence module)
