@@ -33,6 +33,7 @@ def parse_args() -> argparse.Namespace:
     pre.add_argument("--config", type=Path, help="Optional YAML/JSON config.")
     pre_args, _ = pre.parse_known_args()
     defaults = load_config(pre_args.config)
+    loss_defaults = SSMLossConfig()
 
     p = argparse.ArgumentParser(description="Train the VideoMamba SSM refiner (streaming).")
     p.add_argument("--config", type=Path, help="Optional YAML/JSON config.")
@@ -90,6 +91,14 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--corrupt-breathing-std", type=float, default=0.02)
     p.add_argument("--state-dropout-prob", type=float, default=0.0)
     p.add_argument("--seed", type=int, help="Random seed for reproducibility.")
+    p.add_argument("--lambda-temp", type=float, default=loss_defaults.lambda_temp)
+    p.add_argument("--lambda-anchor", type=float, default=loss_defaults.lambda_anchor)
+    p.add_argument("--lambda-res-gate", type=float, default=loss_defaults.lambda_res_gate)
+    p.add_argument("--lambda-drift", type=float, default=loss_defaults.lambda_drift)
+    p.add_argument("--lambda-smooth", type=float, default=loss_defaults.lambda_smooth)
+    p.add_argument("--lambda-edge-align", type=float, default=loss_defaults.lambda_edge_align)
+    p.add_argument("--lambda-edge-static", type=float, default=loss_defaults.lambda_edge_static)
+    p.add_argument("--lambda-static", type=float, default=loss_defaults.lambda_static)
     if defaults:
         p.set_defaults(**defaults)
     return p.parse_args()
@@ -376,7 +385,16 @@ def main() -> None:
     model_cfg = SSMRefinerConfig(temporal_checkpoint=not args.no_checkpoint_temporal)
     model = SSMRefiner(model_cfg).to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr)
-    loss_cfg = SSMLossConfig()
+    loss_cfg = SSMLossConfig(
+        lambda_temp=args.lambda_temp,
+        lambda_anchor=args.lambda_anchor,
+        lambda_res_gate=args.lambda_res_gate,
+        lambda_drift=args.lambda_drift,
+        lambda_smooth=args.lambda_smooth,
+        lambda_edge_align=args.lambda_edge_align,
+        lambda_edge_static=args.lambda_edge_static,
+        lambda_static=args.lambda_static,
+    )
     use_amp = args.amp and device.type == "cuda"
     amp_dtype = torch.bfloat16 if args.amp_dtype == "bf16" else torch.float16
     scaler = torch.amp.GradScaler("cuda", enabled=use_amp and amp_dtype == torch.float16)

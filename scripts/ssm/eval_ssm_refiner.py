@@ -7,7 +7,7 @@ import json
 import math
 import pathlib
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple, cast
 
 import numpy as np
 import torch
@@ -135,23 +135,26 @@ def temporal_ema(rho: torch.Tensor, alpha: float) -> torch.Tensor:
 
 
 def _move_inputs_to_device(inputs: SSMInputs, device: torch.device) -> SSMInputs:
-    def _move(value: Optional[torch.Tensor]) -> Optional[torch.Tensor]:
+    def _move_required(value: torch.Tensor) -> torch.Tensor:
+        return value.to(device)
+
+    def _move_optional(value: Optional[torch.Tensor]) -> Optional[torch.Tensor]:
         if value is None:
             return None
         return value.to(device)
 
     return SSMInputs(
-        rho_pro=_move(inputs.rho_pro),
-        conf_depth=_move(inputs.conf_depth),
-        conf_covis=_move(inputs.conf_covis),
-        err_u=_move(inputs.err_u),
-        f_flicker=_move(inputs.f_flicker),
-        rgb=_move(inputs.rgb),
-        luma=_move(inputs.luma),
-        luma_grad=_move(inputs.luma_grad),
-        r_warp=_move(inputs.r_warp),
-        r_warp_low=_move(inputs.r_warp_low),
-        u_scale=_move(inputs.u_scale),
+        rho_pro=_move_required(inputs.rho_pro),
+        conf_depth=_move_required(inputs.conf_depth),
+        conf_covis=_move_required(inputs.conf_covis),
+        err_u=_move_required(inputs.err_u),
+        f_flicker=_move_required(inputs.f_flicker),
+        rgb=_move_optional(inputs.rgb),
+        luma=_move_optional(inputs.luma),
+        luma_grad=_move_optional(inputs.luma_grad),
+        r_warp=_move_optional(inputs.r_warp),
+        r_warp_low=_move_optional(inputs.r_warp_low),
+        u_scale=_move_optional(inputs.u_scale),
     )
 
 
@@ -307,7 +310,7 @@ def _ema_chunk(
     rho: torch.Tensor,
     alpha: float,
     prev: Optional[torch.Tensor],
-) -> Tuple[torch.Tensor, torch.Tensor]:
+) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
     if rho.dim() == 5:
         rho = rho[:, :, 0]
     out = torch.zeros_like(rho)
@@ -402,7 +405,7 @@ class _StreamingMetrics:
             means = (rho_pred * mask_f).sum(dim=(-1, -2)) / denom
         sum_means = means.sum(dim=1)
         sum_means_sq = (means * means).sum(dim=1)
-        if self.drift_sum is None:
+        if self.drift_sum is None or self.drift_sum_sq is None:
             self.drift_sum = sum_means
             self.drift_sum_sq = sum_means_sq
         else:
@@ -651,8 +654,8 @@ def _collect_curves(
     K: torch.Tensor | None,
     depth_ref: torch.Tensor | None,
     m_covis_prev: torch.Tensor | None,
-) -> dict:
-    curves = {}
+) -> Dict[str, torch.Tensor]:
+    curves: Dict[str, torch.Tensor] = {}
     if rho_gt is not None:
         curves[f"{name}_mae_rho"] = per_frame_mae_rho(rho_pred, rho_gt, mask)
     curves[f"{name}_temporal_stability"] = per_frame_temporal_stability(rho_pred, mask)
@@ -707,7 +710,7 @@ def _evaluate_sequence_streaming(
     device: torch.device,
     model: SSMRefiner,
     model_cfg: SSMRefinerConfig,
-) -> Tuple[Dict[str, object], int]:
+) -> Tuple[Dict[str, Any], int]:
     depth_gt_dir = seq.depth_gt_dir if (seq.depth_gt_dir and seq.depth_gt_dir.exists()) else None
     geometry_dir = seq.geometry_dir if (seq.geometry_dir and seq.geometry_dir.exists()) else None
     ssm_dir = seq.ssm_dir if (seq.ssm_dir and seq.ssm_dir.exists()) else None
@@ -869,7 +872,7 @@ def _evaluate_sequence_streaming(
     metrics_ema = ema_metrics.finalize() if ema_metrics is not None else None
 
     refined_out = _metrics_to_floats(metrics_refined)
-    payload: Dict[str, object] = {
+    payload: Dict[str, Any] = {
         "sequence": seq.name,
         "metrics": {
             "refined": refined_out,
@@ -886,16 +889,16 @@ def _evaluate_sequence_streaming(
         payload["metrics"]["ema_rho_pro"] = _metrics_to_floats(metrics_ema)
 
     if args.curves_out:
-        curves: Dict[str, object] = {"frame_index": np.arange(dataset.n_frames)}
+        curves: Dict[str, np.ndarray | torch.Tensor] = {"frame_index": np.arange(dataset.n_frames)}
         curves.update(refined_metrics.finalize_curves("refined"))
         curves.update(depthpro_metrics.finalize_curves("depthpro"))
         if ema_metrics is not None:
             curves.update(ema_metrics.finalize_curves("ema"))
-        curves_out = {
-            k: (v.detach().cpu().numpy() if torch.is_tensor(v) else v) for k, v in curves.items()
+        curves_out: Dict[str, np.ndarray] = {
+            k: (v.detach().cpu().numpy() if torch.is_tensor(v) else np.asarray(v)) for k, v in curves.items()
         }
         args.curves_out.parent.mkdir(parents=True, exist_ok=True)
-        np.savez(args.curves_out, **curves_out)
+        np.savez(args.curves_out, **cast(Dict[str, Any], curves_out))
         print(f"Wrote per-frame curves to {args.curves_out}")
 
     return payload, int(dataset.n_frames)
@@ -907,7 +910,7 @@ def _evaluate_sequence(
     device: torch.device,
     model: SSMRefiner,
     model_cfg: SSMRefinerConfig,
-) -> Tuple[Dict[str, object], int]:
+) -> Tuple[Dict[str, Any], int]:
     if args.streaming:
         return _evaluate_sequence_streaming(seq, args, device, model, model_cfg)
 
@@ -943,8 +946,11 @@ def _evaluate_sequence(
         r_warp_multiscale_pool=args.r_warp_multiscale_pool,
     )
     dataset = SSMClipDataset(seq, cfg)
+    batch: Dict[str, Any] = {}
     for _ in tqdm(range(1), desc=f"Loading clip {seq.name}"):
         batch = dataset[0]
+    if not batch:
+        raise RuntimeError(f"Empty clip for sequence {seq.name}")
     batch = {k: (v.unsqueeze(0) if isinstance(v, torch.Tensor) else v) for k, v in batch.items()}
     runtime_cfg = SSMRuntimeConfig(
         keyframe_interval=args.keyframe_interval,
@@ -1007,7 +1013,7 @@ def _evaluate_sequence(
         )
 
     refined_out = _metrics_to_floats(metrics_refined)
-    payload: Dict[str, object] = {
+    payload: Dict[str, Any] = {
         "sequence": seq.name,
         "metrics": {
             "refined": refined_out,
@@ -1024,7 +1030,7 @@ def _evaluate_sequence(
         payload["metrics"]["ema_rho_pro"] = _metrics_to_floats(metrics_ema)
 
     if args.curves_out:
-        curves: dict = {"frame_index": np.arange(rho_final.shape[1])}
+        curves: Dict[str, np.ndarray | torch.Tensor] = {"frame_index": np.arange(rho_final.shape[1])}
         curves.update(
             _collect_curves(
                 "refined",
@@ -1065,11 +1071,11 @@ def _evaluate_sequence(
                     m_covis_prev=batch.get("m_covis_prev"),
                 )
             )
-        curves_out = {
-            k: (v.detach().cpu().numpy() if torch.is_tensor(v) else v) for k, v in curves.items()
+        curves_out: Dict[str, np.ndarray] = {
+            k: (v.detach().cpu().numpy() if torch.is_tensor(v) else np.asarray(v)) for k, v in curves.items()
         }
         args.curves_out.parent.mkdir(parents=True, exist_ok=True)
-        np.savez(args.curves_out, **curves_out)
+        np.savez(args.curves_out, **cast(Dict[str, Any], curves_out))
         print(f"Wrote per-frame curves to {args.curves_out}")
 
     return payload, int(dataset.n_frames)
@@ -1117,7 +1123,7 @@ def main() -> None:
         )
         sequences.append((seq, None))
 
-    per_seq: List[Dict[str, object]] = []
+    per_seq: List[Dict[str, Any]] = []
     weights: List[float] = []
     for seq, dataset in tqdm(sequences, desc="Evaluating sequences"):
         payload, frames = _evaluate_sequence(seq, args, device, model, model_cfg)

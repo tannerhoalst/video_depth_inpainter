@@ -105,6 +105,115 @@ remaining improvements that can be made to the videomamba repo:
 
 ___________________________________________________________________________
 
-can you explain what you mean by this: 
 
- 3. Consider dataset‑specific calibration/thresholds: a single calibration seems to fit Hypersim but not TartanAir.
+
+
+
+
+
+
+
+
+
+
+
+___________________________________________________________________________
+so i just ran this command to evaluate the model i just trained in the ssm module:
+
+python scripts/ssm/eval_ssm_refiner.py \
+  --config configs/ssm/eval.yaml
+
+can you help me review the evaluation outputs? would you say we successfully trained this model?
+
+
+
+
+it seems that when i run depth inference (where it pass it though the confidence + ssm refiner):
+
+LD_LIBRARY_PATH=/home/thoalst/ffmpeg-8.0/lib:/home/thoalst/ffmpeg-8.0/lib64:$LD_LIBRARY_PATH \
+PATH=/home/thoalst/ffmpeg-8.0/bin:$PATH \
+python scripts/visualization/video_ssm_refine.py \
+  --video /mnt/vrdata/girl2.mp4 \
+  --out-dir /mnt/vrdata/test \
+  --format mp4 \
+  --gpu-id 0 \
+  --bitrate 10M \
+  --gop 30 \
+  --preset P5 \
+  --surface-count 8 \
+  --precision float16 \
+  --compile
+
+the output is almost the exact same as when i run this script, just just performs picture depth inference per frame, and then concatenates the frames to make a video:
+
+LD_LIBRARY_PATH=/home/thoalst/ffmpeg-8.0/lib:/home/thoalst/ffmpeg-8.0/lib64:$LD_LIBRARY_PATH \
+PATH=/home/thoalst/ffmpeg-8.0/bin:$PATH \
+python scripts/visualization/video_depth_infer.py \
+  --video /mnt/vrdata/girl2.mp4 \
+  --out-dir /mnt/vrdata/test \
+  --format mp4 \
+  --gpu-id 0 \
+  --bitrate 10M \
+  --gop 30 \
+  --preset P5 \
+  --surface-count 8 \
+  --precision float16 \
+  --compile
+
+so im wondering did i mess up the way im training my ssm? becuase it was basically supposed to do temporal refinement so that instead of there being "flicker" the video depth map is more temporally aware and smooth (but it doesnt seem to be achieving these objectives)
+
+you can find the evaluation output for both the confidence and ssm module in the reports/ folder. 
+
+if you want to better understnd how the confidence and ssm was setup, you can read these documents for more context (they outline the architecture and strategy behind the ssm and confdeince implementation):
+
+docs/ssm_todo.md
+docs/confidence_todo.md
+
+so can you help me figure out where in this pipeline im messing up? what do i need to change, so that the video depth map becomes more temporally smooth, so that the video depth map looks like its of higher quality, and more consistent. 
+
+
+
+
+
+
+
+
+• Your SSM refiner isn’t actually changing the signal. The eval report shows it’s effectively an identity map.
+
+  - reports/ssm/metrics_val.json has refined ≈ DepthPro across all metrics (temporal_stability/edge_boiling/MAE differ at ~1e‑6), while the EMA baseline massively improves stability. That means delta_rho_up
+    is near‑zero, so the temporal model isn’t learning smoothing.
+  - The training loop in scripts/ssm/train_ssm_refiner_streaming.py uses default SSMLossConfig weights (strong lambda_anchor/lambda_res_gate + only 5 epochs). With DepthPro already good, the easiest optimum
+    is “do nothing.”
+  - SSM is trained on GT confidence labels (confidence_subdir=labels default in src/ssm/data.py), but inference uses predicted ConfidenceNet outputs. That distribution mismatch usually makes the refiner extra
+    conservative at runtime.
+  - scripts/visualization/video_ssm_refine.py never supplies u_scale, so err_u is normalized by err_u_clip=10. If your real‑video E_u is larger, it saturates to 1 and signals “do not correct.”
+
+    (≈0.2–0.4) and lambda_res_gate (≈0.05–0.2). This forces the model to trade a bit of per‑frame accuracy for stability.
+  - Train SSM on predicted confidence outputs (not just labels), or mix labels+preds. That aligns runtime inputs with training. You’ll want a confidence/pred subdir and set --confidence-subdir pred in SSM
+    train/eval configs.
+  - Pass u_scale at runtime (or load it in video_ssm_refine.py) so err_u matches training normalization; otherwise the model thinks everything is unsafe.
+  - If you can’t compute r_warp for real video, retrain with compute_r_warp=False (or supply a flow‑based proxy), so the model doesn’t rely on a channel you can’t provide.
+
+wire u_scale into scripts/visualization/video_ssm_refine.py and add debug stats for delta_rho_up.
+
+___________________________________________________________________________
+
+  Recommended order:
+
+1. Precompute ConfidenceNet predictions for all splits:
+
+python scripts/confidence/precompute_confidence_predictions_splits.py \
+  --manifest-template manifests/ssm/hypersim_tartanair_ssm_{split}.json \
+  --splits train,val,test
+
+2. Precompute SSM inputs:
+
+python scripts/ssm/precompute_ssm_corpus.py --config configs/ssm/precompute.yaml
+
+3. Train with tuned loss weights:
+
+python scripts/ssm/train_ssm_refiner_streaming.py --config configs/ssm/train_tuned.yaml
+
+4. Evaluate the new trained ssm module: 
+
+python scripts/ssm/eval_ssm_refiner.py --config configs/ssm/eval.yaml

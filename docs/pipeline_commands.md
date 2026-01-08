@@ -20,7 +20,7 @@ source get_pretrained_models.sh
 
 Visualization:
 ```shell
-# Single image.
+# single image
 python scripts/visualization/depth_infer.py \
   /home/thoalst/Pictures/Screenshots/savannah-bond-4.jpg \
   --out /mnt/vrdata/depth_maps/depth_pro/savannah.png \
@@ -28,12 +28,12 @@ python scripts/visualization/depth_infer.py \
   --precision auto \
   --compile
 
-# Video.
+# video
 LD_LIBRARY_PATH=/home/thoalst/ffmpeg-8.0/lib:/home/thoalst/ffmpeg-8.0/lib64:$LD_LIBRARY_PATH \
 PATH=/home/thoalst/ffmpeg-8.0/bin:$PATH \
 python scripts/visualization/video_depth_infer.py \
-  --video /home/thoalst/Videos/kendra.mp4 \
-  --out-dir /mnt/vrdata/depth_maps/depth_pro \
+  --video /mnt/vrdata/girl2.mp4 \
+  --out-dir /mnt/vrdata/test \
   --format mp4 \
   --gpu-id 0 \
   --bitrate 10M \
@@ -42,6 +42,28 @@ python scripts/visualization/video_depth_infer.py \
   --surface-count 8 \
   --precision float16 \
   --compile
+
+# refined video
+LD_LIBRARY_PATH=/home/thoalst/ffmpeg-8.0/lib:/home/thoalst/ffmpeg-8.0/lib64:$LD_LIBRARY_PATH \
+PATH=/home/thoalst/ffmpeg-8.0/bin:$PATH \
+python scripts/visualization/video_ssm_refine.py \
+  --video /mnt/vrdata/girl2.mp4 \
+  --out-dir /mnt/vrdata/test \
+  --format mp4 \
+  --gpu-id 0 \
+  --bitrate 10M \
+  --gop 30 \
+  --preset P5 \
+  --surface-count 8 \
+  --precision float16 \
+  --compile
+
+LD_LIBRARY_PATH=/home/thoalst/ffmpeg-8.0/lib:/home/thoalst/ffmpeg-8.0/lib64:$LD_LIBRARY_PATH \
+PATH=/home/thoalst/ffmpeg-8.0/bin:$PATH \
+python scripts/visualization/side_by_side_videos.py \
+  --video-1 /mnt/vrdata/test/girl2_depth.mp4 \
+  --video-2 /mnt/vrdata/test/girl2_ssm.mp4 \
+  --out-dir /mnt/vrdata/test
 ```
 
 Project Title:
@@ -169,17 +191,8 @@ SSM refiner pipeline commands:
 
 Prereqs:
 ```shell
-# Run the ConfidenceNet precompute steps above on the same sequences (DepthPro + geometry + confidence labels).
-```
-
-Precompute SSM inputs (corpus-level, optional but recommended):
-```shell
-source .venv/bin/activate
-
-# Writes to <seq>/ssm/ and is consumed only when you pass --use-precomputed-ssm at train/eval time.
-# Edit configs/ssm/precompute.yaml to point at your prepared roots and precompute flags.
-python scripts/ssm/precompute_ssm_corpus.py \
-  --config configs/ssm/precompute.yaml
+# Ensure ConfidenceNet is trained + calibrated, then precompute ConfidenceNet predictions
+# for the same sequences used by SSM (writes confidence/pred).
 ```
 
 Build joint ssm manifests (Hypersim + TartanAir v2):
@@ -207,14 +220,35 @@ python scripts/ssm/build_joint_ssm_manifest.py \
   --shuffle-seed 0
 ```
 
+Precompute ConfidenceNet predictions (SSM inputs):
+```shell
+source .venv/bin/activate
+
+# Writes confidence/pred for train/val/test manifests.
+python scripts/confidence/precompute_confidence_predictions_splits.py \
+  --manifest-template manifests/ssm/hypersim_tartanair_ssm_{split}.json \
+  --splits train,val,test
+```
+
+Precompute SSM inputs (corpus-level, optional but recommended):
+```shell
+source .venv/bin/activate
+
+# Writes to <seq>/ssm/ and is consumed only when you pass --use-precomputed-ssm at train/eval time.
+# Edit configs/ssm/precompute.yaml to point at your prepared roots and precompute flags.
+# confidence_subdir should be set to "pred" to consume ConfidenceNet predictions.
+python scripts/ssm/precompute_ssm_corpus.py \
+  --config configs/ssm/precompute.yaml
+```
+
 Train (joint Hypersim + TartanAir v2, multi-sequence):
 ```shell
 source .venv/bin/activate
 
 # Prefer joint training over sequential fine-tuning unless you explicitly want domain adaptation.
-# Edit configs/ssm/train.yaml if you change manifest paths or training hyperparameters.
+# Edit configs/ssm/train_tuned.yaml if you change manifest paths or training hyperparameters.
 python scripts/ssm/train_ssm_refiner_streaming.py \
-  --config configs/ssm/train.yaml
+  --config configs/ssm/train_tuned.yaml
 ```
 
 Evaluate (manifest-driven):
@@ -225,13 +259,3 @@ source .venv/bin/activate
 python scripts/ssm/eval_ssm_refiner.py \
   --config configs/ssm/eval.yaml
 ```
-
-(.venv) thoalst@computer:/mnt/vrdata/ml-depth-pro$ python scripts/ssm/eval_ssm_refiner.py --config configs/ssm/eval.yaml
-Evaluating sequences: 100%|██████████████████████████| 26/26 [44:54<00:00, 103.62s/it]
-Wrote metrics to reports/ssm/metrics_val.json
-Wrote per-sequence metrics to reports/ssm/metrics_val_per_sequence.json
-(.venv) thoalst@computer:/mnt/vrdata/ml-depth-pro$ 
-
-
-
-

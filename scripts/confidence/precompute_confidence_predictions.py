@@ -1,0 +1,372 @@
+"""Precompute ConfidenceNet predictions for prepared sequences."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import pathlib
+from dataclasses import dataclass
+import contextlib
+from pathlib import Path
+from typing import Dict, List, Optional, Sequence, Tuple
+
+import numpy as np
+import torch
+from PIL import Image
+from tqdm import tqdm
+
+from confidence.network.confidence_net import ConfidenceNet, ConfidenceNetConfig
+from confidence.utils.conf_calibration import apply_calibration
+from confidence.utils.conf_features import build_confidence_feature_stack
+
+
+@dataclass(frozen=True)
+class SequenceSpec:
+    name: str
+    rgb_dir: Path
+    depthpro_dir: Path
+    confidence_dir: Path
+    prefix: str
+
+
+@dataclass
+class FrameData:
+    rgb: torch.Tensor
+    invdepth: torch.Tensor
+
+
+def _list_rgb(rgb_dir: Path) -> List[Path]:
+    exts = {".png", ".jpg", ".jpeg"}
+    files = sorted([p for p in rgb_dir.iterdir() if p.suffix.lower() in exts])
+    if not files:
+        raise ValueError(f"No RGB frames found in {rgb_dir}")
+    return files
+
+
+def _load_rgb(path: Path) -> torch.Tensor:
+    arr = np.array(Image.open(path).convert("RGB"), copy=True)
+    return torch.from_numpy(arr).permute(2, 0, 1).float().div_(255.0)
+
+
+def _load_depth(path: Path) -> np.ndarray:
+    if path.suffix.lower() == ".npy":
+        return np.load(path).astype(np.float32)
+    if path.suffix.lower() == ".npz":
+        with np.load(path) as data:
+            return data[list(data.files)[0]].astype(np.float32)
+    arr = np.array(Image.open(path), dtype=np.float32)
+    return arr
+
+
+def _load_invdepth(depthpro_dir: Path, prefix: str, idx: int) -> torch.Tensor:
+    inv_path = depthpro_dir / "invdepth" / f"{prefix}_invdepth_{idx:06d}.npy"
+    if inv_path.exists():
+        inv = np.load(inv_path).astype(np.float32)
+        return torch.from_numpy(inv)
+    depth_path = depthpro_dir / f"{prefix}_depth_{idx:06d}.npy"
+    if not depth_path.exists():
+        raise FileNotFoundError(f"Missing DepthPro depth: {depth_path}")
+    depth = _load_depth(depth_path)
+    inv = np.zeros_like(depth, dtype=np.float32)
+    valid = np.isfinite(depth) & (depth > 0)
+    inv[valid] = 1.0 / (depth[valid] + 1e-8)
+    return torch.from_numpy(inv)
+
+
+def _parse_manifest(path: Path) -> List[SequenceSpec]:
+    data = json.loads(path.read_text())
+    entries = data.get("sequences", data)
+    if not isinstance(entries, list):
+        raise ValueError("Manifest must be a list or contain a 'sequences' list.")
+    specs: List[SequenceSpec] = []
+    for entry in entries:
+        rgb_dir = Path(entry["rgb_dir"])
+        depthpro_dir = Path(entry["depthpro_dir"])
+        confidence_dir = Path(entry.get("confidence_dir", rgb_dir.parent / "confidence"))
+        prefix = entry.get("prefix", "mono")
+        specs.append(
+            SequenceSpec(
+                name=entry.get("name", rgb_dir.parent.name),
+                rgb_dir=rgb_dir,
+                depthpro_dir=depthpro_dir,
+                confidence_dir=confidence_dir,
+                prefix=prefix,
+            )
+        )
+    return specs
+
+
+def _load_calibration(path: Optional[Path], eu_log_eps: float) -> Dict[str, object]:
+    if path is None:
+        return {"eu_log_eps": eu_log_eps}
+    if not path.exists():
+        print(f"Calibration not found: {path}. Using default EU conversion.")
+        return {"eu_log_eps": eu_log_eps}
+    calib = json.loads(path.read_text())
+    if "eu_log_eps" not in calib:
+        calib["eu_log_eps"] = eu_log_eps
+    return calib
+
+
+def _resolve_coordconv_flags(
+    cfg: ConfidenceNetConfig,
+    coordconv: bool,
+    coordconv_r: bool,
+) -> Tuple[bool, bool]:
+    add_coord_channels = coordconv or cfg.in_channels > 10
+    add_coord_r = coordconv_r or cfg.in_channels == 13
+    expected = 10 + (2 if add_coord_channels else 0) + (1 if add_coord_r else 0)
+    if expected != cfg.in_channels:
+        raise SystemExit(
+            f"CoordConv flags imply {expected} input channels, but checkpoint expects {cfg.in_channels}."
+        )
+    return add_coord_channels, add_coord_r
+
+
+def _save_outputs(
+    out_dir: Path,
+    prefix: str,
+    frame_idx: int,
+    outputs: Dict[str, torch.Tensor],
+    *,
+    skip_existing: bool,
+) -> None:
+    paths = {
+        "c_depth": out_dir / f"{prefix}_c_depth_{frame_idx:06d}.npy",
+        "c_covis": out_dir / f"{prefix}_c_covis_{frame_idx:06d}.npy",
+        "e_u": out_dir / f"{prefix}_e_u_{frame_idx:06d}.npy",
+    }
+    if skip_existing and all(p.exists() for p in paths.values()):
+        return
+    for key, path in paths.items():
+        value = outputs[key].float().detach().cpu().numpy().astype(np.float32)
+        np.save(path, value)
+
+
+def _iter_sequences(args: argparse.Namespace) -> List[SequenceSpec]:
+    if args.manifest:
+        return _parse_manifest(args.manifest)
+    if args.seq_dir is None:
+        raise SystemExit("Provide --seq-dir or --manifest.")
+    seq_dir = args.seq_dir
+    return [
+        SequenceSpec(
+            name=seq_dir.name,
+            rgb_dir=seq_dir / "image",
+            depthpro_dir=seq_dir / "depthpro",
+            confidence_dir=seq_dir / "confidence",
+            prefix=args.prefix,
+        )
+    ]
+
+
+def _load_frame(rgb_paths: Sequence[Path], idx: int, depthpro_dir: Path, prefix: str, device: torch.device) -> FrameData:
+    rgb = _load_rgb(rgb_paths[idx]).to(device)
+    invdepth = _load_invdepth(depthpro_dir, prefix, idx).to(device)
+    return FrameData(rgb=rgb, invdepth=invdepth)
+
+
+def _prepare_features(
+    prev: FrameData,
+    curr: FrameData,
+    nxt: FrameData,
+    *,
+    rho_scale: float,
+    local_norm_ksize: int,
+    add_coord_channels: bool,
+    add_coord_r: bool,
+) -> torch.Tensor:
+    feats = build_confidence_feature_stack(
+        inv_prev=prev.invdepth,
+        inv_t=curr.invdepth,
+        inv_next=nxt.invdepth,
+        rgb_prev=prev.rgb,
+        rgb_t=curr.rgb,
+        rgb_next=nxt.rgb,
+        rho_scale=rho_scale,
+        local_norm_ksize=local_norm_ksize,
+        add_coord_channels=add_coord_channels,
+        add_coord_r=add_coord_r,
+    )
+    return feats.unsqueeze(0)
+
+
+def _process_sequence(
+    spec: SequenceSpec,
+    *,
+    model: ConfidenceNet,
+    calib: Dict[str, object],
+    device: torch.device,
+    autocast_dtype: Optional[torch.dtype],
+    args: argparse.Namespace,
+) -> None:
+    if not spec.rgb_dir.exists():
+        raise SystemExit(f"Missing {spec.rgb_dir}")
+    if not spec.depthpro_dir.exists():
+        raise SystemExit(f"Missing {spec.depthpro_dir}")
+    out_dir = args.out_dir or (spec.confidence_dir / args.out_subdir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    rgb_paths = _list_rgb(spec.rgb_dir)
+    n_frames = len(rgb_paths)
+    if args.max_frames > 0:
+        n_frames = min(n_frames, args.max_frames)
+    if n_frames == 0:
+        return
+
+    prev_frame = _load_frame(rgb_paths, 0, spec.depthpro_dir, spec.prefix, device)
+    curr_frame = prev_frame
+    if n_frames > 1:
+        next_frame = _load_frame(rgb_paths, 1, spec.depthpro_dir, spec.prefix, device)
+    else:
+        next_frame = curr_frame
+
+    pending_feats: List[torch.Tensor] = []
+    pending_ids: List[int] = []
+    batch_size = max(1, int(args.batch_size))
+
+    if autocast_dtype is not None:
+        autocast_ctx = torch.autocast(device_type=device.type, dtype=autocast_dtype)
+    else:
+        autocast_ctx = contextlib.nullcontext()
+
+    def _flush() -> None:
+        if not pending_feats:
+            return
+        feats = torch.cat(pending_feats, dim=0)
+        with torch.inference_mode():
+            with autocast_ctx:
+                out = model(feats)
+        out = apply_calibration(out, calib)
+        for b, frame_idx in enumerate(pending_ids):
+            outputs = {
+                "c_depth": out["c_depth"][b, 0],
+                "c_covis": out["c_covis"][b, 0],
+                "e_u": out["e_u"][b, 0],
+            }
+            _save_outputs(
+                out_dir,
+                spec.prefix,
+                frame_idx,
+                outputs,
+                skip_existing=bool(args.skip_existing),
+            )
+        pending_feats.clear()
+        pending_ids.clear()
+
+    for idx in tqdm(range(n_frames), desc=f"Predict {spec.name}", leave=False):
+        prev = prev_frame
+        curr = curr_frame
+        nxt = next_frame
+
+        feats = _prepare_features(
+            prev,
+            curr,
+            nxt,
+            rho_scale=args.rho_scale,
+            local_norm_ksize=args.local_norm_ksize,
+            add_coord_channels=args.add_coord_channels,
+            add_coord_r=args.add_coord_r,
+        )
+        pending_feats.append(feats)
+        pending_ids.append(idx)
+        if len(pending_feats) >= batch_size:
+            _flush()
+
+        prev_frame = curr_frame
+        curr_frame = next_frame
+        next_idx = idx + 2
+        if next_idx < n_frames:
+            next_frame = _load_frame(rgb_paths, next_idx, spec.depthpro_dir, spec.prefix, device)
+        else:
+            next_frame = curr_frame
+
+    _flush()
+
+
+def parse_args() -> argparse.Namespace:
+    p = argparse.ArgumentParser(description="Precompute ConfidenceNet predicted outputs.")
+    p.add_argument("--seq-dir", type=Path, help="Prepared sequence root directory.")
+    p.add_argument("--manifest", type=Path, help="Manifest JSON listing sequences.")
+    p.add_argument("--prefix", default="mono")
+    p.add_argument("--out-dir", type=Path, help="Override output directory (single sequence only).")
+    p.add_argument("--out-subdir", default="pred", help="Subdir under confidence/ for outputs.")
+    p.add_argument(
+        "--ckpt",
+        type=Path,
+        default=Path("checkpoints/confidence/confnet_epoch004.pt"),
+        help="ConfidenceNet checkpoint.",
+    )
+    p.add_argument(
+        "--calibration",
+        type=Path,
+        default=Path("calibrations/confidence.json"),
+        help="Calibration JSON (set to empty to disable).",
+    )
+    p.add_argument("--device", type=str, default="cuda" if torch.cuda.is_available() else "cpu")
+    p.add_argument(
+        "--precision",
+        default="auto",
+        choices=["auto", "float32", "bfloat16", "float16"],
+        help="Autocast precision for ConfidenceNet inference.",
+    )
+    p.add_argument("--rho-scale", type=float, default=2.0)
+    p.add_argument("--local-norm-ksize", type=int, default=5)
+    p.add_argument("--coordconv", action="store_true")
+    p.add_argument("--coordconv-r", action="store_true")
+    p.add_argument("--batch-size", type=int, default=1)
+    p.add_argument("--max-frames", type=int, default=0)
+    p.add_argument("--skip-existing", action="store_true")
+    p.add_argument("--eu-log-eps", type=float, default=1e-3)
+    return p.parse_args()
+
+
+def main() -> None:
+    args = parse_args()
+    if args.manifest is not None and args.out_dir is not None:
+        raise SystemExit("--out-dir cannot be used with --manifest.")
+    device = torch.device(args.device)
+    prec_map = {
+        "float32": torch.float32,
+        "bfloat16": torch.bfloat16,
+        "float16": torch.float16,
+    }
+    if args.precision == "auto":
+        autocast_dtype = torch.bfloat16 if device.type == "cuda" else None
+    elif args.precision == "float32":
+        autocast_dtype = None
+    else:
+        autocast_dtype = prec_map[args.precision]
+    if device.type != "cuda" and autocast_dtype == torch.float16:
+        raise SystemExit("float16 autocast is only supported on CUDA devices.")
+
+    if hasattr(torch.serialization, "safe_globals"):
+        with torch.serialization.safe_globals([ConfidenceNetConfig, pathlib.PosixPath, pathlib.WindowsPath]):
+            ckpt = torch.load(args.ckpt, map_location="cpu", weights_only=False)
+    else:
+        ckpt = torch.load(args.ckpt, map_location="cpu")
+    conf_cfg = ckpt.get("config", ConfidenceNetConfig())
+    args.add_coord_channels, args.add_coord_r = _resolve_coordconv_flags(
+        conf_cfg, args.coordconv, args.coordconv_r
+    )
+    model = ConfidenceNet(conf_cfg).to(device)
+    model.load_state_dict(ckpt["model"], strict=True)
+    model.eval()
+
+    calib_path = args.calibration if args.calibration and str(args.calibration) else None
+    calib = _load_calibration(calib_path, args.eu_log_eps)
+
+    sequences = _iter_sequences(args)
+    for spec in tqdm(sequences, desc="Sequences"):
+        _process_sequence(
+            spec,
+            model=model,
+            calib=calib,
+            device=device,
+            autocast_dtype=autocast_dtype,
+            args=args,
+        )
+
+
+if __name__ == "__main__":
+    main()

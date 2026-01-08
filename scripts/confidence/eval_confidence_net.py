@@ -9,7 +9,7 @@ import json
 import random
 import sys
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple, TypedDict, cast
 
 import numpy as np
 import torch
@@ -358,6 +358,11 @@ class ReservoirSampler:
             self.unc_depth = np.empty(self.capacity, dtype=np.float32)
             self.tgts_eu = np.empty(self.capacity, dtype=np.float32)
             self.preds_eu = np.empty(self.capacity, dtype=np.float32)
+        else:
+            self.erho = np.empty(0, dtype=np.float32)
+            self.unc_depth = np.empty(0, dtype=np.float32)
+            self.tgts_eu = np.empty(0, dtype=np.float32)
+            self.preds_eu = np.empty(0, dtype=np.float32)
 
     def update(
         self,
@@ -414,6 +419,39 @@ class ReservoirSampler:
             self.tgts_eu[unique] = tgts_eu[src]
             self.preds_eu[unique] = preds_eu[src]
         self.seen += remaining
+
+
+class PerDatasetState(TypedDict):
+    ece_depth: StreamingECE
+    ece_covis: StreamingECE
+    brier_depth: StreamingBrier
+    brier_covis: StreamingBrier
+    pixels: int
+    total_count: int
+    warp_count: int
+    eu_warp_sum: float
+    eu_nowarp_sum: float
+    eu_warp_count: int
+    eu_nowarp_count: int
+    covis_warp_sum: float
+    covis_warp_count: int
+    reservoir: ReservoirSampler
+
+
+class PerSequenceState(TypedDict):
+    ece_depth: StreamingECE
+    ece_covis: StreamingECE
+    brier_depth: StreamingBrier
+    brier_covis: StreamingBrier
+    pixels: int
+
+
+class PerSequenceMetricEntry(TypedDict):
+    dataset: str
+    sequence: str
+    ece: Dict[str, float]
+    brier: Dict[str, float]
+    pixels: int
 
 
 def main() -> None:
@@ -478,7 +516,7 @@ def main() -> None:
     brier_depth = StreamingBrier()
     brier_covis = StreamingBrier()
     reservoir = ReservoirSampler(max_pixels, rng)
-    per_dataset: Dict[str, Dict[str, object]] = {}
+    per_dataset: Dict[str, PerDatasetState] = {}
     dataset_keys: Optional[List[str]] = None
     if isinstance(dataset, MultiSequenceConfidenceDataset):
         dataset_keys = list(dataset.dataset_keys)
@@ -500,7 +538,7 @@ def main() -> None:
                 "covis_warp_count": 0,
                 "reservoir": ReservoirSampler(max_pixels, np.random.default_rng(dataset_seed)),
             }
-    per_sequence: Dict[int, Dict[str, object]] = {}
+    per_sequence: Dict[int, PerSequenceState] = {}
     sequence_names: Dict[int, Tuple[str, str]] = {}
     if isinstance(dataset, MultiSequenceConfidenceDataset):
         for seq_id, meta in enumerate(dataset._meta):  # type: ignore[attr-defined]
@@ -513,13 +551,20 @@ def main() -> None:
                 "pixels": 0,
             }
 
-    hist_edges = None
-    hist_counts = None
+    hist_edges: Optional[np.ndarray] = None
+    hist_counts: Optional[np.ndarray] = None
     if args.hist_bins > 0:
         hist_edges = np.linspace(0.0, 1.0, args.hist_bins + 1)
         hist_counts = np.zeros(args.hist_bins, dtype=np.int64)
 
     sweep_thresholds = _build_sweep_thresholds(args)
+    sweep_warp_count = np.zeros(0, dtype=np.int64)
+    sweep_eu_warp_sum = np.zeros(0, dtype=np.float64)
+    sweep_eu_nowarp_sum = np.zeros(0, dtype=np.float64)
+    sweep_eu_warp_count = np.zeros(0, dtype=np.int64)
+    sweep_eu_nowarp_count = np.zeros(0, dtype=np.int64)
+    sweep_covis_sum = np.zeros(0, dtype=np.float64)
+    sweep_covis_count = np.zeros(0, dtype=np.int64)
     if sweep_thresholds.size > 0:
         sweep_warp_count = np.zeros(sweep_thresholds.size, dtype=np.int64)
         sweep_eu_warp_sum = np.zeros(sweep_thresholds.size, dtype=np.float64)
@@ -698,13 +743,13 @@ def main() -> None:
         sys.stdout.write("\n")
         sys.stdout.flush()
 
-    metrics: Dict[str, object] = {}
+    metrics: Dict[str, Any] = {}
     ece_stats: Dict[str, List[Dict[str, float]]] = {}
     per_dataset_stats: Dict[str, Dict[str, List[Dict[str, float]]]] = {}
-    erho = None
-    unc_depth = None
-    tgts_eu = None
-    preds_eu = None
+    erho: Optional[np.ndarray] = None
+    unc_depth: Optional[np.ndarray] = None
+    tgts_eu: Optional[np.ndarray] = None
+    preds_eu: Optional[np.ndarray] = None
     if total_count > 0:
         ece_depth_val, stats_depth = ece_depth.compute()
         ece_covis_val, stats_covis = ece_covis.compute()
@@ -735,7 +780,7 @@ def main() -> None:
             for key, per in per_dataset.items():
                 ece_depth_val, stats_depth = per["ece_depth"].compute()
                 ece_covis_val, stats_covis = per["ece_covis"].compute()
-                entry: Dict[str, object] = {
+                dataset_entry: Dict[str, object] = {
                     "ece": {"c_depth": ece_depth_val, "c_covis": ece_covis_val},
                     "brier": {
                         "c_depth": per["brier_depth"].compute(),
@@ -743,9 +788,9 @@ def main() -> None:
                     },
                     "pixels": int(per["pixels"]),
                 }
-                total = int(per.get("total_count", 0))
+                total = int(per["total_count"])
                 if total > 0:
-                    entry["vr_proxy"] = {
+                    dataset_entry["vr_proxy"] = {
                         "c_final_threshold": float(args.c_final_threshold),
                         "warp_fraction": float(per["warp_count"]) / float(total),
                         "mean_eu_warp": float(per["eu_warp_sum"]) / float(max(1, per["eu_warp_count"])),
@@ -753,22 +798,22 @@ def main() -> None:
                         "mean_covis_in_warp": float(per["covis_warp_sum"])
                         / float(max(1, per["covis_warp_count"])),
                     }
-                reservoir_ds = per.get("reservoir")
-                if reservoir_ds is not None and reservoir_ds.size > 0:
+                reservoir_ds = per["reservoir"]
+                if reservoir_ds.size > 0:
                     erho_ds = reservoir_ds.erho[: reservoir_ds.size]
                     unc_depth_ds = reservoir_ds.unc_depth[: reservoir_ds.size]
                     tgts_eu_ds = reservoir_ds.tgts_eu[: reservoir_ds.size]
                     preds_eu_ds = reservoir_ds.preds_eu[: reservoir_ds.size]
                     mask_flat = np.ones_like(erho_ds, dtype=bool)
-                    entry["ause"] = {
+                    dataset_entry["ause"] = {
                         "E_rho": ause(erho_ds, unc_depth_ds, mask_flat),
                         "E_u": ause(tgts_eu_ds, preds_eu_ds, mask_flat),
                     }
-                per_dataset_metrics[key] = entry
+                per_dataset_metrics[key] = dataset_entry
                 per_dataset_stats[key] = {"c_depth": stats_depth, "c_covis": stats_covis}
             metrics["per_dataset"] = per_dataset_metrics
         if per_sequence:
-            per_sequence_metrics: Dict[str, Dict[str, object]] = {}
+            per_sequence_metrics: Dict[str, PerSequenceMetricEntry] = {}
             for seq_id, per in per_sequence.items():
                 dataset_key, sequence_key = sequence_names.get(seq_id, ("dataset", f"seq_{seq_id}"))
                 name_key = f"{dataset_key}:{sequence_key}"
@@ -816,7 +861,13 @@ def main() -> None:
                     "warp_fraction": sweep_metrics[best_idx]["warp_fraction"],
                 }
 
-    if erho is not None and (args.curves_out or args.plot_dir):
+    if (
+        erho is not None
+        and unc_depth is not None
+        and tgts_eu is not None
+        and preds_eu is not None
+        and (args.curves_out or args.plot_dir)
+    ):
         mask_flat = np.ones_like(erho, dtype=bool)
         fracs_erho, curve_erho = sparsification_curve(erho, unc_depth, mask_flat)
         _, oracle_erho = sparsification_curve(erho, erho, mask_flat)
@@ -862,7 +913,7 @@ def main() -> None:
                     args.plot_bins,
                 )
 
-    if args.plot_dir and hist_counts is not None and hist_counts.sum() > 0:
+    if args.plot_dir and hist_edges is not None and hist_counts is not None and hist_counts.sum() > 0:
         plot_dir = args.plot_dir
         _plot_histogram(hist_edges, hist_counts, plot_dir / "hist_c_final.png", "c_final")
 
@@ -884,19 +935,21 @@ def main() -> None:
     if per_seq_csv and metrics.get("per_sequence"):
         per_seq_csv.parent.mkdir(parents=True, exist_ok=True)
         rows = []
-        per_sequence_metrics = metrics.get("per_sequence", {})
-        for sequence_key in sorted(per_sequence_metrics.keys()):
-            entry = per_sequence_metrics[sequence_key]
+        per_sequence_metrics_out = cast(Dict[str, PerSequenceMetricEntry], metrics.get("per_sequence", {}))
+        for sequence_key in sorted(per_sequence_metrics_out.keys()):
+            seq_entry = per_sequence_metrics_out[sequence_key]
+            ece_entry = seq_entry["ece"]
+            brier_entry = seq_entry["brier"]
             rows.append(
                 {
-                    "dataset": entry.get("dataset"),
-                    "sequence": entry.get("sequence"),
+                    "dataset": seq_entry["dataset"],
+                    "sequence": seq_entry["sequence"],
                     "sequence_key": sequence_key,
-                    "pixels": entry.get("pixels"),
-                    "ece_c_depth": entry.get("ece", {}).get("c_depth"),
-                    "ece_c_covis": entry.get("ece", {}).get("c_covis"),
-                    "brier_c_depth": entry.get("brier", {}).get("c_depth"),
-                    "brier_c_covis": entry.get("brier", {}).get("c_covis"),
+                    "pixels": seq_entry["pixels"],
+                    "ece_c_depth": ece_entry["c_depth"],
+                    "ece_c_covis": ece_entry["c_covis"],
+                    "brier_c_depth": brier_entry["c_depth"],
+                    "brier_c_covis": brier_entry["c_covis"],
                 }
             )
         if rows:

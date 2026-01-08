@@ -11,3 +11,4 @@ state_decay_interval: 256
 weight_by: frames
 out: reports/ssm/metrics_val.json
 per_seq_out: reports/ssm/metrics_val_per_sequence.json
+confidence_subdir: pred

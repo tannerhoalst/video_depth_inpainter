@@ -4,7 +4,7 @@ root:
 pattern: "*"
 workers: 4
 prefix: mono
-confidence_subdir: labels
+confidence_subdir: pred
 rho_diff_scale: 0.1
 compute_r_warp: true
 compute_f_flicker: true
