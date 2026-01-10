@@ -175,6 +175,7 @@ def process_dataset_dir(
     model: depth_pro.DepthPro,
     autocast_dtype: torch.dtype,
     device: torch.device,
+    progress: Optional[object] = None,
 ) -> None:
     if args.format != "npy":
         raise ValueError("Dataset mode supports only --format npy.")
@@ -225,10 +226,13 @@ def process_dataset_dir(
                 mask = (np.isfinite(gt_depth) & (gt_depth > 0)).astype(np.uint8)
                 np.save(mask_dir / f"{args.prefix}_m_gt_{idx:06d}.npy", mask)
 
-        if (idx + 1) % 50 == 0:
+        if progress is not None:
+            progress.update(1)
+        elif (idx + 1) % 50 == 0:
             print(f"Processed {idx+1}/{len(rgb_paths)} frames", end="\r")
 
-    print(f"Finished dataset mode: {len(rgb_paths)} frames → {depth_dir}")
+    if progress is None:
+        print(f"Finished dataset mode: {len(rgb_paths)} frames → {depth_dir}")
 
 
 def remux_raw_to_mp4(raw_path: Path, mp4_path: Path, codec: str) -> bool:

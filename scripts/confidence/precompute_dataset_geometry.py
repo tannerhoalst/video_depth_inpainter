@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import List, Optional, Tuple
 
 import numpy as np
+from tqdm import tqdm
 
 
 def parse_args() -> argparse.Namespace:
@@ -216,18 +217,32 @@ def project_and_mask(
     u = K[0, 0] * x + K[0, 2]
     v = K[1, 1] * y + K[1, 2]
 
-    in_bounds_float = (u >= 0.0) & (u <= (W - 1)) & (v >= 0.0) & (v <= (H - 1))
-    u_int = np.round(u).astype(np.int32)
-    v_int = np.round(v).astype(np.int32)
-    in_bounds_int = (u_int >= 0) & (u_int < W) & (v_int >= 0) & (v_int < H)
-    in_bounds = in_bounds_float & in_bounds_int
-    if not np.any(in_bounds):
+    finite = np.isfinite(u) & np.isfinite(v)
+    if not np.any(finite):
         vis = np.zeros((H, W), dtype=np.uint8) if return_vis else None
         return np.zeros((H, W), dtype=np.uint8), vis
 
-    u_int = u_int[in_bounds]
-    v_int = v_int[in_bounds]
-    z_keep = z_valid[in_bounds]
+    u = u[finite]
+    v = v[finite]
+    z_valid = z_valid[finite]
+
+    in_bounds_float = (u >= 0.0) & (u <= (W - 1)) & (v >= 0.0) & (v <= (H - 1))
+    if not np.any(in_bounds_float):
+        vis = np.zeros((H, W), dtype=np.uint8) if return_vis else None
+        return np.zeros((H, W), dtype=np.uint8), vis
+
+    u_round = np.round(u[in_bounds_float]).astype(np.int32)
+    v_round = np.round(v[in_bounds_float]).astype(np.int32)
+    z_keep = z_valid[in_bounds_float]
+
+    in_bounds_int = (u_round >= 0) & (u_round < W) & (v_round >= 0) & (v_round < H)
+    if not np.any(in_bounds_int):
+        vis = np.zeros((H, W), dtype=np.uint8) if return_vis else None
+        return np.zeros((H, W), dtype=np.uint8), vis
+
+    u_int = u_round[in_bounds_int]
+    v_int = v_round[in_bounds_int]
+    z_keep = z_keep[in_bounds_int]
 
     flat_idx = v_int * W + u_int
     depth_curr_flat = depth_curr.reshape(-1)
@@ -286,87 +301,139 @@ def compute_covisibility(
 # ---------- Main ----------
 
 
-def main() -> None:
-    args = parse_args()
-    depth_files = list_depth_files(args.depth_dir)
-    K = load_intrinsics(args)
-    poses = load_poses(args, n=len(depth_files))
+def precompute_geometry(
+    *,
+    depth_dir: Path,
+    poses: np.ndarray,
+    K: np.ndarray,
+    out_dir: Path,
+    prefix: str = "mono",
+    also_next: bool = False,
+    occlusion_tol: float = 0.01,
+    min_depth: float = 1e-4,
+    hypersim_convention: bool = False,
+    camera_forward_neg_z: bool = False,
+    depth_is_euclidean: bool = False,
+    save_vis: bool = True,
+    progress: Optional[tqdm] = None,
+    progress_desc: Optional[str] = None,
+) -> None:
+    depth_files = list_depth_files(depth_dir)
 
-    out_masks = args.out_dir / "masks"
+    out_masks = out_dir / "masks"
     out_masks.mkdir(parents=True, exist_ok=True)
     out_vis = None
-    save_vis = not args.no_vis_discontinuity
     if save_vis:
-        out_vis = args.out_dir / "vis"
+        out_vis = out_dir / "vis"
         out_vis.mkdir(parents=True, exist_ok=True)
 
-    if poses is None:
-        raise SystemExit("Poses are required to compute covisibility masks.")
-
-    # Ensure float32
     K = K.astype(np.float32)
     poses = poses.astype(np.float32)
     K_inv = np.linalg.inv(K).astype(np.float32)
 
-    camera_forward_neg_z = bool(args.camera_forward_neg_z or args.hypersim_convention)
-    depth_is_euclidean = bool(args.depth_is_euclidean or args.hypersim_convention)
+    camera_forward_neg_z = bool(camera_forward_neg_z or hypersim_convention)
+    depth_is_euclidean = bool(depth_is_euclidean or hypersim_convention)
 
     if camera_forward_neg_z:
         poses = _apply_camera_convention(poses)
 
     ray_norm = None
+    total = max(0, len(depth_files) - 1)
 
-    for i in range(1, len(depth_files)):
-        depth_prev = load_depth(depth_files[i - 1]).astype(np.float32)
-        depth_curr = load_depth(depth_files[i]).astype(np.float32)
-        if depth_is_euclidean:
-            if ray_norm is None or ray_norm.shape != depth_prev.shape:
-                ray_norm = _ray_norm_map(K_inv, depth_prev.shape[0], depth_prev.shape[1])
-            depth_prev = _euclidean_to_planar(depth_prev, ray_norm, args.min_depth)
-            if ray_norm.shape != depth_curr.shape:
-                ray_norm = _ray_norm_map(K_inv, depth_curr.shape[0], depth_curr.shape[1])
-            depth_curr = _euclidean_to_planar(depth_curr, ray_norm, args.min_depth)
-        T_prev_to_curr = compute_rel(poses[i - 1], poses[i])
-
-        m_prev, vis_prev = compute_covisibility(
-            depth_prev,
-            depth_curr,
-            T_prev_to_curr,
-            K,
-            min_depth=args.min_depth,
-            occlusion_tol=args.occlusion_tol,
-            K_inv=K_inv,
-            return_vis=save_vis,
+    if progress is None:
+        desc = progress_desc or f"{depth_dir.parent.name}"
+        frame_iter = tqdm(
+            range(1, len(depth_files)),
+            desc=desc,
+            unit="frame",
+            position=0,
+            leave=False,
+            dynamic_ncols=True,
         )
-        np.save(out_masks / f"{args.prefix}_m_covis_prev_{i:06d}.npy", m_prev)
-        if save_vis and out_vis is not None and vis_prev is not None:
-            np.save(out_vis / f"{args.prefix}_vis_disc_prev_{i:06d}.npy", vis_prev)
+        owns_progress = True
+    else:
+        if progress_desc:
+            progress.set_description(progress_desc)
+        progress.reset(total=total)
+        frame_iter = range(1, len(depth_files))
+        owns_progress = False
 
-        if args.also_next and i < len(depth_files) - 1:
-            T_next_to_curr = compute_rel(poses[i + 1], poses[i])
-            depth_next = load_depth(depth_files[i + 1]).astype(np.float32)
+    try:
+        for i in frame_iter:
+            depth_prev = load_depth(depth_files[i - 1]).astype(np.float32)
+            depth_curr = load_depth(depth_files[i]).astype(np.float32)
             if depth_is_euclidean:
-                if ray_norm is None or ray_norm.shape != depth_next.shape:
-                    ray_norm = _ray_norm_map(K_inv, depth_next.shape[0], depth_next.shape[1])
-                depth_next = _euclidean_to_planar(depth_next, ray_norm, args.min_depth)
-            m_next, vis_next = compute_covisibility(
-                depth_next,
+                if ray_norm is None or ray_norm.shape != depth_prev.shape:
+                    ray_norm = _ray_norm_map(K_inv, depth_prev.shape[0], depth_prev.shape[1])
+                depth_prev = _euclidean_to_planar(depth_prev, ray_norm, min_depth)
+                if ray_norm.shape != depth_curr.shape:
+                    ray_norm = _ray_norm_map(K_inv, depth_curr.shape[0], depth_curr.shape[1])
+                depth_curr = _euclidean_to_planar(depth_curr, ray_norm, min_depth)
+            T_prev_to_curr = compute_rel(poses[i - 1], poses[i])
+
+            m_prev, vis_prev = compute_covisibility(
+                depth_prev,
                 depth_curr,
-                T_next_to_curr,
+                T_prev_to_curr,
                 K,
-                min_depth=args.min_depth,
-                occlusion_tol=args.occlusion_tol,
+                min_depth=min_depth,
+                occlusion_tol=occlusion_tol,
                 K_inv=K_inv,
                 return_vis=save_vis,
             )
-            np.save(out_masks / f"{args.prefix}_m_covis_next_{i:06d}.npy", m_next)
-            if save_vis and out_vis is not None and vis_next is not None:
-                np.save(out_vis / f"{args.prefix}_vis_disc_next_{i:06d}.npy", vis_next)
+            np.save(out_masks / f"{prefix}_m_covis_prev_{i:06d}.npy", m_prev)
+            if save_vis and out_vis is not None and vis_prev is not None:
+                np.save(out_vis / f"{prefix}_vis_disc_prev_{i:06d}.npy", vis_prev)
 
-        if i % 20 == 0:
-            print(f"Processed {i}/{len(depth_files)-1} masks", end="\r")
+            if also_next and i < len(depth_files) - 1:
+                T_next_to_curr = compute_rel(poses[i + 1], poses[i])
+                depth_next = load_depth(depth_files[i + 1]).astype(np.float32)
+                if depth_is_euclidean:
+                    if ray_norm is None or ray_norm.shape != depth_next.shape:
+                        ray_norm = _ray_norm_map(K_inv, depth_next.shape[0], depth_next.shape[1])
+                    depth_next = _euclidean_to_planar(depth_next, ray_norm, min_depth)
+                m_next, vis_next = compute_covisibility(
+                    depth_next,
+                    depth_curr,
+                    T_next_to_curr,
+                    K,
+                    min_depth=min_depth,
+                    occlusion_tol=occlusion_tol,
+                    K_inv=K_inv,
+                    return_vis=save_vis,
+                )
+                np.save(out_masks / f"{prefix}_m_covis_next_{i:06d}.npy", m_next)
+                if save_vis and out_vis is not None and vis_next is not None:
+                    np.save(out_vis / f"{prefix}_vis_disc_next_{i:06d}.npy", vis_next)
+            if progress is not None:
+                progress.update(1)
+    finally:
+        if owns_progress:
+            frame_iter.close()
 
-    print(f"Wrote covisibility masks to {out_masks}")
+
+def main() -> None:
+    args = parse_args()
+    depth_files = list_depth_files(args.depth_dir)
+    K = load_intrinsics(args)
+    poses = load_poses(args, n=len(depth_files))
+    if poses is None:
+        raise SystemExit("Poses are required to compute covisibility masks.")
+
+    precompute_geometry(
+        depth_dir=args.depth_dir,
+        poses=poses,
+        K=K,
+        out_dir=args.out_dir,
+        prefix=args.prefix,
+        also_next=bool(args.also_next),
+        occlusion_tol=float(args.occlusion_tol),
+        min_depth=float(args.min_depth),
+        hypersim_convention=bool(args.hypersim_convention),
+        camera_forward_neg_z=bool(args.camera_forward_neg_z),
+        depth_is_euclidean=bool(args.depth_is_euclidean),
+        save_vis=not args.no_vis_discontinuity,
+    )
 
 
 if __name__ == "__main__":

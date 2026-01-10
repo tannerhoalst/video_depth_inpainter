@@ -2,6 +2,8 @@ roots:
   - /mnt/vrdata/depth_ground_truth/hypersim_prepared_cam00
   - /mnt/vrdata/depth_ground_truth/tartanairv2_prepared
 pattern: "*"
+hypersim_convention_by_root:
+  /mnt/vrdata/depth_ground_truth/hypersim_prepared_cam00: true
 workers: 4
 prefix: mono
 baseline_default: 0.065

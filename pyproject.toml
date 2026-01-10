@@ -5,7 +5,7 @@ authors = [
 ]
 version = "0.1"
 description = "Inference/Network/Model code for Apple Depth Pro monocular video depth estimation."
-readme = "README.md"
+readme = "docs/pipeline_commands.md"
 dependencies = [
     # Core PyTorch/Vision/ML Stack
     "torch>=2.10.0.dev",

@@ -6,15 +6,14 @@ This is a convenience wrapper around scripts/confidence/precompute_confidence_se
 from __future__ import annotations
 
 import argparse
-import concurrent.futures as futures
-import subprocess
-import sys
 from pathlib import Path
 from typing import List, Tuple
 
 import json
 
 from confidence.config_io import load_config
+from tqdm import tqdm
+import precompute_confidence_sequence as seq_precompute
 
 
 def parse_args() -> argparse.Namespace:
@@ -34,7 +33,6 @@ def parse_args() -> argparse.Namespace:
         help="One or more directories containing per-sequence folders.",
     )
     p.add_argument("--pattern", type=str, default="*", help="Glob pattern to select sequences.")
-    p.add_argument("--workers", type=int, default=4)
     p.add_argument("--skip-existing", action="store_true")
     p.add_argument("--dry-run", action="store_true")
     p.add_argument("--fail-fast", action="store_true")
@@ -68,6 +66,11 @@ def parse_args() -> argparse.Namespace:
         "--baseline-by-root",
         type=str,
         help="Optional JSON or config mapping of root path -> baseline.",
+    )
+    p.add_argument(
+        "--hypersim-convention-by-root",
+        type=str,
+        help="Optional JSON or config mapping of root path -> bool for Hypersim conventions.",
     )
     p.add_argument("--gpu-id", type=int, default=0)
     p.add_argument(
@@ -104,74 +107,13 @@ def main() -> None:
     args = parse_args()
     if not args.roots:
         raise SystemExit("Provide --root/--roots (or set roots in --config).")
-    repo_root = Path(__file__).resolve().parents[2]
-    seq_script = repo_root / "scripts" / "confidence" / "precompute_confidence_sequence.py"
-    py = sys.executable
-
-    def run_one(seq_dir: Path, baseline_default: float) -> None:
-        cmd: List[str] = [
-            py,
-            str(seq_script),
-            "--seq-dir",
-            str(seq_dir),
-            "--prefix",
-            str(args.prefix),
-            "--baseline-default",
-            str(baseline_default),
-            "--delta-u-tol",
-            str(args.delta_u_tol),
-            "--lowres-factor",
-            str(args.lowres_factor),
-            "--strictness-scale",
-            str(args.strictness_scale),
-            "--covis-band-px",
-            str(args.covis_band_px),
-            "--covis-smooth-eps",
-            str(args.covis_smooth_eps),
-            "--covis-depth-edge-quantile",
-            str(args.covis_depth_edge_quantile),
-            "--u-scale-percentile",
-            str(args.u_scale_percentile),
-            "--u-scale-max-samples",
-            str(args.u_scale_max_samples),
-            "--seed",
-            str(args.seed),
-            "--gpu-id",
-            str(args.gpu_id),
-            "--precision",
-            str(args.precision),
-            "--occlusion-tol",
-            str(args.occlusion_tol),
-            "--min-depth",
-            str(args.min_depth),
-            "--eps",
-            str(args.eps),
-        ]
-        if args.also_next:
-            cmd.append("--also-next")
-        if args.skip_existing:
-            cmd.append("--skip-existing")
-        if args.dry_run:
-            cmd.append("--dry-run")
-        if args.no_depthpro:
-            cmd.append("--no-depthpro")
-        if args.no_geometry:
-            cmd.append("--no-geometry")
-        if args.no_labels:
-            cmd.append("--no-labels")
-        if args.compile:
-            cmd.append("--compile")
-        if args.no_save_invdepth:
-            cmd.append("--no-save-invdepth")
-        if args.hypersim_convention:
-            cmd.append("--hypersim-convention")
-        if args.camera_forward_neg_z:
-            cmd.append("--camera-forward-neg-z")
-        if args.depth_is_euclidean:
-            cmd.append("--depth-is-euclidean")
-        if args.u_scale is not None:
-            cmd += ["--u-scale", str(args.u_scale)]
-        subprocess.run(cmd, check=True)
+    depthpro_ctx = None
+    if not args.no_depthpro:
+        depthpro_ctx = seq_precompute.DepthProContext(
+            gpu_id=int(args.gpu_id),
+            precision=str(args.precision),
+            compile=bool(args.compile),
+        )
 
     failures: List[Tuple[str, str]] = []
     total_sequences = 0
@@ -182,6 +124,17 @@ def main() -> None:
             baseline_by_root = json.loads(args.baseline_by_root)
         elif isinstance(args.baseline_by_root, dict):
             baseline_by_root = dict(args.baseline_by_root)
+        else:
+            raise SystemExit("baseline_by_root must be a JSON string or mapping.")
+
+    hypersim_by_root = {}
+    if args.hypersim_convention_by_root:
+        if isinstance(args.hypersim_convention_by_root, str):
+            hypersim_by_root = json.loads(args.hypersim_convention_by_root)
+        elif isinstance(args.hypersim_convention_by_root, dict):
+            hypersim_by_root = dict(args.hypersim_convention_by_root)
+        else:
+            raise SystemExit("hypersim_convention_by_root must be a JSON string or mapping.")
 
     def baseline_for_root(root: Path) -> float:
         key = str(root)
@@ -191,6 +144,15 @@ def main() -> None:
         if resolved in baseline_by_root:
             return float(baseline_by_root[resolved])
         return float(args.baseline_default)
+
+    def hypersim_convention_for_root(root: Path) -> bool:
+        key = str(root)
+        if key in hypersim_by_root:
+            return bool(hypersim_by_root[key])
+        resolved = str(root.resolve())
+        if resolved in hypersim_by_root:
+            return bool(hypersim_by_root[resolved])
+        return bool(args.hypersim_convention)
 
     for root in args.roots:
         seq_dirs = [p for p in sorted(root.glob(args.pattern)) if p.is_dir()]
@@ -203,24 +165,51 @@ def main() -> None:
 
         total = len(seq_dirs)
         total_sequences += total
-        print(f"Processing {total} sequences under {root}")
-
         baseline_default = baseline_for_root(root)
-        with futures.ThreadPoolExecutor(max_workers=max(1, int(args.workers))) as ex:
-            fut_map = {ex.submit(run_one, d, baseline_default): d for d in seq_dirs}
-            done = 0
-            for fut in futures.as_completed(fut_map):
-                done += 1
-                d = fut_map[fut]
-                try:
-                    fut.result()
-                except Exception as exc:  # noqa: BLE001
-                    failures.append((str(d), repr(exc)))
-                    print(f"[error] {d}: {exc}")
-                    if args.fail_fast:
-                        break
-                if done % 10 == 0 or done == total:
-                    print(f"Progress ({root}): {done}/{total}")
+        hypersim_convention = hypersim_convention_for_root(root)
+        seq_iter = tqdm(seq_dirs, desc=str(root), unit="seq", position=0, leave=True, dynamic_ncols=True)
+        for d in seq_iter:
+            seq_progress = tqdm(total=0, desc=d.name, unit="frame", position=1, leave=False, dynamic_ncols=True)
+            try:
+                cfg = seq_precompute.SequenceConfig(
+                    seq_dir=d,
+                    prefix=args.prefix,
+                    baseline_default=baseline_default,
+                    delta_u_tol=args.delta_u_tol,
+                    lowres_factor=args.lowres_factor,
+                    strictness_scale=args.strictness_scale,
+                    also_next=args.also_next,
+                    skip_existing=args.skip_existing,
+                    dry_run=args.dry_run,
+                    no_depthpro=args.no_depthpro,
+                    no_geometry=args.no_geometry,
+                    no_labels=args.no_labels,
+                    gpu_id=args.gpu_id,
+                    precision=args.precision,
+                    compile=args.compile,
+                    no_save_invdepth=args.no_save_invdepth,
+                    occlusion_tol=args.occlusion_tol,
+                    min_depth=args.min_depth,
+                    hypersim_convention=hypersim_convention,
+                    camera_forward_neg_z=args.camera_forward_neg_z,
+                    depth_is_euclidean=args.depth_is_euclidean,
+                    eps=args.eps,
+                    covis_band_px=args.covis_band_px,
+                    covis_smooth_eps=args.covis_smooth_eps,
+                    covis_depth_edge_quantile=args.covis_depth_edge_quantile,
+                    u_scale_percentile=args.u_scale_percentile,
+                    u_scale_max_samples=args.u_scale_max_samples,
+                    u_scale=args.u_scale,
+                    seed=args.seed,
+                )
+                seq_precompute.precompute_sequence(cfg, progress=seq_progress, depthpro_ctx=depthpro_ctx)
+            except Exception as exc:  # noqa: BLE001
+                failures.append((str(d), repr(exc)))
+                print(f"[error] {d}: {exc}")
+                if args.fail_fast:
+                    break
+            finally:
+                seq_progress.close()
 
         if args.fail_fast and failures:
             break

@@ -281,60 +281,61 @@ can you also please ensure that all the commands in docs/pipeline_commands.md ar
 
 
 
+```shell
+Commands (in order you listed)
 
- Commands (in order you listed)
+source .venv/bin/activate
 
-  source .venv/bin/activate
+1. Recompute Hypersim geometry masks (all sequences):
 
-  1. Recompute Hypersim geometry masks (all sequences):
+python scripts/confidence/precompute_confidence_corpus.py \
+  --root /mnt/vrdata/depth_ground_truth/hypersim_prepared_cam00 \
+  --pattern "*" \
+  --no-depthpro \
+  --no-labels \
+  --hypersim-convention
 
-  python scripts/confidence/precompute_confidence_corpus.py \
-    --root /mnt/vrdata/depth_ground_truth/hypersim_prepared_cam00 \
-    --pattern "*" \
-    --no-depthpro \
-    --no-labels \
-    --hypersim-convention
+2. Recompute Hypersim confidence labels (all sequences):
 
-  2. Recompute Hypersim confidence labels (all sequences):
+python scripts/confidence/precompute_confidence_corpus.py \
+  --root /mnt/vrdata/depth_ground_truth/hypersim_prepared_cam00 \
+  --pattern "*" \
+  --no-depthpro \
+  --no-geometry
 
-  python scripts/confidence/precompute_confidence_corpus.py \
-    --root /mnt/vrdata/depth_ground_truth/hypersim_prepared_cam00 \
-    --pattern "*" \
-    --no-depthpro \
-    --no-geometry
+3. Retrain ConfidenceNet + recalibrate + evaluate:
 
-  3. Retrain ConfidenceNet + recalibrate + evaluate:
+python scripts/train_confidence_net.py \
+  --config configs/confidence/train.yaml
 
-  python scripts/train_confidence_net.py \
-    --config configs/confidence/train.yaml
+python scripts/confidence/calibrate_confidence_net.py \
+  --config configs/confidence/calibrate.yaml
 
-  python scripts/confidence/calibrate_confidence_net.py \
-    --config configs/confidence/calibrate.yaml
+python scripts/confidence/eval_confidence_net.py \
+  --config configs/confidence/eval.yaml
 
-  python scripts/confidence/eval_confidence_net.py \
-    --config configs/confidence/eval.yaml
+4. Precompute confidence predictions (pred):
 
-  4. Precompute confidence predictions (pred):
+python scripts/confidence/precompute_confidence_predictions_splits.py \
+  --manifest-template manifests/ssm/hypersim_tartanair_ssm_{split}.json \
+  --splits train,val,test
 
-  python scripts/confidence/precompute_confidence_predictions_splits.py \
-    --manifest-template manifests/ssm/hypersim_tartanair_ssm_{split}.json \
-    --splits train,val,test
+5. Recompute SSM inputs (only if you use precomputed SSM):
 
-  5. Recompute SSM inputs (only if you use precomputed SSM):
+python scripts/ssm/precompute_ssm_corpus.py \
+  --config configs/ssm/precompute.yaml \
+  --root /mnt/vrdata/depth_ground_truth/hypersim_prepared_cam00 \
+  --hypersim-convention
 
-  python scripts/ssm/precompute_ssm_corpus.py \
-    --config configs/ssm/precompute.yaml \
-    --root /mnt/vrdata/depth_ground_truth/hypersim_prepared_cam00 \
-    --hypersim-convention
+python scripts/ssm/precompute_ssm_corpus.py \
+  --config configs/ssm/precompute.yaml \
+  --root /mnt/vrdata/depth_ground_truth/tartanairv2_prepared
 
-  python scripts/ssm/precompute_ssm_corpus.py \
-    --config configs/ssm/precompute.yaml \
-    --root /mnt/vrdata/depth_ground_truth/tartanairv2_prepared
+6. Retrain SSM refiner + evaluate:
 
-  6. Retrain SSM refiner + evaluate:
+python scripts/ssm/train_ssm_refiner_streaming.py \
+  --config configs/ssm/train_tuned.yaml
 
-  python scripts/ssm/train_ssm_refiner_streaming.py \
-    --config configs/ssm/train_tuned.yaml
-
-  python scripts/ssm/eval_ssm_refiner.py \
-    --config configs/ssm/eval.yaml
+python scripts/ssm/eval_ssm_refiner.py \
+  --config configs/ssm/eval.yaml
+```
