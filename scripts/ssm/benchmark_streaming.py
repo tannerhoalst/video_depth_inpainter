@@ -93,6 +93,7 @@ def _sequence_from_dir(base: Path) -> SSMSequence:
         rgb_dir=base / "image",
         depthpro_dir=base / "depthpro",
         confidence_dir=base / "confidence",
+        dataset=None,
         ssm_dir=ssm_dir if ssm_dir.exists() else None,
         geometry_dir=geometry_dir if geometry_dir.exists() else None,
         depth_gt_dir=depth_gt_dir if depth_gt_dir.exists() else None,
@@ -114,6 +115,7 @@ def _load_sequences(args: argparse.Namespace) -> List[SSMSequence]:
                     confidence_dir=Path(
                         entry.get("confidence_dir", Path(entry["depthpro_dir"]).parent / "confidence")
                     ),
+                    dataset=entry.get("dataset"),
                     ssm_dir=Path(entry["ssm_dir"]) if entry.get("ssm_dir") else None,
                     geometry_dir=Path(
                         entry.get("geometry_dir", Path(entry["depthpro_dir"]).parent / "geometry")

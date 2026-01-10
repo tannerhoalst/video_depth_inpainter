@@ -170,55 +170,171 @@ docs/ssm_todo.md
 docs/confidence_todo.md
 
 so can you help me figure out where in this pipeline im messing up? what do i need to change, so that the video depth map becomes more temporally smooth, so that the video depth map looks like its of higher quality, and more consistent. 
-
-
-
-
-
-
-
-
-• Your SSM refiner isn’t actually changing the signal. The eval report shows it’s effectively an identity map.
-
-  - reports/ssm/metrics_val.json has refined ≈ DepthPro across all metrics (temporal_stability/edge_boiling/MAE differ at ~1e‑6), while the EMA baseline massively improves stability. That means delta_rho_up
-    is near‑zero, so the temporal model isn’t learning smoothing.
-  - The training loop in scripts/ssm/train_ssm_refiner_streaming.py uses default SSMLossConfig weights (strong lambda_anchor/lambda_res_gate + only 5 epochs). With DepthPro already good, the easiest optimum
-    is “do nothing.”
-  - SSM is trained on GT confidence labels (confidence_subdir=labels default in src/ssm/data.py), but inference uses predicted ConfidenceNet outputs. That distribution mismatch usually makes the refiner extra
-    conservative at runtime.
-  - scripts/visualization/video_ssm_refine.py never supplies u_scale, so err_u is normalized by err_u_clip=10. If your real‑video E_u is larger, it saturates to 1 and signals “do not correct.”
-
-    (≈0.2–0.4) and lambda_res_gate (≈0.05–0.2). This forces the model to trade a bit of per‑frame accuracy for stability.
-  - Train SSM on predicted confidence outputs (not just labels), or mix labels+preds. That aligns runtime inputs with training. You’ll want a confidence/pred subdir and set --confidence-subdir pred in SSM
-    train/eval configs.
-  - Pass u_scale at runtime (or load it in video_ssm_refine.py) so err_u matches training normalization; otherwise the model thinks everything is unsafe.
-  - If you can’t compute r_warp for real video, retrain with compute_r_warp=False (or supply a flow‑based proxy), so the model doesn’t rely on a channel you can’t provide.
-
-wire u_scale into scripts/visualization/video_ssm_refine.py and add debug stats for delta_rho_up.
-
-___________________________________________________________________________
-
-  Recommended order:
-
-1. Precompute ConfidenceNet predictions for all splits:
-
-python scripts/confidence/precompute_confidence_predictions_splits.py \
-  --manifest-template manifests/ssm/hypersim_tartanair_ssm_{split}.json \
-  --splits train,val,test
-
-2. Precompute SSM inputs:
-
-python scripts/ssm/precompute_ssm_corpus.py --config configs/ssm/precompute.yaml
-
-3. Train with tuned loss weights:
-
-python scripts/ssm/train_ssm_refiner_streaming.py --config configs/ssm/train_tuned.yaml
-
-4. Evaluate the new trained ssm module: 
-
-python scripts/ssm/eval_ssm_refiner.py --config configs/ssm/eval.yaml
-
-
 ___________________________________________________________________________
 
 ensure that we have tests for the confidence. (currently we only have tests for the confidence module)
+
+___________________________________________________________________________
+
+• Here’s what I found. The new model is not identical to DepthPro, but the improvements are tiny because a key input is effectively broken for Hypersim.
+
+  What I verified
+
+  - The checkpoint really used the tuned config and confidence_subdir=pred. (train_args confirms this.)
+  - The model outputs non‑zero residuals: mean |Δρ| ≈ 0.018 for a full Hypersim sequence.
+  - Temporal stability improves only slightly (e.g., 0.210 → 0.208), matching the report.
+
+  Critical issue (likely root cause)
+  Hypersim covisibility masks are all zeros:
+
+  - geometry/masks/mono_m_covis_prev_000010.npy in Hypersim is all zero.
+  - That makes c_covis labels all zero, which trains the ConfidenceNet to output low covisibility.
+  - It also kills L_temp for Hypersim (since it’s weighted by m_covis_prev) and suppresses r_warp/f_flicker in precompute.
+  - TartanAir masks look fine (mean ≈ 0.82).
+
+  This points to a pose convention mismatch for Hypersim (poses likely T_cw but geometry expects T_wc). When warping, everything goes out of frame → mask zeros.
+
+  Impact
+
+  - Hypersim contributes almost no temporal supervision.
+  - ConfidenceNet outputs low c_covis.
+  - SSM gets weak temporal cues, so it makes small, mostly neutral corrections.
+
+  ———
+
+  ### Recommended fix
+
+  Add an option to invert poses in precompute_dataset_geometry.py, then regenerate Hypersim geometry + confidence labels, retrain ConfidenceNet, and re‑run the SSM pipeline.
+
+  I can implement this for you:
+
+  1. Add --invert-poses to geometry precompute (and wire it through the sequence/corpus wrapper).
+  2. Recompute Hypersim geometry masks + confidence labels.
+  3. Retrain ConfidenceNet → recalibrate → re‑precompute predictions → rerun SSM.
+
+  Would you like me to implement that pose‑invert fix and update the pipeline commands accordingly?
+
+  ___________________________________________________________________________
+
+  We need to fix SSM training because refined output still ~DepthPro. Pipeline uses predicted confidence (confidence/pred) and tuned SSM loss weights, but improvements are tiny. Investigation:
+
+  - Checkpoint checkpoints/ssm/ssm_refiner_epoch_005.pt trained with configs/ssm/train_tuned.yaml, confidence_subdir=pred, tuned lambdas applied.
+  - Model outputs non‑zero residuals (~0.018 mean |Δρ|), but eval report reports/ssm/metrics_val.json shows refined ≈ DepthPro.
+  - Key issue: Hypersim covisibility masks are all zeros. Example:
+      - /mnt/vrdata/depth_ground_truth/hypersim_prepared_cam00/ai_022_010_cam_00/geometry/masks/mono_m_covis_prev_000010.npy => all zeros.
+      - This makes confidence labels c_covis ≈ 0 → c_final tiny, suppresses temporal loss/gating.
+      - TartanAir masks are fine (mean ~0.82).
+
+  Dataset conventions (important):
+  - TartanAir v2: poses are camera‑to‑world but in NED frame (x forward, y right, z down), file format is tx ty tz qx qy qz qw. Prepared dataset already works (m_covis OK).
+
+  Implication: The issue is not just pose inversion. Hypersim likely needs camera frame conversion (Z‑back to Z‑forward) and radial depth → planar depth conversion to project correctly. That’s why warps go out of frame and masks become zero.
+
+  Request:
+
+  - Implement a Hypersim‑specific fix in scripts/confidence/precompute_dataset_geometry.py (and any shared geometry utilities) to:
+      - Support an option (e.g., --hypersim-convention / --camera-forward-neg-z / --depth-is-euclidean) that:
+          - Converts Hypersim camera coords into CV coords (Z forward, Y down).
+          - Converts Euclidean depth to planar z (requires backprojection using K; z = depth * cos(theta)).
+      - scripts/confidence/precompute_confidence_sequence.py
+      - scripts/confidence/precompute_confidence_corpus.py (if used)
+      - update docs/pipeline_commands.md to show Hypersim geometry precompute with the new flag.
+
+  Goal: Fix Hypersim covis masks so temporal supervision works and SSM stops being identity.
+
+
+
+
+
+
+ok and it seems like these are the commands i will now have to run for the fix we have just implemented:
+
+  1. Recompute geometry masks for Hypersim (with new flag).
+  2. Recompute confidence labels for Hypersim (uses m_covis).
+  3. Retrain ConfidenceNet + recalibrate + evaluate.
+  4. Precompute confidence predictions (pred).
+  5. Recompute SSM inputs (f_flicker/r_warp) if you use precomputed SSM.
+  6. Retrain SSM refiner + evaluate
+
+can you give me the command to run each of these tasks? (in order of how i should run each of these tasks for the pipeline)
+
+when i run these commands, will everything work (meaning it will just overwrite the old and broken data) or do i have to delete the old datasets and redownload them, etc to ensure i dont have any corrputed / outdated data?
+
+
+i also noticed that you left a note like this earlier: 
+
+- If you run SSM with --seq-dir (no manifest), dataset is unset, so Hypersim conversions won’t apply. Use a manifest with dataset: hypersim for Hypersim sequences.
+
+can you also please ensure that all the commands in docs/pipeline_commands.md are now correct and updated as well please
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ Commands (in order you listed)
+
+  source .venv/bin/activate
+
+  1. Recompute Hypersim geometry masks (all sequences):
+
+  python scripts/confidence/precompute_confidence_corpus.py \
+    --root /mnt/vrdata/depth_ground_truth/hypersim_prepared_cam00 \
+    --pattern "*" \
+    --no-depthpro \
+    --no-labels \
+    --hypersim-convention
+
+  2. Recompute Hypersim confidence labels (all sequences):
+
+  python scripts/confidence/precompute_confidence_corpus.py \
+    --root /mnt/vrdata/depth_ground_truth/hypersim_prepared_cam00 \
+    --pattern "*" \
+    --no-depthpro \
+    --no-geometry
+
+  3. Retrain ConfidenceNet + recalibrate + evaluate:
+
+  python scripts/train_confidence_net.py \
+    --config configs/confidence/train.yaml
+
+  python scripts/confidence/calibrate_confidence_net.py \
+    --config configs/confidence/calibrate.yaml
+
+  python scripts/confidence/eval_confidence_net.py \
+    --config configs/confidence/eval.yaml
+
+  4. Precompute confidence predictions (pred):
+
+  python scripts/confidence/precompute_confidence_predictions_splits.py \
+    --manifest-template manifests/ssm/hypersim_tartanair_ssm_{split}.json \
+    --splits train,val,test
+
+  5. Recompute SSM inputs (only if you use precomputed SSM):
+
+  python scripts/ssm/precompute_ssm_corpus.py \
+    --config configs/ssm/precompute.yaml \
+    --root /mnt/vrdata/depth_ground_truth/hypersim_prepared_cam00 \
+    --hypersim-convention
+
+  python scripts/ssm/precompute_ssm_corpus.py \
+    --config configs/ssm/precompute.yaml \
+    --root /mnt/vrdata/depth_ground_truth/tartanairv2_prepared
+
+  6. Retrain SSM refiner + evaluate:
+
+  python scripts/ssm/train_ssm_refiner_streaming.py \
+    --config configs/ssm/train_tuned.yaml
+
+  python scripts/ssm/eval_ssm_refiner.py \
+    --config configs/ssm/eval.yaml

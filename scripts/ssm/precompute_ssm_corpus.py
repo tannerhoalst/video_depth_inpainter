@@ -6,8 +6,9 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import json
+from dataclasses import replace
 from pathlib import Path
-from typing import Iterable, List
+from typing import Iterable, List, Optional
 
 from tqdm import tqdm
 
@@ -15,20 +16,31 @@ from ssm.config_io import load_config
 from ssm.precompute_inputs import PrecomputeSSMInputsConfig, precompute_sequence
 
 
-def _load_manifest(path: Path) -> List[Path]:
+def _cfg_for_dataset(
+    base: PrecomputeSSMInputsConfig, dataset: Optional[str]
+) -> PrecomputeSSMInputsConfig:
+    name = (dataset or "").lower()
+    if not name:
+        return base
+    if name != "hypersim" and base.hypersim_convention:
+        return replace(base, hypersim_convention=False)
+    return base
+
+
+def _load_manifest(path: Path) -> List[tuple[Path, Optional[str]]]:
     payload = json.loads(path.read_text())
     seqs = payload.get("sequences", payload)
     if not isinstance(seqs, list):
         raise SystemExit("Manifest must contain a list or a dict with 'sequences'.")
-    out: List[Path] = []
+    out: List[tuple[Path, Optional[str]]] = []
     for entry in seqs:
         rgb_dir = Path(entry["rgb_dir"])
-        out.append(rgb_dir.parent)
+        out.append((rgb_dir.parent, entry.get("dataset")))
     return out
 
 
-def _collect_roots(roots: Iterable[Path], pattern: str) -> List[Path]:
-    seqs: List[Path] = []
+def _collect_roots(roots: Iterable[Path], pattern: str) -> List[tuple[Path, Optional[str]]]:
+    seqs: List[tuple[Path, Optional[str]]] = []
     for root in roots:
         root = Path(root)
         for seq in sorted(root.glob(pattern)):
@@ -36,7 +48,7 @@ def _collect_roots(roots: Iterable[Path], pattern: str) -> List[Path]:
                 continue
             if not (seq / "image").exists():
                 continue
-            seqs.append(seq)
+            seqs.append((seq, None))
     return seqs
 
 
@@ -62,6 +74,16 @@ def _parse_args() -> argparse.Namespace:
     p.add_argument("--save-r-warp-raw", action="store_true")
     p.add_argument("--occlusion-tol", type=float, default=0.01)
     p.add_argument("--min-depth", type=float, default=1e-4)
+    p.add_argument(
+        "--hypersim-convention",
+        action="store_true",
+        help="Apply Hypersim camera convention (only when dataset == hypersim in manifest).",
+    )
+    p.add_argument(
+        "--camera-forward-neg-z",
+        action="store_true",
+        help="Convert camera coords from +Z backward/+Y up to +Z forward/+Y down.",
+    )
     p.add_argument("--fail-fast", action="store_true")
     if defaults:
         p.set_defaults(**defaults)
@@ -76,25 +98,25 @@ def main() -> None:
     args = _parse_args()
     if args.root and isinstance(args.root, (str, Path)):
         args.root = [args.root]
-    seq_dirs: List[Path] = []
+    seq_items: List[tuple[Path, Optional[str]]] = []
     if args.manifest:
-        seq_dirs.extend(_load_manifest(args.manifest))
+        seq_items.extend(_load_manifest(args.manifest))
     if args.root:
-        seq_dirs.extend(_collect_roots(args.root, args.pattern))
-    if not seq_dirs:
+        seq_items.extend(_collect_roots(args.root, args.pattern))
+    if not seq_items:
         raise SystemExit("Provide --root and/or --manifest with sequences.")
 
     seen = set()
-    uniq = []
-    for seq in seq_dirs:
+    uniq: List[tuple[Path, Optional[str]]] = []
+    for seq, dataset in seq_items:
         seq = seq.resolve()
         if seq in seen:
             continue
         seen.add(seq)
-        uniq.append(seq)
-    seq_dirs = uniq
+        uniq.append((seq, dataset))
+    seq_items = uniq
 
-    cfg = PrecomputeSSMInputsConfig(
+    base_cfg = PrecomputeSSMInputsConfig(
         prefix=args.prefix,
         confidence_subdir=args.confidence_subdir,
         out_dir=args.out_dir,
@@ -105,16 +127,22 @@ def main() -> None:
         save_r_warp_raw=bool(args.save_r_warp_raw),
         occlusion_tol=args.occlusion_tol,
         min_depth=args.min_depth,
+        camera_forward_neg_z=bool(args.camera_forward_neg_z),
+        hypersim_convention=bool(args.hypersim_convention),
     )
 
     if args.workers <= 1:
-        for seq in tqdm(seq_dirs, desc="Precompute SSM inputs"):
+        for seq, dataset in tqdm(seq_items, desc="Precompute SSM inputs"):
+            cfg = _cfg_for_dataset(base_cfg, dataset)
             _run_one(seq, cfg)
         return
 
     failures: List[Path] = []
     with concurrent.futures.ProcessPoolExecutor(max_workers=args.workers) as ex:
-        futures = {ex.submit(_run_one, seq, cfg): seq for seq in seq_dirs}
+        futures = {}
+        for seq, dataset in seq_items:
+            cfg = _cfg_for_dataset(base_cfg, dataset)
+            futures[ex.submit(_run_one, seq, cfg)] = seq
         for fut in tqdm(concurrent.futures.as_completed(futures), total=len(futures), desc="Precompute SSM inputs"):
             seq = futures[fut]
             try:

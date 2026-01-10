@@ -21,6 +21,8 @@ class PrecomputeSSMInputsConfig:
     save_r_warp_raw: bool = False
     occlusion_tol: float = 0.01
     min_depth: float = 1e-4
+    camera_forward_neg_z: bool = False
+    hypersim_convention: bool = False
 
 
 def list_frames(rgb_dir: Path) -> List[Path]:
@@ -71,6 +73,19 @@ def load_poses(path: Path) -> np.ndarray:
     if poses.ndim != 3 or poses.shape[1:] != (4, 4):
         raise ValueError(f"Expected poses (N,4,4), got {poses.shape}")
     return poses
+
+
+def _camera_to_cv_transform() -> np.ndarray:
+    """Map camera coords (+Z back, +Y up) to CV coords (+Z forward, +Y down)."""
+    T = np.eye(4, dtype=np.float32)
+    T[1, 1] = -1.0
+    T[2, 2] = -1.0
+    return T
+
+
+def _apply_camera_convention(poses: np.ndarray) -> np.ndarray:
+    T_cam = _camera_to_cv_transform()
+    return poses @ T_cam
 
 
 def compute_rel(prev_Twc: np.ndarray, curr_Twc: np.ndarray) -> np.ndarray:
@@ -154,6 +169,8 @@ def precompute_sequence(seq_dir: Path, cfg: PrecomputeSSMInputsConfig) -> Path:
     poses_path = seq_dir / "poses.npy"
     K = np.load(K_path).astype(np.float32) if K_path.exists() else None
     poses = load_poses(poses_path) if poses_path.exists() else None
+    if poses is not None and (cfg.camera_forward_neg_z or cfg.hypersim_convention):
+        poses = _apply_camera_convention(poses)
 
     rho_prev = None
     for idx in range(n):

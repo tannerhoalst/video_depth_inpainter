@@ -36,6 +36,21 @@ def parse_args() -> argparse.Namespace:
     )
     p.add_argument("--occlusion-tol", type=float, default=0.01, help="Meters. Allowance for z-buffer test (default 1 cm).")
     p.add_argument("--min-depth", type=float, default=1e-4, help="Clamp invalid/non-positive depth.")
+    p.add_argument(
+        "--hypersim-convention",
+        action="store_true",
+        help="Apply Hypersim conventions: camera +Z backward/+Y up and Euclidean depth.",
+    )
+    p.add_argument(
+        "--camera-forward-neg-z",
+        action="store_true",
+        help="Convert camera coords from +Z backward/+Y up to +Z forward/+Y down.",
+    )
+    p.add_argument(
+        "--depth-is-euclidean",
+        action="store_true",
+        help="Treat depth as Euclidean range and convert to planar z using intrinsics.",
+    )
     return p.parse_args()
 
 
@@ -130,6 +145,36 @@ def pose_from_file(path: Path) -> np.ndarray:
 # ---------- Geometry ----------
 
 
+def _camera_to_cv_transform() -> np.ndarray:
+    """Return 4x4 transform mapping camera coords (+Z back, +Y up) to CV (+Z forward, +Y down)."""
+    T = np.eye(4, dtype=np.float32)
+    T[1, 1] = -1.0
+    T[2, 2] = -1.0
+    return T
+
+
+def _apply_camera_convention(poses: np.ndarray) -> np.ndarray:
+    """Convert camera-to-world poses from OpenGL-style camera axes to CV axes."""
+    T_cam = _camera_to_cv_transform()
+    return poses @ T_cam
+
+
+def _ray_norm_map(K_inv: np.ndarray, height: int, width: int) -> np.ndarray:
+    u, v = np.meshgrid(np.arange(width, dtype=np.float32), np.arange(height, dtype=np.float32))
+    ones = np.ones_like(u)
+    pixels = np.stack([u, v, ones], axis=0).reshape(3, -1)
+    dirs = K_inv @ pixels
+    norms = np.linalg.norm(dirs, axis=0).reshape(height, width).astype(np.float32)
+    return norms
+
+
+def _euclidean_to_planar(depth: np.ndarray, ray_norm: np.ndarray, min_depth: float) -> np.ndarray:
+    valid = np.isfinite(depth) & (depth > min_depth)
+    planar = np.full_like(depth, np.nan, dtype=np.float32)
+    planar[valid] = depth[valid] / ray_norm[valid]
+    return planar
+
+
 def compute_rel(prev_Twc: np.ndarray, curr_Twc: np.ndarray) -> np.ndarray:
     """Return T_prev_to_curr (maps prev camera coords to curr camera coords)."""
     return np.linalg.inv(curr_Twc) @ prev_Twc
@@ -214,9 +259,11 @@ def compute_covisibility(
     K: np.ndarray,
     min_depth: float,
     occlusion_tol: float,
+    K_inv: Optional[np.ndarray] = None,
     return_vis: bool = False,
 ) -> Tuple[np.ndarray, Optional[np.ndarray]]:
-    K_inv = np.linalg.inv(K)
+    if K_inv is None:
+        K_inv = np.linalg.inv(K)
     xyz_prev, _ = backproject(depth_prev, K_inv, min_depth)
     mask, vis_disc = project_and_mask(
         xyz_prev,
@@ -259,10 +306,26 @@ def main() -> None:
     # Ensure float32
     K = K.astype(np.float32)
     poses = poses.astype(np.float32)
+    K_inv = np.linalg.inv(K).astype(np.float32)
+
+    camera_forward_neg_z = bool(args.camera_forward_neg_z or args.hypersim_convention)
+    depth_is_euclidean = bool(args.depth_is_euclidean or args.hypersim_convention)
+
+    if camera_forward_neg_z:
+        poses = _apply_camera_convention(poses)
+
+    ray_norm = None
 
     for i in range(1, len(depth_files)):
         depth_prev = load_depth(depth_files[i - 1]).astype(np.float32)
         depth_curr = load_depth(depth_files[i]).astype(np.float32)
+        if depth_is_euclidean:
+            if ray_norm is None or ray_norm.shape != depth_prev.shape:
+                ray_norm = _ray_norm_map(K_inv, depth_prev.shape[0], depth_prev.shape[1])
+            depth_prev = _euclidean_to_planar(depth_prev, ray_norm, args.min_depth)
+            if ray_norm.shape != depth_curr.shape:
+                ray_norm = _ray_norm_map(K_inv, depth_curr.shape[0], depth_curr.shape[1])
+            depth_curr = _euclidean_to_planar(depth_curr, ray_norm, args.min_depth)
         T_prev_to_curr = compute_rel(poses[i - 1], poses[i])
 
         m_prev, vis_prev = compute_covisibility(
@@ -272,6 +335,7 @@ def main() -> None:
             K,
             min_depth=args.min_depth,
             occlusion_tol=args.occlusion_tol,
+            K_inv=K_inv,
             return_vis=save_vis,
         )
         np.save(out_masks / f"{args.prefix}_m_covis_prev_{i:06d}.npy", m_prev)
@@ -281,6 +345,10 @@ def main() -> None:
         if args.also_next and i < len(depth_files) - 1:
             T_next_to_curr = compute_rel(poses[i + 1], poses[i])
             depth_next = load_depth(depth_files[i + 1]).astype(np.float32)
+            if depth_is_euclidean:
+                if ray_norm is None or ray_norm.shape != depth_next.shape:
+                    ray_norm = _ray_norm_map(K_inv, depth_next.shape[0], depth_next.shape[1])
+                depth_next = _euclidean_to_planar(depth_next, ray_norm, args.min_depth)
             m_next, vis_next = compute_covisibility(
                 depth_next,
                 depth_curr,
@@ -288,6 +356,7 @@ def main() -> None:
                 K,
                 min_depth=args.min_depth,
                 occlusion_tol=args.occlusion_tol,
+                K_inv=K_inv,
                 return_vis=save_vis,
             )
             np.save(out_masks / f"{args.prefix}_m_covis_next_{i:06d}.npy", m_next)

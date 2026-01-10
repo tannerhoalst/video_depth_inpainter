@@ -21,6 +21,9 @@ class SSMSequence:
     rgb_dir: Path
     depthpro_dir: Path
     confidence_dir: Path
+    dataset: Optional[str] = None
+    camera_forward_neg_z: Optional[bool] = None
+    depth_is_euclidean: Optional[bool] = None
     ssm_dir: Optional[Path] = None
     geometry_dir: Optional[Path] = None
     depth_gt_dir: Optional[Path] = None
@@ -108,6 +111,35 @@ def _load_pose_array(path: Path) -> np.ndarray:
     return poses
 
 
+def _camera_to_cv_transform() -> np.ndarray:
+    """Map camera coords (+Z back, +Y up) to CV coords (+Z forward, +Y down)."""
+    T = np.eye(4, dtype=np.float32)
+    T[1, 1] = -1.0
+    T[2, 2] = -1.0
+    return T
+
+
+def _apply_camera_convention(poses: np.ndarray) -> np.ndarray:
+    T_cam = _camera_to_cv_transform()
+    return poses @ T_cam
+
+
+def _ray_norm_map(K_inv: np.ndarray, height: int, width: int) -> np.ndarray:
+    u, v = np.meshgrid(np.arange(width, dtype=np.float32), np.arange(height, dtype=np.float32))
+    ones = np.ones_like(u)
+    pixels = np.stack([u, v, ones], axis=0).reshape(3, -1)
+    dirs = K_inv @ pixels
+    norms = np.linalg.norm(dirs, axis=0).reshape(height, width).astype(np.float32)
+    return norms
+
+
+def _euclidean_to_planar(depth: np.ndarray, ray_norm: np.ndarray, min_depth: float) -> np.ndarray:
+    valid = np.isfinite(depth) & (depth > min_depth)
+    planar = np.full_like(depth, np.nan, dtype=np.float32)
+    planar[valid] = depth[valid] / ray_norm[valid]
+    return planar
+
+
 def _to_tensor(arr: np.ndarray) -> torch.Tensor:
     if arr.ndim == 2:
         return torch.from_numpy(arr.copy()).float()
@@ -136,6 +168,21 @@ class SSMClipDataset(Dataset):
         if seq.K_path and seq.K_path.exists():
             self.K = np.load(seq.K_path).astype(np.float32)
         self.poses = _load_pose_array(seq.poses_path) if (seq.poses_path and seq.poses_path.exists()) else None
+
+        dataset_name = (seq.dataset or "").lower()
+        default_hypersim = dataset_name == "hypersim"
+        self.camera_forward_neg_z = seq.camera_forward_neg_z if seq.camera_forward_neg_z is not None else default_hypersim
+        self.depth_is_euclidean = seq.depth_is_euclidean if seq.depth_is_euclidean is not None else default_hypersim
+
+        if self.camera_forward_neg_z and self.poses is not None:
+            self.poses = _apply_camera_convention(self.poses)
+
+        self._ray_norm = None
+        self._K_inv = None
+        if self.depth_is_euclidean:
+            if self.K is None:
+                raise ValueError("depth_is_euclidean requires intrinsics (K.npy) for planar conversion.")
+            self._K_inv = np.linalg.inv(self.K).astype(np.float32)
 
         if not cfg.random_start:
             self.starts = list(range(0, self.n_frames - self.clip_len + 1, cfg.stride))
@@ -265,7 +312,17 @@ class SSMClipDataset(Dataset):
             path = alt if alt.exists() else path
         if not path.exists():
             raise FileNotFoundError(f"Missing GT depth at {path}")
-        return _to_tensor(_load_depth(path))
+        depth = _load_depth(path)
+        if self.depth_is_euclidean:
+            depth = self._convert_depth(depth)
+        return _to_tensor(depth)
+
+    def _convert_depth(self, depth: np.ndarray) -> np.ndarray:
+        if self._K_inv is None:
+            raise ValueError("depth conversion requires intrinsics (K.npy).")
+        if self._ray_norm is None or self._ray_norm.shape != depth.shape:
+            self._ray_norm = _ray_norm_map(self._K_inv, depth.shape[0], depth.shape[1])
+        return _euclidean_to_planar(depth, self._ray_norm, self.cfg.min_depth)
 
     def _load_m_gt(self, idx: int, shape: Tuple[int, int]) -> torch.Tensor:
         if self.seq.depth_gt_dir is None:

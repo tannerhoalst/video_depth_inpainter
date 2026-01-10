@@ -79,6 +79,21 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--no-save-invdepth", action="store_true")
     p.add_argument("--occlusion-tol", type=float, default=0.01)
     p.add_argument("--min-depth", type=float, default=1e-4)
+    p.add_argument(
+        "--hypersim-convention",
+        action="store_true",
+        help="Apply Hypersim camera/depth conventions for geometry masks.",
+    )
+    p.add_argument(
+        "--camera-forward-neg-z",
+        action="store_true",
+        help="Convert camera coords from +Z backward/+Y up to +Z forward/+Y down for geometry.",
+    )
+    p.add_argument(
+        "--depth-is-euclidean",
+        action="store_true",
+        help="Treat GT depth as Euclidean range when building geometry masks.",
+    )
     p.add_argument("--eps", type=float, default=1e-8)
     if defaults:
         p.set_defaults(**defaults)
@@ -148,6 +163,12 @@ def main() -> None:
             cmd.append("--compile")
         if args.no_save_invdepth:
             cmd.append("--no-save-invdepth")
+        if args.hypersim_convention:
+            cmd.append("--hypersim-convention")
+        if args.camera_forward_neg_z:
+            cmd.append("--camera-forward-neg-z")
+        if args.depth_is_euclidean:
+            cmd.append("--depth-is-euclidean")
         if args.u_scale is not None:
             cmd += ["--u-scale", str(args.u_scale)]
         subprocess.run(cmd, check=True)

@@ -59,6 +59,21 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--no-save-invdepth", action="store_true", help="Disable invdepth saving in DepthPro step.")
     p.add_argument("--occlusion-tol", type=float, default=0.01, help="Occlusion tolerance for geometry masks.")
     p.add_argument("--min-depth", type=float, default=1e-4, help="Min depth clamp for geometry masks.")
+    p.add_argument(
+        "--hypersim-convention",
+        action="store_true",
+        help="Apply Hypersim camera/depth conventions for geometry masks.",
+    )
+    p.add_argument(
+        "--camera-forward-neg-z",
+        action="store_true",
+        help="Convert camera coords from +Z backward/+Y up to +Z forward/+Y down for geometry.",
+    )
+    p.add_argument(
+        "--depth-is-euclidean",
+        action="store_true",
+        help="Treat GT depth as Euclidean range when building geometry masks.",
+    )
     p.add_argument("--eps", type=float, default=1e-8, help="Epsilon for label computation.")
     p.add_argument("--covis-band-px", type=float, default=-1.0)
     p.add_argument("--covis-smooth-eps", type=float, default=0.02)
@@ -161,6 +176,12 @@ def main() -> None:
                 cmd += ["--poses-npz", str(poses)]
             if args.also_next:
                 cmd += ["--also-next"]
+            if args.hypersim_convention:
+                cmd.append("--hypersim-convention")
+            if args.camera_forward_neg_z:
+                cmd.append("--camera-forward-neg-z")
+            if args.depth_is_euclidean:
+                cmd.append("--depth-is-euclidean")
             _run(cmd, args.dry_run)
         else:
             print(f"[skip] geometry masks already exist in {mcovis_dir}")

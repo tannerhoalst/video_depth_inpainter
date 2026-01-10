@@ -81,7 +81,6 @@ python scripts/data_prep_hypersim/improved_hypersim_download.py \
   --total-scenes 100 \
   --val-scenes 10 \
   --test-scenes 10 \
-  --skip-existing-scenes \
   --split-out /mnt/vrdata/depth_ground_truth/hypersim/splits/hypersim_100_scenes.json
 
 python scripts/data_prep_hypersim/prepare_hypersim.py \
@@ -90,8 +89,7 @@ python scripts/data_prep_hypersim/prepare_hypersim.py \
   --cams cam_00 \
   --out-root /mnt/vrdata/depth_ground_truth/hypersim_prepared_cam00 \
   --write-poses \
-  --workers 4 \
-  --skip-existing
+  --workers 4
 
 # TartanAir v2, longer sequences.
 source .venv/bin/activate
@@ -122,6 +120,22 @@ source .venv/bin/activate
 # Edit configs/confidence/precompute.yaml for roots, label strictness, and compute flags.
 python scripts/confidence/precompute_confidence_corpus.py \
   --config configs/confidence/precompute.yaml
+
+# Hypersim-only refresh (geometry + labels, skips DepthPro; do NOT use this flag for TartanAir v2).
+python scripts/confidence/precompute_confidence_corpus.py \
+  --root /mnt/vrdata/depth_ground_truth/hypersim_prepared_cam00 \
+  --pattern "*" \
+  --no-depthpro \
+  --hypersim-convention
+
+# Hypersim geometry-only recompute (fixes camera convention + Euclidean depth).
+python scripts/confidence/precompute_dataset_geometry.py \
+  --depth-dir /mnt/vrdata/depth_ground_truth/hypersim_prepared_cam00/ai_022_010_cam_00/depth \
+  --intrinsics-npy /mnt/vrdata/depth_ground_truth/hypersim_prepared_cam00/ai_022_010_cam_00/K.npy \
+  --poses-npz /mnt/vrdata/depth_ground_truth/hypersim_prepared_cam00/ai_022_010_cam_00/poses.npy \
+  --out-dir /mnt/vrdata/depth_ground_truth/hypersim_prepared_cam00/ai_022_010_cam_00/geometry \
+  --prefix mono \
+  --hypersim-convention
 ```
 
 Build TartanAir v2 splits (shared for ConfidenceNet + SSM):
@@ -226,8 +240,15 @@ source .venv/bin/activate
 # Writes to <seq>/ssm/ and is consumed only when you pass --use-precomputed-ssm at train/eval time.
 # Edit configs/ssm/precompute.yaml to point at your prepared roots and precompute flags.
 # confidence_subdir should be set to "pred" to consume ConfidenceNet predictions.
+# Run per-dataset so Hypersim uses the pose convention fix.
 python scripts/ssm/precompute_ssm_corpus.py \
-  --config configs/ssm/precompute.yaml
+  --config configs/ssm/precompute.yaml \
+  --root /mnt/vrdata/depth_ground_truth/hypersim_prepared_cam00 \
+  --hypersim-convention
+
+python scripts/ssm/precompute_ssm_corpus.py \
+  --config configs/ssm/precompute.yaml \
+  --root /mnt/vrdata/depth_ground_truth/tartanairv2_prepared
 ```
 
 Train (joint Hypersim + TartanAir v2, multi-sequence):
@@ -235,6 +256,7 @@ Train (joint Hypersim + TartanAir v2, multi-sequence):
 source .venv/bin/activate
 
 # Prefer joint training over sequential fine-tuning unless you explicitly want domain adaptation.
+# Use manifest-driven runs for Hypersim so dataset tags apply.
 # Edit configs/ssm/train_tuned.yaml if you change manifest paths or training hyperparameters.
 python scripts/ssm/train_ssm_refiner_streaming.py \
   --config configs/ssm/train_tuned.yaml
