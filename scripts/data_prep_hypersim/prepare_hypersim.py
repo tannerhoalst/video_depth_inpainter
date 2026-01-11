@@ -33,12 +33,15 @@ import argparse
 import concurrent.futures as futures
 import csv
 import math
+import queue
 import re
+import threading
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 from PIL import Image
+from tqdm import tqdm
 
 try:
     import h5py  # type: ignore
@@ -49,6 +52,10 @@ except Exception as exc:  # noqa: BLE001
 
 _COLOR_RE = re.compile(r"frame\.(\d{4})\.color\.hdf5$")
 _DEPTH_RE = re.compile(r"frame\.(\d{4})\.depth_meters\.hdf5$")
+
+
+def _write(msg: str) -> None:
+    tqdm.write(msg)
 
 
 def parse_args() -> argparse.Namespace:
@@ -155,7 +162,9 @@ def _load_K_from_metadata(metadata_csv: Path, scene: str, *, H: int, W: int) -> 
             except Exception:
                 return None
             if int(W_meta) != int(W) or int(H_meta) != int(H):
-                print(f"[warn] metadata resolution {int(W_meta)}x{int(H_meta)} != actual {W}x{H}; using actual.")
+                _write(
+                    f"[warn] metadata resolution {int(W_meta)}x{int(H_meta)} != actual {W}x{H}; using actual."
+                )
             fx = m00 * (W / 2.0)
             fy = m11 * (H / 2.0)
             cx = (m02 + 1.0) * (W / 2.0)
@@ -217,6 +226,7 @@ def _prepare_one(
     skip_existing: bool,
     metadata_csv: Optional[Path],
     use_metadata_intrinsics: bool,
+    progress_position: Optional[int] = None,
 ) -> None:
     if h5py is None:
         raise SystemExit(
@@ -259,7 +269,7 @@ def _prepare_one(
     if max_frames is not None:
         frames = frames[: int(max_frames)]
     if len(frames) < 3:
-        print(f"[warn] only {len(frames)} frames selected; temporal training requires >= 3.")
+        _write(f"[warn] only {len(frames)} frames selected; temporal training requires >= 3.")
 
     out_dir.mkdir(parents=True, exist_ok=True)
     out_rgb = out_dir / "image"
@@ -293,31 +303,45 @@ def _prepare_one(
     if write_poses:
         poses_by_frame = _load_keyframe_poses(detail_dir, cam, meters_per_asset_unit)
 
+    progress: Optional[tqdm] = None
     poses_out: List[np.ndarray] = []
-    for out_idx, frame in enumerate(frames):
-        rgb = _read_hdf5_dataset(colors[frame]).astype(np.float32)
-        rgb_u8 = np.clip(rgb, 0.0, 1.0)
-        rgb_u8 = (rgb_u8 * 255.0 + 0.5).astype(np.uint8)
+    try:
+        if progress_position is not None:
+            progress = tqdm(
+                total=len(frames),
+                desc=f"{scene}/{cam}",
+                unit="frame",
+                position=progress_position,
+                leave=progress_position == 0,
+                dynamic_ncols=True,
+            )
 
-        depth = _read_hdf5_dataset(depths[frame]).astype(np.float32)
-        depth = np.where(np.isfinite(depth) & (depth > 0), depth, 0.0).astype(np.float32)
+        for out_idx, frame in enumerate(frames):
+            rgb = _read_hdf5_dataset(colors[frame]).astype(np.float32)
+            rgb_u8 = np.clip(rgb, 0.0, 1.0)
+            rgb_u8 = (rgb_u8 * 255.0 + 0.5).astype(np.uint8)
 
-        Image.fromarray(rgb_u8).save(out_rgb / f"{out_idx:06d}.png")
-        np.save(out_depth / f"{out_idx:06d}.npy", depth)
+            depth = _read_hdf5_dataset(depths[frame]).astype(np.float32)
+            depth = np.where(np.isfinite(depth) & (depth > 0), depth, 0.0).astype(np.float32)
+
+            Image.fromarray(rgb_u8).save(out_rgb / f"{out_idx:06d}.png")
+            np.save(out_depth / f"{out_idx:06d}.npy", depth)
+
+            if poses_by_frame is not None:
+                if frame not in poses_by_frame:
+                    raise SystemExit(f"Missing pose for frame {frame} (cam {cam})")
+                poses_out.append(poses_by_frame[frame])
+
+            if progress is not None:
+                progress.update(1)
 
         if poses_by_frame is not None:
-            if frame not in poses_by_frame:
-                raise SystemExit(f"Missing pose for frame {frame} (cam {cam})")
-            poses_out.append(poses_by_frame[frame])
+            poses_arr = np.stack(poses_out, axis=0).astype(np.float32)
+            np.save(out_dir / "poses.npy", poses_arr)
+    finally:
+        if progress is not None:
+            progress.close()
 
-        if (out_idx + 1) % 25 == 0:
-            print(f"wrote {out_idx+1}/{len(frames)} frames", end="\r")
-
-    if poses_by_frame is not None:
-        poses_arr = np.stack(poses_out, axis=0).astype(np.float32)
-        np.save(out_dir / "poses.npy", poses_arr)
-
-    print(f"Prepared Hypersim {scene}/{cam}: {len(frames)} frames at {out_dir}")
 
 
 def _iter_scenes(hypersim_root: Path) -> List[str]:
@@ -342,47 +366,71 @@ def main() -> None:
         tasks: List[Tuple[str, str, Path]] = [(s, c, args.out_root / f"{s}_{c}") for s in scenes for c in cams]
         failures: List[Tuple[str, str, str]] = []
         total = len(tasks)
-        done = 0
+        max_workers = max(1, int(args.workers))
+        tqdm.set_lock(threading.RLock())
+        desc = "Scenes" if len(cams) == 1 else "Scene/Cam"
+        unit = "scene" if len(cams) == 1 else "seq"
+        scene_progress = tqdm(
+            total=total,
+            desc=desc,
+            unit=unit,
+            position=0,
+            leave=True,
+            dynamic_ncols=True,
+        )
+        position_queue: queue.Queue[int] = queue.Queue()
+        for pos in range(1, max_workers + 1):
+            position_queue.put(pos)
 
         def _run(scene: str, cam: str, out_dir: Path) -> None:
-            _prepare_one(
-                hypersim_root=args.hypersim_root,
-                scene=scene,
-                cam=cam,
-                out_dir=out_dir,
-                stride=args.stride,
-                max_frames=args.max_frames,
-                write_poses=bool(args.write_poses),
-                baseline_virtual=float(args.baseline_virtual),
-                fx=args.fx,
-                fy=args.fy,
-                fov_x_deg=float(args.fov_x_deg),
-                skip_existing=bool(args.skip_existing),
-                metadata_csv=metadata_csv,
-                use_metadata_intrinsics=use_metadata_intrinsics,
-            )
+            position = position_queue.get()
+            try:
+                _prepare_one(
+                    hypersim_root=args.hypersim_root,
+                    scene=scene,
+                    cam=cam,
+                    out_dir=out_dir,
+                    stride=args.stride,
+                    max_frames=args.max_frames,
+                    write_poses=bool(args.write_poses),
+                    baseline_virtual=float(args.baseline_virtual),
+                    fx=args.fx,
+                    fy=args.fy,
+                    fov_x_deg=float(args.fov_x_deg),
+                    skip_existing=bool(args.skip_existing),
+                    metadata_csv=metadata_csv,
+                    use_metadata_intrinsics=use_metadata_intrinsics,
+                    progress_position=position,
+                )
+            finally:
+                position_queue.put(position)
 
-        with futures.ThreadPoolExecutor(max_workers=max(1, int(args.workers))) as ex:
-            fut_to_task = {ex.submit(_run, s, c, o): (s, c, o) for s, c, o in tasks}
-            for fut in futures.as_completed(fut_to_task):
-                scene, cam, _ = fut_to_task[fut]
-                done += 1
-                try:
-                    fut.result()
-                except Exception as exc:  # noqa: BLE001
-                    failures.append((scene, cam, repr(exc)))
-                    print(f"[error] {scene}/{cam}: {exc}")
-                    if args.fail_fast:
-                        break
-                if done % 10 == 0 or done == total:
-                    print(f"Progress: {done}/{total}")
+        try:
+            with futures.ThreadPoolExecutor(max_workers=max_workers) as ex:
+                fut_to_task = {ex.submit(_run, s, c, o): (s, c, o) for s, c, o in tasks}
+                for fut in futures.as_completed(fut_to_task):
+                    scene, cam, _ = fut_to_task[fut]
+                    try:
+                        fut.result()
+                    except Exception as exc:  # noqa: BLE001
+                        failures.append((scene, cam, repr(exc)))
+                        _write(f"[error] {scene}/{cam}: {exc}")
+                        if args.fail_fast:
+                            for pending in fut_to_task:
+                                if not pending.done():
+                                    pending.cancel()
+                            break
+                    finally:
+                        scene_progress.update(1)
+        finally:
+            scene_progress.close()
 
         if failures:
-            print(f"Finished with {len(failures)} failures (showing up to 20):")
+            _write(f"Finished with {len(failures)} failures (showing up to 20):")
             for scene, cam, err in failures[:20]:
-                print(f"  - {scene}/{cam}: {err}")
+                _write(f"  - {scene}/{cam}: {err}")
             raise SystemExit(1)
-        print(f"Finished preparing Hypersim: {total} sequences written under {args.out_root}")
+        _write(f"Finished preparing Hypersim: {total} sequences written under {args.out_root}")
         return
 
     if args.scene is None:
@@ -405,6 +453,7 @@ def main() -> None:
         skip_existing=bool(args.skip_existing),
         metadata_csv=metadata_csv,
         use_metadata_intrinsics=use_metadata_intrinsics,
+        progress_position=0,
     )
 
 

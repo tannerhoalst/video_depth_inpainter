@@ -52,10 +52,6 @@ SPLIT_URL = (
 CHUNK_SIZE = 1024 * 1024   # 1MB chunks
 MAX_RETRIES = 5
 
-# Global camera parameters CSV (small file) from the official repo
-GLOBAL_INTRINSICS_URL = "https://raw.githubusercontent.com/apple/ml-hypersim/main/evermotion_dataset/analysis/metadata_camera_parameters.csv"
-
-
 # ==========================
 # HELPER FUNCTIONS
 # ==========================
@@ -376,17 +372,6 @@ def main():
 
     target_dir = args.root
     os.makedirs(target_dir, exist_ok=True)
-
-    # Download global intrinsics CSV (small)
-    intr_path = os.path.join(str(target_dir), "metadata_camera_parameters.csv")
-    try:
-        resp = requests.get(GLOBAL_INTRINSICS_URL, timeout=20)
-        resp.raise_for_status()
-        with open(intr_path, "wb") as f:
-            f.write(resp.content)
-        print(f"Downloaded global camera parameters to {intr_path}")
-    except Exception as e:
-        print(f"Warning: could not download global camera parameters: {e}")
 
     explicit_scenes: list[str] = []
     if args.scenes:
