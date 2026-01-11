@@ -7,13 +7,13 @@ import csv
 import hashlib
 import json
 import random
-import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, TypedDict, cast
 
 import numpy as np
 import torch
 from torch.utils.data import DataLoader
+from tqdm import tqdm
 
 from confidence.dataset_confidence import ConfidenceDataset, ConfidenceDatasetConfig
 from confidence.data.collate import safe_collate
@@ -582,10 +582,10 @@ def main() -> None:
     eu_nowarp_count = 0
     covis_warp_sum = 0.0
     covis_warp_count = 0
-    last_log_len = 0
 
     with torch.inference_mode():
-        for batch_idx, batch in enumerate(loader):
+        progress = tqdm(loader, total=total_batches, desc="Evaluation", unit="batch", dynamic_ncols=True)
+        for batch_idx, batch in enumerate(progress):
             batch = {k: (v.to(device) if isinstance(v, torch.Tensor) else v) for k, v in batch.items()}
             feats = batch["features"]
             with torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=args.precision != "fp32"):
@@ -725,23 +725,13 @@ def main() -> None:
                     reservoir.update(erho_b, unc_b, teu_b, eu_b)
 
             if args.log_interval > 0 and (
-                batch_idx % args.log_interval == 0
+                (batch_idx + 1) % args.log_interval == 0
                 or (total_batches is not None and batch_idx + 1 == total_batches)
             ):
-                batch_cur = batch_idx + 1
-                batch_total = f"/{total_batches}" if total_batches is not None else ""
-                pixel_msg = ""
                 if reservoir.capacity > 0:
-                    pixel_msg = f", sample={reservoir.size}/{reservoir.capacity}"
-                msg = f"[eval] {batch_cur}{batch_total}{pixel_msg}"
-                pad = max(0, last_log_len - len(msg))
-                sys.stdout.write("\r" + msg + (" " * pad))
-                sys.stdout.flush()
-                last_log_len = len(msg)
-
-    if last_log_len:
-        sys.stdout.write("\n")
-        sys.stdout.flush()
+                    progress.set_postfix(sample=f"{reservoir.size}/{reservoir.capacity}")
+                else:
+                    progress.set_postfix(pixels=total_count)
 
     metrics: Dict[str, Any] = {}
     ece_stats: Dict[str, List[Dict[str, float]]] = {}

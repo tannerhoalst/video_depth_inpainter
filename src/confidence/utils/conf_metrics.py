@@ -7,6 +7,12 @@ from typing import Dict, List, Tuple
 import numpy as np
 
 
+def _trapz(y: np.ndarray, x: np.ndarray) -> float:
+    if hasattr(np, "trapezoid"):
+        return float(np.trapezoid(y, x))
+    return float(np.trapz(y, x))
+
+
 def _flatten_with_mask(x: np.ndarray, mask: np.ndarray) -> np.ndarray:
     mask = mask.astype(bool)
     if mask.shape != x.shape:
@@ -54,7 +60,7 @@ def ause(
     if fracs.size == 0:
         return float("nan")
     _, oracle = sparsification_curve(errors, errors, mask, num_points=num_points)
-    return float(np.trapz(curve - oracle, fracs))
+    return _trapz(curve - oracle, fracs)
 
 
 def ece_soft(

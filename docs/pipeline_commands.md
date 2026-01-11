@@ -111,6 +111,10 @@ python scripts/data_prep_tartanairv2/prepare_tartanairv2.py \
   --stride 1 \
   --workers 4 \
   --baseline 0.065
+
+# Note: TartanAir v2 poses are converted from NED (x forward, y right, z down)
+# to CV (x right, y down, z forward) during prepare. Re-run prepare if you
+# generated poses.npy before this conversion existed.
 ```
 
 Precompute (Hypersim + TartanAir v2 corpus: DepthPro + geometry + confidence labels; required before training):
@@ -118,6 +122,7 @@ Precompute (Hypersim + TartanAir v2 corpus: DepthPro + geometry + confidence lab
 source .venv/bin/activate
 
 # Edit configs/confidence/precompute.yaml for roots, label strictness, and compute flags.
+# Ensure hypersim_convention_by_root is set for Hypersim so camera/depth conventions are corrected.
 python scripts/confidence/precompute_confidence_corpus.py \
   --config configs/confidence/precompute.yaml
 ```
@@ -241,6 +246,7 @@ source .venv/bin/activate
 
 # Prefer joint training over sequential fine-tuning unless you explicitly want domain adaptation.
 # Use manifest-driven runs for Hypersim so dataset tags apply.
+# Avoid --seq-dir for Hypersim unless you manually pass the convention flags.
 # Edit configs/ssm/train_tuned.yaml if you change manifest paths or training hyperparameters.
 python scripts/ssm/train_ssm_refiner_streaming.py \
   --config configs/ssm/train_tuned.yaml

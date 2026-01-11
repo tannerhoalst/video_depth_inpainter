@@ -118,6 +118,34 @@ def _load_poses(path: Path) -> np.ndarray:
     return poses.astype(np.float32)
 
 
+def _cv_to_tartanair_camera() -> np.ndarray:
+    """Return a 4x4 transform mapping CV camera coords to TartanAir NED camera coords.
+
+    TartanAir v2 camera axes are FRD/NED-style: +X forward, +Y right, +Z down.
+    Our pipeline expects CV axes: +X right, +Y down, +Z forward.
+    Mapping: x_ta = z_cv, y_ta = x_cv, z_ta = y_cv.
+    """
+    T = np.eye(4, dtype=np.float32)
+    T[:3, :3] = np.array(
+        [
+            [0.0, 0.0, 1.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+        ],
+        dtype=np.float32,
+    )
+    return T
+
+
+def _apply_tartanair_convention(poses: np.ndarray) -> np.ndarray:
+    """Convert TartanAir camera-to-world poses to CV camera axes (keep world frame).
+
+    This right-multiplies by a constant rotation to reinterpret the camera axes.
+    """
+    T_cam = _cv_to_tartanair_camera()
+    return poses @ T_cam
+
+
 def _read_depth_png(path: Path) -> np.ndarray:
     with Image.open(path) as im:
         img = np.array(im)
@@ -253,6 +281,7 @@ def _prepare_sequence(
     if poses.shape[0] <= max(frame_ids):
         raise ValueError(f"Pose count {poses.shape[0]} < max frame index {max(frame_ids)}")
     poses = poses[frame_ids]
+    poses = _apply_tartanair_convention(poses)
 
     out_image_dir = out_dir / "image"
     out_depth_dir = out_dir / "depth"

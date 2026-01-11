@@ -19,6 +19,7 @@ from typing import Dict, List, Optional, Tuple
 import torch
 import torch.nn.functional as F
 from torch.utils.data import DataLoader
+from tqdm import tqdm
 
 from confidence.dataset_confidence import ConfidenceDataset, ConfidenceDatasetConfig
 from confidence.data.multi_sampler import (
@@ -433,7 +434,9 @@ def main() -> None:
             batch_sampler.set_epoch(epoch)
         prior_weight = prior_anneal_weight(epoch, int(args.prior_anneal_epochs))
         model.train()
-        for batch_idx, batch in enumerate(loader):
+        epoch_desc = f"Epoch {epoch + 1}/{args.epochs}"
+        progress = tqdm(loader, desc=epoch_desc, unit="batch", dynamic_ncols=True)
+        for batch_idx, batch in enumerate(progress):
             batch = {k: (v.to(device) if isinstance(v, torch.Tensor) else v) for k, v in batch.items()}
 
             with torch.amp.autocast(device_type=amp_device, enabled=amp_enabled, dtype=amp_dtype):
@@ -446,17 +449,15 @@ def main() -> None:
             scaler.update()
 
             if global_step % args.log_interval == 0:
-                msg = (
-                    f"epoch {epoch} step {global_step} "
-                    f"total {losses['total'].item():.4f} "
-                    f"d {losses['depth'].item():.4f} "
-                    f"c {losses['covis'].item():.4f} "
-                    f"eu {losses['eu'].item():.4f} "
-                    f"sm {losses['smooth'].item():.4f} "
-                    f"pr {losses['prior'].item():.4f} "
-                    f"gn {losses['grad_norm_depth'].item():.4f}"
+                progress.set_postfix(
+                    total=f"{losses['total'].item():.4f}",
+                    d=f"{losses['depth'].item():.4f}",
+                    c=f"{losses['covis'].item():.4f}",
+                    eu=f"{losses['eu'].item():.4f}",
+                    sm=f"{losses['smooth'].item():.4f}",
+                    pr=f"{losses['prior'].item():.4f}",
+                    gn=f"{losses['grad_norm_depth'].item():.4f}",
                 )
-                print(msg)
             global_step += 1
 
         # checkpoint per epoch

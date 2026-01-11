@@ -339,3 +339,12 @@ python scripts/ssm/train_ssm_refiner_streaming.py \
 python scripts/ssm/eval_ssm_refiner.py \
   --config configs/ssm/eval.yaml
 ```
+
+  ___________________________________________________________________________
+
+
+ok thank you. so can you now just help me confirm that everything is correct in our pipeline (for both tartanairv2 and hypersim), here is the relevant information:
+
+Both the Hypersim and TartanAir-V2 datasets primarily store their camera poses as camera-to-world transformations, meaning the provided data describes the position and orientation of the camera relative to a fixed global origin. Hypersim stores these poses in HDF5 files, with positions given as \([x,y,z]\) coordinates in "asset units" (world space) and orientations as \(3\times 3\) rotation matrices. In contrast, TartanAir-V2 uses a common robotics text format (TUM style), where each pose is a 7-element vector consisting of three translation floats followed by a four-element quaternion [tx, ty, tz, qx, qy, qz, qw]. The fundamental difference between the two lies in their coordinate system conventions, which can lead to significant errors if not properly converted. Hypersim follows a computer graphics or OpenGL convention: it uses a right-handed system where the camera's positive y-axis points up and the positive z-axis points backward (away from the look-at direction). TartanAir-V2 uses a robotics-standard NED (North-East-Down) frame: the camera's positive x-axis points forward (look-at direction), the y-axis points right, and the z-axis points down. To summarize the differences for implementation: Coordinate Frame: Hypersim uses Y-Up / Z-Back (CG style), while TartanAir-V2 uses X-Forward / Z-Down (NED robotics style).Storage Format: Hypersim uses HDF5 with rotation matrices; TartanAir-V2 uses text files with quaternions.Units of Measurement: Hypersim positions are in asset-specific units (requiring a scene-specific scale factor to convert to meters), while TartanAir-V2 is typically scaled for metric consistency.Matrix Type: Both provide camera-to-world (extrinsic) data, so if your pipeline requires world-to-camera matrices, you must invert the provided transformations for both datasets. 
+
+could you please just use that information, to ensure that we are correctly handling the camera poses everywhere they are used in the pipeline, and that we are properly differentiating between hypersim and tartanairv2

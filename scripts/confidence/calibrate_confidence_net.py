@@ -4,14 +4,13 @@ from __future__ import annotations
 
 import argparse
 import json
-import sys
-import time
 from pathlib import Path
 from typing import List, Tuple
 
 import numpy as np
 import torch
 from torch.utils.data import DataLoader
+from tqdm import tqdm
 
 from confidence.dataset_confidence import ConfidenceDataset, ConfidenceDatasetConfig
 from confidence.data.collate import safe_collate
@@ -323,10 +322,9 @@ def main() -> None:
     except TypeError:
         total_batches = None
     if use_reservoir:
-        start_time = time.time()
-        last_log_len = 0
         with torch.inference_mode():
-            for batch_idx, batch in enumerate(loader, start=1):
+            progress = tqdm(loader, total=total_batches, desc="Calibration", unit="batch", dynamic_ncols=True)
+            for batch_idx, batch in enumerate(progress, start=1):
                 batch = {k: (v.to(device) if isinstance(v, torch.Tensor) else v) for k, v in batch.items()}
                 feats = batch["features"]
                 with torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=args.precision != "fp32"):
@@ -357,22 +355,10 @@ def main() -> None:
                     batch_idx % args.log_interval == 0
                     or (total_batches is not None and batch_idx == total_batches)
                 ):
-                    elapsed = time.time() - start_time
-                    rate = batch_idx / elapsed if elapsed > 0 else 0.0
-                    if total_batches is not None:
-                        pct = 100.0 * batch_idx / max(1, total_batches)
-                        progress = f"{batch_idx}/{total_batches} ({pct:.1f}%)"
+                    if reservoir.capacity > 0:
+                        progress.set_postfix(sample=f"{reservoir.size}/{reservoir.capacity}")
                     else:
-                        progress = f"{batch_idx} batches"
-                    pix_msg = f", sample={reservoir.size}/{reservoir.capacity}"
-                    msg = f"[calib] {progress}{pix_msg}, {rate:.2f} batches/s"
-                    pad = max(0, last_log_len - len(msg))
-                    sys.stdout.write("\r" + msg + (" " * pad))
-                    sys.stdout.flush()
-                    last_log_len = len(msg)
-        if last_log_len:
-            sys.stdout.write("\n")
-            sys.stdout.flush()
+                        progress.set_postfix(seen=reservoir.seen)
 
         if reservoir.size == 0:
             raise SystemExit("No valid pixels found for calibration.")
@@ -419,8 +405,6 @@ def main() -> None:
             grad_covis = 0.0
             hess_covis = 0.0
             valid_pixels = 0
-            start_time = time.time()
-            last_log_len = 0
 
             t_depth = max(min_temp, t_depth)
             t_covis = max(min_temp, t_covis)
@@ -432,7 +416,9 @@ def main() -> None:
             t_covis4 = t_covis2 * t_covis2
 
             with torch.inference_mode():
-                for batch_idx, batch in enumerate(loader, start=1):
+                desc = f"Calibration iter {iter_idx + 1}/{temp_max_iter}"
+                progress = tqdm(loader, total=total_batches, desc=desc, unit="batch", dynamic_ncols=True)
+                for batch_idx, batch in enumerate(progress, start=1):
                     batch = {k: (v.to(device) if isinstance(v, torch.Tensor) else v) for k, v in batch.items()}
                     feats = batch["features"]
                     with torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=args.precision != "fp32"):
@@ -489,22 +475,7 @@ def main() -> None:
                         batch_idx % args.log_interval == 0
                         or (total_batches is not None and batch_idx == total_batches)
                     ):
-                        elapsed = time.time() - start_time
-                        rate = batch_idx / elapsed if elapsed > 0 else 0.0
-                        if total_batches is not None:
-                            pct = 100.0 * batch_idx / max(1, total_batches)
-                            progress = f"{batch_idx}/{total_batches} ({pct:.1f}%)"
-                        else:
-                            progress = f"{batch_idx} batches"
-                        msg = f"[calib] iter {iter_idx + 1}/{temp_max_iter} {progress}, pixels={valid_pixels}, {rate:.2f} batches/s"
-                        pad = max(0, last_log_len - len(msg))
-                        sys.stdout.write("\r" + msg + (" " * pad))
-                        sys.stdout.flush()
-                        last_log_len = len(msg)
-
-            if last_log_len:
-                sys.stdout.write("\n")
-                sys.stdout.flush()
+                        progress.set_postfix(pixels=valid_pixels)
 
             if valid_pixels == 0:
                 raise SystemExit("No valid pixels found for calibration.")

@@ -107,6 +107,9 @@ def main() -> None:
     args = parse_args()
     if not args.roots:
         raise SystemExit("Provide --root/--roots (or set roots in --config).")
+    if isinstance(args.roots, (str, Path)):
+        args.roots = [args.roots]
+    args.roots = [Path(r) for r in args.roots]
     depthpro_ctx = None
     if not args.no_depthpro:
         depthpro_ctx = seq_precompute.DepthProContext(
