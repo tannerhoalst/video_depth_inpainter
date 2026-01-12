@@ -98,12 +98,11 @@ source .venv/bin/activate
 
 python scripts/data_prep_tartanairv2/download.py \
   --root /mnt/vrdata/depth_ground_truth/tartanairv2 \
-  --env ArchVizTinyHouseDay,Downtown,ModernCityDowntown,ForestEnv,GreatMarsh,ConstructionSite,AbandonedFactory,OldTownSummer \
+  --env AbandonedFactory,AmusementPark,ArchVizTinyHouseDay,CarWelding,ConstructionSite,CyberPunkDowntown,Downtown,HongKong,Office \
   --difficulty easy \
   --modalities image,depth \
   --cameras lcam_front \
-  --num-workers 4 \
-  --source cloudflare
+  --num-workers 4
 
 python scripts/data_prep_tartanairv2/prepare_tartanairv2.py \
   --tartanair-root /mnt/vrdata/depth_ground_truth/tartanairv2 \

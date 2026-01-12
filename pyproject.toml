@@ -35,7 +35,7 @@ dependencies = [
     "video-mamba @ git+https://github.com/tannerhoalst/VideoMamba",
 
     # Data
-    "tartanair>=1.2.0",
+    "huggingface-hub>=1.3.1"
 ]
 [project.scripts]
 depth-pro-run = "depth_pro.cli:run_main"
