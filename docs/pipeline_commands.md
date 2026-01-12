@@ -112,10 +112,9 @@ python scripts/data_prep_tartanairv2/prepare_tartanairv2.py \
   --stride 1 \
   --workers 4 \
   --baseline 0.065
-
+  
 # Note: TartanAir v2 poses are converted from NED (x forward, y right, z down)
-# to CV (x right, y down, z forward) during prepare. Re-run prepare if you
-# generated poses.npy before this conversion existed.
+# to CV (x right, y down, z forward) during prepare. 
 ```
 
 Precompute (Hypersim + TartanAir v2 corpus: DepthPro + geometry + confidence labels; required before training):

@@ -1,25 +1,33 @@
 #!/usr/bin/env python3
-"""
-Direct Downloader for TartanAir v2 using Hugging Face Hub.
-Compatible with older huggingface_hub versions.
-"""
+"""Direct downloader for TartanAir v2 using Hugging Face Hub."""
+
+from __future__ import annotations
 
 import argparse
-import os
 import zipfile
-import shutil
+import queue
+import threading
+from dataclasses import dataclass
 from pathlib import Path
-from concurrent.futures import ThreadPoolExecutor, as_completed
-from typing import List, Set
+from typing import Dict, List, Set
 
 try:
-    from huggingface_hub import hf_hub_download, list_repo_files
+    import requests
+    from tqdm import tqdm
+    from huggingface_hub import HfApi, hf_hub_url
 except ImportError:
     raise SystemExit("Error: Please install huggingface_hub (pip install huggingface_hub)")
 
 # --- V2 Repository ID ---
 REPO_ID = "theairlabcmu/tartanair2" 
 REPO_TYPE = "dataset"
+CHUNK_SIZE = 4 * 1024 * 1024
+
+
+@dataclass(frozen=True)
+class DownloadTask:
+    path_in_repo: str
+    size: int
 
 def parse_args():
     p = argparse.ArgumentParser(description="Direct download for TartanAir from Hugging Face.")
@@ -43,14 +51,14 @@ def get_target_filenames(modalities: List[str], cameras: List[str]) -> Set[str]:
             targets.add(f"{mod}_{cam}")
     return targets
 
-def filter_files_for_env(all_files: List[str], env: str, difficulty: str, targets: Set[str]) -> List[str]:
+def filter_files_for_env(all_files: Dict[str, int], env: str, difficulty: str, targets: Set[str]) -> List[DownloadTask]:
     """
     Filters the full file list for a specific Env and Difficulty.
     """
-    found_paths = []
+    found_paths: List[DownloadTask] = []
     diff_lower = difficulty.lower()
     
-    for path in all_files:
+    for path, size in all_files.items():
         if not path.endswith(".zip"):
             continue
             
@@ -74,38 +82,88 @@ def filter_files_for_env(all_files: List[str], env: str, difficulty: str, target
 
         # Check target match (modality_camera)
         if name_no_ext in targets:
-            found_paths.append(path)
+            found_paths.append(DownloadTask(path_in_repo=path, size=int(size or 0)))
 
     return found_paths
 
-def download_and_extract(path_in_repo: str, local_root: Path, keep_zips: bool):
-    print(f"Downloading (caching): {path_in_repo}")
+def _list_repo_files_with_sizes() -> Dict[str, int]:
+    api = HfApi()
+    info = api.dataset_info(REPO_ID, files_metadata=True)
+    return {sibling.rfilename: int(sibling.size or 0) for sibling in info.siblings}
+
+
+def _download_and_extract(
+    task: DownloadTask,
+    local_root: Path,
+    keep_zips: bool,
+    session: requests.Session,
+    worker_bar: tqdm,
+) -> str | None:
+    destination_zip = local_root / task.path_in_repo
+    extract_dir = destination_zip.parent
+    extract_dir.mkdir(parents=True, exist_ok=True)
+
+    parts = task.path_in_repo.split("/")
+    name = Path(task.path_in_repo).stem
+    if len(parts) >= 2:
+        scene_label = f"{parts[0]}/{parts[1]}/{name}"
+    else:
+        scene_label = name
+
+    total = task.size if task.size > 0 else None
+    worker_bar.reset(total=total)
+    worker_bar.set_description_str(scene_label)
+    worker_bar.refresh()
+
     try:
-        # Standard download (goes to ~/.cache/huggingface first)
-        # This avoids the 'local_dir' argument that Pylance was complaining about
-        cached_path = hf_hub_download(
-            repo_id=REPO_ID,
-            filename=path_in_repo,
-            repo_type=REPO_TYPE
-        )
-        
-        # Construct the final destination path
-        # e.g. /mnt/.../ArchVizTinyHouseDay/Data_easy/image_lcam_front.zip
-        destination_zip = local_root / path_in_repo
-        extract_dir = destination_zip.parent
-        extract_dir.mkdir(parents=True, exist_ok=True)
-        
-        print(f"Extracting to: {extract_dir}")
-        with zipfile.ZipFile(cached_path, "r") as zip_ref:
+        url = hf_hub_url(repo_id=REPO_ID, filename=task.path_in_repo, repo_type=REPO_TYPE)
+        with session.get(url, stream=True, timeout=30) as response:
+            response.raise_for_status()
+            with open(destination_zip, "wb") as handle:
+                for chunk in response.iter_content(chunk_size=CHUNK_SIZE):
+                    if not chunk:
+                        continue
+                    handle.write(chunk)
+                    worker_bar.update(len(chunk))
+
+        with zipfile.ZipFile(destination_zip, "r") as zip_ref:
             zip_ref.extractall(extract_dir)
-            
-        # If user wants to keep the zip in the data folder, copy it from cache
-        if keep_zips:
-            shutil.copy2(cached_path, destination_zip)
-            
-        return f"Success: {path_in_repo}"
-    except Exception as e:
-        return f"Failed: {path_in_repo} | Error: {e}"
+
+        if not keep_zips:
+            destination_zip.unlink(missing_ok=True)
+        return None
+    except Exception as exc:
+        if destination_zip.exists():
+            try:
+                destination_zip.unlink()
+            except OSError:
+                pass
+        return f"Failed: {task.path_in_repo} | Error: {exc}"
+    finally:
+        worker_bar.set_description_str("idle")
+        worker_bar.refresh()
+
+
+def _worker_loop(
+    task_queue: queue.Queue,
+    local_root: Path,
+    keep_zips: bool,
+    macro_bar: tqdm,
+    worker_bar: tqdm,
+) -> None:
+    session = requests.Session()
+    while True:
+        task = task_queue.get()
+        if task is None:
+            task_queue.task_done()
+            break
+        error = _download_and_extract(task, local_root, keep_zips, session, worker_bar)
+        if error:
+            tqdm.write(error)
+        else:
+            macro_bar.update(1)
+        task_queue.task_done()
+    session.close()
 
 def main():
     args = parse_args()
@@ -118,42 +176,68 @@ def main():
     targets = get_target_filenames(mods, cams)
     download_tasks = []
 
-    print(f"--- Fetching file list from Hugging Face ({REPO_ID}) ---")
     try:
-        # Fetch ALL files once
-        all_repo_files = list_repo_files(repo_id=REPO_ID, repo_type=REPO_TYPE)
-        print(f"Found {len(all_repo_files)} total files in repository.")
+        all_repo_files = _list_repo_files_with_sizes()
     except Exception as e:
-        try:
-             all_repo_files = list_repo_files(repo_id=REPO_ID)
-        except Exception as e2:
-             raise SystemExit(f"Failed to list repo files: {e} | {e2}")
+        raise SystemExit(f"Failed to list repo files: {e}")
 
-    print(f"--- Filtering targets ---")
+    download_tasks: List[DownloadTask] = []
+    seen = set()
     for env in envs:
         for diff in diffs:
-            paths = filter_files_for_env(all_repo_files, env, diff, targets)
-            if not paths:
-                print(f"Warning: No matching files found for {env} (Diff: {diff})")
-            download_tasks.extend(paths)
+            tasks = filter_files_for_env(all_repo_files, env, diff, targets)
+            for task in tasks:
+                if task.path_in_repo in seen:
+                    continue
+                seen.add(task.path_in_repo)
+                download_tasks.append(task)
 
     if not download_tasks:
-        print("No files found to download. Please check your environment names.")
-        return
+        raise SystemExit("No files found to download. Please check your environment names.")
 
-    print(f"\n--- Starting Download of {len(download_tasks)} files ---")
-    
-    with ThreadPoolExecutor(max_workers=args.num_workers) as executor:
-        future_to_file = {
-            executor.submit(download_and_extract, p, args.root, args.keep_zips): p 
-            for p in download_tasks
-        }
-        
-        for future in as_completed(future_to_file):
-            result = future.result()
-            print(result)
+    worker_count = max(1, min(args.num_workers, len(download_tasks)))
+    task_queue: queue.Queue = queue.Queue()
+    for task in download_tasks:
+        task_queue.put(task)
+    for _ in range(worker_count):
+        task_queue.put(None)
 
-    print("\nAll tasks completed.")
+    with tqdm(
+        total=len(download_tasks),
+        desc="Scenes",
+        unit="scene",
+        position=0,
+        dynamic_ncols=True,
+        leave=True,
+    ) as macro_bar:
+        worker_bars = [
+            tqdm(
+                total=0,
+                desc=f"worker-{idx + 1}",
+                unit="B",
+                unit_scale=True,
+                unit_divisor=1024,
+                position=idx + 1,
+                dynamic_ncols=True,
+                leave=True,
+            )
+            for idx in range(worker_count)
+        ]
+        threads = []
+        for idx in range(worker_count):
+            thread = threading.Thread(
+                target=_worker_loop,
+                args=(task_queue, args.root, args.keep_zips, macro_bar, worker_bars[idx]),
+                daemon=True,
+            )
+            thread.start()
+            threads.append(thread)
+
+        task_queue.join()
+        for thread in threads:
+            thread.join()
+        for bar in worker_bars:
+            bar.close()
 
 if __name__ == "__main__":
     main()

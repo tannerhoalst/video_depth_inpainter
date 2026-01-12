@@ -6,14 +6,17 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import queue
 import re
 import shutil
-from concurrent.futures import ThreadPoolExecutor, as_completed
+import threading
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 from PIL import Image
+from tqdm import tqdm
 
 
 _INDEX_RE = re.compile(r"(\d+)")
@@ -64,6 +67,38 @@ def _resolve_pose_file(seq_dir: Path, camera_name: str) -> Path:
         if pose_front.exists():
             return pose_front
     raise FileNotFoundError(f"Missing pose file for camera '{camera_name}' in {seq_dir}")
+
+
+def _find_sequence_dirs(diff_dir: Path, env: str, diff: str, trajs: List[str]) -> List[Path]:
+    """Return trajectory directories under the normal or nested TartanAir v2 layout."""
+    candidates = [diff_dir]
+    nested = diff_dir / env / diff
+    if nested.is_dir():
+        candidates.append(nested)
+
+    seq_dirs: List[Path] = []
+    seen = set()
+    for root in candidates:
+        if not root.is_dir():
+            continue
+        for p in root.iterdir():
+            if not p.is_dir() or not p.name.startswith("P"):
+                continue
+            if trajs and p.name not in trajs:
+                continue
+            resolved = p.resolve()
+            if resolved in seen:
+                continue
+            seen.add(resolved)
+            seq_dirs.append(p)
+    return seq_dirs
+
+
+@dataclass(frozen=True)
+class PrepareTask:
+    seq_dir: Path
+    out_dir: Path
+    label: str
 
 
 def _quat_to_rot(qx: float, qy: float, qz: float, qw: float) -> np.ndarray:
@@ -237,11 +272,15 @@ def _prepare_sequence(
     depth_to_distance: bool,
     args: argparse.Namespace,
     skip_existing: bool,
+    progress: Optional[tqdm] = None,
 ) -> None:
     if skip_existing and (out_dir / "image").exists() and (out_dir / "depth").exists() and (out_dir / "K.npy").exists():
         baseline_path = out_dir / "baseline.txt"
         if not baseline_path.exists():
             baseline_path.write_text(f"{args.baseline}\n")
+        if progress is not None:
+            progress.reset(total=1)
+            progress.update(1)
         return
 
     image_dir = seq_dir / f"image_{camera_name}"
@@ -277,6 +316,9 @@ def _prepare_sequence(
     if not img_paths:
         raise ValueError(f"No frames found in {image_dir}")
 
+    if progress is not None:
+        progress.reset(total=len(img_paths))
+
     poses = _load_poses(_resolve_pose_file(seq_dir, camera_name))
     if poses.shape[0] <= max(frame_ids):
         raise ValueError(f"Pose count {poses.shape[0]} < max frame index {max(frame_ids)}")
@@ -301,11 +343,63 @@ def _prepare_sequence(
             if depth_to_distance:
                 depth = _depth_to_distance(depth)
             np.save(out_depth_dir / f"{out_name}.npy", depth.astype(np.float32))
+        if progress is not None:
+            progress.update(1)
 
     K = _load_intrinsics(args, image_dir, img_paths[0])
     np.save(out_dir / "K.npy", K.astype(np.float32))
     np.save(out_dir / "poses.npy", poses.astype(np.float32))
     (out_dir / "baseline.txt").write_text(f"{args.baseline}\n")
+
+
+def _worker_loop(
+    task_queue: queue.Queue,
+    args: argparse.Namespace,
+    macro_bar: tqdm,
+    worker_bar: tqdm,
+    errors: List[BaseException],
+    lock: threading.Lock,
+    stop_event: threading.Event,
+) -> None:
+    while True:
+        task = task_queue.get()
+        if task is None:
+            task_queue.task_done()
+            break
+        if stop_event.is_set():
+            worker_bar.set_description_str("idle")
+            worker_bar.reset(total=0)
+            worker_bar.refresh()
+            task_queue.task_done()
+            continue
+        worker_bar.set_description_str(task.label)
+        worker_bar.reset(total=0)
+        worker_bar.refresh()
+        try:
+            _prepare_sequence(
+                seq_dir=task.seq_dir,
+                out_dir=task.out_dir,
+                camera_name=args.camera_name,
+                image_mode=args.image_mode,
+                depth_mode=args.depth_mode,
+                stride=args.stride,
+                max_frames=args.max_frames,
+                depth_to_distance=bool(args.depth_to_distance),
+                args=args,
+                skip_existing=bool(args.skip_existing),
+                progress=worker_bar,
+            )
+        except Exception as exc:
+            with lock:
+                errors.append(exc)
+            stop_event.set()
+        else:
+            macro_bar.update(1)
+        finally:
+            worker_bar.set_description_str("idle")
+            worker_bar.reset(total=0)
+            worker_bar.refresh()
+            task_queue.task_done()
 
 
 def parse_args() -> argparse.Namespace:
@@ -347,7 +441,7 @@ def main() -> None:
     if not envs:
         envs = [p.name for p in tartanair_root.iterdir() if p.is_dir()]
 
-    tasks = []
+    tasks: List[PrepareTask] = []
     for env in envs:
         env_dir = tartanair_root / env
         if not env_dir.exists():
@@ -359,42 +453,47 @@ def main() -> None:
             diff_dir = env_dir / diff
             if not diff_dir.exists():
                 continue
-            available_trajs = [p.name for p in diff_dir.iterdir() if p.is_dir() and p.name.startswith("P")]
-            if trajs:
-                available_trajs = [t for t in available_trajs if t in trajs]
-            for traj in available_trajs:
-                seq_dir = diff_dir / traj
+            seq_dirs = _find_sequence_dirs(diff_dir, env, diff, trajs)
+            for seq_dir in seq_dirs:
                 diff_tag = diff.replace("Data_", "")
-                out_name = f"{env}_{diff_tag}_{traj}_{args.camera_name}"
+                out_name = f"{env}_{diff_tag}_{seq_dir.name}_{args.camera_name}"
                 out_dir = out_root / out_name
-                tasks.append((seq_dir, out_dir))
+                label = f"{env}/{diff_tag}/{seq_dir.name}"
+                tasks.append(PrepareTask(seq_dir=seq_dir, out_dir=out_dir, label=label))
 
     if not tasks:
         raise SystemExit("No sequences found to prepare.")
 
-    if args.workers <= 1:
-        for seq_dir, out_dir in tasks:
-            _prepare_sequence(
-                seq_dir=seq_dir,
-                out_dir=out_dir,
-                camera_name=args.camera_name,
-                image_mode=args.image_mode,
-                depth_mode=args.depth_mode,
-                stride=args.stride,
-                max_frames=args.max_frames,
-                depth_to_distance=bool(args.depth_to_distance),
-                args=args,
-                skip_existing=bool(args.skip_existing),
+    worker_count = max(1, min(args.workers, len(tasks)))
+    with tqdm(
+        total=len(tasks),
+        desc="Scenes",
+        unit="scene",
+        position=0,
+        dynamic_ncols=True,
+        leave=True,
+    ) as macro_bar:
+        worker_bars = [
+            tqdm(
+                total=0,
+                desc="idle",
+                unit="frame",
+                position=idx + 1,
+                dynamic_ncols=True,
+                leave=True,
             )
-    else:
-        with ThreadPoolExecutor(max_workers=args.workers) as executor:
-            futures = []
-            for seq_dir, out_dir in tasks:
-                futures.append(
-                    executor.submit(
-                        _prepare_sequence,
-                        seq_dir=seq_dir,
-                        out_dir=out_dir,
+            for idx in range(worker_count)
+        ]
+        try:
+            if worker_count == 1:
+                worker_bar = worker_bars[0]
+                for task in tasks:
+                    worker_bar.set_description_str(task.label)
+                    worker_bar.reset(total=0)
+                    worker_bar.refresh()
+                    _prepare_sequence(
+                        seq_dir=task.seq_dir,
+                        out_dir=task.out_dir,
                         camera_name=args.camera_name,
                         image_mode=args.image_mode,
                         depth_mode=args.depth_mode,
@@ -403,10 +502,40 @@ def main() -> None:
                         depth_to_distance=bool(args.depth_to_distance),
                         args=args,
                         skip_existing=bool(args.skip_existing),
+                        progress=worker_bar,
                     )
-                )
-            for future in as_completed(futures):
-                future.result()
+                    worker_bar.set_description_str("idle")
+                    worker_bar.reset(total=0)
+                    worker_bar.refresh()
+                    macro_bar.update(1)
+            else:
+                task_queue: queue.Queue = queue.Queue()
+                for task in tasks:
+                    task_queue.put(task)
+                for _ in range(worker_count):
+                    task_queue.put(None)
+
+                errors: List[BaseException] = []
+                lock = threading.Lock()
+                stop_event = threading.Event()
+                threads = []
+                for idx in range(worker_count):
+                    thread = threading.Thread(
+                        target=_worker_loop,
+                        args=(task_queue, args, macro_bar, worker_bars[idx], errors, lock, stop_event),
+                        daemon=True,
+                    )
+                    thread.start()
+                    threads.append(thread)
+
+                task_queue.join()
+                for thread in threads:
+                    thread.join()
+                if errors:
+                    raise errors[0]
+        finally:
+            for bar in worker_bars:
+                bar.close()
 
 
 if __name__ == "__main__":
