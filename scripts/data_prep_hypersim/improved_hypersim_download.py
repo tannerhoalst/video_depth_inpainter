@@ -30,7 +30,7 @@ DEFAULT_VAL_RATIO = 0.125
 DEFAULT_TEST_RATIO = 0.125
 DEFAULT_REQUIRED_CAMS = ["cam_00"]
 DEFAULT_EXCLUDE_BY_CAM = {
-    "cam_00": {"ai_051_005"},
+    "cam_00": {"ai_051_005", "ai_055_010"},
 }
 
 # Files we want to extract
@@ -51,6 +51,10 @@ SPLIT_URL = (
 
 CHUNK_SIZE = 1024 * 1024   # 1MB chunks
 MAX_RETRIES = 5
+
+
+def _write(msg: str) -> None:
+    tqdm.write(msg)
 
 # ==========================
 # HELPER FUNCTIONS
@@ -89,7 +93,7 @@ def parse_args() -> argparse.Namespace:
     return p.parse_args()
 
 
-def download_with_resume(url, out_path):
+def download_with_resume(url, out_path, progress: tqdm | None = None):
     """Download a file with resume, progress bar, and retry logic."""
     out_path = str(out_path)
     temp_path = out_path + ".part"
@@ -102,19 +106,33 @@ def download_with_resume(url, out_path):
 
     # Start request
     for attempt in range(MAX_RETRIES):
+        local_progress = None
         try:
             response = requests.get(url, headers=headers, stream=True, timeout=30)
             total_size = int(response.headers.get("content-length", 0)) + resume_byte_pos
 
             mode = "ab" if resume_byte_pos > 0 else "wb"
 
-            with open(temp_path, mode) as f, tqdm(
-                total=total_size,
-                initial=resume_byte_pos,
-                unit="B",
-                unit_scale=True,
-                desc=os.path.basename(out_path)
-            ) as pbar:
+            if progress is None:
+                local_progress = tqdm(
+                    total=total_size,
+                    initial=resume_byte_pos,
+                    unit="B",
+                    unit_scale=True,
+                    desc=os.path.basename(out_path),
+                    dynamic_ncols=True,
+                )
+                pbar = local_progress
+            else:
+                progress.reset(total=total_size)
+                progress.n = resume_byte_pos
+                progress.unit = "B"
+                progress.unit_scale = True
+                progress.unit_divisor = 1024
+                progress.refresh()
+                pbar = progress
+
+            with open(temp_path, mode) as f:
                 for chunk in response.iter_content(CHUNK_SIZE):
                     if chunk:
                         f.write(chunk)
@@ -122,39 +140,45 @@ def download_with_resume(url, out_path):
 
             # Move into place
             os.rename(temp_path, out_path)
+            if local_progress is not None:
+                local_progress.close()
             return True
 
         except Exception as e:
-            print(f"!! ERROR downloading {url} (attempt {attempt+1}/{MAX_RETRIES}): {e}")
+            if local_progress is not None:
+                local_progress.close()
+            _write(f"!! ERROR downloading {url} (attempt {attempt+1}/{MAX_RETRIES}): {e}")
             time.sleep(2)
 
-    print(f"!! FAILED to download {url}")
+    _write(f"!! FAILED to download {url}")
     return False
 
 
-def extract_selected(zip_path, scene_name, target_dir):
+def extract_selected(zip_path, scene_name, target_dir, progress: tqdm | None = None):
     """Extract only files that contain needed keywords."""
-    print(f"Extracting needed files from {zip_path}...")
     with zipfile.ZipFile(zip_path, "r") as z:
-        for entry in z.infolist():
-            # Skip directories
-            if entry.is_dir():
-                continue
+        entries = [
+            entry
+            for entry in z.infolist()
+            if not entry.is_dir() and any(key in entry.filename for key in KEEP_KEYWORDS)
+        ]
+        if progress is not None:
+            progress.reset(total=len(entries))
+            progress.set_description(scene_name)
+            progress.unit = "file"
+            progress.unit_scale = False
+            progress.refresh()
 
-            # Check if file should be kept
-            if not any(key in entry.filename for key in KEEP_KEYWORDS):
-                continue
-
+        for entry in entries:
             # Build output path
             out_path = os.path.join(str(target_dir), entry.filename)
             os.makedirs(os.path.dirname(out_path), exist_ok=True)
 
             # Extract
-            print("Extract:", entry.filename)
             with z.open(entry) as src, open(out_path, "wb") as dst:
                 dst.write(src.read())
-
-    print(f"Finished extracting {scene_name}")
+            if progress is not None:
+                progress.update(1)
 
 
 def _read_scenes_file(path: Path) -> list[str]:
@@ -281,12 +305,10 @@ def _load_split_csv(path: Path) -> dict[str, list[str]]:
 
 
 def _download_split_csv(url: str, out_path: Path) -> Path:
-    print(f"Downloading split file: {url}")
     resp = requests.get(url, timeout=30)
     resp.raise_for_status()
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_bytes(resp.content)
-    print(f"Saved split file to {out_path}")
     return out_path
 
 
@@ -367,8 +389,6 @@ def _find_missing_by_split(
 
 def main():
     args = parse_args()
-    if args.workers and args.workers > 1:
-        print("Note: --workers is reserved for future parallelism; downloads are currently sequential.")
 
     target_dir = args.root
     os.makedirs(target_dir, exist_ok=True)
@@ -389,8 +409,6 @@ def main():
         exclude_scenes.update(_parse_scenes_arg(args.exclude_scenes))
     if args.exclude_scenes_file:
         exclude_scenes.update(_read_scenes_file(args.exclude_scenes_file))
-    if exclude_scenes:
-        print(f"Excluding {len(exclude_scenes)} scenes explicitly.")
 
     split_pool: dict[str, list[str]] | None = None
     target_counts: dict[str, int] | None = None
@@ -460,137 +478,144 @@ def main():
     _write_splits(split_out, splits, args.seed, total)
 
     scenes = splits["train"] + splits["val"] + splits["test"]
-    print(f"Selected {len(scenes)} scenes: train={len(splits['train'])}, val={len(splits['val'])}, test={len(splits['test'])}")
-    print(f"Wrote splits to {split_out}")
 
     if args.dry_run:
         return
 
-    for scene in scenes:
-        print("\n======================================")
-        print(f"Downloading scene ZIP: {scene}")
-        print("======================================")
+    def _filter_existing(scene_list: list[str]) -> list[str]:
+        if not args.skip_existing_scenes:
+            return scene_list
+        return [scene for scene in scene_list if not _scene_has_any_data(target_dir / scene)]
 
-        if args.skip_existing_scenes:
-            scene_dir = target_dir / scene
-            if _scene_has_any_data(scene_dir):
-                print(f"Skipping {scene} (already present).")
-                continue
+    initial_downloads = _filter_existing(scenes)
+    scene_progress = tqdm(
+        total=len(initial_downloads),
+        desc="Scenes",
+        unit="scene",
+        position=0,
+        leave=True,
+        dynamic_ncols=True,
+    )
+    scene_detail = tqdm(
+        total=0,
+        desc="Scene",
+        unit="B",
+        unit_scale=True,
+        position=1,
+        leave=False,
+        dynamic_ncols=True,
+    )
 
+    def _download_scene(scene: str) -> bool:
         url = f"{BASE_URL}/{scene}.zip"
         zip_path = os.path.join(str(target_dir), f"{scene}.zip")
-
-        # Download ZIP
-        success = download_with_resume(url, zip_path)
+        scene_detail.set_description(scene)
+        success = download_with_resume(url, zip_path, progress=scene_detail)
         if not success:
-            print(f"Skipping {scene} because download failed.")
-            continue
-
-        # Extract needed files
-        extract_selected(zip_path, scene, target_dir)
-
-        # Delete ZIP to save space
+            _write(f"Skipping {scene} because download failed.")
+            return False
+        extract_selected(zip_path, scene, target_dir, progress=scene_detail)
         if not args.keep_zip:
-            print(f"Deleting ZIP: {zip_path}")
             os.remove(zip_path)
+        return True
+
+    def _download_scenes(scene_list: list[str]) -> None:
+        for scene in scene_list:
+            if _download_scene(scene):
+                scene_progress.update(1)
+            else:
+                scene_progress.total = max(0, scene_progress.total - 1)
+                scene_progress.refresh()
 
     splits_changed = False
-    if required_cams:
-        missing_by_split, missing_detail = _find_missing_by_split(splits, target_dir, required_cams)
-        missing_total = sum(len(v) for v in missing_by_split.values())
-        if missing_total:
-            print(f"[warn] {missing_total} scenes missing required cams: {sorted(required_cams)}")
-            examples = list(missing_detail.items())[:5]
-            if examples:
-                for scene, cams in examples:
-                    print(f"  - {scene}: missing {','.join(cams)}")
-            for split_name, missing_scenes in missing_by_split.items():
-                if missing_scenes:
-                    splits[split_name] = [s for s in splits[split_name] if s not in missing_scenes]
-            splits_changed = True
+    try:
+        _download_scenes(initial_downloads)
 
-        fill_missing = not args.no_fill_missing
-        if fill_missing and split_pool is not None:
-            rng = random.Random(args.seed)
-            selected = set(splits["train"] + splits["val"] + splits["test"])
-            rounds = 0
-            while rounds < 3:
-                rounds += 1
-                needed_by_split = {
-                    name: max(0, target_counts[name] - len(splits[name])) for name in splits
-                }
-                needed_total = sum(needed_by_split.values())
-                if needed_total == 0:
-                    break
-
-                new_scenes: list[str] = []
-                for split_name, needed in needed_by_split.items():
-                    if needed <= 0:
-                        continue
-                    candidates = [
-                        s for s in split_pool[split_name]
-                        if s not in selected and s not in exclude_scenes
-                    ]
-                    if not candidates:
-                        print(f"[warn] no replacement candidates available for {split_name}")
-                        continue
-                    picks = rng.sample(candidates, min(needed, len(candidates)))
-                    splits[split_name].extend(picks)
-                    new_scenes.extend(picks)
-                    selected.update(picks)
-                    if len(picks) < needed:
-                        print(f"[warn] only {len(picks)}/{needed} replacements available for {split_name}")
-
-                if not new_scenes:
-                    break
-
+        if required_cams:
+            missing_by_split, missing_detail = _find_missing_by_split(splits, target_dir, required_cams)
+            missing_total = sum(len(v) for v in missing_by_split.values())
+            if missing_total:
+                _write(f"[warn] {missing_total} scenes missing required cams: {sorted(required_cams)}")
+                examples = list(missing_detail.items())[:5]
+                if examples:
+                    for scene, cams in examples:
+                        _write(f"  - {scene}: missing {','.join(cams)}")
+                for split_name, missing_scenes in missing_by_split.items():
+                    if missing_scenes:
+                        splits[split_name] = [s for s in splits[split_name] if s not in missing_scenes]
                 splits_changed = True
-                print(f"[info] downloading {len(new_scenes)} replacement scenes (round {rounds})")
-                for scene in new_scenes:
-                    print("\n======================================")
-                    print(f"Downloading scene ZIP: {scene}")
-                    print("======================================")
-                    url = f"{BASE_URL}/{scene}.zip"
-                    zip_path = os.path.join(str(target_dir), f"{scene}.zip")
-                    success = download_with_resume(url, zip_path)
-                    if not success:
-                        print(f"Skipping {scene} because download failed.")
-                        continue
-                    extract_selected(zip_path, scene, target_dir)
-                    if not args.keep_zip:
-                        print(f"Deleting ZIP: {zip_path}")
-                        os.remove(zip_path)
 
-                missing_by_split, missing_detail = _find_missing_by_split(splits, target_dir, required_cams)
-                missing_total = sum(len(v) for v in missing_by_split.values())
-                if missing_total:
-                    print(f"[warn] {missing_total} replacement scenes missing required cams.")
-                    examples = list(missing_detail.items())[:5]
-                    if examples:
-                        for scene, cams in examples:
-                            print(f"  - {scene}: missing {','.join(cams)}")
-                    for split_name, missing_scenes in missing_by_split.items():
-                        if missing_scenes:
-                            splits[split_name] = [s for s in splits[split_name] if s not in missing_scenes]
-                            for scene in missing_scenes:
-                                selected.discard(scene)
+            fill_missing = not args.no_fill_missing
+            if fill_missing and split_pool is not None:
+                rng = random.Random(args.seed)
+                selected = set(splits["train"] + splits["val"] + splits["test"])
+                rounds = 0
+                while rounds < 3:
+                    rounds += 1
+                    needed_by_split = {
+                        name: max(0, target_counts[name] - len(splits[name])) for name in splits
+                    }
+                    needed_total = sum(needed_by_split.values())
+                    if needed_total == 0:
+                        break
 
-        final_missing_by_split, _final_detail = _find_missing_by_split(splits, target_dir, required_cams)
-        final_missing = sum(len(v) for v in final_missing_by_split.values())
-        if splits_changed:
-            total = sum(len(v) for v in splits.values())
-            _write_splits(split_out, splits, args.seed, total)
-            print(f"Wrote updated splits to {split_out}")
-        if final_missing:
-            print(f"[warn] {final_missing} scenes still missing required cams in the final split.")
-        deficit = sum(max(0, target_counts[name] - len(splits[name])) for name in splits)
-        if deficit:
-            print(f"[warn] {deficit} scenes short of the requested split counts.")
+                    new_scenes: list[str] = []
+                    for split_name, needed in needed_by_split.items():
+                        if needed <= 0:
+                            continue
+                        candidates = [
+                            s for s in split_pool[split_name]
+                            if s not in selected and s not in exclude_scenes
+                        ]
+                        if not candidates:
+                            _write(f"[warn] no replacement candidates available for {split_name}")
+                            continue
+                        picks = rng.sample(candidates, min(needed, len(candidates)))
+                        splits[split_name].extend(picks)
+                        new_scenes.extend(picks)
+                        selected.update(picks)
+                        if len(picks) < needed:
+                            _write(f"[warn] only {len(picks)}/{needed} replacements available for {split_name}")
 
-    print("\n======================================")
-    print(" DONE — Hypersim selective download complete.")
-    print(f"Saved to {target_dir}")
-    print("======================================\n")
+                    if not new_scenes:
+                        break
+
+                    splits_changed = True
+                    replacement_downloads = _filter_existing(new_scenes)
+                    if replacement_downloads:
+                        scene_progress.total += len(replacement_downloads)
+                        scene_progress.refresh()
+                        _download_scenes(replacement_downloads)
+
+                    missing_by_split, missing_detail = _find_missing_by_split(splits, target_dir, required_cams)
+                    missing_total = sum(len(v) for v in missing_by_split.values())
+                    if missing_total:
+                        _write(f"[warn] {missing_total} replacement scenes missing required cams.")
+                        examples = list(missing_detail.items())[:5]
+                        if examples:
+                            for scene, cams in examples:
+                                _write(f"  - {scene}: missing {','.join(cams)}")
+                        for split_name, missing_scenes in missing_by_split.items():
+                            if missing_scenes:
+                                splits[split_name] = [
+                                    s for s in splits[split_name] if s not in missing_scenes
+                                ]
+                                for scene in missing_scenes:
+                                    selected.discard(scene)
+
+            final_missing_by_split, _final_detail = _find_missing_by_split(splits, target_dir, required_cams)
+            final_missing = sum(len(v) for v in final_missing_by_split.values())
+            if splits_changed:
+                total = sum(len(v) for v in splits.values())
+                _write_splits(split_out, splits, args.seed, total)
+            if final_missing:
+                _write(f"[warn] {final_missing} scenes still missing required cams in the final split.")
+            deficit = sum(max(0, target_counts[name] - len(splits[name])) for name in splits)
+            if deficit:
+                _write(f"[warn] {deficit} scenes short of the requested split counts.")
+    finally:
+        scene_detail.close()
+        scene_progress.close()
 
 
 if __name__ == "__main__":

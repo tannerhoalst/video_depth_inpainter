@@ -32,7 +32,10 @@ dependencies = [
     "packaging>=25.0",
     "mamba-ssm @ git+https://github.com/state-spaces/mamba",
     "causal-conv1d @ git+https://github.com/Dao-AILab/causal-conv1d",
-    "video-mamba @ git+https://github.com/tannerhoalst/VideoMamba"
+    "video-mamba @ git+https://github.com/tannerhoalst/VideoMamba",
+
+    # Data
+    "tartanair>=1.2.0",
 ]
 [project.scripts]
 depth-pro-run = "depth_pro.cli:run_main"

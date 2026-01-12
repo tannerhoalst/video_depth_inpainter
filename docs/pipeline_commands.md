@@ -81,7 +81,9 @@ python scripts/data_prep_hypersim/improved_hypersim_download.py \
   --total-scenes 100 \
   --val-scenes 10 \
   --test-scenes 10 \
-  --split-out /mnt/vrdata/depth_ground_truth/hypersim/splits/hypersim_100_scenes.json
+  --seed 0 \
+  --split-out /mnt/vrdata/depth_ground_truth/hypersim/splits/hypersim_100_scenes.json \
+  --skip-existing-scenes
 
 python scripts/data_prep_hypersim/prepare_hypersim.py \
   --hypersim-root /mnt/vrdata/depth_ground_truth/hypersim \
@@ -100,8 +102,8 @@ python scripts/data_prep_tartanairv2/download.py \
   --difficulty easy \
   --modalities image,depth \
   --cameras lcam_front \
-  --unzip \
-  --num-workers 4
+  --num-workers 4 \
+  --source cloudflare
 
 python scripts/data_prep_tartanairv2/prepare_tartanairv2.py \
   --tartanair-root /mnt/vrdata/depth_ground_truth/tartanairv2 \
