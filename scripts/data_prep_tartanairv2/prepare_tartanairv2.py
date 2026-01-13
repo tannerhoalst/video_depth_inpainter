@@ -200,14 +200,21 @@ def _load_depth(path: Path) -> np.ndarray:
     return _read_depth_png(path)
 
 
-def _depth_to_distance(depth: np.ndarray) -> np.ndarray:
-    h, w = depth.shape
-    f = w / 2.0
-    w_idx = np.linspace(0, w - 1, w, dtype=np.float32) + 0.5 - w / 2.0
-    h_idx = np.linspace(0, h - 1, h, dtype=np.float32) + 0.5 - h / 2.0
-    u, v = np.meshgrid(w_idx, h_idx)
-    dd = np.sqrt(u * u + v * v + f * f) / f
-    return depth * dd
+def _ray_norm_map(K: np.ndarray, height: int, width: int) -> np.ndarray:
+    fx = float(K[0, 0])
+    fy = float(K[1, 1])
+    cx = float(K[0, 2])
+    cy = float(K[1, 2])
+    u, v = np.meshgrid(np.arange(width, dtype=np.float32), np.arange(height, dtype=np.float32))
+    x = (u - cx) / fx
+    y = (v - cy) / fy
+    return np.sqrt(x * x + y * y + 1.0).astype(np.float32)
+
+
+def _distance_to_planar(depth: np.ndarray, ray_norm: np.ndarray) -> np.ndarray:
+    if depth.shape != ray_norm.shape:
+        raise ValueError(f"Depth shape {depth.shape} does not match ray norm {ray_norm.shape}")
+    return depth / ray_norm
 
 
 def _compute_intrinsics(width: int, height: int, args: argparse.Namespace) -> np.ndarray:
@@ -269,7 +276,6 @@ def _prepare_sequence(
     depth_mode: str,
     stride: int,
     max_frames: Optional[int],
-    depth_to_distance: bool,
     args: argparse.Namespace,
     skip_existing: bool,
     progress: Optional[tqdm] = None,
@@ -325,6 +331,9 @@ def _prepare_sequence(
     poses = poses[frame_ids]
     poses = _apply_tartanair_convention(poses)
 
+    K = _load_intrinsics(args, image_dir, img_paths[0])
+    ray_norm: Optional[np.ndarray] = None
+
     out_image_dir = out_dir / "image"
     out_depth_dir = out_dir / "depth"
     out_image_dir.mkdir(parents=True, exist_ok=True)
@@ -336,17 +345,16 @@ def _prepare_sequence(
         _link_or_copy(img_path, out_img, image_mode)
 
         if depth_mode == "link":
-            out_depth = out_depth_dir / f"{out_name}{depth_path.suffix.lower()}"
-            _link_or_copy(depth_path, out_depth, "link")
-        else:
-            depth = _load_depth(depth_path)
-            if depth_to_distance:
-                depth = _depth_to_distance(depth)
-            np.save(out_depth_dir / f"{out_name}.npy", depth.astype(np.float32))
+            raise ValueError("depth_mode=link is unsupported for TartanAir v2 (depth requires conversion).")
+
+        depth = _load_depth(depth_path)
+        if ray_norm is None or ray_norm.shape != depth.shape:
+            ray_norm = _ray_norm_map(K, depth.shape[0], depth.shape[1])
+        depth = _distance_to_planar(depth, ray_norm)
+        np.save(out_depth_dir / f"{out_name}.npy", depth.astype(np.float32))
         if progress is not None:
             progress.update(1)
 
-    K = _load_intrinsics(args, image_dir, img_paths[0])
     np.save(out_dir / "K.npy", K.astype(np.float32))
     np.save(out_dir / "poses.npy", poses.astype(np.float32))
     (out_dir / "baseline.txt").write_text(f"{args.baseline}\n")
@@ -384,7 +392,6 @@ def _worker_loop(
                 depth_mode=args.depth_mode,
                 stride=args.stride,
                 max_frames=args.max_frames,
-                depth_to_distance=bool(args.depth_to_distance),
                 args=args,
                 skip_existing=bool(args.skip_existing),
                 progress=worker_bar,
@@ -413,8 +420,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--stride", type=int, default=1)
     p.add_argument("--max-frames", type=int)
     p.add_argument("--image-mode", choices=["link", "copy"], default="link")
-    p.add_argument("--depth-mode", choices=["npy", "link"], default="npy")
-    p.add_argument("--depth-to-distance", action="store_true", help="Convert z-depth to distance along ray.")
+    p.add_argument("--depth-mode", choices=["npy"], default="npy", help="Depth is converted to planar and saved as .npy.")
     p.add_argument("--skip-existing", action="store_true")
     p.add_argument("--workers", type=int, default=1, help="Parallel workers over sequences.")
 

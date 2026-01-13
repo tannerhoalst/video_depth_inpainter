@@ -8,7 +8,7 @@ Output layout (per scene/camera):
     image/000000.png
     image/000001.png
     ...
-    depth/000000.npy               # float32 meters
+    depth/000000.npy               # float32 planar depth (meters)
     depth/000001.npy
     ...
     K.npy                          # 3x3 float32 intrinsics
@@ -142,6 +142,23 @@ def _compute_default_K_from_fov(H: int, W: int, fov_x_deg: float) -> np.ndarray:
     fx = (W * 0.5) / math.tan(math.radians(fov_x_deg) * 0.5)
     fy = fx
     return np.array([[fx, 0.0, cx], [0.0, fy, cy], [0.0, 0.0, 1.0]], dtype=np.float32)
+
+
+def _ray_norm_map(K: np.ndarray, height: int, width: int) -> np.ndarray:
+    fx = float(K[0, 0])
+    fy = float(K[1, 1])
+    cx = float(K[0, 2])
+    cy = float(K[1, 2])
+    u, v = np.meshgrid(np.arange(width, dtype=np.float32), np.arange(height, dtype=np.float32))
+    x = (u - cx) / fx
+    y = (v - cy) / fy
+    return np.sqrt(x * x + y * y + 1.0).astype(np.float32)
+
+
+def _distance_to_planar(depth: np.ndarray, ray_norm: np.ndarray) -> np.ndarray:
+    if depth.shape != ray_norm.shape:
+        raise ValueError(f"Depth shape {depth.shape} does not match ray norm {ray_norm.shape}")
+    return depth / ray_norm
 
 
 def _load_K_from_metadata(metadata_csv: Path, scene: str, *, H: int, W: int) -> Optional[np.ndarray]:
@@ -297,6 +314,7 @@ def _prepare_one(
 
     np.save(out_dir / "K.npy", K.astype(np.float32))
     (out_dir / "baseline.txt").write_text(f"{float(baseline_virtual):.8f}\n")
+    ray_norm = _ray_norm_map(K, H, W)
 
     meters_per_asset_unit = _load_meters_per_asset_unit(detail_dir)
     poses_by_frame: Optional[Dict[int, np.ndarray]] = None
@@ -323,6 +341,9 @@ def _prepare_one(
 
             depth = _read_hdf5_dataset(depths[frame]).astype(np.float32)
             depth = np.where(np.isfinite(depth) & (depth > 0), depth, 0.0).astype(np.float32)
+            if depth.shape != ray_norm.shape:
+                ray_norm = _ray_norm_map(K, depth.shape[0], depth.shape[1])
+            depth = _distance_to_planar(depth, ray_norm)
 
             Image.fromarray(rgb_u8).save(out_rgb / f"{out_idx:06d}.png")
             np.save(out_depth / f"{out_idx:06d}.npy", depth)

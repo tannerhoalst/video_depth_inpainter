@@ -75,7 +75,8 @@ Data prep:
 source .venv/bin/activate
 
 # Hypersim.
-# Recommended dataset size: 40-100 total Hypersim scenes split across train/val/test to balance diversity and disk usage.
+# Both hypersim and tartanairv2 store their depth ground truth in euclidian form, and will need to be converted to planar depth
+# before it can be processed by depth pro
 python scripts/data_prep_hypersim/improved_hypersim_download.py \
   --root /mnt/vrdata/depth_ground_truth/hypersim \
   --total-scenes 100 \
