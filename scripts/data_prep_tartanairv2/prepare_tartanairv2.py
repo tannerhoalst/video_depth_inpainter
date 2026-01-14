@@ -369,44 +369,47 @@ def _worker_loop(
     lock: threading.Lock,
     stop_event: threading.Event,
 ) -> None:
-    while True:
-        task = task_queue.get()
-        if task is None:
-            task_queue.task_done()
-            break
-        if stop_event.is_set():
-            worker_bar.set_description_str("idle")
+    try:
+        while True:
+            task = task_queue.get()
+            if task is None:
+                task_queue.task_done()
+                break
+            if stop_event.is_set():
+                worker_bar.set_description_str("idle")
+                worker_bar.reset(total=0)
+                worker_bar.refresh()
+                task_queue.task_done()
+                continue
+            worker_bar.set_description_str(task.label)
             worker_bar.reset(total=0)
             worker_bar.refresh()
-            task_queue.task_done()
-            continue
-        worker_bar.set_description_str(task.label)
-        worker_bar.reset(total=0)
-        worker_bar.refresh()
-        try:
-            _prepare_sequence(
-                seq_dir=task.seq_dir,
-                out_dir=task.out_dir,
-                camera_name=args.camera_name,
-                image_mode=args.image_mode,
-                depth_mode=args.depth_mode,
-                stride=args.stride,
-                max_frames=args.max_frames,
-                args=args,
-                skip_existing=bool(args.skip_existing),
-                progress=worker_bar,
-            )
-        except Exception as exc:
-            with lock:
-                errors.append(exc)
-            stop_event.set()
-        else:
-            macro_bar.update(1)
-        finally:
-            worker_bar.set_description_str("idle")
-            worker_bar.reset(total=0)
-            worker_bar.refresh()
-            task_queue.task_done()
+            try:
+                _prepare_sequence(
+                    seq_dir=task.seq_dir,
+                    out_dir=task.out_dir,
+                    camera_name=args.camera_name,
+                    image_mode=args.image_mode,
+                    depth_mode=args.depth_mode,
+                    stride=args.stride,
+                    max_frames=args.max_frames,
+                    args=args,
+                    skip_existing=bool(args.skip_existing),
+                    progress=worker_bar,
+                )
+            except Exception as exc:
+                with lock:
+                    errors.append(exc)
+                stop_event.set()
+            else:
+                macro_bar.update(1)
+            finally:
+                worker_bar.set_description_str("idle")
+                worker_bar.reset(total=0)
+                worker_bar.refresh()
+                task_queue.task_done()
+    finally:
+        worker_bar.close()
 
 
 def parse_args() -> argparse.Namespace:
@@ -486,7 +489,7 @@ def main() -> None:
                 unit="frame",
                 position=idx + 1,
                 dynamic_ncols=True,
-                leave=True,
+                leave=False,
             )
             for idx in range(worker_count)
         ]
@@ -505,7 +508,6 @@ def main() -> None:
                         depth_mode=args.depth_mode,
                         stride=args.stride,
                         max_frames=args.max_frames,
-                        depth_to_distance=bool(args.depth_to_distance),
                         args=args,
                         skip_existing=bool(args.skip_existing),
                         progress=worker_bar,
@@ -525,6 +527,7 @@ def main() -> None:
                 lock = threading.Lock()
                 stop_event = threading.Event()
                 threads = []
+                tqdm.set_lock(threading.RLock())
                 for idx in range(worker_count):
                     thread = threading.Thread(
                         target=_worker_loop,
@@ -542,6 +545,7 @@ def main() -> None:
         finally:
             for bar in worker_bars:
                 bar.close()
+    tqdm.write(f"Finished preparing TartanAir v2: {len(tasks)} sequences written under {out_root}")
 
 
 if __name__ == "__main__":
