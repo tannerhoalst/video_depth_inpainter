@@ -2,12 +2,12 @@
 
 A lightweight temporal CNN that ingests Depth Pro outputs across 3 frames (t-1, t, t+1) plus cheap appearance/difference features, and predicts confidence signals used for temporal refinement and warp gating.
 
-Outputs (recommended):
+Outputs:
 - ĉ_depth(x,t) in [0,1]: is Depth Pro accurate here
 - ĉ_covis(x,t) in [0,1]: is this pixel covisible / warpable over time (not occluded / not out-of-FOV)
 - ê_u(x,t) >= 0: expected reprojection error in pixels (aux regression, improves calibration)
 
-Runtime usage (recommended):
+Runtime usage:
 - c_final(x,t) = ĉ_depth(x,t) * ĉ_covis(x,t)
 
 Notes:

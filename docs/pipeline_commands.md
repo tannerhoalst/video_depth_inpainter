@@ -184,8 +184,8 @@ SSM refiner pipeline commands:
 
 Prereqs:
 ```shell
-# Ensure ConfidenceNet is trained + calibrated, then precompute ConfidenceNet predictions
-# for the same sequences used by SSM (writes confidence/pred).
+# Train + calibrate ConfidenceNet, then precompute predictions for the same sequences SSM will use.
+# This writes confidence/pred, which SSM consumes when confidence_subdir=pred.
 ```
 
 Build joint ssm manifests (Hypersim + TartanAir v2):
@@ -193,9 +193,10 @@ Build joint ssm manifests (Hypersim + TartanAir v2):
 source .venv/bin/activate
 
 # Hypersim needs its own split-aware, scene/camera-aware manifest builder.
-# TartanAir v2 is added directly in the joint manifest step from the prepared root + split JSON.
-# Reuse the prepared TartanAir v2 data from the ConfidenceNet section; no re-download needed here.
-# Use the TartanAir v2 splits generated above in the ConfidenceNet section.
+# TartanAir v2 is injected in the joint manifest step from the prepared root + split JSON.
+# Reuse the prepared TartanAir v2 data from the ConfidenceNet section; no re-download needed.
+# Use the same TartanAir v2 splits you generated for ConfidenceNet.
+# If confidence/ or depthpro/ are missing and you just want manifests, add --include-incomplete.
 python scripts/ssm/build_ssm_manifests.py \
   --out-dir manifests/ssm \
   --hypersim-root /mnt/vrdata/depth_ground_truth/hypersim_prepared_cam00 \
@@ -218,6 +219,7 @@ Precompute ConfidenceNet predictions (SSM inputs):
 source .venv/bin/activate
 
 # Writes confidence/pred for train/val/test manifests.
+# Uses the calibration JSON by default (override with --calibration if needed).
 python scripts/confidence/precompute_confidence_predictions_splits.py \
   --manifest-template manifests/ssm/hypersim_tartanair_ssm_{split}.json \
   --splits train,val,test
@@ -227,10 +229,10 @@ Precompute SSM inputs (corpus-level, optional but recommended):
 ```shell
 source .venv/bin/activate
 
-# Writes to <seq>/ssm/ and is consumed only when you pass --use-precomputed-ssm at train/eval time.
-# Edit configs/ssm/precompute.yaml to point at your prepared roots and precompute flags.
-# confidence_subdir should be set to "pred" to consume ConfidenceNet predictions.
-# Run per-dataset so Hypersim uses the pose convention fix.
+# Writes to <seq>/ssm/ (r_warp, f_flicker); only used when use_precomputed_ssm is true.
+# Edit configs/ssm/precompute.yaml for roots and precompute flags.
+# confidence_subdir should be "pred" to consume ConfidenceNet predictions.
+# Run per-dataset so Hypersim uses --hypersim-convention (TartanAir does not).
 python scripts/ssm/precompute_ssm_corpus.py \
   --config configs/ssm/precompute.yaml \
   --root /mnt/vrdata/depth_ground_truth/hypersim_prepared_cam00 \
@@ -248,6 +250,7 @@ source .venv/bin/activate
 # Prefer joint training over sequential fine-tuning unless you explicitly want domain adaptation.
 # Use manifest-driven runs for Hypersim so dataset tags apply.
 # Avoid --seq-dir for Hypersim unless you manually pass the convention flags.
+# If you skipped SSM precompute, set use_precomputed_ssm: false in configs/ssm/train_tuned.yaml.
 # Edit configs/ssm/train_tuned.yaml if you change manifest paths or training hyperparameters.
 python scripts/ssm/train_ssm_refiner_streaming.py \
   --config configs/ssm/train_tuned.yaml
@@ -258,6 +261,7 @@ Evaluate (manifest-driven):
 source .venv/bin/activate
 
 # Edit configs/ssm/eval.yaml to switch between val/test manifests or checkpoints.
+# If you skipped SSM precompute, set use_precomputed_ssm: false in configs/ssm/eval.yaml.
 python scripts/ssm/eval_ssm_refiner.py \
   --config configs/ssm/eval.yaml
 ```
