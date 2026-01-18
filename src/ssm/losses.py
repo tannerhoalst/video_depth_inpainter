@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Dict, Optional
+from typing import Dict, Optional, Tuple
 
 import torch
 from torch import Tensor
@@ -13,6 +13,7 @@ from .geometry import forward_warp, relative_transform
 @dataclass
 class SSMLossConfig:
     lambda_temp: float = 1.0
+    lambda_flicker: float = 1.0
     lambda_anchor: float = 1.0
     lambda_res_gate: float = 0.5
     lambda_drift: float = 0.1
@@ -22,9 +23,10 @@ class SSMLossConfig:
     lambda_static: float = 1.0
     lambda_anchor_real: float = 1.0
     lambda_res_gate_real: float = 1.0
-    gamma_flicker: float = 0.5
-    w_temp_max: float = 2.0
-    r_warp_soft: float = 0.02
+    tau_warp: float = 0.02
+    beta: float = 0.5
+    gamma: float = 0.5
+    w_max: float = 2.0
     drift_delta: int = 16
     drift_trim: float = 0.05
     smooth_alpha: float = 10.0
@@ -122,6 +124,88 @@ def _luma_from_rgb(rgb: Tensor) -> Tensor:
     return 0.2989 * r + 0.5870 * g + 0.1140 * b
 
 
+def _strip_channel(x: Optional[Tensor]) -> Optional[Tensor]:
+    if x is None:
+        return None
+    if x.ndim == 5 and x.shape[2] == 1:
+        return x[:, :, 0]
+    if x.ndim == 4:
+        return x
+    if x.ndim == 5:
+        return x[:, :, 0]
+    raise ValueError("Expected tensor shaped (B,T,H,W) or (B,T,1,H,W).")
+
+
+def _upsample_weight(x: Optional[Tensor], size: Tuple[int, int]) -> Optional[Tensor]:
+    if x is None:
+        return None
+    x = _strip_channel(x)
+    if x is None:
+        return None
+    height, width = size
+    if x.shape[-2:] == (height, width):
+        return x
+    bsz, time, height_in, width_in = x.shape
+    x = x.reshape(bsz * time, 1, height_in, width_in)
+    x = F.interpolate(x, size=size, mode="bilinear", align_corners=False)
+    return x.reshape(bsz, time, height, width)
+
+
+def _normalize_err_u(err_u: Optional[Tensor], u_scale: Optional[Tensor]) -> Optional[Tensor]:
+    if err_u is None:
+        return None
+    err = _strip_channel(err_u)
+    if err is None:
+        return None
+    if u_scale is None:
+        return torch.clamp(err, 0.0, 1.0)
+    scale = u_scale.to(device=err.device, dtype=err.dtype)
+    if scale.dim() == 0:
+        scale = scale.view(1, 1, 1, 1)
+    elif scale.dim() == 1:
+        scale = scale.view(-1, 1, 1, 1)
+    elif scale.dim() == 2 and scale.shape[1] == 1:
+        scale = scale.view(-1, 1, 1, 1)
+    return torch.clamp(err / (scale + 1e-8), 0.0, 1.0)
+
+
+def _split_m_prev(m_prev: Tensor) -> Tuple[Tensor, Tensor, Tensor]:
+    if m_prev.ndim != 5:
+        raise ValueError("Expected M_prev shaped (B,T,3,H,W) or (B,T,H,W,3).")
+    if m_prev.shape[2] >= 3:
+        u = m_prev[:, :, 0]
+        v = m_prev[:, :, 1]
+        vflag = m_prev[:, :, 2]
+        return u, v, vflag
+    if m_prev.shape[-1] >= 3:
+        u = m_prev[..., 0]
+        v = m_prev[..., 1]
+        vflag = m_prev[..., 2]
+        return u, v, vflag
+    raise ValueError(f"Unexpected M_prev shape {m_prev.shape}.")
+
+
+def _sample_prev_map(value_prev: Tensor, m_prev: Tensor) -> Tuple[Tensor, Tensor]:
+    u_prev, v_prev, vflag = _split_m_prev(m_prev)
+    u_prev = u_prev[:, 1:]
+    v_prev = v_prev[:, 1:]
+    vflag = vflag[:, 1:]
+
+    bsz, time, height, width = value_prev.shape
+    denom_x = max(width - 1, 1)
+    denom_y = max(height - 1, 1)
+    grid_x = 2.0 * u_prev / float(denom_x) - 1.0
+    grid_y = 2.0 * v_prev / float(denom_y) - 1.0
+    grid = torch.stack([grid_x, grid_y], dim=-1)
+    grid = torch.where(vflag.unsqueeze(-1) > 0, grid, grid.new_full(grid.shape, 2.0))
+
+    value_prev = value_prev.reshape(bsz * time, 1, height, width)
+    grid = grid.reshape(bsz * time, height, width, 2)
+    warped = F.grid_sample(value_prev, grid, mode="bilinear", padding_mode="zeros", align_corners=True)
+    warped = warped.reshape(bsz, time, height, width)
+    return warped, vflag
+
+
 def _ssim_map(x: Tensor, y: Tensor, window: int) -> Tensor:
     if x.dim() == 3:
         x = x.unsqueeze(1)
@@ -191,14 +275,12 @@ def loss_temp(
     poses: Optional[Tensor],
     K: Optional[Tensor],
     m_covis_prev: Optional[Tensor],
-    f_flicker: Optional[Tensor],
-    r_warp: Optional[Tensor],
     cfg: SSMLossConfig,
 ) -> Tensor:
     if rho_final.shape[1] < 2:
         return rho_final.new_tensor(0.0)
     if poses is None or K is None:
-        return rho_final.new_tensor(0.0)
+        raise ValueError("loss_temp requires poses and intrinsics.")
     rho_prev_warp = compute_temporal_warp(rho_final, depth_gt, poses, K)
     rho_gt_prev_warp = compute_temporal_warp(rho_gt, depth_gt, poses, K)
     diff = (rho_final - rho_prev_warp) - (rho_gt - rho_gt_prev_warp)
@@ -210,14 +292,6 @@ def loss_temp(
         w_temp = torch.ones_like(diff)
     else:
         w_temp = m_covis_prev
-    if f_flicker is not None:
-        if r_warp is not None and r_warp.ndim == 5:
-            r_warp = r_warp[:, :, 0]
-        flicker_weight = torch.clamp(1.0 + cfg.gamma_flicker * f_flicker, 1.0, cfg.w_temp_max)
-        if r_warp is not None and cfg.r_warp_soft > 0:
-            r_w = torch.clamp(r_warp / (r_warp + cfg.r_warp_soft), 0.0, 1.0)
-            flicker_weight = 1.0 + (flicker_weight - 1.0) * r_w
-        w_temp = w_temp * flicker_weight
     diff = diff[:, 1:]
     w_temp = w_temp[:, 1:]
     return _masked_mean(diff, w_temp)
@@ -279,26 +353,98 @@ def loss_smooth(delta_rho_up: Tensor, rgb: Tensor, cfg: SSMLossConfig) -> Tensor
     return _masked_mean(g_delta, weight)
 
 
-def loss_edge_align(delta_rho_up: Tensor, rgb: Tensor, cfg: SSMLossConfig) -> Tensor:
+def loss_edge_align(
+    delta_rho_up: Tensor,
+    rgb: Tensor,
+    b_covis: Optional[Tensor],
+    d_covis: Optional[Tensor],
+    cfg: SSMLossConfig,
+) -> Tensor:
     if delta_rho_up.ndim == 5:
         delta = delta_rho_up[:, :, 0]
     else:
         delta = delta_rho_up
     g_delta = _grad_mag(delta)
-    g_y = _grad_mag(_luma_from_rgb(rgb))
-    m_flat = (g_y < cfg.flat_tau).float()
+    if d_covis is not None:
+        d_map = _strip_channel(d_covis)
+        if d_map is None:
+            raise ValueError("d_covis is invalid.")
+        m_flat = (d_map > cfg.flat_tau).float()
+    elif b_covis is not None:
+        b_map = _strip_channel(b_covis)
+        if b_map is None:
+            raise ValueError("b_covis is invalid.")
+        m_flat = (b_map < cfg.flat_tau).float()
+    else:
+        g_y = _grad_mag(_luma_from_rgb(rgb))
+        m_flat = (g_y < cfg.flat_tau).float()
     return _masked_mean(g_delta, m_flat)
 
-
-def loss_edge_static(rho_final: Tensor, rgb: Tensor, cfg: SSMLossConfig) -> Tensor:
+def loss_edge_static(
+    rho_final: Tensor,
+    rgb: Tensor,
+    m_prev: Tensor,
+    b_covis: Optional[Tensor],
+    r_warp_low: Optional[Tensor],
+    cfg: SSMLossConfig,
+) -> Tensor:
+    if rho_final.shape[1] < 2:
+        return rho_final.new_tensor(0.0)
     g_y = _grad_mag(_luma_from_rgb(rgb))
     g_rho = _grad_mag(rho_final)
     m_edge = (g_y > cfg.edge_tau).float()
+
+    g_rho_prev = g_rho[:, :-1]
+    g_rho_prev_warp, vflag = _sample_prev_map(g_rho_prev, m_prev)
+    g_rho_curr = g_rho[:, 1:]
+
+    weight = vflag * m_edge[:, 1:]
+    r_warp_full = _upsample_weight(r_warp_low, g_rho.shape[-2:])
+    if r_warp_full is not None:
+        weight = weight * torch.exp(-r_warp_full[:, 1:] / max(cfg.tau_warp, 1e-6))
+    if b_covis is not None:
+        b_map = _strip_channel(b_covis)
+        if b_map is not None:
+            weight = weight * torch.clamp(1.0 - cfg.beta * b_map[:, 1:], 0.0, 1.0)
+
+    delta = (g_rho_curr - g_rho_prev_warp).abs()
+    return _masked_mean(delta, weight)
+
+
+def loss_flicker_mc(
+    rho_final: Tensor,
+    m_prev: Tensor,
+    f_flicker: Optional[Tensor],
+    r_warp_low: Optional[Tensor],
+    b_covis: Optional[Tensor],
+    err_u: Optional[Tensor],
+    u_scale: Optional[Tensor],
+    cfg: SSMLossConfig,
+) -> Tensor:
     if rho_final.shape[1] < 2:
         return rho_final.new_tensor(0.0)
-    delta = (g_rho[:, 1:] - g_rho[:, :-1]).abs()
-    m_edge_stable = m_edge[:, 1:] * (g_y[:, 1:] - g_y[:, :-1]).abs().lt(cfg.edge_delta_tau).float()
-    return _masked_mean(delta, m_edge_stable)
+    rho_prev = rho_final[:, :-1]
+    rho_curr = rho_final[:, 1:]
+    rho_prev_warp, vflag = _sample_prev_map(rho_prev, m_prev)
+
+    weight = vflag
+    r_warp_full = _upsample_weight(r_warp_low, rho_final.shape[-2:])
+    if r_warp_full is not None:
+        weight = weight * torch.exp(-r_warp_full[:, 1:] / max(cfg.tau_warp, 1e-6))
+    if b_covis is not None:
+        b_map = _strip_channel(b_covis)
+        if b_map is not None:
+            weight = weight * torch.clamp(1.0 - cfg.beta * b_map[:, 1:], 0.0, 1.0)
+    err_norm = _normalize_err_u(err_u, u_scale)
+    if err_norm is not None:
+        weight = weight * torch.clamp(1.0 - err_norm[:, 1:], 0.0, 1.0)
+    if f_flicker is not None:
+        f_map = _strip_channel(f_flicker)
+        if f_map is not None:
+            weight = weight * torch.clamp(1.0 + cfg.gamma * f_map[:, 1:], 1.0, cfg.w_max)
+
+    diff = (rho_curr - rho_prev_warp).abs()
+    return _masked_mean(diff, weight)
 
 
 def loss_static(rho_final: Tensor, rgb: Tensor, cfg: SSMLossConfig) -> Tensor:
@@ -333,27 +479,54 @@ def compute_supervised_losses(
     c_final: Tensor,
     m_gt: Optional[Tensor],
     m_covis_prev: Optional[Tensor],
+    m_prev: Optional[Tensor],
+    b_covis: Optional[Tensor],
+    err_u: Optional[Tensor],
+    u_scale: Optional[Tensor],
     f_flicker: Optional[Tensor],
-    r_warp: Optional[Tensor],
+    r_warp_low: Optional[Tensor],
     poses: Optional[Tensor],
     K: Optional[Tensor],
     cfg: SSMLossConfig,
 ) -> Dict[str, Tensor]:
     losses: Dict[str, Tensor] = {}
     losses["gt"] = loss_gt(rho_final, rho_gt, m_gt, cfg)
-    losses["temp"] = loss_temp(
-        rho_final, rho_gt, depth_gt, poses, K, m_covis_prev, f_flicker, r_warp, cfg
-    )
+    losses["temp"] = loss_temp(rho_final, rho_gt, depth_gt, poses, K, m_covis_prev, cfg)
+    if cfg.lambda_flicker > 0:
+        if m_prev is None:
+            raise ValueError("L_flicker_mc requires M_prev.")
+        if r_warp_low is None:
+            raise ValueError("L_flicker_mc requires r_warp_low.")
+        losses["flicker_mc"] = loss_flicker_mc(
+            rho_final,
+            m_prev,
+            f_flicker,
+            r_warp_low,
+            b_covis,
+            err_u,
+            u_scale,
+            cfg,
+        )
+    else:
+        losses["flicker_mc"] = rho_final.new_tensor(0.0)
     losses["anchor"] = loss_anchor(rho_final, rho_pro, c_final, m_gt, cfg)
     losses["res_gate"] = loss_res_gate(delta_rho_up, c_final, m_gt, cfg)
     losses["drift"] = loss_drift(rho_final, c_final, m_gt, cfg)
     losses["smooth"] = loss_smooth(delta_rho_up, rgb, cfg)
-    losses["edge_align"] = loss_edge_align(delta_rho_up, rgb, cfg)
-    losses["edge_static"] = loss_edge_static(rho_final, rgb, cfg)
+    losses["edge_align"] = loss_edge_align(delta_rho_up, rgb, b_covis, None, cfg)
+    if cfg.lambda_edge_static > 0:
+        if m_prev is None:
+            raise ValueError("L_edge_static requires M_prev.")
+        if r_warp_low is None:
+            raise ValueError("L_edge_static requires r_warp_low.")
+        losses["edge_static"] = loss_edge_static(rho_final, rgb, m_prev, b_covis, r_warp_low, cfg)
+    else:
+        losses["edge_static"] = rho_final.new_tensor(0.0)
     losses["static"] = loss_static(rho_final, rgb, cfg)
 
     total = (
         losses["gt"]
+        + cfg.lambda_flicker * losses["flicker_mc"]
         + cfg.lambda_temp * losses["temp"]
         + cfg.lambda_anchor * losses["anchor"]
         + cfg.lambda_res_gate * losses["res_gate"]

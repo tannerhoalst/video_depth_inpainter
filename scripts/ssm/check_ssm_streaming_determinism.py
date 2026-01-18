@@ -38,7 +38,7 @@ def parse_args() -> argparse.Namespace:
         default="max_pool",
         help="Pooling mode used for full-res r_warp in multiscale mode.",
     )
-    p.add_argument("--keyframe-interval", type=int, default=0)
+    p.add_argument("--keyframe-interval", type=int, default=120)
     p.add_argument("--keyframe-weight", type=float, default=0.8)
     p.add_argument(
         "--streaming-chunk-len",

@@ -6,7 +6,6 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import json
-from dataclasses import replace
 from pathlib import Path
 from typing import Iterable, List, Optional
 
@@ -14,17 +13,6 @@ from tqdm import tqdm
 
 from ssm.config_io import load_config
 from ssm.precompute_inputs import PrecomputeSSMInputsConfig, precompute_sequence
-
-
-def _cfg_for_dataset(
-    base: PrecomputeSSMInputsConfig, dataset: Optional[str]
-) -> PrecomputeSSMInputsConfig:
-    name = (dataset or "").lower()
-    if not name:
-        return base
-    if name != "hypersim" and base.hypersim_convention:
-        return replace(base, hypersim_convention=False)
-    return base
 
 
 def _load_manifest(path: Path) -> List[tuple[Path, Optional[str]]]:
@@ -65,7 +53,11 @@ def _parse_args() -> argparse.Namespace:
     p.add_argument("--manifest", type=Path, help="Manifest JSON listing sequences.")
     p.add_argument("--workers", type=int, default=1)
     p.add_argument("--prefix", default="mono")
-    p.add_argument("--confidence-subdir", default="labels", help="Subdir under confidence/ with c_depth/c_covis/e_u.")
+    p.add_argument(
+        "--confidence-subdir",
+        default="labels",
+        help="Subdir under confidence/ with c_depth/c_covis_sharp/b_covis/e_u.",
+    )
     p.add_argument("--out-dir", type=Path, help="Output dir (default: <seq>/ssm).")
     p.add_argument("--rho-diff-scale", type=float, default=0.1)
     p.add_argument("--compute-r-warp", action="store_true")
@@ -74,11 +66,6 @@ def _parse_args() -> argparse.Namespace:
     p.add_argument("--save-r-warp-raw", action="store_true")
     p.add_argument("--occlusion-tol", type=float, default=0.01)
     p.add_argument("--min-depth", type=float, default=1e-4)
-    p.add_argument(
-        "--hypersim-convention",
-        action="store_true",
-        help="Apply Hypersim camera convention (only when dataset == hypersim in manifest).",
-    )
     p.add_argument(
         "--camera-forward-neg-z",
         action="store_true",
@@ -128,21 +115,18 @@ def main() -> None:
         occlusion_tol=args.occlusion_tol,
         min_depth=args.min_depth,
         camera_forward_neg_z=bool(args.camera_forward_neg_z),
-        hypersim_convention=bool(args.hypersim_convention),
     )
 
     if args.workers <= 1:
         for seq, dataset in tqdm(seq_items, desc="Precompute SSM inputs"):
-            cfg = _cfg_for_dataset(base_cfg, dataset)
-            _run_one(seq, cfg)
+            _run_one(seq, base_cfg)
         return
 
     failures: List[Path] = []
     with concurrent.futures.ProcessPoolExecutor(max_workers=args.workers) as ex:
         futures = {}
         for seq, dataset in seq_items:
-            cfg = _cfg_for_dataset(base_cfg, dataset)
-            futures[ex.submit(_run_one, seq, cfg)] = seq
+            futures[ex.submit(_run_one, seq, base_cfg)] = seq
         for fut in tqdm(concurrent.futures.as_completed(futures), total=len(futures), desc="Precompute SSM inputs"):
             seq = futures[fut]
             try:

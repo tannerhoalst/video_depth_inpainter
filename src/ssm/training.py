@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Dict, Optional
+from typing import Any, Dict, Optional, Sequence, Tuple
 import contextlib
 
 import torch
@@ -16,6 +16,7 @@ def build_inputs_from_batch(batch: Dict[str, Tensor]) -> SSMInputs:
         conf_covis=batch["conf_covis"],
         err_u=batch["err_u"],
         f_flicker=batch["f_flicker"],
+        b_covis=batch.get("b_covis"),
         rgb=batch.get("rgb"),
         r_warp=batch.get("r_warp"),
         r_warp_low=batch.get("r_warp_low"),
@@ -64,19 +65,35 @@ def _detach_state(state):
     return state
 
 
+def _is_start_flag(value: object) -> bool:
+    if value is None:
+        return False
+    if isinstance(value, torch.Tensor):
+        if value.numel() == 0:
+            return False
+        return bool(value.view(-1)[0].item())
+    if isinstance(value, (list, tuple)):
+        return bool(value[0])
+    return bool(value)
+
+
 def train_step(
     model: SSMRefiner,
     batch: Dict[str, Tensor],
     loss_fn,
     optimizer: torch.optim.Optimizer,
+    previous_state: Optional[Sequence[Any]] = None,
     *,
     chunk_len: Optional[int] = None,
     device: Optional[torch.device] = None,
     use_amp: bool = False,
     amp_dtype: Optional[torch.dtype] = None,
     scaler: Optional[torch.amp.GradScaler] = None,
-) -> Dict[str, Tensor]:
+    clip_grad_norm: Optional[float] = 1.0,
+) -> Tuple[Dict[str, Tensor], Optional[Sequence[Any]]]:
     model.train()
+    if previous_state is not None and _is_start_flag(batch.get("is_start")):
+        previous_state = None
     use_amp = use_amp and device is not None and device.type == "cuda"
     if amp_dtype is None:
         amp_dtype = torch.float16
@@ -85,35 +102,41 @@ def train_step(
         if use_amp
         else contextlib.nullcontext()
     )
+    use_scaler = scaler is not None and use_amp and amp_dtype == torch.float16
+
+    def _step_optimizer(loss: Tensor) -> None:
+        if use_scaler:
+            scaler.scale(loss).backward()
+            if clip_grad_norm is not None and clip_grad_norm > 0:
+                scaler.unscale_(optimizer)
+                torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=clip_grad_norm)
+            scaler.step(optimizer)
+            scaler.update()
+            return
+        loss.backward()
+        if clip_grad_norm is not None and clip_grad_norm > 0:
+            torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=clip_grad_norm)
+        optimizer.step()
+
     if not chunk_len or chunk_len <= 0:
         batch = _move_batch_to_device(batch, device)
+        optimizer.zero_grad(set_to_none=True)
         with autocast_ctx:
             inputs = build_inputs_from_batch(batch)
-
-            out = model(inputs)
+            out, state = model(inputs, ssm_state=previous_state, return_state=True)
             rho_final = out.rho_final
             delta_rho_up = out.delta_rho_up
-
             losses = loss_fn(
                 rho_final=rho_final,
                 delta_rho_up=delta_rho_up,
                 batch=batch,
             )
-
             total = losses["total"]
-        optimizer.zero_grad(set_to_none=True)
-        if scaler is not None and use_amp and amp_dtype == torch.float16:
-            scaler.scale(total).backward()
-            scaler.step(optimizer)
-            scaler.update()
-        else:
-            total.backward()
-            optimizer.step()
-        return losses
+        _step_optimizer(total)
+        return losses, _detach_state(state)
 
     time = batch["rho_pro"].shape[1]
-    optimizer.zero_grad(set_to_none=True)
-    state = None
+    state = previous_state
     total_losses: Dict[str, Tensor] = {}
     for start in range(0, time, chunk_len):
         end = min(time, start + chunk_len)
@@ -121,6 +144,7 @@ def train_step(
         chunk = _slice_batch_time(batch, start, end)
         chunk = _move_batch_to_device(chunk, device)
 
+        optimizer.zero_grad(set_to_none=True)
         with autocast_ctx:
             inputs = build_inputs_from_batch(chunk)
             out, state = model(inputs, ssm_state=state, return_state=True)
@@ -133,11 +157,8 @@ def train_step(
                 batch=chunk,
             )
 
-            total = losses["total"] * weight
-        if scaler is not None and use_amp and amp_dtype == torch.float16:
-            scaler.scale(total).backward()
-        else:
-            total.backward()
+            total = losses["total"]
+        _step_optimizer(total)
 
         state = _detach_state(state)
         for key, value in losses.items():
@@ -146,12 +167,7 @@ def train_step(
             else:
                 total_losses[key] = value.detach() * weight
 
-    if scaler is not None and use_amp and amp_dtype == torch.float16:
-        scaler.step(optimizer)
-        scaler.update()
-    else:
-        optimizer.step()
-    return total_losses
+    return total_losses, state
 
 
 def eval_step(

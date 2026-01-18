@@ -33,6 +33,10 @@ class GuidedFilterUpsampler(nn.Module):
     def forward(
         self, delta_low: torch.Tensor, guide_full: torch.Tensor, guide_low: torch.Tensor
     ) -> torch.Tensor:
+        if guide_full.shape[2] > 1:
+            guide_full = guide_full.mean(dim=2, keepdim=True)
+        if guide_low.shape[2] > 1:
+            guide_low = guide_low.mean(dim=2, keepdim=True)
         bsz, time, _, height_full, width_full = guide_full.shape
         _, _, _, height_low, width_low = delta_low.shape
 

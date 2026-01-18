@@ -22,7 +22,6 @@ class PrecomputeSSMInputsConfig:
     occlusion_tol: float = 0.01
     min_depth: float = 1e-4
     camera_forward_neg_z: bool = False
-    hypersim_convention: bool = False
 
 
 def list_frames(rgb_dir: Path) -> List[Path]:
@@ -171,7 +170,7 @@ def precompute_sequence(seq_dir: Path, cfg: PrecomputeSSMInputsConfig) -> Path:
     poses_path = seq_dir / "poses.npy"
     K = np.load(K_path).astype(np.float32) if K_path.exists() else None
     poses = load_poses(poses_path) if poses_path.exists() else None
-    if poses is not None and (cfg.camera_forward_neg_z or cfg.hypersim_convention):
+    if poses is not None and cfg.camera_forward_neg_z:
         poses = _apply_camera_convention(poses)
 
     rho_prev = None

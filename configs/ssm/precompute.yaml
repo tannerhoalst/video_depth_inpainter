@@ -1,5 +1,4 @@
 root:
-  - /mnt/vrdata/depth_ground_truth/hypersim_prepared_cam00
   - /mnt/vrdata/depth_ground_truth/tartanairv2_prepared
 pattern: "*"
 workers: 4

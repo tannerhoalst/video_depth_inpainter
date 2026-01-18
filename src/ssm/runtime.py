@@ -14,8 +14,8 @@ from .model import SSMInputs, SSMRefiner
 class SSMRuntimeConfig:
     keyframe_interval: int = 120
     keyframe_weight: float = 0.8
-    state_decay: float = 0.0
-    state_decay_interval: int = 0
+    state_decay: float = 0.05
+    state_decay_interval: int = 256
     state_reset_interval: int = 0
     streaming_chunk_len: int = 0
 
@@ -28,28 +28,13 @@ def refine_sequence(
     c_final: Optional[Tensor] = None,
     ssm_state: Optional[Sequence[Any]] = None,
 ) -> Tuple[Tensor, Optional[Sequence[Any]]]:
-    model.eval()
-    with torch.no_grad():
-        if ssm_state is not None:
-            out, state = model(inputs, ssm_state=ssm_state, return_state=True)
-        else:
-            out = model(inputs)
-            state = None
-
-    rho_final = out.rho_final
-    rho_pro = inputs.rho_pro
-    if rho_pro.dim() == 5:
-        rho_pro = rho_pro[:, :, 0]
-
-    if cfg.keyframe_interval > 0:
-        for k in range(0, rho_final.shape[1], cfg.keyframe_interval):
-            if c_final is not None:
-                w = c_final[:, k].clamp(0.0, 1.0)
-            else:
-                w = torch.full_like(rho_final[:, k], cfg.keyframe_weight)
-            rho_final[:, k] = rho_final[:, k] * (1.0 - w) + rho_pro[:, k] * w
-
-    return rho_final, state
+    return refine_sequence_streaming(
+        model,
+        inputs,
+        cfg,
+        c_final=c_final,
+        ssm_state=ssm_state,
+    )
 
 
 def _low_res_shape(model: SSMRefiner, inputs: SSMInputs) -> Tuple[int, int]:
@@ -106,11 +91,23 @@ def refine_sequence_streaming(
     c_final: Optional[Tensor] = None,
     ssm_state: Optional[Sequence[Any]] = None,
 ) -> Tuple[Tensor, Optional[Sequence[Any]]]:
+    if cfg.keyframe_interval <= 0:
+        raise ValueError("keyframe_interval must be > 0 (fixed Stage-1 schedule).")
+    if cfg.state_decay_interval <= 0 or cfg.state_decay <= 0.0:
+        raise ValueError("state decay schedule is fixed and must be enabled (interval > 0, decay > 0).")
     model.eval()
     rho_pro = inputs.rho_pro
     if rho_pro.dim() == 5:
         rho_pro = rho_pro[:, :, 0]
-    if c_final is not None and c_final.dim() == 5:
+    if c_final is None:
+        conf_depth = inputs.conf_depth
+        conf_covis = inputs.conf_covis
+        if conf_depth.dim() == 5:
+            conf_depth = conf_depth[:, :, 0]
+        if conf_covis.dim() == 5:
+            conf_covis = conf_covis[:, :, 0]
+        c_final = conf_depth * conf_covis
+    elif c_final.dim() == 5:
         c_final = c_final[:, :, 0]
 
     time = rho_pro.shape[1]

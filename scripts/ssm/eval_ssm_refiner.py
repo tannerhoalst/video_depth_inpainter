@@ -92,14 +92,14 @@ def parse_args() -> argparse.Namespace:
     p.add_argument(
         "--state-decay",
         type=float,
-        default=0.0,
-        help="Decay factor for streaming state (0 disables).",
+        default=0.05,
+        help="Decay factor for streaming state.",
     )
     p.add_argument(
         "--state-decay-interval",
         type=int,
-        default=0,
-        help="Apply state decay every N frames (0 disables).",
+        default=256,
+        help="Apply state decay every N frames.",
     )
     p.add_argument(
         "--state-reset-interval",
@@ -149,6 +149,7 @@ def _move_inputs_to_device(inputs: SSMInputs, device: torch.device) -> SSMInputs
         conf_covis=_move_required(inputs.conf_covis),
         err_u=_move_required(inputs.err_u),
         f_flicker=_move_required(inputs.f_flicker),
+        b_covis=_move_optional(inputs.b_covis),
         rgb=_move_optional(inputs.rgb),
         luma=_move_optional(inputs.luma),
         luma_grad=_move_optional(inputs.luma_grad),
@@ -237,6 +238,7 @@ def _load_chunk(
     rho_pro = []
     conf_depth = []
     conf_covis = []
+    b_covis = []
     err_u = []
     rgb = []
     depth_gt = []
@@ -248,7 +250,8 @@ def _load_chunk(
     for frame_idx in ids_ctx:
         rho_pro.append(dataset._load_invdepth(frame_idx))
         conf_depth.append(dataset._load_conf("c_depth", frame_idx))
-        conf_covis.append(dataset._load_conf("c_covis", frame_idx))
+        conf_covis.append(dataset._load_conf("c_covis_sharp", frame_idx))
+        b_covis.append(dataset._load_conf("b_covis", frame_idx))
         err_u.append(dataset._load_conf("e_u", frame_idx))
 
         if dataset.cfg.include_rgb:
@@ -269,6 +272,7 @@ def _load_chunk(
     rho_pro_t = torch.stack(rho_pro, dim=0)
     conf_depth_t = torch.stack(conf_depth, dim=0)
     conf_covis_t = torch.stack(conf_covis, dim=0)
+    b_covis_t = torch.stack(b_covis, dim=0)
     err_u_t = torch.stack(err_u, dim=0)
 
     f_flicker_t = dataset._resolve_f_flicker(ids_ctx, rho_pro_t, conf_covis_t, f_flicker)
@@ -280,6 +284,7 @@ def _load_chunk(
         "rho_pro": rho_pro_t,
         "conf_depth": conf_depth_t,
         "conf_covis": conf_covis_t,
+        "b_covis": b_covis_t,
         "err_u": err_u_t,
         "f_flicker": f_flicker_t,
         "r_warp": r_warp_t,

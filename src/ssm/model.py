@@ -32,6 +32,7 @@ class SSMInputs:
     conf_covis: torch.Tensor
     err_u: torch.Tensor
     f_flicker: torch.Tensor
+    b_covis: Optional[torch.Tensor] = None
     rgb: Optional[torch.Tensor] = None
     luma: Optional[torch.Tensor] = None
     luma_grad: Optional[torch.Tensor] = None
@@ -49,6 +50,7 @@ class SSMInputs:
             rho_pro=_slice(self.rho_pro),
             conf_depth=_slice(self.conf_depth),
             conf_covis=_slice(self.conf_covis),
+            b_covis=_slice(self.b_covis),
             err_u=_slice(self.err_u),
             f_flicker=_slice(self.f_flicker),
             rgb=_slice(self.rgb),
@@ -281,6 +283,7 @@ class ResidualHead(nn.Module):
         flicker_bias: float,
         mask_channels: int = 0,
         mask_hidden_channels: int = 256,
+        mask_guidance_channels: int = 0,
     ) -> None:
         super().__init__()
         norm_groups = 8 if in_channels % 8 == 0 else 1
@@ -291,10 +294,12 @@ class ResidualHead(nn.Module):
             nn.Conv2d(in_channels, 1, kernel_size=3, padding=1),
         )
         self.mask_net = None
+        self.mask_guidance_channels = int(mask_guidance_channels)
         if mask_channels > 0:
             hidden = mask_hidden_channels
+            mask_in = in_channels + self.mask_guidance_channels
             self.mask_net = nn.Sequential(
-                nn.Conv2d(in_channels, hidden, kernel_size=3, padding=1),
+                nn.Conv2d(mask_in, hidden, kernel_size=3, padding=1),
                 nn.GroupNorm(8 if hidden % 8 == 0 else 1, hidden),
                 nn.SiLU(),
                 nn.Conv2d(hidden, mask_channels, kernel_size=1),
@@ -303,14 +308,27 @@ class ResidualHead(nn.Module):
         self.flicker_bias = flicker_bias
 
     def forward(
-        self, x: torch.Tensor, flicker: Optional[torch.Tensor] = None
+        self,
+        x: torch.Tensor,
+        flicker: Optional[torch.Tensor] = None,
+        mask_guidance: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
         delta = self.delta_net(x)
         if flicker is not None and self.flicker_bias != 0.0:
             delta = delta * (1.0 + self.flicker_bias * flicker)
         if self.clamp_scale > 0:
             delta = torch.tanh(delta / self.clamp_scale) * self.clamp_scale
-        mask = self.mask_net(x) if self.mask_net is not None else None
+        mask = None
+        if self.mask_net is not None:
+            if self.mask_guidance_channels > 0:
+                if mask_guidance is None:
+                    mask_guidance = x.new_zeros(
+                        (x.shape[0], self.mask_guidance_channels, x.shape[2], x.shape[3])
+                    )
+                mask_in = torch.cat([x, mask_guidance], dim=1)
+            else:
+                mask_in = x
+            mask = self.mask_net(mask_in)
         return delta, mask
 
 
@@ -348,6 +366,7 @@ class SSMRefiner(nn.Module):
             flicker_bias=config.flicker_bias,
             mask_channels=mask_channels,
             mask_hidden_channels=config.mask_hidden_channels,
+            mask_guidance_channels=1 if upsample_mode == "convex" else 0,
         )
         if upsample_mode == "convex":
             self.guided_upsampler = ConvexUpsampler(config.low_res_factor)
@@ -431,7 +450,12 @@ class SSMRefiner(nn.Module):
 
         features = features.reshape(bsz * time, features.shape[2], height_low, width_low)
         flicker_low = pack["f_flicker_low"].reshape(bsz * time, 1, height_low, width_low)
-        delta_low, up_mask = self.residual_head(features, flicker=flicker_low)
+        mask_guidance = pack.get("b_covis_low")
+        if mask_guidance is not None:
+            mask_guidance = mask_guidance.reshape(bsz * time, 1, height_low, width_low)
+        delta_low, up_mask = self.residual_head(
+            features, flicker=flicker_low, mask_guidance=mask_guidance
+        )
         delta_low = delta_low.reshape(bsz, time, 1, height_low, width_low)
 
         if isinstance(self.guided_upsampler, ConvexUpsampler):
@@ -444,6 +468,12 @@ class SSMRefiner(nn.Module):
         else:
             guide_full = pack["luma_full"]
             guide_low = pack["luma_low"]
+            b_covis_full = pack.get("b_covis_full")
+            b_covis_low = pack.get("b_covis_low")
+            if b_covis_full is not None:
+                guide_full = torch.cat([guide_full, b_covis_full], dim=2)
+            if b_covis_low is not None:
+                guide_low = torch.cat([guide_low, b_covis_low], dim=2)
             if isinstance(self.guided_upsampler, GuidedFilterUpsampler):
                 delta_up = self.guided_upsampler(delta_low, guide_full, guide_low)
             else:
@@ -451,7 +481,10 @@ class SSMRefiner(nn.Module):
         rho_source = inputs.rho_pro
         if rho_source.dim() == 5:
             rho_source = rho_source[:, :, 0]
-        rho_final = rho_source + delta_up[:, :, 0]
+        conf_depth_full = self._ensure_5d(inputs.conf_depth)
+        conf_covis_full = self._ensure_5d(inputs.conf_covis)
+        c_final = conf_depth_full * conf_covis_full
+        rho_final = rho_source + (1.0 - c_final[:, :, 0]) * delta_up[:, :, 0]
 
         output = SSMRefinerOutput(
             rho_final=rho_final,
@@ -473,6 +506,7 @@ class SSMRefiner(nn.Module):
         rho_pro = self._ensure_5d(inputs.rho_pro)
         conf_depth = self._ensure_5d(inputs.conf_depth)
         conf_covis = self._ensure_5d(inputs.conf_covis)
+        b_covis = self._ensure_5d(inputs.b_covis) if inputs.b_covis is not None else None
         err_u = self._ensure_5d(inputs.err_u)
         f_flicker = self._ensure_5d(inputs.f_flicker)
 
@@ -514,6 +548,11 @@ class SSMRefiner(nn.Module):
 
         luma_full = self._build_luma_full(inputs, height, width)
         luma_low = self._resize_tensor(luma_full, (height_low, width_low))
+        b_covis_full = None
+        b_covis_low = None
+        if b_covis is not None:
+            b_covis_full = b_covis
+            b_covis_low = self._resize_tensor(b_covis_full, (height_low, width_low))
 
         if inputs.luma_grad is None:
             g_y_low = self._grad_mag(luma_low)
@@ -538,6 +577,8 @@ class SSMRefiner(nn.Module):
             "luma_full": luma_full,
             "luma_low": luma_low,
             "f_flicker_low": f_flicker_low,
+            "b_covis_full": b_covis_full,
+            "b_covis_low": b_covis_low,
         }
         return x_low, pack
 

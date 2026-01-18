@@ -378,6 +378,7 @@ def _infer_ssm(
     rho_pro: torch.Tensor,
     conf_depth: torch.Tensor,
     conf_covis: torch.Tensor,
+    b_covis: Optional[torch.Tensor],
     err_u: torch.Tensor,
     f_flicker: torch.Tensor,
     rgb: torch.Tensor,
@@ -393,6 +394,7 @@ def _infer_ssm(
         conf_covis=conf_covis,
         err_u=err_u,
         f_flicker=f_flicker,
+        b_covis=b_covis,
         rgb=rgb,
         u_scale=u_scale,
     )
@@ -591,6 +593,7 @@ def main() -> None:
 
             c_depth = conf["c_depth"]
             c_covis = conf["c_covis"]
+            b_covis = conf.get("b_covis")
             if "b_covis" in conf:
                 c_covis = compute_c_covis_sharp(c_covis, conf["b_covis"], beta=args.covis_sharp_beta)
             e_u = conf["e_u"]
@@ -607,6 +610,7 @@ def main() -> None:
             rho_pro = rho.unsqueeze(0).unsqueeze(0)
             conf_depth = c_depth[:, 0].unsqueeze(1)
             conf_covis = c_covis[:, 0].unsqueeze(1)
+            b_covis_frame = b_covis[:, 0].unsqueeze(1) if b_covis is not None else None
             err_u = e_u[:, 0].unsqueeze(1)
             f_flicker = flicker.unsqueeze(1)
             rgb = curr.rgb_float.unsqueeze(0).unsqueeze(0)
@@ -616,6 +620,7 @@ def main() -> None:
                 rho_pro=rho_pro,
                 conf_depth=conf_depth,
                 conf_covis=conf_covis,
+                b_covis=b_covis_frame,
                 err_u=err_u,
                 f_flicker=f_flicker,
                 rgb=rgb,

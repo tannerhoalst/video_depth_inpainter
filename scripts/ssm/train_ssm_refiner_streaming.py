@@ -34,6 +34,7 @@ def parse_args() -> argparse.Namespace:
     pre_args, _ = pre.parse_known_args()
     defaults = load_config(pre_args.config)
     loss_defaults = SSMLossConfig()
+    model_defaults = SSMRefinerConfig()
 
     p = argparse.ArgumentParser(description="Train the VideoMamba SSM refiner (streaming).")
     p.add_argument("--config", type=Path, help="Optional YAML/JSON config.")
@@ -61,6 +62,12 @@ def parse_args() -> argparse.Namespace:
         "--no-checkpoint-temporal",
         action="store_true",
         help="Disable temporal-core checkpointing (enabled by default).",
+    )
+    p.add_argument(
+        "--low-res-factor",
+        type=int,
+        default=model_defaults.low_res_factor,
+        help="Low-res stride factor (default: 8; drop to 4 only if edges blur).",
     )
     p.add_argument("--confidence-subdir", default="labels")
     p.add_argument("--confidence-prefix", default="mono")
@@ -99,6 +106,11 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--lambda-edge-align", type=float, default=loss_defaults.lambda_edge_align)
     p.add_argument("--lambda-edge-static", type=float, default=loss_defaults.lambda_edge_static)
     p.add_argument("--lambda-static", type=float, default=loss_defaults.lambda_static)
+    p.add_argument("--lambda-flicker", type=float, default=loss_defaults.lambda_flicker)
+    p.add_argument("--tau-warp", type=float, default=loss_defaults.tau_warp)
+    p.add_argument("--beta", type=float, default=loss_defaults.beta)
+    p.add_argument("--gamma", type=float, default=loss_defaults.gamma)
+    p.add_argument("--w-max", type=float, default=loss_defaults.w_max)
     if defaults:
         p.set_defaults(**defaults)
     return p.parse_args()
@@ -384,7 +396,10 @@ def main() -> None:
 
     sequences = _build_sequences(args)
 
-    model_cfg = SSMRefinerConfig(temporal_checkpoint=not args.no_checkpoint_temporal)
+    model_cfg = SSMRefinerConfig(
+        temporal_checkpoint=not args.no_checkpoint_temporal,
+        low_res_factor=args.low_res_factor,
+    )
     model = SSMRefiner(model_cfg).to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr)
     loss_cfg = SSMLossConfig(
@@ -396,6 +411,11 @@ def main() -> None:
         lambda_edge_align=args.lambda_edge_align,
         lambda_edge_static=args.lambda_edge_static,
         lambda_static=args.lambda_static,
+        lambda_flicker=args.lambda_flicker,
+        tau_warp=args.tau_warp,
+        beta=args.beta,
+        gamma=args.gamma,
+        w_max=args.w_max,
     )
     use_amp = args.amp and device.type == "cuda"
     amp_dtype = torch.bfloat16 if args.amp_dtype == "bf16" else torch.float16
@@ -410,6 +430,7 @@ def main() -> None:
         conf_depth = batch["conf_depth"]
         conf_covis = batch["conf_covis"]
         c_final = conf_depth * conf_covis
+        b_covis = batch.get("b_covis")
         depth_gt = batch["depth_gt"]
         rho_gt = torch.zeros_like(depth_gt)
         valid = depth_gt > 0
@@ -424,8 +445,12 @@ def main() -> None:
             c_final=c_final,
             m_gt=batch.get("m_gt"),
             m_covis_prev=batch.get("m_covis_prev"),
+            m_prev=batch.get("M_prev"),
+            b_covis=b_covis,
+            err_u=batch.get("err_u"),
+            u_scale=batch.get("u_scale"),
             f_flicker=batch.get("f_flicker"),
-            r_warp=batch.get("r_warp"),
+            r_warp_low=batch.get("r_warp_low"),
             poses=batch.get("poses"),
             K=batch.get("K"),
             cfg=loss_cfg,

@@ -9,7 +9,7 @@ class SSMRefinerConfig:
     """Configuration for the VideoMamba-based SSM refiner."""
 
     in_channels: int = 8
-    low_res_factor: int = 4
+    low_res_factor: int = 8
     spatial_channels: int = 64
     spatial_layers: int = 2
     temporal_embed_dim: int = 64

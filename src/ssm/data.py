@@ -170,9 +170,10 @@ class SSMClipDataset(Dataset):
         self.poses = _load_pose_array(seq.poses_path) if (seq.poses_path and seq.poses_path.exists()) else None
 
         dataset_name = (seq.dataset or "").lower()
-        default_hypersim = dataset_name == "hypersim"
-        self.camera_forward_neg_z = seq.camera_forward_neg_z if seq.camera_forward_neg_z is not None else default_hypersim
-        self.depth_is_euclidean = seq.depth_is_euclidean if seq.depth_is_euclidean is not None else default_hypersim
+        if dataset_name and dataset_name not in {"tartanair", "tartanairv2"}:
+            raise ValueError(f"SSM sequences must be TartanAir-only; got dataset='{seq.dataset}'.")
+        self.camera_forward_neg_z = bool(seq.camera_forward_neg_z) if seq.camera_forward_neg_z is not None else False
+        self.depth_is_euclidean = bool(seq.depth_is_euclidean) if seq.depth_is_euclidean is not None else False
 
         if self.camera_forward_neg_z and self.poses is not None:
             self.poses = _apply_camera_convention(self.poses)
@@ -196,6 +197,8 @@ class SSMClipDataset(Dataset):
         return len(self.starts)
 
     def __getitem__(self, idx: int) -> Dict[str, torch.Tensor]:
+        if self.cfg.device is not None and torch.utils.data.get_worker_info() is not None:
+            raise ValueError("SSMClipDataset cfg.device must be None when using DataLoader workers.")
         if self.cfg.random_start:
             max_start = max(0, self.n_frames - self.clip_len)
             start = int(torch.randint(0, max_start + 1, (1,)).item())
@@ -206,11 +209,13 @@ class SSMClipDataset(Dataset):
         rho_pro = []
         conf_depth = []
         conf_covis = []
+        b_covis = []
         err_u = []
         rgb = []
         depth_gt = []
         m_gt = []
         m_covis_prev = []
+        m_prev = []
         r_warp = []
         f_flicker = []
 
@@ -218,6 +223,7 @@ class SSMClipDataset(Dataset):
             rho_pro.append(self._load_invdepth(frame_idx))
             conf_depth.append(self._load_conf("c_depth", frame_idx))
             conf_covis.append(self._load_conf("c_covis_sharp", frame_idx))
+            b_covis.append(self._load_conf("b_covis", frame_idx))
             err_u.append(self._load_conf("e_u", frame_idx))
 
             if self.cfg.include_rgb:
@@ -229,6 +235,7 @@ class SSMClipDataset(Dataset):
 
             if self.cfg.include_masks:
                 m_covis_prev.append(self._load_m_covis_prev(frame_idx, rho_pro[-1].shape[-2:]))
+                m_prev.append(self._load_m_prev(frame_idx, rho_pro[-1].shape[-2:]))
 
             if self.cfg.compute_r_warp:
                 r_warp.append(self._load_ssm("r_warp", frame_idx))
@@ -238,6 +245,7 @@ class SSMClipDataset(Dataset):
         rho_pro_t = torch.stack(rho_pro, dim=0)  # TxHxW
         conf_depth_t = torch.stack(conf_depth, dim=0)
         conf_covis_t = torch.stack(conf_covis, dim=0)
+        b_covis_t = torch.stack(b_covis, dim=0)
         err_u_t = torch.stack(err_u, dim=0)
 
         f_flicker_t = self._resolve_f_flicker(ids, rho_pro_t, conf_covis_t, f_flicker)
@@ -249,6 +257,7 @@ class SSMClipDataset(Dataset):
             "rho_pro": rho_pro_t,
             "conf_depth": conf_depth_t,
             "conf_covis": conf_covis_t,
+            "b_covis": b_covis_t,
             "err_u": err_u_t,
             "f_flicker": f_flicker_t,
             "r_warp": r_warp_t,
@@ -265,6 +274,8 @@ class SSMClipDataset(Dataset):
             sample["m_gt"] = torch.stack(m_gt, dim=0)
         if self.cfg.include_masks and m_covis_prev:
             sample["m_covis_prev"] = torch.stack(m_covis_prev, dim=0)
+        if self.cfg.include_masks and m_prev:
+            sample["M_prev"] = torch.stack(m_prev, dim=0)
 
         if self.K is not None:
             sample["K"] = torch.from_numpy(self.K.copy()).float()
@@ -301,6 +312,8 @@ class SSMClipDataset(Dataset):
         path = self.conf_dir / f"{self.cfg.confidence_prefix}_{name}_{idx:06d}.npy"
         if not path.exists() and name == "c_covis_sharp":
             path = self.conf_dir / f"{self.cfg.confidence_prefix}_c_covis_{idx:06d}.npy"
+        if not path.exists() and name == "b_covis":
+            path = self.conf_dir / f"{self.cfg.confidence_prefix}_covis_boundary_{idx:06d}.npy"
         if not path.exists():
             raise FileNotFoundError(f"Missing confidence map {name} at {path}")
         return _to_tensor(np.load(path).astype(np.float32))
@@ -337,12 +350,26 @@ class SSMClipDataset(Dataset):
 
     def _load_m_covis_prev(self, idx: int, shape: Tuple[int, int]) -> torch.Tensor:
         if self.geometry_dir is None:
-            return torch.ones(shape, dtype=torch.float32)
+            raise FileNotFoundError("geometry_dir is required for m_covis_prev.")
         mask_dir = self.geometry_dir / "masks"
         path = mask_dir / f"{self.seq.prefix}_m_covis_prev_{idx:06d}.npy"
         if path.exists():
             return _to_tensor(np.load(path).astype(np.float32))
-        return torch.ones(shape, dtype=torch.float32)
+        raise FileNotFoundError(f"Missing m_covis_prev at {path}")
+
+    def _load_m_prev(self, idx: int, shape: Tuple[int, int]) -> torch.Tensor:
+        if self.geometry_dir is None:
+            raise FileNotFoundError("geometry_dir is required for M_prev.")
+        maps_dir = self.geometry_dir / "maps"
+        path = maps_dir / f"{self.seq.prefix}_M_prev_{idx:06d}.npy"
+        if not path.exists():
+            raise FileNotFoundError(f"Missing M_prev map at {path}")
+        arr = np.load(path).astype(np.float32)
+        if arr.ndim != 3 or arr.shape[-1] < 3:
+            raise ValueError(f"Expected M_prev shaped (H,W,3+) at {path}, got {arr.shape}")
+        if arr.shape[:2] != shape:
+            raise ValueError(f"M_prev shape {arr.shape[:2]} does not match expected {shape}")
+        return _to_tensor(arr)
 
     def _resolve_ssm_dir(self, seq: SSMSequence) -> Optional[Path]:
         if seq.ssm_dir and seq.ssm_dir.exists():
@@ -404,7 +431,9 @@ class SSMClipDataset(Dataset):
         r_warp_full = torch.zeros_like(rho_seq)
         r_warp_low = None
         mode = str(self.cfg.r_warp_downsample).lower()
-        if needs_compute and self.K is not None and self.poses is not None:
+        if needs_compute:
+            if self.K is None or self.poses is None:
+                raise FileNotFoundError("r_warp requires K.npy and poses.npy.")
             if mode == "bilinear":
                 r_warp_low = self._compute_r_warp_low(ids, rho_seq, c_covis, height_low, width_low)
                 r_warp_full = self._resize_hw(r_warp_low, (height, width))
@@ -422,7 +451,7 @@ class SSMClipDataset(Dataset):
             r_warp_low = None
         if r_warp_low is None:
             r_warp_low = self._downsample_r_warp(r_warp_full, height_low, width_low)
-        if mode == "multiscale" and self.K is not None and self.poses is not None:
+        if mode == "multiscale":
             r_warp_low_alt = self._compute_r_warp_low(ids, rho_seq, c_covis, height_low, width_low)
             r_warp_low = torch.maximum(r_warp_low, r_warp_low_alt)
         return r_warp_full, r_warp_low
@@ -567,6 +596,8 @@ class SSMStreamingDataset(SSMClipDataset):
     """Returns sequential windows with sequence metadata for streaming training."""
 
     def __init__(self, seq: SSMSequence, cfg: SSMStreamingDatasetConfig) -> None:
+        if cfg.stride != cfg.window_len:
+            raise ValueError("SSMStreamingDataset requires stride == window_len for state carry.")
         self.streaming_cfg = cfg
         clip_cfg = SSMClipDatasetConfig(
             clip_len=cfg.window_len,

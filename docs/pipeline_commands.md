@@ -169,32 +169,21 @@ Prereqs:
 ```shell
 # Train + calibrate ConfidenceNet, then precompute predictions for the same sequences SSM will use.
 # This writes confidence/pred, which SSM consumes when confidence_subdir=pred.
+# Ensure geometry/maps contains M_prev (and geometry/masks contains m_covis_prev).
 ```
 
-Build joint ssm manifests (Hypersim + TartanAir v2):
+Build SSM manifests (TartanAir v2 only):
 ```shell
 source .venv/bin/activate
 
-# Hypersim needs its own split-aware, scene/camera-aware manifest builder.
-# TartanAir v2 is injected in the joint manifest step from the prepared root + split JSON.
-# Reuse the prepared TartanAir v2 data from the ConfidenceNet section; no re-download needed.
-# Use the same TartanAir v2 splits you generated for ConfidenceNet.
-# If confidence/ or depthpro/ are missing and you just want manifests, add --include-incomplete.
-python scripts/ssm/build_ssm_manifests.py \
-  --out-dir manifests/ssm \
-  --hypersim-root /mnt/vrdata/depth_ground_truth/hypersim_prepared_cam00 \
-  --split-json /mnt/vrdata/depth_ground_truth/hypersim/splits/hypersim_100_scenes.json \
-  --out-prefix hypersim_ssm
-
+# TartanAir v2 only (no Hypersim branches).
+# Reuse the prepared TartanAir v2 data from the ConfidenceNet section.
+# Use the same splits you generated for ConfidenceNet.
 python scripts/ssm/build_joint_ssm_manifest.py \
-  --manifests manifests/ssm/hypersim_ssm_{split}.json \
+  --out manifests/ssm/tartanair_ssm_{split}.json \
   --tartanair-root /mnt/vrdata/depth_ground_truth/tartanairv2_prepared \
   --tartanair-split-json /mnt/vrdata/depth_ground_truth/tartanairv2_prepared/splits/tartanairv2_splits.json \
-  --splits train,val,test \
-  --dataset-weights "hypersim=1.0,tartanairv2=1.0" \
-  --dataset-weights-splits train \
-  --out manifests/ssm/hypersim_tartanair_ssm_{split}.json \
-  --shuffle-seed 0
+  --splits train,val,test
 ```
 
 Precompute ConfidenceNet predictions (SSM inputs):
@@ -204,7 +193,7 @@ source .venv/bin/activate
 # Writes confidence/pred for train/val/test manifests (includes b_covis + c_covis_sharp).
 # Uses the calibration JSON by default (override with --calibration if needed).
 python scripts/confidence/precompute_confidence_predictions_splits.py \
-  --manifest-template manifests/ssm/hypersim_tartanair_ssm_{split}.json \
+  --manifest-template manifests/ssm/tartanair_ssm_{split}.json \
   --splits train,val,test
 ```
 
@@ -215,24 +204,16 @@ source .venv/bin/activate
 # Writes to <seq>/ssm/ (r_warp, f_flicker); only used when use_precomputed_ssm is true.
 # Edit configs/ssm/precompute.yaml for roots and precompute flags.
 # confidence_subdir should be "pred" to consume ConfidenceNet predictions.
-# Run per-dataset so Hypersim uses --hypersim-convention (TartanAir does not).
-python scripts/ssm/precompute_ssm_corpus.py \
-  --config configs/ssm/precompute.yaml \
-  --root /mnt/vrdata/depth_ground_truth/hypersim_prepared_cam00 \
-  --hypersim-convention
-
 python scripts/ssm/precompute_ssm_corpus.py \
   --config configs/ssm/precompute.yaml \
   --root /mnt/vrdata/depth_ground_truth/tartanairv2_prepared
 ```
 
-Train (joint Hypersim + TartanAir v2, multi-sequence):
+Train (TartanAir v2, multi-sequence):
 ```shell
 source .venv/bin/activate
 
-# Prefer joint training over sequential fine-tuning unless you explicitly want domain adaptation.
-# Use manifest-driven runs for Hypersim so dataset tags apply.
-# Avoid --seq-dir for Hypersim unless you manually pass the convention flags.
+# stride/low_res_factor defaults to 8; reduce to 4 only if edges blur in qual eval.
 # If you skipped SSM precompute, set use_precomputed_ssm: false in configs/ssm/train_tuned.yaml.
 # Edit configs/ssm/train_tuned.yaml if you change manifest paths or training hyperparameters.
 python scripts/ssm/train_ssm_refiner_streaming.py \

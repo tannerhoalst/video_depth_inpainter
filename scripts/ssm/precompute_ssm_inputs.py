@@ -22,7 +22,7 @@ def _parse_args() -> argparse.Namespace:
     p.add_argument(
         "--confidence-subdir",
         default="labels",
-        help="Subdir under confidence/ with c_depth/c_covis_sharp/e_u.",
+        help="Subdir under confidence/ with c_depth/c_covis_sharp/b_covis/e_u.",
     )
     p.add_argument("--out-dir", type=Path, help="Output dir (default: <seq>/ssm).")
     p.add_argument("--rho-diff-scale", type=float, default=0.1)
