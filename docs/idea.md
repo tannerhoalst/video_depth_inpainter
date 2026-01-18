@@ -82,6 +82,8 @@ ___________________________________________________________________________
 
 ___________________________________________________________________________
 
+can you help me implement these changes to the codebase (specifically the confidence module) so that it is in alignment with my upgraded confidence docs: docs/confidence_todo_updated.md
+
 • Core logic changes
 
   - Depth Pro precompute must use known K for TartanAir v2: f=320, cx=cy=320 at 640x640, zero distortion.
@@ -93,6 +95,7 @@ ___________________________________________________________________________
           - M_prev(x,t) = (u_prev, v_prev, vflag)
           - vflag from strict frustum + occlusion (depth test).
       - Save m_covis_prev as a binary mask from vflag.
+      - After preprocessing, each sequence includes geometry/maps (M_prev) and geometry/masks (m_covis_prev).
   - Phase 4 label generation
       - Covisibility labels use M_prev.vflag as base.
       - Add boundary target b*_covis (occlusion boundary band).
@@ -105,6 +108,9 @@ ___________________________________________________________________________
   - Phase 6 architecture
       - Add boundary head: b̂_covis.
       - Add post‑process: c_covis_sharp = clamp(ĉ_covis - β*b̂_covis, 0, 1).
+  - Phase 6b low‑res packing
+      - ĉ_depth_low uses Average Pooling (not nearest) to preserve uncertainty.
+      - ĉ_covis_low uses Min Pooling or Average Pooling to strictly propagate occlusions.
   - Phase 7 training losses
       - Covisibility loss now weighted:
           - Class weight for occluded pixels (w_pos = 3).
@@ -112,22 +118,22 @@ ___________________________________________________________________________
       - Add boundary loss L_boundary = BCE(b̂_covis, b*_covis).
       - Include λ_boundary in total loss.
   - Phase 8 training strategy
-      - Augmentations folded into default training strategy (not optional).
+      - Augmentations folded into default training strategy.
   - Runtime gating
-      - Default gating should use c_covis_sharp.
+      - Default gating uses c_covis_sharp.
 
   ———
 
   Codebase touchpoints
 
   - configs/confidence/manifest.yaml: drop Hypersim paths; keep only TartanAir v2 root/splits/baseline.
-  - configs/confidence/train.yaml: point to TartanAir v2 manifest only; remove dataset_weights (or keep single key); add lambda_boundary and boundary‑weight defaults.
+  - configs/confidence/train.yaml: point to TartanAir v2 manifest only; remove dataset_weights; add lambda_boundary and boundary‑weight defaults.
   - configs/confidence/calibrate.yaml: use TartanAir v2 val manifest.
   - scripts/build_confidence_manifest.py: remove Hypersim CLI args and split logic; keep only TartanAir v2.
       - Functions: parse_args, _sequence_entry, collect*, main.
-  - scripts/build_stage_manifests.py: Hypersim‑only script; delete or repurpose for TartanAir v2.
+  - scripts/build_stage_manifests.py: delete (Hypersim‑only).
   - src/confidence/data/init.py: remove Hypersim exports and alias.
-  - src/confidence/data/hypersim.py: delete or leave unused (if you want a clean repo).
+  - src/confidence/data/hypersim.py: delete.
   - scripts/confidence/precompute_dataset_depthpro.py:
       - In process_dataset_dir: pass fixed intrinsics (f_px=320) to model.infer.
       - Compute + save g_invdepth = |∇ρ_pro| for every frame.
@@ -165,7 +171,7 @@ ___________________________________________________________________________
   - scripts/train_confidence_net.py:
       - Add weighted covis loss (w_class, w_bnd) using m_covis_prev + d_covis.
       - Add boundary loss (L_boundary) using b_covis.
-      - Add CLI/config for lambda_boundary, w_pos, lambda, sigma.
+      - Add CLI/config for lambda_boundary, w_pos, λ, σ.
       - Remove coordconv args.
   - scripts/confidence/precompute_confidence_predictions.py:
       - Save b_covis predictions and c_covis_sharp.
@@ -179,14 +185,13 @@ ___________________________________________________________________________
 
   Patch Plan (order of operations)
 
-  1. Dataset cleanup: configs + manifest builder (TartanAir v2 only); remove Hypersim loaders/scripts
+  1. Dataset cleanup: configs + manifest builder (TartanAir v2 only); remove Hypersim loaders/scripts.
   2. DepthPro precompute: fixed intrinsics + emit g_invdepth.
   3. Geometry precompute: implement M_prev + vflag outputs.
   4. Label precompute: switch to M_prev, add b_covis + d_covis.
   5. Feature pipeline: use g_invdepth, load new labels.
   6. Model + training: add boundary head + weighted covis + boundary loss.
   7. Predictions/eval: save b_covis, evaluate boundary; use c_covis_sharp in SSM.
-
 ___________________________________________________________________________
 
 are there any other updates we should make to this document? would you say all the sections and the overall strategy flows well together now? are there any other changes / updates / upgrades you would recomend?
@@ -200,16 +205,22 @@ basically ensuring that docs/ssm_todo_updated.md is optimal with the updates we 
 
 ___________________________________________________________________________
 
+can you help me implement these changes to the codebase (specifically the ssm module) so that it is in alignment with my upgraded confidence docs: docs/ssm_todo_updated.md
 
-Core logic changes
+
+• Core logic changes
 
   - Replace all uses of raw ĉ_covis in SSM with c_covis_sharp, and define c_final = ĉ_depth * c_covis_sharp everywhere (training, inference, eval).
   - Add a new motion‑compensated flicker loss L_flicker_mc that uses M_prev (u_prev, v_prev, vflag), with weights gated by vflag, r_warp_low, b̂_covis, and normalized ê_u.
   - Replace the legacy edge stability loss with a visibility‑aware version that warps gρ_{t-1} using M_prev and weights by vflag, r_warp_low, and b̂_covis.
+  - Use b̂_covis_full as geometric guidance for the upsampler (alongside full‑res luma) to avoid texture‑edge snapping.
+  - Use b̂_covis_full (or d_covis) to define flat regions for L_edge_align instead of RGB gradients.
   - Ensure M_prev is loaded in SSM datasets and passed through the training pipeline (it is required for the new losses).
   - Standardize r_warp_low as the weighting field in losses to match the model’s low‑res inputs (upsample to full‑res for loss weighting).
   - Update SSM precompute and data loading to read c_covis_sharp and b̂_covis from ConfidenceNet outputs.
-  - Explicitly set Stage‑1 runtime matching: state decay + keyframe anchoring schedules are now fixed, not optional.
+  - Lock stride strategy: default stride 8; reduce to 4 only if upsampled edges are blurry in qualitative eval.
+  - Enforce low‑res pooling behavior: ĉ_depth_low must be avg‑pooled, ĉ_covis_low must be min‑pooled (avoid nearest neighbor).
+  - Explicitly set Stage‑1 runtime matching: state decay + keyframe anchoring schedules are fixed, not optional.
   - Remove any TartanAir‑agnostic assumptions (no Hypersim; no no‑pose branches).
 
   ———
@@ -218,7 +229,8 @@ Core logic changes
 
   Configs / manifests
 
-  - configs/ssm/train.yaml and configs/ssm/train_tuned.yaml: add lambda_flicker and new flicker‑weight params (τ_warp, β, γ, w_max); ensure confidence_subdir points to sharpened covis outputs.
+  - configs/ssm/train.yaml and configs/ssm/train_tuned.yaml: add lambda_flicker + flicker weight params (τ_warp, β, γ, w_max); ensure confidence_subdir points to sharpened covis outputs; add stride/
+    low_res_factor notes.
   - configs/ssm/eval.yaml: compute c_final from c_covis_sharp (eval uses sharpened covis in gating).
   - manifests/ssm/*: prune to TartanAir‑only manifests.
 
@@ -226,32 +238,41 @@ Core logic changes
 
   - src/ssm/data.py:
       - load c_covis_sharp instead of c_covis.
-      - load b_covis for loss weights.
+      - load b_covis for loss weights + upsampler guidance.
       - load M_prev from geometry/maps.
-      - include M_prev in batch dict.
-  - src/ssm/training.py: pass M_prev and b_covis into loss computation (no model input changes needed).
+      - include M_prev + b_covis in batch dict.
+      - downsample ĉ_depth_low with avg‑pool; ĉ_covis_low with min‑pool.
+  - src/ssm/training.py: pass M_prev + b_covis into loss computation (no model input changes needed).
   - scripts/ssm/precompute_ssm_inputs.py and src/ssm/precompute_inputs.py:
       - ensure any flicker precompute uses c_covis_sharp.
-      - keep r_warp low‑res as the canonical weighting field.
+      - keep r_warp_low as canonical weighting field.
 
   Losses
 
   - src/ssm/losses.py:
       - add L_flicker_mc (uses M_prev, vflag, r_warp_low, b_covis, ê_u).
       - replace edge stability with M_prev‑warped gρ.
+      - replace L_edge_align mask with b̂_covis_full (or d_covis) instead of gY.
       - add lambda_flicker + flicker weight params to SSMLossConfig.
       - normalize ê_u using u_scale in loss.
 
-  Model + runtime gating
+  Model + upsampling
 
-  - src/ssm/model.py: ensure conf_covis input reflects c_covis_sharp (no semantic mismatch).
+  - src/ssm/model.py:
+      - ensure conf_covis input reflects c_covis_sharp.
+      - feed b̂_covis_full into upsampler guidance along with luma.
+  - src/ssm/guided_upsample.py (if needed):
+      - accept an extra guidance channel for b̂_covis.
+
+  Runtime gating
+
   - src/ssm/runtime.py: compute c_final using c_covis_sharp; update keyframe anchoring to use it.
 
   Evaluation
 
   - scripts/ssm/eval_ssm_refiner.py:
       - use c_covis_sharp in runtime gating for refined output.
-      - keep metrics; no new metric required, but consider logging flicker loss components for sanity.
+      - keep metrics; optionally log flicker loss components for sanity.
   - src/ssm/metrics.py: no change required unless you want a motion‑compensated flicker metric.
 
   ———
@@ -259,22 +280,28 @@ Core logic changes
   Patch plan (order of operations)
 
   1. Confidence integration in SSM
-     Update SSM data loading to read c_covis_sharp and b_covis, and rewire c_final everywhere.
+     Update SSM data loading to read c_covis_sharp + b_covis, and rewire c_final everywhere.
      Files: src/ssm/data.py, src/ssm/runtime.py, scripts/ssm/eval_ssm_refiner.py.
   2. Geometry dependencies
      Add M_prev loading to SSM datasets and pass through batch objects.
      Files: src/ssm/data.py, src/ssm/training.py.
   3. New losses
-     Implement L_flicker_mc + visibility‑aware L_edge_static, add config knobs.
+     Implement L_flicker_mc, visibility‑aware L_edge_static, and b̂‑based L_edge_align; add config knobs.
      Files: src/ssm/losses.py, scripts/ssm/train_ssm_refiner_streaming.py, configs/ssm/train*.yaml.
-  4. r_warp_low weighting convention
+  4. Upsampler guidance
+     Feed b̂_covis_full into the upsampler guidance path.
+     Files: src/ssm/model.py, src/ssm/guided_upsample.py (if needed).
+  5. r_warp_low weighting convention
      Standardize weighting to low‑res r_warp and upsample for loss weighting.
      Files: src/ssm/losses.py, src/ssm/data.py.
-  5. Precompute updates
+  6. Pooling + stride discipline
+     Enforce avg‑pool for ĉ_depth_low and min‑pool for ĉ_covis_low; lock stride strategy (8 default, 4 if upsample blur).
+     Files: src/ssm/data.py, configs/ssm/train*.yaml.
+  7. Precompute updates
      Ensure SSM precompute uses c_covis_sharp and matches new inputs.
      Files: scripts/ssm/precompute_ssm_inputs.py, src/ssm/precompute_inputs.py.
-  6. Stage 1/2 training schedule
-     Hard‑code state decay + keyframe anchoring defaults in training config and doc.
+  8. Stage 1/2 training schedule
+     Hard‑code state decay + keyframe anchoring defaults in configs.
      Files: configs/ssm/train*.yaml, scripts/ssm/train_ssm_refiner_streaming.py.
 
 ___________________________________________________________________________
@@ -323,3 +350,10 @@ ___________________________________________________________________________
 
   Consequence: training stability is inconsistent; loss weights “float” between runs.
   Fix: Compute u_scale once from training data and reuse it everywhere (precompute, SSM input pack, and flicker loss).
+
+
+___________________________________________________________________________
+
+
+
+Ltotal​=Lgt​+λflicker​+λtemp​+λanchor​+λres_gate​+λdrift​+λsmooth​+λedge_align​+λedge_static​
