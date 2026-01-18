@@ -21,7 +21,7 @@ from confidence.data.multi_sampler import MultiSequenceConfidenceDataset, Sequen
 from confidence.network.confidence_net import ConfidenceNet, ConfidenceNetConfig
 from confidence.utils.conf_calibration import apply_calibration
 from confidence.utils.conf_metrics import ause, sparsification_curve
-from confidence.utils.runtime_gating import compute_c_final
+from confidence.utils.runtime_gating import compute_c_covis_sharp
 from confidence.config_io import load_config
 
 
@@ -51,14 +51,13 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--u-scale", type=float, help="Optional fixed u_scale value (overrides labels/meta).")
     p.add_argument("--rho-scale", type=float, default=2.0)
     p.add_argument("--lowres-factor", type=float, default=1.0)
-    p.add_argument("--coordconv", action="store_true", help="Add x_norm/y_norm CoordConv channels.")
-    p.add_argument("--coordconv-r", action="store_true", help="Add r_norm CoordConv channel (implies --coordconv).")
     p.add_argument("--batch-size", type=int, default=2)
     p.add_argument("--num-workers", type=int, default=2)
     p.add_argument("--device", default="cuda")
     p.add_argument("--precision", choices=["fp32", "bf16", "fp16"], default="fp32")
     p.add_argument("--eu-log-eps", type=float, default=1e-3, help="Epsilon for log(E_u + eps).")
     p.add_argument("--calibration", type=Path, help="Optional calibration JSON to apply.")
+    p.add_argument("--covis-sharp-beta", type=float, default=0.5)
     p.add_argument("--c-final-threshold", type=float, default=0.5)
     p.add_argument(
         "--c-final-sweep",
@@ -151,8 +150,6 @@ def _create_dataset(args: argparse.Namespace) -> ConfidenceDataset:
         u_scale_value=args.u_scale,
         include_rgb_seq=True,
         include_inv_seq=True,
-        add_coord_channels=bool(args.coordconv or args.coordconv_r),
-        add_coord_r=bool(args.coordconv_r),
     )
     return ConfidenceDataset(cfg)
 
@@ -187,8 +184,6 @@ def _create_multi_dataset(args: argparse.Namespace) -> MultiSequenceConfidenceDa
             u_scale_value=u_scale_value,
             include_rgb_seq=True,
             include_inv_seq=True,
-            add_coord_channels=bool(s.get("coordconv", args.coordconv) or s.get("coordconv_r", args.coordconv_r)),
-            add_coord_r=bool(s.get("coordconv_r", args.coordconv_r)),
         )
         wrapped.append((ConfidenceDataset(cfg), SequenceMeta(dataset_key=dataset_key, sequence_key=sequence_key)))
     return MultiSequenceConfidenceDataset(wrapped)
@@ -347,6 +342,38 @@ class StreamingBrier:
         return float(self.sum_sq / float(self.count))
 
 
+class BoundaryStats:
+    def __init__(self, threshold: float = 0.5) -> None:
+        self.threshold = float(threshold)
+        self.tp = 0
+        self.fp = 0
+        self.fn = 0
+
+    def update(self, preds: np.ndarray, targets: np.ndarray, mask: Optional[np.ndarray]) -> None:
+        if mask is not None:
+            preds = preds[mask]
+            targets = targets[mask]
+        if preds.size == 0:
+            return
+        pred_bin = preds.reshape(-1) >= self.threshold
+        tgt_bin = targets.reshape(-1) >= 0.5
+        self.tp += int(np.sum(pred_bin & tgt_bin))
+        self.fp += int(np.sum(pred_bin & (~tgt_bin)))
+        self.fn += int(np.sum((~pred_bin) & tgt_bin))
+
+    def compute(self) -> Dict[str, float]:
+        prec = self.tp / max(1, (self.tp + self.fp))
+        rec = self.tp / max(1, (self.tp + self.fn))
+        if prec + rec > 0:
+            f1 = 2.0 * prec * rec / (prec + rec)
+        else:
+            f1 = 0.0
+        return {
+            \"precision\": float(prec),
+            \"recall\": float(rec),
+            \"f1\": float(f1),
+        }
+
 class ReservoirSampler:
     def __init__(self, capacity: int, rng: np.random.Generator) -> None:
         self.capacity = max(0, int(capacity))
@@ -426,6 +453,7 @@ class PerDatasetState(TypedDict):
     ece_covis: StreamingECE
     brier_depth: StreamingBrier
     brier_covis: StreamingBrier
+    boundary: BoundaryStats
     pixels: int
     total_count: int
     warp_count: int
@@ -443,6 +471,7 @@ class PerSequenceState(TypedDict):
     ece_covis: StreamingECE
     brier_depth: StreamingBrier
     brier_covis: StreamingBrier
+    boundary: BoundaryStats
     pixels: int
 
 
@@ -451,6 +480,7 @@ class PerSequenceMetricEntry(TypedDict):
     sequence: str
     ece: Dict[str, float]
     brier: Dict[str, float]
+    boundary: Dict[str, float]
     pixels: int
 
 
@@ -488,9 +518,8 @@ def main() -> None:
 
     with torch.serialization.safe_globals([ConfidenceNetConfig]):
         ckpt = torch.load(args.ckpt, map_location=device, weights_only=False)
-    coordconv = bool(args.coordconv or args.coordconv_r)
-    in_channels = 10 + (2 if coordconv else 0) + (1 if args.coordconv_r else 0)
-    model = ConfidenceNet(ConfidenceNetConfig(in_channels=in_channels)).to(device)
+    conf_cfg = ckpt.get("config", ConfidenceNetConfig(in_channels=10))
+    model = ConfidenceNet(conf_cfg).to(device)
     model.load_state_dict(ckpt["model"])
     model.eval()
 
@@ -515,6 +544,7 @@ def main() -> None:
     ece_covis = StreamingECE(args.plot_bins)
     brier_depth = StreamingBrier()
     brier_covis = StreamingBrier()
+    boundary_stats = BoundaryStats()
     reservoir = ReservoirSampler(max_pixels, rng)
     per_dataset: Dict[str, PerDatasetState] = {}
     dataset_keys: Optional[List[str]] = None
@@ -527,6 +557,7 @@ def main() -> None:
                 "ece_covis": StreamingECE(args.plot_bins),
                 "brier_depth": StreamingBrier(),
                 "brier_covis": StreamingBrier(),
+                "boundary": BoundaryStats(),
                 "pixels": 0,
                 "total_count": 0,
                 "warp_count": 0,
@@ -548,6 +579,7 @@ def main() -> None:
                 "ece_covis": StreamingECE(args.plot_bins),
                 "brier_depth": StreamingBrier(),
                 "brier_covis": StreamingBrier(),
+                "boundary": BoundaryStats(),
                 "pixels": 0,
             }
 
@@ -594,14 +626,17 @@ def main() -> None:
 
             c_depth = outputs["c_depth"].squeeze(1)
             c_covis = outputs["c_covis"].squeeze(1)
+            b_covis = outputs["b_covis"].squeeze(1)
             e_u = outputs["e_u"].squeeze(1)
-            c_final = compute_c_final(c_depth, c_covis)
+            c_covis_sharp = compute_c_covis_sharp(c_covis, b_covis, beta=args.covis_sharp_beta)
+            c_final = c_depth * c_covis_sharp
 
             m_gt = batch["m_gt"].squeeze(1) if batch["m_gt"].dim() == 4 else batch["m_gt"]
             mask = (m_gt > 0.5).detach().cpu().numpy()
 
             labels_c_depth = batch["labels_c_depth"].squeeze(1) if batch["labels_c_depth"].dim() == 4 else batch["labels_c_depth"]
             labels_c_covis = batch["labels_c_covis"].squeeze(1) if batch["labels_c_covis"].dim() == 4 else batch["labels_c_covis"]
+            labels_b_covis = batch["labels_b_covis"].squeeze(1) if batch["labels_b_covis"].dim() == 4 else batch["labels_b_covis"]
             labels_eu = batch["labels_e_u"].squeeze(1) if batch["labels_e_u"].dim() == 4 else batch["labels_e_u"]
 
             c_depth_np = c_depth.detach().cpu().numpy()
@@ -609,14 +644,17 @@ def main() -> None:
             e_u_np = e_u.detach().cpu().numpy()
             labels_c_depth_np = labels_c_depth.detach().cpu().numpy()
             labels_c_covis_np = labels_c_covis.detach().cpu().numpy()
+            labels_b_covis_np = labels_b_covis.detach().cpu().numpy()
             labels_eu_np = labels_eu.detach().cpu().numpy()
             c_final_np = c_final.detach().cpu().numpy()
             covis_np = labels_c_covis_np
+            b_covis_np = b_covis.detach().cpu().numpy()
 
             ece_depth.update(c_depth_np, labels_c_depth_np, mask)
             ece_covis.update(c_covis_np, labels_c_covis_np, mask)
             brier_depth.update(c_depth_np, labels_c_depth_np, mask)
             brier_covis.update(c_covis_np, labels_c_covis_np, mask)
+            boundary_stats.update(b_covis_np, labels_b_covis_np, mask)
             dataset_ids = batch.get("dataset_id")
             if dataset_ids is not None and per_dataset and dataset_keys is not None:
                 ids_np = dataset_ids.detach().cpu().numpy().reshape(-1)
@@ -637,6 +675,7 @@ def main() -> None:
                     c_final_sel = c_final_np[sel]
                     e_u_sel = e_u_np[sel]
                     covis_sel = covis_np[sel]
+                    b_covis_sel = b_covis_np[sel]
                     warp_mask = (c_final_sel >= args.c_final_threshold) & mask_sel
                     per["warp_count"] = int(per["warp_count"]) + int(warp_mask.sum())
                     if warp_mask.any():
@@ -648,6 +687,7 @@ def main() -> None:
                     if nowarp_mask.any():
                         per["eu_nowarp_sum"] = float(per["eu_nowarp_sum"]) + float(e_u_sel[nowarp_mask].sum())
                         per["eu_nowarp_count"] = int(per["eu_nowarp_count"]) + int(nowarp_mask.sum())
+                    per["boundary"].update(b_covis_sel, labels_b_covis_np[sel], mask_sel)
 
                     if per["reservoir"].capacity > 0:
                         K_np = batch["K"].detach().cpu().numpy()
@@ -677,6 +717,7 @@ def main() -> None:
                     per["ece_covis"].update(c_covis_np[sel], labels_c_covis_np[sel], mask_sel)
                     per["brier_depth"].update(c_depth_np[sel], labels_c_depth_np[sel], mask_sel)
                     per["brier_covis"].update(c_covis_np[sel], labels_c_covis_np[sel], mask_sel)
+                    per["boundary"].update(b_covis_np[sel], labels_b_covis_np[sel], mask_sel)
                     per["pixels"] = int(per["pixels"]) + int(mask_sel.sum())
 
             # VR proxy gating stats
@@ -755,6 +796,7 @@ def main() -> None:
             "c_depth": brier_depth.compute(),
             "c_covis": brier_covis.compute(),
         }
+        metrics["boundary"] = boundary_stats.compute()
         if reservoir.size > 0:
             erho = reservoir.erho[: reservoir.size]
             unc_depth = reservoir.unc_depth[: reservoir.size]
@@ -776,6 +818,7 @@ def main() -> None:
                         "c_depth": per["brier_depth"].compute(),
                         "c_covis": per["brier_covis"].compute(),
                     },
+                    "boundary": per["boundary"].compute(),
                     "pixels": int(per["pixels"]),
                 }
                 total = int(per["total_count"])
@@ -816,6 +859,7 @@ def main() -> None:
                         "c_depth": per["brier_depth"].compute(),
                         "c_covis": per["brier_covis"].compute(),
                     },
+                    "boundary": per["boundary"].compute(),
                     "pixels": int(per["pixels"]),
                     "sequence": sequence_key,
                 }
@@ -930,6 +974,7 @@ def main() -> None:
             seq_entry = per_sequence_metrics_out[sequence_key]
             ece_entry = seq_entry["ece"]
             brier_entry = seq_entry["brier"]
+            boundary_entry = seq_entry["boundary"]
             rows.append(
                 {
                     "dataset": seq_entry["dataset"],
@@ -940,6 +985,9 @@ def main() -> None:
                     "ece_c_covis": ece_entry["c_covis"],
                     "brier_c_depth": brier_entry["c_depth"],
                     "brier_c_covis": brier_entry["c_covis"],
+                    "boundary_precision": boundary_entry["precision"],
+                    "boundary_recall": boundary_entry["recall"],
+                    "boundary_f1": boundary_entry["f1"],
                 }
             )
         if rows:

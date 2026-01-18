@@ -52,7 +52,6 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--u-scale-max-samples", type=int, default=2_000_000)
     p.add_argument("--u-scale", type=float, help="Optional fixed u_scale (skips percentile estimation).")
     p.add_argument("--seed", type=int, default=0)
-    p.add_argument("--also-next", action="store_true")
     p.add_argument("--no-depthpro", action="store_true")
     p.add_argument("--no-geometry", action="store_true")
     p.add_argument("--no-labels", action="store_true")
@@ -67,11 +66,6 @@ def parse_args() -> argparse.Namespace:
         type=str,
         help="Optional JSON or config mapping of root path -> baseline.",
     )
-    p.add_argument(
-        "--hypersim-convention-by-root",
-        type=str,
-        help="Optional JSON or config mapping of root path -> bool for Hypersim conventions.",
-    )
     p.add_argument("--gpu-id", type=int, default=0)
     p.add_argument(
         "--precision",
@@ -82,21 +76,6 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--no-save-invdepth", action="store_true")
     p.add_argument("--occlusion-tol", type=float, default=0.01)
     p.add_argument("--min-depth", type=float, default=1e-4)
-    p.add_argument(
-        "--hypersim-convention",
-        action="store_true",
-        help="Apply Hypersim camera/depth conventions for geometry masks.",
-    )
-    p.add_argument(
-        "--camera-forward-neg-z",
-        action="store_true",
-        help="Convert camera coords from +Z backward/+Y up to +Z forward/+Y down for geometry.",
-    )
-    p.add_argument(
-        "--depth-is-euclidean",
-        action="store_true",
-        help="Treat GT depth as Euclidean range when building geometry masks.",
-    )
     p.add_argument("--eps", type=float, default=1e-8)
     if defaults:
         p.set_defaults(**defaults)
@@ -130,15 +109,6 @@ def main() -> None:
         else:
             raise SystemExit("baseline_by_root must be a JSON string or mapping.")
 
-    hypersim_by_root = {}
-    if args.hypersim_convention_by_root:
-        if isinstance(args.hypersim_convention_by_root, str):
-            hypersim_by_root = json.loads(args.hypersim_convention_by_root)
-        elif isinstance(args.hypersim_convention_by_root, dict):
-            hypersim_by_root = dict(args.hypersim_convention_by_root)
-        else:
-            raise SystemExit("hypersim_convention_by_root must be a JSON string or mapping.")
-
     def baseline_for_root(root: Path) -> float:
         key = str(root)
         if key in baseline_by_root:
@@ -147,15 +117,6 @@ def main() -> None:
         if resolved in baseline_by_root:
             return float(baseline_by_root[resolved])
         return float(args.baseline_default)
-
-    def hypersim_convention_for_root(root: Path) -> bool:
-        key = str(root)
-        if key in hypersim_by_root:
-            return bool(hypersim_by_root[key])
-        resolved = str(root.resolve())
-        if resolved in hypersim_by_root:
-            return bool(hypersim_by_root[resolved])
-        return bool(args.hypersim_convention)
 
     for root in args.roots:
         seq_dirs = [p for p in sorted(root.glob(args.pattern)) if p.is_dir()]
@@ -169,7 +130,6 @@ def main() -> None:
         total = len(seq_dirs)
         total_sequences += total
         baseline_default = baseline_for_root(root)
-        hypersim_convention = hypersim_convention_for_root(root)
         seq_iter = tqdm(seq_dirs, desc=str(root), unit="seq", position=0, leave=True, dynamic_ncols=True)
         for d in seq_iter:
             seq_progress = tqdm(total=0, desc=d.name, unit="frame", position=1, leave=False, dynamic_ncols=True)
@@ -181,7 +141,6 @@ def main() -> None:
                     delta_u_tol=args.delta_u_tol,
                     lowres_factor=args.lowres_factor,
                     strictness_scale=args.strictness_scale,
-                    also_next=args.also_next,
                     skip_existing=args.skip_existing,
                     dry_run=args.dry_run,
                     no_depthpro=args.no_depthpro,
@@ -193,9 +152,6 @@ def main() -> None:
                     no_save_invdepth=args.no_save_invdepth,
                     occlusion_tol=args.occlusion_tol,
                     min_depth=args.min_depth,
-                    hypersim_convention=hypersim_convention,
-                    camera_forward_neg_z=args.camera_forward_neg_z,
-                    depth_is_euclidean=args.depth_is_euclidean,
                     eps=args.eps,
                     covis_band_px=args.covis_band_px,
                     covis_smooth_eps=args.covis_smooth_eps,

@@ -35,10 +35,6 @@ def _build_command(args: argparse.Namespace, manifest: Path, script_path: Path) 
         cmd += ["--rho-scale", str(args.rho_scale)]
     if args.local_norm_ksize is not None:
         cmd += ["--local-norm-ksize", str(args.local_norm_ksize)]
-    if args.coordconv:
-        cmd.append("--coordconv")
-    if args.coordconv_r:
-        cmd.append("--coordconv-r")
     if args.batch_size is not None:
         cmd += ["--batch-size", str(args.batch_size)]
     if args.max_frames is not None:
@@ -47,6 +43,8 @@ def _build_command(args: argparse.Namespace, manifest: Path, script_path: Path) 
         cmd.append("--skip-existing")
     if args.eu_log_eps is not None:
         cmd += ["--eu-log-eps", str(args.eu_log_eps)]
+    if args.covis_sharp_beta is not None:
+        cmd += ["--covis-sharp-beta", str(args.covis_sharp_beta)]
 
     return cmd
 
@@ -88,12 +86,11 @@ def parse_args() -> argparse.Namespace:
     )
     p.add_argument("--rho-scale", type=float, default=2.0)
     p.add_argument("--local-norm-ksize", type=int, default=5)
-    p.add_argument("--coordconv", action="store_true")
-    p.add_argument("--coordconv-r", action="store_true")
     p.add_argument("--batch-size", type=int, default=1)
     p.add_argument("--max-frames", type=int, default=0)
     p.add_argument("--skip-existing", action="store_true")
     p.add_argument("--eu-log-eps", type=float, default=1e-3)
+    p.add_argument("--covis-sharp-beta", type=float, default=0.5)
     p.add_argument("--dry-run", action="store_true")
     return p.parse_args()
 

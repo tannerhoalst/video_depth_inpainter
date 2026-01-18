@@ -23,7 +23,8 @@ import PyNvVideoCodec as nvc
 import depth_pro
 from confidence.network.confidence_net import ConfidenceNet, ConfidenceNetConfig
 from confidence.utils.conf_calibration import apply_calibration
-from confidence.utils.conf_features import build_confidence_feature_stack
+from confidence.utils.conf_features import build_confidence_feature_stack, grad_mag
+from confidence.utils.runtime_gating import compute_c_covis_sharp
 from ssm import SSMInputs, SSMRefiner, SSMRefinerConfig
 
 class _StreamMetadata(Protocol):
@@ -51,6 +52,7 @@ class FrameData:
     rgb_float: torch.Tensor  # 3xHxW float in [0,1]
     depth: torch.Tensor  # HxW float
     invdepth: torch.Tensor  # HxW float
+    g_invdepth: torch.Tensor  # HxW float
 
 
 def parse_args() -> argparse.Namespace:
@@ -128,16 +130,7 @@ def parse_args() -> argparse.Namespace:
         default=5,
         help="Local normalization kernel size for ConfidenceNet features.",
     )
-    parser.add_argument(
-        "--coordconv",
-        action="store_true",
-        help="Add CoordConv x/y channels to ConfidenceNet features.",
-    )
-    parser.add_argument(
-        "--coordconv-r",
-        action="store_true",
-        help="Add CoordConv r channel (implies --coordconv).",
-    )
+    parser.add_argument("--covis-sharp-beta", type=float, default=0.5)
     parser.add_argument(
         "--rho-diff-scale",
         type=float,
@@ -337,11 +330,13 @@ def _make_frame_data(model, frame_rgb: torch.Tensor) -> FrameData:
         rgb_float = frame_rgb.float().div_(255.0)
     depth = _infer_depth(model, rgb_float if rgb_float.dtype.is_floating_point else frame_rgb)
     inv = _compute_invdepth(depth)
+    g_inv = grad_mag(inv)
     return FrameData(
         rgb_uint8=frame_rgb if not frame_rgb.dtype.is_floating_point else (frame_rgb * 255.0).clamp(0, 255).to(torch.uint8),
         rgb_float=rgb_float,
         depth=depth,
         invdepth=inv,
+        g_invdepth=g_inv,
     )
 
 
@@ -351,20 +346,19 @@ def _confidence_features(
     nxt: FrameData,
     rho_scale: float,
     local_norm_ksize: int,
-    add_coord_channels: bool,
-    add_coord_r: bool,
 ) -> torch.Tensor:
     feats = build_confidence_feature_stack(
         inv_prev=prev.invdepth,
         inv_t=curr.invdepth,
         inv_next=nxt.invdepth,
+        g_inv_prev=prev.g_invdepth,
+        g_inv_t=curr.g_invdepth,
+        g_inv_next=nxt.g_invdepth,
         rgb_prev=prev.rgb_float,
         rgb_t=curr.rgb_float,
         rgb_next=nxt.rgb_float,
         rho_scale=rho_scale,
         local_norm_ksize=local_norm_ksize,
-        add_coord_channels=add_coord_channels,
-        add_coord_r=add_coord_r,
     )
     return feats.unsqueeze(0)
 
@@ -494,8 +488,6 @@ def main() -> None:
         depth_model = depth_model.to(device).eval()
 
         conf_model, conf_cfg = _load_confidence_model(device, args.conf_ckpt)
-        add_coord_channels = args.coordconv or conf_cfg.in_channels > 10
-        add_coord_r = args.coordconv_r or conf_cfg.in_channels == 13
 
         ssm_model, ssm_cfg = _load_ssm_model(device, args.ssm_ckpt)
         low_res_shape = (
@@ -594,13 +586,13 @@ def main() -> None:
                 nxt,
                 rho_scale=args.rho_scale,
                 local_norm_ksize=args.local_norm_ksize,
-                add_coord_channels=add_coord_channels,
-                add_coord_r=add_coord_r,
             )
             conf = _infer_confidence(conf_model, feats, calib)
 
             c_depth = conf["c_depth"]
             c_covis = conf["c_covis"]
+            if "b_covis" in conf:
+                c_covis = compute_c_covis_sharp(c_covis, conf["b_covis"], beta=args.covis_sharp_beta)
             e_u = conf["e_u"]
 
             rho = curr.invdepth

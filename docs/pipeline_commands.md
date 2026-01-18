@@ -74,26 +74,6 @@ Data prep:
 ```shell
 source .venv/bin/activate
 
-# Hypersim.
-# Both hypersim and tartanairv2 store their depth ground truth in euclidian form, and will need to be converted to planar depth
-# before it can be processed by depth pro
-python scripts/data_prep_hypersim/improved_hypersim_download.py \
-  --root /mnt/vrdata/depth_ground_truth/hypersim \
-  --total-scenes 100 \
-  --val-scenes 10 \
-  --test-scenes 10 \
-  --seed 0 \
-  --split-out /mnt/vrdata/depth_ground_truth/hypersim/splits/hypersim_100_scenes.json \
-  --skip-existing-scenes
-
-python scripts/data_prep_hypersim/prepare_hypersim.py \
-  --hypersim-root /mnt/vrdata/depth_ground_truth/hypersim \
-  --all-scenes \
-  --cams cam_00 \
-  --out-root /mnt/vrdata/depth_ground_truth/hypersim_prepared_cam00 \
-  --write-poses \
-  --workers 4
-
 # TartanAir v2, longer sequences.
 source .venv/bin/activate
 
@@ -118,12 +98,14 @@ python scripts/data_prep_tartanairv2/prepare_tartanairv2.py \
 # to CV (x right, y down, z forward) during prepare. 
 ```
 
-Precompute (Hypersim + TartanAir v2 corpus: DepthPro + geometry + confidence labels; required before training):
+Precompute (TartanAir v2 corpus: DepthPro + geometry + confidence labels; required before training):
 ```shell
 source .venv/bin/activate
 
 # Edit configs/confidence/precompute.yaml for roots, label strictness, and compute flags.
-# Ensure hypersim_convention_by_root is set for Hypersim so camera/depth conventions are corrected.
+# DepthPro uses fixed intrinsics (f=320, cx=cy=320 at 640x640) and emits g_invdepth.
+# Geometry now writes geometry/maps (M_prev) and geometry/masks (m_covis_prev).
+# Labels include covis_boundary + covis_dist.
 python scripts/confidence/precompute_confidence_corpus.py \
   --config configs/confidence/precompute.yaml
 ```
@@ -141,7 +123,7 @@ python scripts/data_prep_tartanairv2/build_splits.py \
   --test-count 2
 ```
 
-Build manifest (Hypersim + TartanAir v2):
+Build manifest (TartanAir v2):
 ```shell
 source .venv/bin/activate
 
@@ -150,11 +132,11 @@ python scripts/build_confidence_manifest.py \
   --config configs/confidence/manifest.yaml
 ```
 
-Train (Hypersim + TartanAir v2):
+Train (TartanAir v2):
 ```shell
 source .venv/bin/activate
 
-# Edit configs/confidence/train.yaml to tune dataset weights and loss terms.
+# Edit configs/confidence/train.yaml to tune loss terms (lambda_boundary, w_pos, lambda_bnd, sigma_bnd).
 python scripts/train_confidence_net.py \
   --config configs/confidence/train.yaml
 ```
@@ -174,6 +156,7 @@ Evaluate (metrics):
 source .venv/bin/activate
 
 # Edit configs/confidence/eval.yaml to switch manifests, thresholds, and outputs.
+# Boundary metrics (precision/recall/F1) are included in the report.
 python scripts/confidence/eval_confidence_net.py \
   --config configs/confidence/eval.yaml
 ```
@@ -218,7 +201,7 @@ Precompute ConfidenceNet predictions (SSM inputs):
 ```shell
 source .venv/bin/activate
 
-# Writes confidence/pred for train/val/test manifests.
+# Writes confidence/pred for train/val/test manifests (includes b_covis + c_covis_sharp).
 # Uses the calibration JSON by default (override with --calibration if needed).
 python scripts/confidence/precompute_confidence_predictions_splits.py \
   --manifest-template manifests/ssm/hypersim_tartanair_ssm_{split}.json \

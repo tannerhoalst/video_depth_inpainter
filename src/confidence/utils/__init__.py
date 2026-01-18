@@ -15,7 +15,7 @@ from .conf_calibration import (
     fit_temperature,
     logits_from_probs,
 )
-from .runtime_gating import compute_c_final
+from .runtime_gating import compute_c_covis_sharp, compute_c_final
 
 __all__ = [
     "build_confidence_feature_stack",
@@ -33,5 +33,6 @@ __all__ = [
     "fit_linear_scale",
     "fit_temperature",
     "logits_from_probs",
+    "compute_c_covis_sharp",
     "compute_c_final",
 ]

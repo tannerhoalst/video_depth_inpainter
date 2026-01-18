@@ -1,11 +1,10 @@
 #!/usr/bin/env python3
-"""Build a unified ConfidenceNet manifest across Hypersim + TartanAir v2."""
+"""Build a TartanAir v2-only ConfidenceNet manifest."""
 
 from __future__ import annotations
 
 import argparse
 import json
-import re
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -18,24 +17,11 @@ def parse_args() -> argparse.Namespace:
     pre_args, _ = pre.parse_known_args()
     defaults = load_config(pre_args.config)
 
-    p = argparse.ArgumentParser(description="Build a unified ConfidenceNet manifest.")
+    p = argparse.ArgumentParser(description="Build a TartanAir v2 ConfidenceNet manifest.")
     p.add_argument("--config", type=Path, help="Optional YAML/JSON config.")
     p.add_argument("--out-dir", type=Path)
-    p.add_argument("--out-prefix", type=str, default="hypersim_tartanair", help="Output manifest name prefix.")
+    p.add_argument("--out-prefix", type=str, default="tartanairv2", help="Output manifest name prefix.")
     p.add_argument("--include-incomplete", action="store_true")
-
-    p.add_argument("--hypersim-root", type=Path, help="Prepared Hypersim sequences root.")
-    p.add_argument("--hypersim-pattern", type=str, default="*", help="Glob for hypersim sequences.")
-    p.add_argument("--baseline-hypersim-default", type=float, default=0.065)
-    p.add_argument("--hypersim-split-json", type=Path, help="Optional split JSON from improved_hypersim_download.py.")
-    p.add_argument("--hypersim-split-dir", type=Path, help="Optional dir containing train.txt/val.txt/test.txt.")
-    p.add_argument(
-        "--hypersim-split-default",
-        type=str,
-        default="train",
-        choices=["train", "val", "test", "none"],
-        help="Split name for Hypersim when no splits are provided.",
-    )
 
     p.add_argument("--tartanair-root", type=Path, help="Prepared TartanAir v2 sequences root.")
     p.add_argument("--tartanair-pattern", type=str, default="*", help="Glob for TartanAir v2 sequences.")
@@ -56,7 +42,6 @@ def parse_args() -> argparse.Namespace:
 
 def _sequence_entry(
     seq_dir: Path,
-    dataset: str,
     baseline_default: float,
     include_incomplete: bool,
 ) -> Optional[Dict[str, Any]]:
@@ -76,7 +61,7 @@ def _sequence_entry(
             return None
 
     return {
-        "dataset": dataset,
+        "dataset": "tartanairv2",
         "name": seq_dir.name,
         "rgb_dir": str(rgb_dir),
         "depthpro_dir": str(depthpro_dir),
@@ -106,47 +91,11 @@ def _load_splits(split_json: Optional[Path], split_dir: Optional[Path]) -> Dict[
     return splits
 
 
-def _collect_hypersim_split(
+def _collect_split(
     split_name: str,
     splits: Dict[str, List[str]],
     sequences: List[Dict[str, Any]],
     split_default: str,
-) -> List[Dict[str, Any]]:
-    by_name = {str(s.get("name", "")): s for s in sequences if s.get("name")}
-    by_base: Dict[str, List[Dict[str, Any]]] = {}
-    for s in sequences:
-        name = str(s.get("name", ""))
-        base = re.sub(r"_cam_\d+$", "", name)
-        by_base.setdefault(base, []).append(s)
-
-    if splits:
-        scene_names = splits.get(split_name, [])
-        seqs: List[Dict[str, Any]] = []
-        missing: List[str] = []
-        for s in scene_names:
-            if s in by_name:
-                seqs.append(by_name[s])
-            elif s in by_base:
-                seqs.extend(by_base[s])
-                if len(by_base[s]) > 1:
-                    print(f"[warn] hypersim {split_name}: scene {s} matches multiple cameras; including all.")
-            else:
-                missing.append(s)
-        if missing:
-            print(f"[warn] hypersim {split_name}: missing {len(missing)} scenes in prepared root.")
-        return seqs
-
-    if split_default != "none" and split_name == split_default:
-        return list(sequences)
-    return []
-
-
-def _collect_simple_split(
-    split_name: str,
-    splits: Dict[str, List[str]],
-    sequences: List[Dict[str, Any]],
-    split_default: str,
-    label: str,
 ) -> List[Dict[str, Any]]:
     by_name = {str(s.get("name", "")): s for s in sequences if s.get("name")}
     if splits:
@@ -159,7 +108,7 @@ def _collect_simple_split(
             else:
                 missing.append(s)
         if missing:
-            print(f"[warn] {label} {split_name}: missing {len(missing)} sequences in prepared root.")
+            print(f"[warn] tartanairv2 {split_name}: missing {len(missing)} sequences in prepared root.")
         return seqs
 
     if split_default != "none" and split_name == split_default:
@@ -177,66 +126,38 @@ def main() -> None:
     args = parse_args()
     if args.out_dir is None:
         raise SystemExit("Provide --out-dir (or set out_dir in --config).")
-    if args.hypersim_root is None and args.tartanair_root is None:
-        raise SystemExit("Provide at least one of --hypersim-root or --tartanair-root.")
+    if args.tartanair_root is None:
+        raise SystemExit("Provide --tartanair-root (or set tartanair_root in --config).")
 
-    hypersim_sequences: List[Dict[str, Any]] = []
-    if args.hypersim_root is not None:
-        seq_dirs = [p for p in sorted(args.hypersim_root.glob(args.hypersim_pattern)) if p.is_dir()]
-        if not seq_dirs:
-            raise SystemExit(f"No sequences found under {args.hypersim_root} matching {args.hypersim_pattern}")
-        for d in seq_dirs:
-            ent = _sequence_entry(d, "hypersim", args.baseline_hypersim_default, bool(args.include_incomplete))
-            if ent is not None:
-                hypersim_sequences.append(ent)
+    seq_dirs = [p for p in sorted(args.tartanair_root.glob(args.tartanair_pattern)) if p.is_dir()]
+    if not seq_dirs:
+        raise SystemExit(f"No sequences found under {args.tartanair_root} matching {args.tartanair_pattern}")
 
-    tartanair_sequences: List[Dict[str, Any]] = []
-    if args.tartanair_root is not None:
-        seq_dirs = [p for p in sorted(args.tartanair_root.glob(args.tartanair_pattern)) if p.is_dir()]
-        if not seq_dirs:
-            raise SystemExit(f"No sequences found under {args.tartanair_root} matching {args.tartanair_pattern}")
-        for d in seq_dirs:
-            ent = _sequence_entry(d, "tartanairv2", args.baseline_tartanair_default, bool(args.include_incomplete))
-            if ent is not None:
-                tartanair_sequences.append(ent)
+    sequences: List[Dict[str, Any]] = []
+    for d in seq_dirs:
+        ent = _sequence_entry(d, args.baseline_tartanair_default, bool(args.include_incomplete))
+        if ent is not None:
+            sequences.append(ent)
 
-    hyp_splits = _load_splits(args.hypersim_split_json, args.hypersim_split_dir)
-    tan_splits = _load_splits(args.tartanair_split_json, args.tartanair_split_dir)
-
+    splits = _load_splits(args.tartanair_split_json, args.tartanair_split_dir)
     split_names: List[str] = []
-    if hyp_splits or tan_splits:
-        names = set(hyp_splits.keys()) | set(tan_splits.keys())
-        if not hyp_splits and hypersim_sequences and args.hypersim_split_default != "none":
-            names.add(args.hypersim_split_default)
-        if not tan_splits and tartanair_sequences and args.tartanair_split_default != "none":
-            names.add(args.tartanair_split_default)
+    if splits:
+        names = set(splits.keys())
         split_names = _ordered_splits(list(names))
+    elif args.tartanair_split_default != "none":
+        split_names = [args.tartanair_split_default]
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
     if split_names:
         for split_name in split_names:
-            seqs = []
-            seqs += _collect_hypersim_split(
-                split_name,
-                hyp_splits,
-                hypersim_sequences,
-                args.hypersim_split_default,
-            )
-            seqs += _collect_simple_split(
-                split_name,
-                tan_splits,
-                tartanair_sequences,
-                args.tartanair_split_default,
-                "tartanairv2",
-            )
+            seqs = _collect_split(split_name, splits, sequences, args.tartanair_split_default)
             out_path = args.out_dir / f"{args.out_prefix}_{split_name}.json"
             out_path.write_text(json.dumps({"sequences": seqs}, indent=2))
             print(f"Wrote {len(seqs)} sequences to {out_path}")
     else:
-        seqs = list(hypersim_sequences) + list(tartanair_sequences)
         out_path = args.out_dir / f"{args.out_prefix}.json"
-        out_path.write_text(json.dumps({"sequences": seqs}, indent=2))
-        print(f"Wrote {len(seqs)} sequences to {out_path}")
+        out_path.write_text(json.dumps({"sequences": sequences}, indent=2))
+        print(f"Wrote {len(sequences)} sequences to {out_path}")
 
 
 if __name__ == "__main__":

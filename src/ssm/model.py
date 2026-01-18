@@ -481,8 +481,8 @@ class SSMRefiner(nn.Module):
         width_low = max(1, math.ceil(width / self.config.low_res_factor))
 
         rho_low = self._resize_tensor(rho_pro, (height_low, width_low))
-        conf_depth_low = self._resize_tensor(conf_depth, (height_low, width_low))
-        conf_covis_low = self._resize_tensor(conf_covis, (height_low, width_low))
+        conf_depth_low = self._pool_tensor(conf_depth, (height_low, width_low), mode="avg")
+        conf_covis_low = self._pool_tensor(conf_covis, (height_low, width_low), mode="min")
         err_u_low = self._resize_tensor(err_u, (height_low, width_low))
         f_flicker_low = self._resize_tensor(f_flicker, (height_low, width_low))
 
@@ -577,6 +577,18 @@ class SSMRefiner(nn.Module):
         x = x.reshape(bsz * time, channels, height, width)
         x = F.interpolate(x, size=size, mode="bilinear", align_corners=False)
         return x.reshape(bsz, time, channels, size[0], size[1])
+
+    @staticmethod
+    def _pool_tensor(x: torch.Tensor, size: Tuple[int, int], mode: str) -> torch.Tensor:
+        bsz, time, channels, height, width = x.shape
+        x = x.reshape(bsz * time, channels, height, width)
+        if mode == "avg":
+            pooled = F.adaptive_avg_pool2d(x, output_size=size)
+        elif mode == "min":
+            pooled = -F.adaptive_max_pool2d(-x, output_size=size)
+        else:
+            raise ValueError(f"Unsupported pool mode: {mode}")
+        return pooled.reshape(bsz, time, channels, size[0], size[1])
 
     @staticmethod
     def _grad_mag(x: torch.Tensor) -> torch.Tensor:

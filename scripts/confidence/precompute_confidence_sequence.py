@@ -1,6 +1,6 @@
 """Run the full ConfidenceNet preprocessing pipeline for one prepared sequence.
 
-Prepared sequence layout (as produced by scripts/data_prep_hypersim/prepare_hypersim.py or your own prep):
+Prepared sequence layout:
   <seq>/
     image/                     # RGB frames
     depth/                     # GT depth (npy/npz/png)
@@ -9,7 +9,8 @@ Prepared sequence layout (as produced by scripts/data_prep_hypersim/prepare_hype
 
 This script writes into the same <seq>/ tree:
   depthpro/                    # DepthPro predictions + invdepth/ + m_gt/
-  geometry/masks/              # covisibility masks
+  geometry/maps/               # dense prev-frame correspondence
+  geometry/masks/              # covisibility masks (from vflag)
   confidence/labels + meta/    # confidence supervision labels
 
 It calls the per-step implementations in-process so behavior stays consistent.
@@ -48,7 +49,6 @@ def parse_args() -> argparse.Namespace:
         default=1.0,
         help="Scales delta-u-tol and covis-band-px for ablations.",
     )
-    p.add_argument("--also-next", action="store_true", help="Also compute m_covis_next (t -> t+1).")
     p.add_argument("--skip-existing", action="store_true")
     p.add_argument("--dry-run", action="store_true")
     p.add_argument("--no-depthpro", action="store_true", help="Skip DepthPro precompute.")
@@ -65,21 +65,6 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--no-save-invdepth", action="store_true", help="Disable invdepth saving in DepthPro step.")
     p.add_argument("--occlusion-tol", type=float, default=0.01, help="Occlusion tolerance for geometry masks.")
     p.add_argument("--min-depth", type=float, default=1e-4, help="Min depth clamp for geometry masks.")
-    p.add_argument(
-        "--hypersim-convention",
-        action="store_true",
-        help="Apply Hypersim camera/depth conventions for geometry masks.",
-    )
-    p.add_argument(
-        "--camera-forward-neg-z",
-        action="store_true",
-        help="Convert camera coords from +Z backward/+Y up to +Z forward/+Y down for geometry.",
-    )
-    p.add_argument(
-        "--depth-is-euclidean",
-        action="store_true",
-        help="Treat GT depth as Euclidean range when building geometry masks.",
-    )
     p.add_argument("--eps", type=float, default=1e-8, help="Epsilon for label computation.")
     p.add_argument("--covis-band-px", type=float, default=-1.0)
     p.add_argument("--covis-smooth-eps", type=float, default=0.02)
@@ -99,7 +84,6 @@ class SequenceConfig:
     delta_u_tol: float = 1.5
     lowres_factor: float = 1.0
     strictness_scale: float = 1.0
-    also_next: bool = False
     skip_existing: bool = False
     dry_run: bool = False
     no_depthpro: bool = False
@@ -111,9 +95,6 @@ class SequenceConfig:
     no_save_invdepth: bool = False
     occlusion_tol: float = 0.01
     min_depth: float = 1e-4
-    hypersim_convention: bool = False
-    camera_forward_neg_z: bool = False
-    depth_is_euclidean: bool = False
     eps: float = 1e-8
     covis_band_px: float = -1.0
     covis_smooth_eps: float = 0.02
@@ -270,13 +251,8 @@ def precompute_sequence(
                         K=K,
                         out_dir=geometry_out,
                         prefix=cfg.prefix,
-                        also_next=cfg.also_next,
                         occlusion_tol=cfg.occlusion_tol,
                         min_depth=cfg.min_depth,
-                        hypersim_convention=cfg.hypersim_convention,
-                        camera_forward_neg_z=cfg.camera_forward_neg_z,
-                        depth_is_euclidean=cfg.depth_is_euclidean,
-                        save_vis=True,
                         progress=progress,
                         progress_desc=f"{seq_dir.name}: geometry",
                     )
@@ -303,6 +279,7 @@ def precompute_sequence(
                         gt_depth_dir=gt_depth_dir,
                         mgt_dir=depthpro_dir / "m_gt",
                         mcovis_dir=mcovis_dir,
+                        mprev_dir=geometry_out / "maps",
                         out_dir=labels_out,
                         prefix=cfg.prefix,
                         baseline=cfg.baseline_default,
@@ -339,7 +316,6 @@ def main() -> None:
         delta_u_tol=args.delta_u_tol,
         lowres_factor=args.lowres_factor,
         strictness_scale=args.strictness_scale,
-        also_next=args.also_next,
         skip_existing=args.skip_existing,
         dry_run=args.dry_run,
         no_depthpro=args.no_depthpro,
@@ -351,9 +327,6 @@ def main() -> None:
         no_save_invdepth=args.no_save_invdepth,
         occlusion_tol=args.occlusion_tol,
         min_depth=args.min_depth,
-        hypersim_convention=args.hypersim_convention,
-        camera_forward_neg_z=args.camera_forward_neg_z,
-        depth_is_euclidean=args.depth_is_euclidean,
         eps=args.eps,
         covis_band_px=args.covis_band_px,
         covis_smooth_eps=args.covis_smooth_eps,

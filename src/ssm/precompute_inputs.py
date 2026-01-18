@@ -60,6 +60,8 @@ def load_invdepth(depthpro_dir: Path, prefix: str, idx: int) -> np.ndarray:
 
 def load_conf(conf_dir: Path, prefix: str, name: str, idx: int) -> np.ndarray:
     path = conf_dir / f"{prefix}_{name}_{idx:06d}.npy"
+    if not path.exists() and name == "c_covis_sharp":
+        path = conf_dir / f"{prefix}_c_covis_{idx:06d}.npy"
     if not path.exists():
         raise FileNotFoundError(f"Missing confidence map {name} at {path}")
     return np.load(path).astype(np.float32)
@@ -176,7 +178,7 @@ def precompute_sequence(seq_dir: Path, cfg: PrecomputeSSMInputsConfig) -> Path:
     for idx in range(n):
         rho = load_invdepth(depthpro_dir, cfg.prefix, idx)
         if cfg.compute_f_flicker:
-            c_covis = load_conf(conf_dir, cfg.prefix, "c_covis", idx)
+            c_covis = load_conf(conf_dir, cfg.prefix, "c_covis_sharp", idx)
             if rho_prev is None:
                 flicker = np.zeros_like(rho, dtype=np.float32)
             else:
@@ -187,7 +189,7 @@ def precompute_sequence(seq_dir: Path, cfg: PrecomputeSSMInputsConfig) -> Path:
 
         if cfg.compute_c_final:
             c_depth = load_conf(conf_dir, cfg.prefix, "c_depth", idx)
-            c_covis = load_conf(conf_dir, cfg.prefix, "c_covis", idx)
+            c_covis = load_conf(conf_dir, cfg.prefix, "c_covis_sharp", idx)
             c_final = c_depth * c_covis
             np.save(out_dir / f"{cfg.prefix}_c_final_{idx:06d}.npy", c_final.astype(np.float32))
 
@@ -210,7 +212,7 @@ def precompute_sequence(seq_dir: Path, cfg: PrecomputeSSMInputsConfig) -> Path:
             r_warp = np.where(warp_mask > 0, r_warp, 0.0)
             if cfg.save_r_warp_raw:
                 np.save(out_dir / f"{cfg.prefix}_r_warp_raw_{idx:06d}.npy", r_warp.astype(np.float32))
-            c_covis_prev = load_conf(conf_dir, cfg.prefix, "c_covis", idx - 1)
+            c_covis_prev = load_conf(conf_dir, cfg.prefix, "c_covis_sharp", idx - 1)
             r_warp = r_warp * c_covis_prev
             np.save(out_dir / f"{cfg.prefix}_r_warp_{idx:06d}.npy", r_warp.astype(np.float32))
         elif cfg.compute_r_warp and idx == 0:

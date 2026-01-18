@@ -3,6 +3,8 @@
 Outputs (per frame t):
 - labels/{prefix}_c_depth_XXXXXX.npy      : calibrated depth accuracy target c*_depth
 - labels/{prefix}_c_covis_XXXXXX.npy      : covisibility target c*_covis (from geometry masks)
+- labels/{prefix}_covis_boundary_XXXXXX.npy : occlusion boundary target b*_covis
+- labels/{prefix}_covis_dist_XXXXXX.npy   : distance-to-boundary map d_covis
 - labels/{prefix}_e_u_XXXXXX.npy          : reprojection error proxy E_u
 - meta/{prefix}_sigma_rho.npy             : scalar σ_ρ used (same for all frames; saved once)
 - meta/{prefix}_u_scale.npy               : percentile scale for E_u normalization (saved once)
@@ -11,12 +13,12 @@ Assumptions:
 - DepthPro depth maps were precomputed as {prefix}_depth_XXXXXX.npy.
 - GT depth available per frame.
 - Intrinsics fx, fy, cx, cy and baseline B are known.
-- Covisibility masks stored as {prefix}_m_covis_prev_XXXXXX.npy.
+- Geometry maps stored as {prefix}_M_prev_XXXXXX.npy or m_covis_prev masks.
 """
 
 import argparse
 from pathlib import Path
-from typing import List, Optional
+from typing import List, Optional, Tuple
 
 import numpy as np
 from PIL import Image
@@ -31,7 +33,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--gt-depth-dir", type=Path, required=True, help="Directory with GT depth files.")
     p.add_argument("--mgt-dir", type=Path, help="Directory with m_gt masks (optional; otherwise computed from GT).")
     p.add_argument("--mcovis-dir", type=Path, required=True, help="Directory with covisibility masks.")
-    p.add_argument("--vis-dir", type=Path, help="Optional directory with visibility discontinuity masks.")
+    p.add_argument("--mprev-dir", type=Path, help="Directory with M_prev maps (u_prev,v_prev,vflag).")
     p.add_argument("--out-dir", type=Path, required=True, help="Root directory to write labels/ and meta/.")
     p.add_argument("--prefix", default="mono", help="Filename prefix used in saved files.")
 
@@ -165,7 +167,7 @@ def _depth_edge_mask(
     return grad >= thresh
 
 
-def soften_covis(
+def compute_covis_targets(
     mask: np.ndarray,
     band_px: float,
     smooth_eps: float,
@@ -173,28 +175,35 @@ def soften_covis(
     m_gt: np.ndarray,
     depth_edge_quantile: float,
     eps: float,
-    vis_discontinuity: Optional[np.ndarray],
-) -> np.ndarray:
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
     mask_bool = mask > 0.5
-    if band_px > 0 and (mask_bool.all() or (~mask_bool).all()):
-        return mask.astype(np.float32)
-    if band_px > 0:
-        boundary = mask_bool ^ ndi.binary_erosion(mask_bool)
-        if vis_discontinuity is not None:
-            boundary |= vis_discontinuity > 0.5
-        if depth is not None and depth_edge_quantile > 0:
-            boundary |= _depth_edge_mask(depth, m_gt, depth_edge_quantile, eps)
-        if not np.any(boundary):
-            return mask.astype(np.float32)
-        dist = ndi.distance_transform_edt(~boundary)
+    boundary = mask_bool ^ ndi.binary_erosion(mask_bool)
+    if depth is not None and depth_edge_quantile > 0:
+        boundary |= _depth_edge_mask(depth, m_gt, depth_edge_quantile, eps)
+
+    if np.any(boundary):
+        dist = ndi.distance_transform_edt(~boundary).astype(np.float32)
+    else:
+        dist = np.full_like(mask, fill_value=max(mask.shape), dtype=np.float32)
+
+    if band_px > 0 and (mask_bool.all() or (~mask_bool).all()) and not np.any(boundary):
+        c_covis = mask.astype(np.float32)
+    elif band_px > 0 and np.any(boundary):
         signed = dist * (mask_bool.astype(np.float32) * 2.0 - 1.0)
         scaled = np.clip(signed / float(band_px), -1.0, 1.0)
-        soft = 0.5 + 0.5 * scaled
-        return soft.astype(np.float32)
-    if smooth_eps > 0:
-        mask = mask.astype(np.float32)
-        return mask * (1.0 - 2.0 * smooth_eps) + smooth_eps
-    return mask.astype(np.float32)
+        c_covis = (0.5 + 0.5 * scaled).astype(np.float32)
+    elif smooth_eps > 0:
+        c_covis = mask.astype(np.float32)
+        c_covis = c_covis * (1.0 - 2.0 * smooth_eps) + smooth_eps
+    else:
+        c_covis = mask.astype(np.float32)
+
+    if band_px > 0 and np.any(boundary):
+        b_covis = (dist <= float(band_px)).astype(np.float32)
+    else:
+        b_covis = boundary.astype(np.float32)
+
+    return c_covis, b_covis, dist
 
 
 def _resolve_intrinsics(
@@ -229,11 +238,11 @@ def precompute_labels(
     depth_pro_dir: Path,
     gt_depth_dir: Path,
     mcovis_dir: Path,
+    mprev_dir: Optional[Path] = None,
     out_dir: Path,
     baseline: float,
     prefix: str = "mono",
     mgt_dir: Optional[Path] = None,
-    vis_dir: Optional[Path] = None,
     K: Optional[np.ndarray] = None,
     intrinsics_npy: Optional[Path] = None,
     fx: Optional[float] = None,
@@ -283,10 +292,10 @@ def precompute_labels(
 
     np.save(meta_dir / f"{prefix}_sigma_rho.npy", np.array([sigma_rho], dtype=np.float32))
 
-    if vis_dir is None:
-        candidate = mcovis_dir.parent / "vis"
+    if mprev_dir is None:
+        candidate = mcovis_dir.parent / "maps"
         if candidate.exists():
-            vis_dir = candidate
+            mprev_dir = candidate
 
     collect_u_scale = u_scale is None
     rng = np.random.default_rng(seed)
@@ -353,33 +362,37 @@ def precompute_labels(
 
             E_u = (fx_val * B) * E_rho
 
-            mc_path = mcovis_dir / f"{prefix}_m_covis_prev_{idx:06d}.npy"
-            if mc_path.exists():
-                c_covis = np.load(mc_path).astype(np.float32)
-            elif idx == 0:
-                c_covis = np.zeros_like(depth_gt, dtype=np.float32)
+            m_prev = None
+            if mprev_dir is not None:
+                mprev_path = mprev_dir / f"{prefix}_M_prev_{idx:06d}.npy"
+                if mprev_path.exists():
+                    m_prev = np.load(mprev_path).astype(np.float32)
+
+            if m_prev is not None and m_prev.ndim == 3 and m_prev.shape[-1] >= 3:
+                covis_base = m_prev[..., 2]
             else:
-                raise FileNotFoundError(f"Missing covisibility mask: {mc_path}")
+                mc_path = mcovis_dir / f"{prefix}_m_covis_prev_{idx:06d}.npy"
+                if mc_path.exists():
+                    covis_base = np.load(mc_path).astype(np.float32)
+                elif idx == 0:
+                    covis_base = np.zeros_like(depth_gt, dtype=np.float32)
+                else:
+                    raise FileNotFoundError(f"Missing covisibility input: {mc_path}")
 
-            vis_disc = None
-            if vis_dir is not None:
-                vis_path = vis_dir / f"{prefix}_vis_disc_prev_{idx:06d}.npy"
-                if vis_path.exists():
-                    vis_disc = np.load(vis_path).astype(np.uint8)
-
-            c_covis = soften_covis(
-                c_covis,
+            c_covis, b_covis, d_covis = compute_covis_targets(
+                covis_base,
                 covis_band_px,
                 covis_smooth_eps,
                 depth_gt,
                 m_gt,
                 covis_depth_edge_quantile,
                 eps,
-                vis_disc,
             )
 
             np.save(labels_dir / f"{prefix}_c_depth_{idx:06d}.npy", c_depth)
             np.save(labels_dir / f"{prefix}_c_covis_{idx:06d}.npy", c_covis)
+            np.save(labels_dir / f"{prefix}_covis_boundary_{idx:06d}.npy", b_covis)
+            np.save(labels_dir / f"{prefix}_covis_dist_{idx:06d}.npy", d_covis)
             np.save(labels_dir / f"{prefix}_e_u_{idx:06d}.npy", E_u.astype(np.float32))
 
             if collect_u_scale:
@@ -417,11 +430,11 @@ def main() -> None:
         depth_pro_dir=args.depth_pro_dir,
         gt_depth_dir=args.gt_depth_dir,
         mcovis_dir=args.mcovis_dir,
+        mprev_dir=args.mprev_dir,
         out_dir=args.out_dir,
         baseline=float(args.baseline),
         prefix=args.prefix,
         mgt_dir=args.mgt_dir,
-        vis_dir=args.vis_dir,
         intrinsics_npy=args.intrinsics_npy,
         fx=args.fx,
         fy=args.fy,

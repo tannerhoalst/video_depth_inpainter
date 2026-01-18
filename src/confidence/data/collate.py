@@ -16,6 +16,8 @@ _SPATIAL_KEYS = {
     "features",
     "labels_c_depth",
     "labels_c_covis",
+    "labels_b_covis",
+    "labels_covis_dist",
     "labels_e_u",
     "m_gt",
     "m_covis_prev",

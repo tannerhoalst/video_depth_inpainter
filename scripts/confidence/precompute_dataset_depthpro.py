@@ -71,6 +71,14 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
+def _grad_mag(arr: np.ndarray) -> np.ndarray:
+    dx = np.zeros_like(arr, dtype=np.float32)
+    dy = np.zeros_like(arr, dtype=np.float32)
+    dx[:, 1:] = arr[:, 1:] - arr[:, :-1]
+    dy[1:, :] = arr[1:, :] - arr[:-1, :]
+    return np.sqrt(dx * dx + dy * dy).astype(np.float32)
+
+
 def load_rgb_image(path: Path, device: torch.device) -> torch.Tensor:
     """Load an RGB image file to CUDA uint8 CHW tensor."""
     img = Image.open(path).convert("RGB")
@@ -205,17 +213,20 @@ def process_dataset_dir(
         frame_uint8 = load_rgb_image(rgb_path, device=device)
         inp = preprocess_frame(frame_uint8, precision=torch.float32)
         with torch.no_grad(), torch.autocast(device_type=device.type, dtype=autocast_dtype, enabled=(autocast_dtype != torch.float32)):
-            pred = model.infer(inp, f_px=None)
+            pred = model.infer(inp, f_px=320.0)
         depth = pred["depth"].squeeze(0).detach().cpu().numpy()
 
         depth_fname = depth_dir / f"{args.prefix}_depth_{idx:06d}.npy"
         np.save(depth_fname, depth)
 
+        inv = np.zeros_like(depth, dtype=np.float32)
+        valid = np.isfinite(depth) & (depth > 0)
+        inv[valid] = 1.0 / (depth[valid] + 1e-8)
         if inv_dir:
-            inv = np.zeros_like(depth, dtype=np.float32)
-            valid = np.isfinite(depth) & (depth > 0)
-            inv[valid] = 1.0 / (depth[valid] + 1e-8)
             np.save(inv_dir / f"{args.prefix}_invdepth_{idx:06d}.npy", inv)
+
+        g_inv = _grad_mag(inv)
+        np.save(depth_dir / f"{args.prefix}_g_invdepth_{idx:06d}.npy", g_inv)
 
         if has_gt:
             gt_path = find_matching_gt(rgb_path.stem, args.gt_dir)

@@ -8,7 +8,7 @@ import pathlib
 from dataclasses import dataclass
 import contextlib
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Dict, List, Optional, Sequence
 
 import numpy as np
 import torch
@@ -18,6 +18,7 @@ from tqdm import tqdm
 from confidence.network.confidence_net import ConfidenceNet, ConfidenceNetConfig
 from confidence.utils.conf_calibration import apply_calibration
 from confidence.utils.conf_features import build_confidence_feature_stack
+from confidence.utils.runtime_gating import compute_c_covis_sharp
 
 
 @dataclass(frozen=True)
@@ -33,6 +34,7 @@ class SequenceSpec:
 class FrameData:
     rgb: torch.Tensor
     invdepth: torch.Tensor
+    g_invdepth: torch.Tensor
 
 
 def _list_rgb(rgb_dir: Path) -> List[Path]:
@@ -73,6 +75,13 @@ def _load_invdepth(depthpro_dir: Path, prefix: str, idx: int) -> torch.Tensor:
     return torch.from_numpy(inv)
 
 
+def _load_g_invdepth(depthpro_dir: Path, prefix: str, idx: int) -> torch.Tensor:
+    path = depthpro_dir / f"{prefix}_g_invdepth_{idx:06d}.npy"
+    if not path.exists():
+        raise FileNotFoundError(f"Missing g_invdepth: {path}")
+    return torch.from_numpy(np.load(path).astype(np.float32))
+
+
 def _parse_manifest(path: Path) -> List[SequenceSpec]:
     data = json.loads(path.read_text())
     entries = data.get("sequences", data)
@@ -108,21 +117,6 @@ def _load_calibration(path: Optional[Path], eu_log_eps: float) -> Dict[str, obje
     return calib
 
 
-def _resolve_coordconv_flags(
-    cfg: ConfidenceNetConfig,
-    coordconv: bool,
-    coordconv_r: bool,
-) -> Tuple[bool, bool]:
-    add_coord_channels = coordconv or cfg.in_channels > 10
-    add_coord_r = coordconv_r or cfg.in_channels == 13
-    expected = 10 + (2 if add_coord_channels else 0) + (1 if add_coord_r else 0)
-    if expected != cfg.in_channels:
-        raise SystemExit(
-            f"CoordConv flags imply {expected} input channels, but checkpoint expects {cfg.in_channels}."
-        )
-    return add_coord_channels, add_coord_r
-
-
 def _save_outputs(
     out_dir: Path,
     prefix: str,
@@ -134,6 +128,8 @@ def _save_outputs(
     paths = {
         "c_depth": out_dir / f"{prefix}_c_depth_{frame_idx:06d}.npy",
         "c_covis": out_dir / f"{prefix}_c_covis_{frame_idx:06d}.npy",
+        "b_covis": out_dir / f"{prefix}_b_covis_{frame_idx:06d}.npy",
+        "c_covis_sharp": out_dir / f"{prefix}_c_covis_sharp_{frame_idx:06d}.npy",
         "e_u": out_dir / f"{prefix}_e_u_{frame_idx:06d}.npy",
     }
     if skip_existing and all(p.exists() for p in paths.values()):
@@ -163,7 +159,8 @@ def _iter_sequences(args: argparse.Namespace) -> List[SequenceSpec]:
 def _load_frame(rgb_paths: Sequence[Path], idx: int, depthpro_dir: Path, prefix: str, device: torch.device) -> FrameData:
     rgb = _load_rgb(rgb_paths[idx]).to(device)
     invdepth = _load_invdepth(depthpro_dir, prefix, idx).to(device)
-    return FrameData(rgb=rgb, invdepth=invdepth)
+    g_invdepth = _load_g_invdepth(depthpro_dir, prefix, idx).to(device)
+    return FrameData(rgb=rgb, invdepth=invdepth, g_invdepth=g_invdepth)
 
 
 def _prepare_features(
@@ -173,20 +170,19 @@ def _prepare_features(
     *,
     rho_scale: float,
     local_norm_ksize: int,
-    add_coord_channels: bool,
-    add_coord_r: bool,
 ) -> torch.Tensor:
     feats = build_confidence_feature_stack(
         inv_prev=prev.invdepth,
         inv_t=curr.invdepth,
         inv_next=nxt.invdepth,
+        g_inv_prev=prev.g_invdepth,
+        g_inv_t=curr.g_invdepth,
+        g_inv_next=nxt.g_invdepth,
         rgb_prev=prev.rgb,
         rgb_t=curr.rgb,
         rgb_next=nxt.rgb,
         rho_scale=rho_scale,
         local_norm_ksize=local_norm_ksize,
-        add_coord_channels=add_coord_channels,
-        add_coord_r=add_coord_r,
     )
     return feats.unsqueeze(0)
 
@@ -239,9 +235,14 @@ def _process_sequence(
                 out = model(feats)
         out = apply_calibration(out, calib)
         for b, frame_idx in enumerate(pending_ids):
+            c_covis = out["c_covis"][b, 0]
+            b_covis = out["b_covis"][b, 0]
+            c_covis_sharp = compute_c_covis_sharp(c_covis, b_covis, beta=args.covis_sharp_beta)
             outputs = {
                 "c_depth": out["c_depth"][b, 0],
-                "c_covis": out["c_covis"][b, 0],
+                "c_covis": c_covis,
+                "b_covis": b_covis,
+                "c_covis_sharp": c_covis_sharp,
                 "e_u": out["e_u"][b, 0],
             }
             _save_outputs(
@@ -265,8 +266,6 @@ def _process_sequence(
             nxt,
             rho_scale=args.rho_scale,
             local_norm_ksize=args.local_norm_ksize,
-            add_coord_channels=args.add_coord_channels,
-            add_coord_r=args.add_coord_r,
         )
         pending_feats.append(feats)
         pending_ids.append(idx)
@@ -312,12 +311,11 @@ def parse_args() -> argparse.Namespace:
     )
     p.add_argument("--rho-scale", type=float, default=2.0)
     p.add_argument("--local-norm-ksize", type=int, default=5)
-    p.add_argument("--coordconv", action="store_true")
-    p.add_argument("--coordconv-r", action="store_true")
     p.add_argument("--batch-size", type=int, default=1)
     p.add_argument("--max-frames", type=int, default=0)
     p.add_argument("--skip-existing", action="store_true")
     p.add_argument("--eu-log-eps", type=float, default=1e-3)
+    p.add_argument("--covis-sharp-beta", type=float, default=0.5)
     return p.parse_args()
 
 
@@ -346,9 +344,6 @@ def main() -> None:
     else:
         ckpt = torch.load(args.ckpt, map_location="cpu")
     conf_cfg = ckpt.get("config", ConfidenceNetConfig())
-    args.add_coord_channels, args.add_coord_r = _resolve_coordconv_flags(
-        conf_cfg, args.coordconv, args.coordconv_r
-    )
     model = ConfidenceNet(conf_cfg).to(device)
     model.load_state_dict(ckpt["model"], strict=True)
     model.eval()

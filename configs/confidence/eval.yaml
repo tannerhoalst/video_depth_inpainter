@@ -1,5 +1,5 @@
 ckpt: checkpoints/confidence/confnet_epoch004.pt
-manifest: manifests/confidence/hypersim_tartanair_test.json
+manifest: manifests/confidence/tartanairv2_test.json
 calibration: calibrations/confidence.json
 out: reports/confidence/metrics.json
 per_seq_csv: reports/confidence/metrics_per_sequence.csv

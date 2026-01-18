@@ -217,7 +217,7 @@ class SSMClipDataset(Dataset):
         for i, frame_idx in enumerate(ids):
             rho_pro.append(self._load_invdepth(frame_idx))
             conf_depth.append(self._load_conf("c_depth", frame_idx))
-            conf_covis.append(self._load_conf("c_covis", frame_idx))
+            conf_covis.append(self._load_conf("c_covis_sharp", frame_idx))
             err_u.append(self._load_conf("e_u", frame_idx))
 
             if self.cfg.include_rgb:
@@ -299,6 +299,8 @@ class SSMClipDataset(Dataset):
 
     def _load_conf(self, name: str, idx: int) -> torch.Tensor:
         path = self.conf_dir / f"{self.cfg.confidence_prefix}_{name}_{idx:06d}.npy"
+        if not path.exists() and name == "c_covis_sharp":
+            path = self.conf_dir / f"{self.cfg.confidence_prefix}_c_covis_{idx:06d}.npy"
         if not path.exists():
             raise FileNotFoundError(f"Missing confidence map {name} at {path}")
         return _to_tensor(np.load(path).astype(np.float32))

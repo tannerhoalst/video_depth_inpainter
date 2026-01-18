@@ -55,6 +55,39 @@ def masked_bce(pred: torch.Tensor, target: torch.Tensor, mask: torch.Tensor, eps
     return (mask * loss).sum() / denom
 
 
+def weighted_covis_bce(
+    pred: torch.Tensor,
+    target: torch.Tensor,
+    mask: torch.Tensor,
+    m_covis_prev: torch.Tensor,
+    d_covis: torch.Tensor,
+    w_pos: float,
+    lambda_bnd: float,
+    sigma_bnd: float,
+    eps: float = 1e-6,
+) -> torch.Tensor:
+    mask = mask.float()
+    if mask.dim() == 3:
+        mask = mask.unsqueeze(1)
+    if target.dim() == 3:
+        target = target.unsqueeze(1)
+    if m_covis_prev.dim() == 3:
+        m_covis_prev = m_covis_prev.unsqueeze(1)
+    if d_covis.dim() == 3:
+        d_covis = d_covis.unsqueeze(1)
+
+    m_occ = 1.0 - m_covis_prev.float()
+    w_class = 1.0 + (float(w_pos) - 1.0) * m_occ
+    sigma = max(float(sigma_bnd), 1e-6)
+    w_bnd = 1.0 + float(lambda_bnd) * torch.exp(-d_covis.float() / sigma)
+    weight = w_class * w_bnd
+
+    pred = torch.clamp(pred, eps, 1.0 - eps)
+    loss = F.binary_cross_entropy(pred, target, reduction="none")
+    denom = (mask * weight).sum().clamp_min(1.0)
+    return (mask * weight * loss).sum() / denom
+
+
 def masked_huber(pred: torch.Tensor, target: torch.Tensor, mask: torch.Tensor, delta: float = 1.0) -> torch.Tensor:
     mask = mask.float()
     if mask.dim() == 3:
@@ -132,6 +165,8 @@ def forward_loss(
     guide_g = torch.sqrt(guide_gx.pow(2) + guide_gy.pow(2) + 1e-12).unsqueeze(1)  # Bx1xHxW
 
     labels_covis = batch["labels_c_covis"]
+    labels_b_covis = batch["labels_b_covis"]
+    labels_covis_dist = batch["labels_covis_dist"]
     labels_depth = batch["labels_c_depth"]
 
     if args.depth_loss == "bce":
@@ -141,7 +176,17 @@ def forward_loss(
     else:
         loss_depth = masked_l1(out["c_depth"], labels_depth, m_gt)
 
-    loss_covis = masked_bce(out["c_covis"], labels_covis, m_gt)
+    loss_covis = weighted_covis_bce(
+        out["c_covis"],
+        labels_covis,
+        m_gt,
+        batch["m_covis_prev"],
+        labels_covis_dist,
+        w_pos=args.w_pos,
+        lambda_bnd=args.lambda_bnd,
+        sigma_bnd=args.sigma_bnd,
+    )
+    loss_boundary = masked_bce(out["b_covis"], labels_b_covis, m_gt)
     labels_eu = batch["labels_e_u"]
     pred_eu = out["e_u"]
     target_eu = torch.log(labels_eu + args.eu_log_eps)
@@ -157,6 +202,7 @@ def forward_loss(
     total = (
         loss_depth
         + args.lambda_covis * loss_covis
+        + args.lambda_boundary * loss_boundary
         + args.lambda_eu * loss_eu
         + args.lambda_smooth * loss_smooth
         + (args.lambda_prior * prior_weight) * loss_prior
@@ -169,6 +215,7 @@ def forward_loss(
         "depth": loss_depth,
         "covis": loss_covis,
         "eu": loss_eu,
+        "boundary": loss_boundary,
         "smooth": loss_smooth,
         "prior": loss_prior,
         "grad_norm_depth": grad_norm_depth,
@@ -204,8 +251,6 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--u-scale", type=float, help="Optional fixed u_scale value (overrides labels/meta).")
     p.add_argument("--rho-scale", type=float, default=2.0)
     p.add_argument("--lowres-factor", type=float, default=1.0)
-    p.add_argument("--coordconv", action="store_true", help="Add x_norm/y_norm CoordConv channels.")
-    p.add_argument("--coordconv-r", action="store_true", help="Add r_norm CoordConv channel (implies --coordconv).")
     p.add_argument("--batch-size", type=int, default=4)
     p.add_argument("--batches-per-epoch", type=int, help="When using --manifest, number of batches per epoch.")
     p.add_argument(
@@ -228,9 +273,13 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--depth-huber-delta", type=float, default=1.0)
     p.add_argument("--eu-log-eps", type=float, default=1e-3, help="Epsilon for log(E_u + eps).")
     p.add_argument("--lambda-covis", type=float, default=1.0)
+    p.add_argument("--lambda-boundary", type=float, default=0.25)
     p.add_argument("--lambda-eu", type=float, default=1.0)
     p.add_argument("--lambda-smooth", type=float, default=0.02)
     p.add_argument("--lambda-prior", type=float, default=0.01)
+    p.add_argument("--w-pos", type=float, default=3.0)
+    p.add_argument("--lambda-bnd", type=float, default=2.0)
+    p.add_argument("--sigma-bnd", type=float, default=4.0)
     p.add_argument("--prior-anneal-epochs", type=int)
     p.add_argument("--ckpt", type=Path, help="Resume from checkpoint.")
     p.add_argument("--augment", action="store_true", help="Enable RGB appearance augmentations.")
@@ -293,8 +342,6 @@ def create_dataset(args: argparse.Namespace) -> ConfidenceDataset:
         sigma_rho_path=args.sigma_rho,
         u_scale_path=args.u_scale_path,
         u_scale_value=args.u_scale,
-        add_coord_channels=bool(args.coordconv or args.coordconv_r),
-        add_coord_r=bool(args.coordconv_r),
         appearance_augment=appearance_augment,
     )
     return ConfidenceDataset(cfg)
@@ -350,8 +397,6 @@ def create_multi_dataset_and_sampler(
             delta_u_tol=float(s["delta_u_tol"]) if s.get("delta_u_tol") is not None else None,
             u_scale_path=u_scale_path,
             u_scale_value=u_scale_value,
-            add_coord_channels=bool(s.get("coordconv", args.coordconv) or s.get("coordconv_r", args.coordconv_r)),
-            add_coord_r=bool(s.get("coordconv_r", args.coordconv_r)),
             appearance_augment=appearance_augment,
         )
         if cfg.intrinsics_path is None and cfg.intrinsics is None:
@@ -406,9 +451,7 @@ def main() -> None:
             drop_last=True,
         )
 
-    coordconv = bool(args.coordconv or args.coordconv_r)
-    in_channels = 10 + (2 if coordconv else 0) + (1 if args.coordconv_r else 0)
-    model = ConfidenceNet(ConfidenceNetConfig(in_channels=in_channels)).to(device)
+    model = ConfidenceNet(ConfidenceNetConfig(in_channels=10)).to(device)
 
     optim = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
     amp_device = "cuda" if device.type == "cuda" else "cpu"
@@ -453,6 +496,7 @@ def main() -> None:
                     total=f"{losses['total'].item():.4f}",
                     d=f"{losses['depth'].item():.4f}",
                     c=f"{losses['covis'].item():.4f}",
+                    b=f"{losses['boundary'].item():.4f}",
                     eu=f"{losses['eu'].item():.4f}",
                     sm=f"{losses['smooth'].item():.4f}",
                     pr=f"{losses['prior'].item():.4f}",

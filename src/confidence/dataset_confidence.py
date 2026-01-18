@@ -1,11 +1,11 @@
 """PyTorch dataset for ConfidenceNet training on precomputed DepthPro outputs.
 
-Loads triples (t-1, t, t+1) of RGB + DepthPro inverse depth, covisibility masks,
+Loads triples (t-1, t, t+1) of RGB + DepthPro inverse depth (and gradients), covisibility masks,
 and confidence supervision labels produced by `scripts/confidence/precompute_dataset_confidence_labels.py`.
 
 Outputs per sample include:
 - feature stack (10ch) for frame t
-- labels: c_depth, c_covis, e_u
+- labels: c_depth, c_covis, b_covis, d_covis, e_u
 - masks: m_gt, m_covis_prev (optional)
 - metadata: intrinsics K (fx, fy, cx, cy), baseline B, sigma_rho
 - optional raw RGB / invdepth sequences for debugging or auxiliary losses
@@ -57,6 +57,7 @@ class ConfidenceDatasetConfig:
     intrinsics: Optional[Sequence[float]] = None  # (fx, fy, cx, cy)
     intrinsics_path: Optional[Path] = None
     invdepth_dir: Optional[Path] = None
+    ginvdepth_dir: Optional[Path] = None
     mgt_dir: Optional[Path] = None
     mcovis_dir: Optional[Path] = None
     prefix: str = "mono"
@@ -69,8 +70,6 @@ class ConfidenceDatasetConfig:
     u_scale_path: Optional[Path] = None
     u_scale_value: Optional[float] = None
     local_norm_ksize: int = 5
-    add_coord_channels: bool = False
-    add_coord_r: bool = False
     appearance_augment: Optional[Callable[[Sequence[torch.Tensor]], Sequence[torch.Tensor]]] = None
     transform: Optional[Callable[[Dict[str, torch.Tensor]], Dict[str, torch.Tensor]]] = None
     device: Optional[torch.device] = None  # if set, tensors moved here
@@ -104,6 +103,7 @@ class ConfidenceDataset(Dataset):
         if self.cfg.appearance_augment is not None:
             rgb_seq = list(self.cfg.appearance_augment(rgb_seq))
         inv_seq = [self._load_invdepth(i) for i in ids]
+        g_inv_seq = [self._load_g_invdepth(i) for i in ids]
 
         # central labels/masks
         labels = self._load_labels(t)
@@ -114,19 +114,22 @@ class ConfidenceDataset(Dataset):
             inv_prev=inv_seq[0],
             inv_t=inv_seq[1],
             inv_next=inv_seq[2],
+            g_inv_prev=g_inv_seq[0],
+            g_inv_t=g_inv_seq[1],
+            g_inv_next=g_inv_seq[2],
             rgb_prev=rgb_seq[0],
             rgb_t=rgb_seq[1],
             rgb_next=rgb_seq[2],
             rho_scale=self.cfg.rho_scale,
             local_norm_ksize=self.cfg.local_norm_ksize,
-            add_coord_channels=self.cfg.add_coord_channels,
-            add_coord_r=self.cfg.add_coord_r,
         )
 
         sample: Dict[str, torch.Tensor] = {
             "features": feats,
             "labels_c_depth": labels["c_depth"],
             "labels_c_covis": labels["c_covis"],
+            "labels_b_covis": labels["covis_boundary"],
+            "labels_covis_dist": labels["covis_dist"],
             "labels_e_u": labels["e_u"],
             "m_gt": m_gt,
             "m_covis_prev": m_covis_prev,
@@ -189,10 +192,21 @@ class ConfidenceDataset(Dataset):
         inv[valid] = 1.0 / (depth[valid] + 1e-8)
         return _to_tensor(inv)
 
+    def _load_g_invdepth(self, idx: int) -> torch.Tensor:
+        fname = f"{self.cfg.prefix}_g_invdepth_{idx:06d}.npy"
+        if self.cfg.ginvdepth_dir:
+            path = self.cfg.ginvdepth_dir / fname
+            if path.exists():
+                return _to_tensor(np.load(path).astype(np.float32))
+        path = self.cfg.depthpro_dir / fname
+        if not path.exists():
+            raise FileNotFoundError(f"Missing g_invdepth for frame {idx}: {path}")
+        return _to_tensor(np.load(path).astype(np.float32))
+
     def _load_labels(self, idx: int) -> Dict[str, torch.Tensor]:
         L = {}
         prefix = self.cfg.prefix
-        names = ["c_depth", "c_covis", "e_u"]
+        names = ["c_depth", "c_covis", "covis_boundary", "covis_dist", "e_u"]
         for n in names:
             path = self.cfg.labels_dir / f"{prefix}_{n}_{idx:06d}.npy"
             if not path.exists():

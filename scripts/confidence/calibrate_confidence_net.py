@@ -46,8 +46,6 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--u-scale", type=float, help="Optional fixed u_scale value (overrides labels/meta).")
     p.add_argument("--rho-scale", type=float, default=2.0)
     p.add_argument("--lowres-factor", type=float, default=1.0)
-    p.add_argument("--coordconv", action="store_true", help="Add x_norm/y_norm CoordConv channels.")
-    p.add_argument("--coordconv-r", action="store_true", help="Add r_norm CoordConv channel (implies --coordconv).")
     p.add_argument("--batch-size", type=int, default=2)
     p.add_argument("--num-workers", type=int, default=2)
     p.add_argument("--device", default="cuda")
@@ -116,8 +114,6 @@ def _create_dataset(args: argparse.Namespace) -> ConfidenceDataset:
         u_scale_value=args.u_scale,
         include_rgb_seq=True,
         include_inv_seq=True,
-        add_coord_channels=bool(args.coordconv or args.coordconv_r),
-        add_coord_r=bool(args.coordconv_r),
     )
     return ConfidenceDataset(cfg)
 
@@ -152,8 +148,6 @@ def _create_multi_dataset(args: argparse.Namespace) -> MultiSequenceConfidenceDa
             u_scale_value=u_scale_value,
             include_rgb_seq=True,
             include_inv_seq=True,
-            add_coord_channels=bool(s.get("coordconv", args.coordconv) or s.get("coordconv_r", args.coordconv_r)),
-            add_coord_r=bool(s.get("coordconv_r", args.coordconv_r)),
         )
         wrapped.append((ConfidenceDataset(cfg), SequenceMeta(dataset_key=dataset_key, sequence_key=sequence_key)))
     return MultiSequenceConfidenceDataset(wrapped)
@@ -298,9 +292,8 @@ def main() -> None:
 
     with torch.serialization.safe_globals([ConfidenceNetConfig]):
         ckpt = torch.load(args.ckpt, map_location=device, weights_only=False)
-    coordconv = bool(args.coordconv or args.coordconv_r)
-    in_channels = 10 + (2 if coordconv else 0) + (1 if args.coordconv_r else 0)
-    model = ConfidenceNet(ConfidenceNetConfig(in_channels=in_channels)).to(device)
+    conf_cfg = ckpt.get("config", ConfidenceNetConfig(in_channels=10))
+    model = ConfidenceNet(conf_cfg).to(device)
     model.load_state_dict(ckpt["model"])
     model.eval()
 
