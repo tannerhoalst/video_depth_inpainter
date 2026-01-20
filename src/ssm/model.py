@@ -522,17 +522,16 @@ class SSMRefiner(nn.Module):
 
         if self.config.err_u_clip > 0:
             err_u_low = torch.clamp(err_u_low, max=self.config.err_u_clip)
-        if inputs.u_scale is not None:
-            scale = inputs.u_scale.to(device=err_u_low.device, dtype=err_u_low.dtype)
-            if scale.dim() == 0:
-                scale = scale.view(1, 1, 1, 1, 1)
-            elif scale.dim() == 1:
-                scale = scale.view(-1, 1, 1, 1, 1)
-            elif scale.dim() == 2 and scale.shape[1] == 1:
-                scale = scale.view(-1, 1, 1, 1, 1)
-            err_u_low = torch.clamp(err_u_low / (scale + 1e-8), 0.0, 1.0)
-        else:
-            err_u_low = self._normalize_clip(err_u_low, self.config.err_u_clip)
+        if inputs.u_scale is None:
+            raise ValueError("u_scale is required for err_u normalization.")
+        scale = inputs.u_scale.to(device=err_u_low.device, dtype=err_u_low.dtype)
+        if scale.dim() == 0:
+            scale = scale.view(1, 1, 1, 1, 1)
+        elif scale.dim() == 1:
+            scale = scale.view(-1, 1, 1, 1, 1)
+        elif scale.dim() == 2 and scale.shape[1] == 1:
+            scale = scale.view(-1, 1, 1, 1, 1)
+        err_u_low = torch.clamp(err_u_low / (scale + 1e-8), 0.0, 1.0)
         f_flicker_low = self._normalize_clip(f_flicker_low, self.config.flicker_clip)
 
         if inputs.r_warp_low is not None:

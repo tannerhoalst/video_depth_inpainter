@@ -18,14 +18,36 @@ import numpy as np
 from PIL import Image
 from tqdm import tqdm
 
+from confidence.config_io import load_config
+
 
 _INDEX_RE = re.compile(r"(\d+)")
 
 
-def _parse_csv_list(value: str) -> List[str]:
-    if not value:
+def _apply_config_defaults(parser: argparse.ArgumentParser, defaults: Dict[str, object]) -> None:
+    if not defaults:
+        return
+    valid = {action.dest for action in parser._actions}
+    unknown = sorted(set(defaults) - valid)
+    if unknown:
+        raise SystemExit(f"Unknown config keys: {', '.join(unknown)}")
+    parser.set_defaults(**defaults)
+
+
+def _ensure_path(value: object) -> Optional[Path]:
+    if value is None or isinstance(value, Path):
+        return value
+    return Path(value)
+
+
+def _parse_csv_list(value: object) -> List[str]:
+    if value is None or value == "":
         return []
-    return [v.strip() for v in value.split(",") if v.strip()]
+    if isinstance(value, (list, tuple)):
+        return [str(v).strip() for v in value if str(v).strip()]
+    if isinstance(value, str):
+        return [v.strip() for v in value.split(",") if v.strip()]
+    raise SystemExit(f"Expected string or list for CSV fields, got {type(value).__name__}")
 
 
 def _normalize_difficulty(name: str) -> str:
@@ -277,17 +299,8 @@ def _prepare_sequence(
     stride: int,
     max_frames: Optional[int],
     args: argparse.Namespace,
-    skip_existing: bool,
     progress: Optional[tqdm] = None,
 ) -> None:
-    if skip_existing and (out_dir / "image").exists() and (out_dir / "depth").exists() and (out_dir / "K.npy").exists():
-        baseline_path = out_dir / "baseline.txt"
-        if not baseline_path.exists():
-            baseline_path.write_text(f"{args.baseline}\n")
-        if progress is not None:
-            progress.reset(total=1)
-            progress.update(1)
-        return
 
     image_dir = seq_dir / f"image_{camera_name}"
     depth_dir = seq_dir / f"depth_{camera_name}"
@@ -394,7 +407,6 @@ def _worker_loop(
                     stride=args.stride,
                     max_frames=args.max_frames,
                     args=args,
-                    skip_existing=bool(args.skip_existing),
                     progress=worker_bar,
                 )
             except Exception as exc:
@@ -413,9 +425,15 @@ def _worker_loop(
 
 
 def parse_args() -> argparse.Namespace:
+    pre = argparse.ArgumentParser(add_help=False)
+    pre.add_argument("--config", type=Path, help="Optional YAML/JSON config.")
+    pre_args, _ = pre.parse_known_args()
+    defaults = load_config(pre_args.config)
+
     p = argparse.ArgumentParser(description="Prepare TartanAir v2 sequences for SSM training.")
-    p.add_argument("--tartanair-root", type=Path, required=True, help="Root containing env/Data_* folders.")
-    p.add_argument("--out-root", type=Path, required=True, help="Output root for prepared sequences.")
+    p.add_argument("--config", type=Path, help="Optional YAML/JSON config.")
+    p.add_argument("--tartanair-root", type=Path, help="Root containing env/Data_* folders.")
+    p.add_argument("--out-root", type=Path, help="Output root for prepared sequences.")
     p.add_argument("--env", type=str, default="", help="Comma-separated env names (empty = all).")
     p.add_argument("--difficulty", type=str, default="", help="Comma-separated difficulties: easy,hard (empty = all).")
     p.add_argument("--trajectory-id", type=str, default="", help="Comma-separated trajectory IDs (empty = all).")
@@ -424,7 +442,6 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--max-frames", type=int)
     p.add_argument("--image-mode", choices=["link", "copy"], default="link")
     p.add_argument("--depth-mode", choices=["npy"], default="npy", help="Depth is converted to planar and saved as .npy.")
-    p.add_argument("--skip-existing", action="store_true")
     p.add_argument("--workers", type=int, default=1, help="Parallel workers over sequences.")
 
     p.add_argument("--intrinsics-json", type=Path, help="Optional camera_model_params JSON override.")
@@ -434,11 +451,19 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--cy", type=float, help="Principal point cy (pixels).")
     p.add_argument("--fov-x-deg", type=float, default=90.0, help="Fallback horizontal FOV (degrees).")
     p.add_argument("--baseline", type=float, default=0.065, help="Baseline (meters) to store in baseline.txt.")
+    _apply_config_defaults(p, defaults)
     return p.parse_args()
 
 
 def main() -> None:
     args = parse_args()
+    if args.tartanair_root is None:
+        raise SystemExit("Provide --tartanair-root (or set tartanair_root in --config).")
+    if args.out_root is None:
+        raise SystemExit("Provide --out-root (or set out_root in --config).")
+    args.tartanair_root = _ensure_path(args.tartanair_root)
+    args.out_root = _ensure_path(args.out_root)
+    args.intrinsics_json = _ensure_path(args.intrinsics_json)
     tartanair_root = args.tartanair_root
     out_root = args.out_root
     out_root.mkdir(parents=True, exist_ok=True)
@@ -509,7 +534,6 @@ def main() -> None:
                         stride=args.stride,
                         max_frames=args.max_frames,
                         args=args,
-                        skip_existing=bool(args.skip_existing),
                         progress=worker_bar,
                     )
                     worker_bar.set_description_str("idle")

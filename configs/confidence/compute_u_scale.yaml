@@ -1,0 +1,10 @@
+roots:
+  - /mnt/vrdata/depth_ground_truth/tartanairv2_prepared
+split_json: /mnt/vrdata/depth_ground_truth/tartanairv2_prepared/splits/tartanairv2_splits.json
+split: train
+prefix: mono
+baseline_default: 0.065
+percentile: 95
+max_samples: 2000000
+seed: 0
+out: /mnt/vrdata/depth_ground_truth/tartanairv2_prepared/u_scale.json

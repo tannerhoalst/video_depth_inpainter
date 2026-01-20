@@ -1,13 +1,15 @@
 """Precompute DepthPro outputs for datasets or videos.
 
-- Dataset mode (new): run DepthPro on a directory of RGB frames, save per-frame
-  depth .npy, optional inverse depth, and m_gt masks derived from GT depth.
+- Dataset mode: run DepthPro on a directory of RGB frames, save per-frame depth
+  .npy, optional inverse depth, and m_gt masks derived from GT depth.
+- Prepared dataset mode: run over roots containing per-sequence folders with
+  image/ and depth/ subdirs; outputs go to each sequence's depthpro/.
 - Video mode (existing): all-GPU VPF decode → DepthPro → optional MP4 viz.
 """
 
 import argparse
 from pathlib import Path
-from typing import Optional, Sequence
+from typing import List, Optional, Sequence
 
 import matplotlib.cm as cm
 import numpy as np
@@ -25,18 +27,31 @@ except Exception:  # noqa: BLE001
     nvc = None
 
 import depth_pro
+from confidence.config_io import load_config
 
 
 def parse_args() -> argparse.Namespace:
+    pre = argparse.ArgumentParser(add_help=False)
+    pre.add_argument("--config", type=Path, help="Optional YAML/JSON config.")
+    pre_args, _ = pre.parse_known_args()
+    defaults = load_config(pre_args.config)
+
     parser = argparse.ArgumentParser(
         description="Run DepthPro either on a video (VPF) or on a directory of RGB frames (dataset mode).",
     )
+    parser.add_argument("--config", type=Path, help="Optional YAML/JSON config.")
 
-    input_group = parser.add_mutually_exclusive_group(required=True)
+    input_group = parser.add_mutually_exclusive_group(required=False)
     input_group.add_argument("--video", type=Path, help="Input video path (VPF pipeline).")
     input_group.add_argument("--rgb-dir", type=Path, help="Directory containing RGB frames (dataset mode).")
+    input_group.add_argument(
+        "--roots",
+        type=Path,
+        nargs="+",
+        help="Prepared dataset root(s) containing per-sequence folders (prepared dataset mode).",
+    )
 
-    parser.add_argument("--out-dir", type=Path, required=True, help="Directory for outputs.")
+    parser.add_argument("--out-dir", type=Path, help="Directory for outputs (video or dataset mode).")
     parser.add_argument(
         "--format",
         choices=["npy", "mp4"],
@@ -68,6 +83,12 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Enable torch.compile for the depth model (CUDA only). First iteration will recompile.",
     )
+    if defaults:
+        valid = {action.dest for action in parser._actions}
+        unknown = sorted(set(defaults) - valid)
+        if unknown:
+            raise SystemExit(f"Unknown config keys: {', '.join(unknown)}")
+        parser.set_defaults(**defaults)
     return parser.parse_args()
 
 
@@ -179,16 +200,22 @@ def flush_encoder(encoder: nvc.PyNvEncoder, device: torch.device) -> bytes:
 
 
 def process_dataset_dir(
-    args: argparse.Namespace,
+    rgb_dir: Path,
+    out_dir: Path,
+    gt_dir: Optional[Path],
+    *,
+    prefix: str,
+    save_invdepth: bool,
+    gt_scale: float,
+    output_format: str,
     model: depth_pro.DepthPro,
     autocast_dtype: torch.dtype,
     device: torch.device,
     progress: Optional[object] = None,
 ) -> None:
-    if args.format != "npy":
+    if output_format != "npy":
         raise ValueError("Dataset mode supports only --format npy.")
 
-    rgb_dir: Path = args.rgb_dir
     if not rgb_dir.exists():
         raise FileNotFoundError(f"rgb-dir not found: {rgb_dir}")
 
@@ -196,17 +223,17 @@ def process_dataset_dir(
     if not rgb_paths:
         raise ValueError(f"No RGB frames found in {rgb_dir}")
 
-    depth_dir = args.out_dir
+    depth_dir = out_dir
     mask_dir = depth_dir / "m_gt"
-    inv_dir = depth_dir / "invdepth" if args.save_invdepth else None
+    inv_dir = depth_dir / "invdepth" if save_invdepth else None
     depth_dir.mkdir(parents=True, exist_ok=True)
     mask_dir.mkdir(parents=True, exist_ok=True)
     if inv_dir:
         inv_dir.mkdir(parents=True, exist_ok=True)
 
-    has_gt = args.gt_dir is not None and args.gt_dir.exists()
-    if args.gt_dir and not args.gt_dir.exists():
-        print(f"GT dir {args.gt_dir} not found; skipping m_gt generation.")
+    has_gt = gt_dir is not None and gt_dir.exists()
+    if gt_dir and not gt_dir.exists():
+        print(f"GT dir {gt_dir} not found; skipping m_gt generation.")
         has_gt = False
 
     for idx, rgb_path in enumerate(rgb_paths):
@@ -216,26 +243,26 @@ def process_dataset_dir(
             pred = model.infer(inp, f_px=320.0)
         depth = pred["depth"].squeeze(0).detach().cpu().numpy()
 
-        depth_fname = depth_dir / f"{args.prefix}_depth_{idx:06d}.npy"
+        depth_fname = depth_dir / f"{prefix}_depth_{idx:06d}.npy"
         np.save(depth_fname, depth)
 
         inv = np.zeros_like(depth, dtype=np.float32)
         valid = np.isfinite(depth) & (depth > 0)
         inv[valid] = 1.0 / (depth[valid] + 1e-8)
         if inv_dir:
-            np.save(inv_dir / f"{args.prefix}_invdepth_{idx:06d}.npy", inv)
+            np.save(inv_dir / f"{prefix}_invdepth_{idx:06d}.npy", inv)
 
         g_inv = _grad_mag(inv)
-        np.save(depth_dir / f"{args.prefix}_g_invdepth_{idx:06d}.npy", g_inv)
+        np.save(depth_dir / f"{prefix}_g_invdepth_{idx:06d}.npy", g_inv)
 
         if has_gt:
-            gt_path = find_matching_gt(rgb_path.stem, args.gt_dir)
+            gt_path = find_matching_gt(rgb_path.stem, gt_dir)
             if gt_path is None:
                 print(f"[warn] No GT depth for {rgb_path.name}; skipping mask.")
             else:
-                gt_depth = load_gt_depth(gt_path, scale=args.gt_scale)
+                gt_depth = load_gt_depth(gt_path, scale=gt_scale)
                 mask = (np.isfinite(gt_depth) & (gt_depth > 0)).astype(np.uint8)
-                np.save(mask_dir / f"{args.prefix}_m_gt_{idx:06d}.npy", mask)
+                np.save(mask_dir / f"{prefix}_m_gt_{idx:06d}.npy", mask)
 
         if progress is not None:
             progress.update(1)
@@ -244,6 +271,20 @@ def process_dataset_dir(
 
     if progress is None:
         print(f"Finished dataset mode: {len(rgb_paths)} frames → {depth_dir}")
+
+
+def collect_sequence_dirs(roots: Sequence[Path]) -> List[Path]:
+    seqs: List[Path] = []
+    for root in roots:
+        if not root.exists():
+            raise FileNotFoundError(f"Prepared dataset root not found: {root}")
+        if (root / "image").is_dir():
+            seqs.append(root)
+            continue
+        for child in sorted(root.iterdir()):
+            if child.is_dir() and (child / "image").is_dir():
+                seqs.append(child)
+    return seqs
 
 
 def remux_raw_to_mp4(raw_path: Path, mp4_path: Path, codec: str) -> bool:
@@ -270,7 +311,22 @@ def remux_raw_to_mp4(raw_path: Path, mp4_path: Path, codec: str) -> bool:
 
 def main() -> None:
     args = parse_args()
-    args.out_dir.mkdir(parents=True, exist_ok=True)
+    if args.video is None and args.rgb_dir is None and args.roots is None:
+        raise SystemExit("Provide --video, --rgb-dir, or --roots (or set one in --config).")
+    if args.video is not None and not isinstance(args.video, Path):
+        args.video = Path(args.video)
+    if args.rgb_dir is not None and not isinstance(args.rgb_dir, Path):
+        args.rgb_dir = Path(args.rgb_dir)
+    if args.roots is not None:
+        if isinstance(args.roots, (str, Path)):
+            args.roots = [args.roots]
+        args.roots = [Path(r) for r in args.roots]
+    if args.out_dir is not None and not isinstance(args.out_dir, Path):
+        args.out_dir = Path(args.out_dir)
+    if args.gt_dir is not None and not isinstance(args.gt_dir, Path):
+        args.gt_dir = Path(args.gt_dir)
+    if args.out_dir is not None:
+        args.out_dir.mkdir(parents=True, exist_ok=True)
     if not torch.cuda.is_available():
         raise RuntimeError("CUDA device required for DepthPro inference.")
 
@@ -294,12 +350,53 @@ def main() -> None:
     )
     model = model.to(device).eval()
 
+    # Prepared dataset mode
+    if args.roots is not None:
+        if args.out_dir is not None:
+            raise ValueError("--out-dir is not used with --roots; outputs go to <seq>/depthpro.")
+        seq_dirs = collect_sequence_dirs(args.roots)
+        if not seq_dirs:
+            raise SystemExit("No sequences found under --roots.")
+        for idx, seq_dir in enumerate(seq_dirs):
+            rgb_dir = seq_dir / "image"
+            out_dir = seq_dir / "depthpro"
+            gt_dir = seq_dir / "depth"
+            print(f"[{idx+1}/{len(seq_dirs)}] {seq_dir}")
+            process_dataset_dir(
+                rgb_dir,
+                out_dir,
+                gt_dir,
+                prefix=args.prefix,
+                save_invdepth=args.save_invdepth,
+                gt_scale=args.gt_scale,
+                output_format=args.format,
+                model=model,
+                autocast_dtype=autocast_dtype,
+                device=device,
+            )
+        return
+
     # Dataset mode
     if args.rgb_dir is not None:
-        process_dataset_dir(args, model, autocast_dtype, device)
+        if args.out_dir is None:
+            raise ValueError("--out-dir is required with --rgb-dir.")
+        process_dataset_dir(
+            args.rgb_dir,
+            args.out_dir,
+            args.gt_dir,
+            prefix=args.prefix,
+            save_invdepth=args.save_invdepth,
+            gt_scale=args.gt_scale,
+            output_format=args.format,
+            model=model,
+            autocast_dtype=autocast_dtype,
+            device=device,
+        )
         return
 
     # Video mode (VPF path)
+    if args.out_dir is None:
+        raise ValueError("--out-dir is required with --video.")
     if cuda is None or nvc is None:
         raise ImportError("pycuda/PyNvVideoCodec not available; video mode requires VPF stack.")
 

@@ -47,21 +47,16 @@ def load_invdepth(depthpro_dir: Path, prefix: str, idx: int) -> np.ndarray:
     inv_path = depthpro_dir / "invdepth" / f"{prefix}_invdepth_{idx:06d}.npy"
     if inv_path.exists():
         return np.load(inv_path).astype(np.float32)
-    depth_path = depthpro_dir / f"{prefix}_depth_{idx:06d}.npy"
-    if not depth_path.exists():
-        raise FileNotFoundError(f"Missing depth at {depth_path}")
-    depth = load_depth(depth_path)
-    inv = np.zeros_like(depth, dtype=np.float32)
-    valid = np.isfinite(depth) & (depth > 0)
-    inv[valid] = 1.0 / (depth[valid] + 1e-8)
-    return inv
+    raise FileNotFoundError(f"Missing invdepth at {inv_path}")
 
 
 def load_conf(conf_dir: Path, prefix: str, name: str, idx: int) -> np.ndarray:
     path = conf_dir / f"{prefix}_{name}_{idx:06d}.npy"
-    if not path.exists() and name == "c_covis_sharp":
-        path = conf_dir / f"{prefix}_c_covis_{idx:06d}.npy"
     if not path.exists():
+        if name == "c_covis_sharp":
+            raise FileNotFoundError(
+                f"Missing confidence map {name} at {path}. Generate c_covis_sharp outputs to avoid raw c_covis."
+            )
         raise FileNotFoundError(f"Missing confidence map {name} at {path}")
     return np.load(path).astype(np.float32)
 

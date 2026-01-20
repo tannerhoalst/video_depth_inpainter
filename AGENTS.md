@@ -6,7 +6,7 @@ please make code as elegant, beautiful, excelent, efficient, and stylish as poss
 
 all of our requirements are installed in the .venv folder. i recommend activating the venv if you want to use any python commands. 
 
-if you need to understand how the confidence module architecture, and how it works you can read this doc: docs/confidence_todo.md
-if you need to understand how the ssm module architecture, and how it works you can read this doc: docs/ssm_todo.md
+if you need to understand how the confidence module architecture, and how it works you can read this doc: docs/confidence_todo_updated.md
+if you need to understand how the ssm module architecture, and how it works you can read this doc: docs/ssm_todo_updated.md
 
 if you need more context to better understand the requirements for the assigned task, please ask me, rather than trying to execute the task without fully understanding it. 

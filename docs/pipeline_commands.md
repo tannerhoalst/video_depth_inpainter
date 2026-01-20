@@ -44,6 +44,7 @@ python scripts/visualization/video_depth_infer.py \
   --compile
 
 # refined video
+U_SCALE=1.0  # set to the global u_scale computed from training data
 LD_LIBRARY_PATH=/home/thoalst/ffmpeg-8.0/lib:/home/thoalst/ffmpeg-8.0/lib64:$LD_LIBRARY_PATH \
 PATH=/home/thoalst/ffmpeg-8.0/bin:$PATH \
 python scripts/visualization/video_ssm_refine.py \
@@ -56,7 +57,8 @@ python scripts/visualization/video_ssm_refine.py \
   --preset P5 \
   --surface-count 8 \
   --precision float16 \
-  --compile
+  --compile \
+  --u-scale "$U_SCALE"
 
 LD_LIBRARY_PATH=/home/thoalst/ffmpeg-8.0/lib:/home/thoalst/ffmpeg-8.0/lib64:$LD_LIBRARY_PATH \
 PATH=/home/thoalst/ffmpeg-8.0/bin:$PATH \
@@ -68,59 +70,65 @@ python scripts/visualization/side_by_side_videos.py \
 
 
 
-ConfidenceNet pipeline commands (linear runbook)
+ConfidenceNet pipeline commands (full dataset)
 
-Data prep:
+Download + prepare dataset:
 ```shell
 source .venv/bin/activate
 
+# Edit configs/data_prep/tartanairv2_download.yaml for paths/env lists.
 # TartanAir v2, longer sequences.
-source .venv/bin/activate
-
 python scripts/data_prep_tartanairv2/download.py \
-  --root /mnt/vrdata/depth_ground_truth/tartanairv2 \
-  --env AbandonedFactory,AmusementPark,ArchVizTinyHouseDay,CarWelding,ConstructionSite,CyberPunkDowntown,Downtown,HongKong,Office \
-  --difficulty easy \
-  --modalities image,depth \
-  --cameras lcam_front \
-  --num-workers 4
+  --config configs/data_prep/tartanairv2_download.yaml
 
+# Edit configs/data_prep/tartanairv2_prepare.yaml for roots/filters.
 python scripts/data_prep_tartanairv2/prepare_tartanairv2.py \
-  --tartanair-root /mnt/vrdata/depth_ground_truth/tartanairv2 \
-  --out-root /mnt/vrdata/depth_ground_truth/tartanairv2_prepared \
-  --camera-name lcam_front \
-  --difficulty easy \
-  --stride 1 \
-  --workers 4 \
-  --baseline 0.065
+  --config configs/data_prep/tartanairv2_prepare.yaml
   
 # Note: TartanAir v2 poses are converted from NED (x forward, y right, z down)
 # to CV (x right, y down, z forward) during prepare. 
 ```
 
-Precompute (TartanAir v2 corpus: DepthPro + geometry + confidence labels; required before training):
+Build dataset splits (shared for ConfidenceNet + SSM):
 ```shell
 source .venv/bin/activate
 
-# Edit configs/confidence/precompute.yaml for roots, label strictness, and compute flags.
+# Edit configs/data_prep/tartanairv2_splits.yaml for root/counts.
+# Shared splits used by ConfidenceNet + SSM.
+python scripts/data_prep_tartanairv2/build_splits.py \
+  --config configs/data_prep/tartanairv2_splits.yaml
+```
+
+Precompute DepthPro outputs (prepared dataset mode, required for u_scale):
+```shell
+source .venv/bin/activate
+
+# Edit configs/confidence/depthpro_precompute.yaml for roots/gpu.
+python scripts/confidence/precompute_dataset_depthpro.py \
+  --config configs/confidence/depthpro_precompute.yaml
+```
+
+Compute global u_scale (once, from training split):
+```shell
+source .venv/bin/activate
+
+# Edit configs/confidence/compute_u_scale.yaml for roots/splits/out path.
+python scripts/confidence/compute_u_scale.py \
+  --config configs/confidence/compute_u_scale.yaml
+```
+
+Precompute geometry + confidence labels (uses fixed u_scale; required before training):
+```shell
+source .venv/bin/activate
+
+# Edit configs/confidence/precompute.yaml for roots, label strictness, u_scale, and skip_depthpro.
+# If you ran precompute_dataset_depthpro above, keep skip_depthpro: true.
+# Set u_scale to the value from the compute_u_scale step (e.g., from u_scale.json).
 # DepthPro uses fixed intrinsics (f=320, cx=cy=320 at 640x640) and emits g_invdepth.
-# Geometry now writes geometry/maps (M_prev) and geometry/masks (m_covis_prev).
+# Geometry writes geometry/maps (M_prev) and geometry/masks (m_covis_prev).
 # Labels include covis_boundary + covis_dist.
 python scripts/confidence/precompute_confidence_corpus.py \
   --config configs/confidence/precompute.yaml
-```
-
-Build TartanAir v2 splits (shared for ConfidenceNet + SSM):
-```shell
-source .venv/bin/activate
-
-# Shared splits used by ConfidenceNet + SSM.
-python scripts/data_prep_tartanairv2/build_splits.py \
-  --root /mnt/vrdata/depth_ground_truth/tartanairv2_prepared \
-  --group-by prefix \
-  --seed 0 \
-  --val-count 2 \
-  --test-count 2
 ```
 
 Build manifest (TartanAir v2):
@@ -128,16 +136,16 @@ Build manifest (TartanAir v2):
 source .venv/bin/activate
 
 # Edit configs/confidence/manifest.yaml to point at your prepared roots and split JSONs.
-python scripts/build_confidence_manifest.py \
+python scripts/confidence/build_confidence_manifest.py \
   --config configs/confidence/manifest.yaml
 ```
 
-Train (TartanAir v2):
+Train (TartanAir v2, full dataset):
 ```shell
 source .venv/bin/activate
 
 # Edit configs/confidence/train.yaml to tune loss terms (lambda_boundary, w_pos, lambda_bnd, sigma_bnd).
-python scripts/train_confidence_net.py \
+python scripts/confidence/train_confidence_net.py \
   --config configs/confidence/train.yaml
 ```
 
@@ -161,6 +169,20 @@ python scripts/confidence/eval_confidence_net.py \
   --config configs/confidence/eval.yaml
 ```
 
+ConfidenceNet pipeline scripts used:
+- scripts/data_prep_tartanairv2/download.py
+- scripts/data_prep_tartanairv2/prepare_tartanairv2.py
+- scripts/confidence/compute_u_scale.py
+- scripts/confidence/precompute_confidence_corpus.py
+- scripts/confidence/precompute_dataset_depthpro.py
+- scripts/confidence/precompute_dataset_geometry.py
+- scripts/confidence/precompute_dataset_confidence_labels.py
+- scripts/data_prep_tartanairv2/build_splits.py
+- scripts/confidence/build_confidence_manifest.py
+- scripts/confidence/train_confidence_net.py
+- scripts/confidence/calibrate_confidence_net.py
+- scripts/confidence/eval_confidence_net.py
+
 
 
 SSM refiner pipeline commands:
@@ -170,6 +192,7 @@ Prereqs:
 # Train + calibrate ConfidenceNet, then precompute predictions for the same sequences SSM will use.
 # This writes confidence/pred, which SSM consumes when confidence_subdir=pred.
 # Ensure geometry/maps contains M_prev (and geometry/masks contains m_covis_prev).
+# Ensure confidence/meta/{prefix}_u_scale.npy matches the global u_scale.
 ```
 
 Build SSM manifests (TartanAir v2 only):
@@ -179,11 +202,9 @@ source .venv/bin/activate
 # TartanAir v2 only (no Hypersim branches).
 # Reuse the prepared TartanAir v2 data from the ConfidenceNet section.
 # Use the same splits you generated for ConfidenceNet.
+# Edit configs/ssm/build_joint_manifest.yaml for roots/splits/out path.
 python scripts/ssm/build_joint_ssm_manifest.py \
-  --out manifests/ssm/tartanair_ssm_{split}.json \
-  --tartanair-root /mnt/vrdata/depth_ground_truth/tartanairv2_prepared \
-  --tartanair-split-json /mnt/vrdata/depth_ground_truth/tartanairv2_prepared/splits/tartanairv2_splits.json \
-  --splits train,val,test
+  --config configs/ssm/build_joint_manifest.yaml
 ```
 
 Precompute ConfidenceNet predictions (SSM inputs):
@@ -191,10 +212,9 @@ Precompute ConfidenceNet predictions (SSM inputs):
 source .venv/bin/activate
 
 # Writes confidence/pred for train/val/test manifests (includes b_covis + c_covis_sharp).
-# Uses the calibration JSON by default (override with --calibration if needed).
+# Edit configs/confidence/precompute_confidence_predictions_splits.yaml for ckpt/calibration/gpu.
 python scripts/confidence/precompute_confidence_predictions_splits.py \
-  --manifest-template manifests/ssm/tartanair_ssm_{split}.json \
-  --splits train,val,test
+  --config configs/confidence/precompute_confidence_predictions_splits.yaml
 ```
 
 Precompute SSM inputs (corpus-level, optional but recommended):
@@ -202,11 +222,10 @@ Precompute SSM inputs (corpus-level, optional but recommended):
 source .venv/bin/activate
 
 # Writes to <seq>/ssm/ (r_warp, f_flicker); only used when use_precomputed_ssm is true.
-# Edit configs/ssm/precompute.yaml for roots and precompute flags.
+# Edit configs/ssm/precompute.yaml for root and precompute flags.
 # confidence_subdir should be "pred" to consume ConfidenceNet predictions.
 python scripts/ssm/precompute_ssm_corpus.py \
-  --config configs/ssm/precompute.yaml \
-  --root /mnt/vrdata/depth_ground_truth/tartanairv2_prepared
+  --config configs/ssm/precompute.yaml
 ```
 
 Train (TartanAir v2, multi-sequence):
@@ -214,10 +233,10 @@ Train (TartanAir v2, multi-sequence):
 source .venv/bin/activate
 
 # stride/low_res_factor defaults to 8; reduce to 4 only if edges blur in qual eval.
-# If you skipped SSM precompute, set use_precomputed_ssm: false in configs/ssm/train_tuned.yaml.
-# Edit configs/ssm/train_tuned.yaml if you change manifest paths or training hyperparameters.
+# If you skipped SSM precompute, set use_precomputed_ssm: false in configs/ssm/train.yaml.
+# Edit configs/ssm/train.yaml if you change manifest paths or training hyperparameters.
 python scripts/ssm/train_ssm_refiner_streaming.py \
-  --config configs/ssm/train_tuned.yaml
+  --config configs/ssm/train.yaml
 ```
 
 Evaluate (manifest-driven):
@@ -229,3 +248,10 @@ source .venv/bin/activate
 python scripts/ssm/eval_ssm_refiner.py \
   --config configs/ssm/eval.yaml
 ```
+
+SSM refiner pipeline scripts used:
+- scripts/ssm/build_joint_ssm_manifest.py
+- scripts/confidence/precompute_confidence_predictions_splits.py
+- scripts/ssm/precompute_ssm_corpus.py
+- scripts/ssm/train_ssm_refiner_streaming.py
+- scripts/ssm/eval_ssm_refiner.py

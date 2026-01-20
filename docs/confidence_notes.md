@@ -42,8 +42,8 @@ Purpose: Build all per-frame inputs and supervision so training is fast and dete
 
 What it does (per sequence):
 - Calls `scripts/confidence/precompute_confidence_sequence.py` for each sequence under --root.
-- Runs Depth Pro to get depth + inv-depth (unless --no-depthpro).
-- Computes covisibility masks from GT depth + poses (unless --no-geometry).
+- Runs Depth Pro to get depth + inv-depth.
+- Computes covisibility masks from GT depth + poses.
 - Builds confidence labels:
   - c_depth from inverse-depth error and --delta-u-tol.
   - c_covis softened by --covis-band-px (<0 auto-uses 2*lowres-factor) and depth-edge banding.
@@ -92,7 +92,7 @@ Manifest contents (per sequence):
 
 ---
 
-## 3) scripts/train_confidence_net.py
+## 3) scripts/confidence/train_confidence_net.py
 Purpose: Train the ConfidenceNet model using precomputed features and labels.
 
 What it does:

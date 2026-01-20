@@ -21,7 +21,9 @@ def compute_c_final(
     beta: float = 0.5,
 ) -> torch.Tensor:
     """Compute final warp confidence c_final = c_depth * c_covis_sharp."""
-    c_use = compute_c_covis_sharp(c_covis, b_covis, beta) if b_covis is not None else c_covis
+    if b_covis is None:
+        raise ValueError("b_covis is required to compute c_covis_sharp.")
+    c_use = compute_c_covis_sharp(c_covis, b_covis, beta)
     return c_depth * c_use
 
 

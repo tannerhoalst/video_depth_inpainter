@@ -1,0 +1,5 @@
+root: /mnt/vrdata/depth_ground_truth/tartanairv2_prepared
+group_by: prefix
+seed: 0
+val_count: 2
+test_count: 2

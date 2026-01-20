@@ -1,0 +1,8 @@
+roots:
+  - /mnt/vrdata/depth_ground_truth/tartanairv2_prepared
+format: npy
+prefix: mono
+save_invdepth: true
+gpu_id: 0
+precision: auto
+compile: true

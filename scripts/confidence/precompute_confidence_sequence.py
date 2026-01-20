@@ -49,11 +49,6 @@ def parse_args() -> argparse.Namespace:
         default=1.0,
         help="Scales delta-u-tol and covis-band-px for ablations.",
     )
-    p.add_argument("--skip-existing", action="store_true")
-    p.add_argument("--dry-run", action="store_true")
-    p.add_argument("--no-depthpro", action="store_true", help="Skip DepthPro precompute.")
-    p.add_argument("--no-geometry", action="store_true", help="Skip geometry mask precompute.")
-    p.add_argument("--no-labels", action="store_true", help="Skip label precompute.")
     p.add_argument("--gpu-id", type=int, default=0, help="CUDA GPU id for DepthPro.")
     p.add_argument(
         "--precision",
@@ -63,16 +58,18 @@ def parse_args() -> argparse.Namespace:
     )
     p.add_argument("--compile", action="store_true", help="Enable torch.compile for DepthPro.")
     p.add_argument("--no-save-invdepth", action="store_true", help="Disable invdepth saving in DepthPro step.")
+    p.add_argument(
+        "--skip-depthpro",
+        action="store_true",
+        help="Skip DepthPro precompute (requires existing depthpro outputs).",
+    )
     p.add_argument("--occlusion-tol", type=float, default=0.01, help="Occlusion tolerance for geometry masks.")
     p.add_argument("--min-depth", type=float, default=1e-4, help="Min depth clamp for geometry masks.")
     p.add_argument("--eps", type=float, default=1e-8, help="Epsilon for label computation.")
     p.add_argument("--covis-band-px", type=float, default=-1.0)
     p.add_argument("--covis-smooth-eps", type=float, default=0.02)
     p.add_argument("--covis-depth-edge-quantile", type=float, default=0.9)
-    p.add_argument("--u-scale-percentile", type=float, default=95.0)
-    p.add_argument("--u-scale-max-samples", type=int, default=2_000_000)
-    p.add_argument("--u-scale", type=float, help="Optional fixed u_scale (skips percentile estimation).")
-    p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--u-scale", type=float, help="Fixed u_scale value (required).")
     return p.parse_args()
 
 
@@ -84,25 +81,18 @@ class SequenceConfig:
     delta_u_tol: float = 1.5
     lowres_factor: float = 1.0
     strictness_scale: float = 1.0
-    skip_existing: bool = False
-    dry_run: bool = False
-    no_depthpro: bool = False
-    no_geometry: bool = False
-    no_labels: bool = False
     gpu_id: int = 0
     precision: str = "auto"
     compile: bool = False
     no_save_invdepth: bool = False
+    skip_depthpro: bool = False
     occlusion_tol: float = 0.01
     min_depth: float = 1e-4
     eps: float = 1e-8
     covis_band_px: float = -1.0
     covis_smooth_eps: float = 0.02
     covis_depth_edge_quantile: float = 0.9
-    u_scale_percentile: float = 95.0
-    u_scale_max_samples: int = 2_000_000
     u_scale: Optional[float] = None
-    seed: int = 0
 
 
 @dataclass
@@ -164,6 +154,8 @@ def precompute_sequence(
     progress: Optional[tqdm] = None,
     depthpro_ctx: Optional[DepthProContext] = None,
 ) -> None:
+    if cfg.u_scale is None:
+        raise ValueError("u_scale is required; compute it once from training data and reuse it.")
     seq_dir = cfg.seq_dir
     if not seq_dir.exists():
         raise SystemExit(f"seq-dir not found: {seq_dir}")
@@ -195,113 +187,86 @@ def precompute_sequence(
         owns_progress = True
 
     try:
-        did_any = False
-        if not cfg.no_depthpro:
-            depth_exists = depthpro_dir.exists() and any(depthpro_dir.glob(f"{cfg.prefix}_depth_*.npy"))
-            if (not cfg.skip_existing) or (not depth_exists):
-                did_any = True
-                if cfg.dry_run:
-                    print(f"DRY_RUN: depthpro {seq_dir}")
-                else:
-                    _reset_progress(progress, n_frames, f"{seq_dir.name}: depthpro")
-                    if depthpro_ctx is None:
-                        depthpro_ctx = DepthProContext(
-                            gpu_id=cfg.gpu_id,
-                            precision=cfg.precision,
-                            compile=cfg.compile,
-                        )
-                    model, autocast_dtype, device = depthpro_ctx.ensure()
-                    args = argparse.Namespace(
-                        format="npy",
-                        rgb_dir=rgb_dir,
-                        out_dir=depthpro_dir,
-                        prefix=cfg.prefix,
-                        save_invdepth=not cfg.no_save_invdepth,
-                        gt_dir=gt_depth_dir,
-                        gt_scale=1.0,
-                        gpu_id=cfg.gpu_id,
-                        precision=cfg.precision,
-                        compile=cfg.compile,
-                    )
-                    depthpro_precompute.process_dataset_dir(
-                        args,
-                        model,
-                        autocast_dtype,
-                        device,
-                        progress=progress,
-                    )
-            elif owns_progress:
-                progress.set_description(f"{seq_dir.name}: depthpro [skip]")
+        if cfg.skip_depthpro:
+            depth_path = depthpro_dir / f"{cfg.prefix}_depth_000000.npy"
+            if not depth_path.exists():
+                raise SystemExit(f"Missing DepthPro outputs at {depth_path}")
+            if not cfg.no_save_invdepth:
+                inv_path = depthpro_dir / "invdepth" / f"{cfg.prefix}_invdepth_000000.npy"
+                if not inv_path.exists():
+                    raise SystemExit(f"Missing DepthPro invdepth at {inv_path}")
+        else:
+            _reset_progress(progress, n_frames, f"{seq_dir.name}: depthpro")
+            if depthpro_ctx is None:
+                depthpro_ctx = DepthProContext(
+                    gpu_id=cfg.gpu_id,
+                    precision=cfg.precision,
+                    compile=cfg.compile,
+                )
+            model, autocast_dtype, device = depthpro_ctx.ensure()
+            args = argparse.Namespace(
+                format="npy",
+                rgb_dir=rgb_dir,
+                out_dir=depthpro_dir,
+                prefix=cfg.prefix,
+                save_invdepth=not cfg.no_save_invdepth,
+                gt_dir=gt_depth_dir,
+                gt_scale=1.0,
+                gpu_id=cfg.gpu_id,
+                precision=cfg.precision,
+                compile=cfg.compile,
+            )
+            depthpro_precompute.process_dataset_dir(
+                args,
+                model,
+                autocast_dtype,
+                device,
+                progress=progress,
+            )
 
-        if not cfg.no_geometry:
-            if not poses_path.exists():
-                raise SystemExit(f"Missing poses.npy for covisibility masks: {poses_path} (use --no-geometry to skip).")
-            covis_exists = mcovis_dir.exists() and any(mcovis_dir.glob(f"{cfg.prefix}_m_covis_prev_*.npy"))
-            if (not cfg.skip_existing) or (not covis_exists):
-                did_any = True
-                if cfg.dry_run:
-                    print(f"DRY_RUN: geometry {seq_dir}")
-                else:
-                    if K is None:
-                        K = np.load(intrinsics).astype(np.float32)
-                    poses = np.load(poses_path).astype(np.float32)
-                    geometry_precompute.precompute_geometry(
-                        depth_dir=gt_depth_dir,
-                        poses=poses,
-                        K=K,
-                        out_dir=geometry_out,
-                        prefix=cfg.prefix,
-                        occlusion_tol=cfg.occlusion_tol,
-                        min_depth=cfg.min_depth,
-                        progress=progress,
-                        progress_desc=f"{seq_dir.name}: geometry",
-                    )
-            elif owns_progress:
-                progress.set_description(f"{seq_dir.name}: geometry [skip]")
+        if not poses_path.exists():
+            raise SystemExit(f"Missing poses.npy for covisibility masks: {poses_path}")
+        if K is None:
+            K = np.load(intrinsics).astype(np.float32)
+        poses = np.load(poses_path).astype(np.float32)
+        geometry_precompute.precompute_geometry(
+            depth_dir=gt_depth_dir,
+            poses=poses,
+            K=K,
+            out_dir=geometry_out,
+            prefix=cfg.prefix,
+            occlusion_tol=cfg.occlusion_tol,
+            min_depth=cfg.min_depth,
+            progress=progress,
+            progress_desc=f"{seq_dir.name}: geometry",
+        )
 
-        if not cfg.no_labels:
-            labels_dir = labels_out / "labels"
-            label_exists = labels_dir.exists() and any(labels_dir.glob(f"{cfg.prefix}_c_depth_*.npy"))
-            if (not cfg.skip_existing) or (not label_exists):
-                did_any = True
-                if not mcovis_dir.exists():
-                    raise SystemExit(
-                        f"Missing covisibility masks in {mcovis_dir} (run geometry precompute or use --no-labels)."
-                    )
-                if cfg.dry_run:
-                    print(f"DRY_RUN: labels {seq_dir}")
-                else:
-                    if K is None:
-                        K = np.load(intrinsics).astype(np.float32)
-                    label_precompute.precompute_labels(
-                        rgb_dir=rgb_dir,
-                        depth_pro_dir=depthpro_dir,
-                        gt_depth_dir=gt_depth_dir,
-                        mgt_dir=depthpro_dir / "m_gt",
-                        mcovis_dir=mcovis_dir,
-                        mprev_dir=geometry_out / "maps",
-                        out_dir=labels_out,
-                        prefix=cfg.prefix,
-                        baseline=cfg.baseline_default,
-                        K=K,
-                        delta_u_tol=cfg.delta_u_tol,
-                        lowres_factor=cfg.lowres_factor,
-                        strictness_scale=cfg.strictness_scale,
-                        eps=cfg.eps,
-                        covis_band_px=cfg.covis_band_px,
-                        covis_smooth_eps=cfg.covis_smooth_eps,
-                        covis_depth_edge_quantile=cfg.covis_depth_edge_quantile,
-                        u_scale_percentile=cfg.u_scale_percentile,
-                        u_scale_max_samples=cfg.u_scale_max_samples,
-                        u_scale=cfg.u_scale,
-                        seed=cfg.seed,
-                        progress=progress,
-                        progress_desc=f"{seq_dir.name}: labels",
-                    )
-            elif owns_progress:
-                progress.set_description(f"{seq_dir.name}: labels [skip]")
-        if not did_any and progress is not None:
-            _reset_progress(progress, 0, f"{seq_dir.name}: skip")
+        if not mcovis_dir.exists():
+            raise SystemExit(f"Missing covisibility masks in {mcovis_dir} (run geometry precompute first).")
+        if K is None:
+            K = np.load(intrinsics).astype(np.float32)
+        label_precompute.precompute_labels(
+            rgb_dir=rgb_dir,
+            depth_pro_dir=depthpro_dir,
+            gt_depth_dir=gt_depth_dir,
+            mgt_dir=depthpro_dir / "m_gt",
+            mcovis_dir=mcovis_dir,
+            mprev_dir=geometry_out / "maps",
+            out_dir=labels_out,
+            prefix=cfg.prefix,
+            baseline=cfg.baseline_default,
+            K=K,
+            delta_u_tol=cfg.delta_u_tol,
+            lowres_factor=cfg.lowres_factor,
+            strictness_scale=cfg.strictness_scale,
+            eps=cfg.eps,
+            covis_band_px=cfg.covis_band_px,
+            covis_smooth_eps=cfg.covis_smooth_eps,
+            covis_depth_edge_quantile=cfg.covis_depth_edge_quantile,
+            u_scale=cfg.u_scale,
+            progress=progress,
+            progress_desc=f"{seq_dir.name}: labels",
+        )
     finally:
         if owns_progress:
             progress.close()
@@ -316,25 +281,18 @@ def main() -> None:
         delta_u_tol=args.delta_u_tol,
         lowres_factor=args.lowres_factor,
         strictness_scale=args.strictness_scale,
-        skip_existing=args.skip_existing,
-        dry_run=args.dry_run,
-        no_depthpro=args.no_depthpro,
-        no_geometry=args.no_geometry,
-        no_labels=args.no_labels,
         gpu_id=args.gpu_id,
         precision=args.precision,
         compile=args.compile,
         no_save_invdepth=args.no_save_invdepth,
+        skip_depthpro=args.skip_depthpro,
         occlusion_tol=args.occlusion_tol,
         min_depth=args.min_depth,
         eps=args.eps,
         covis_band_px=args.covis_band_px,
         covis_smooth_eps=args.covis_smooth_eps,
         covis_depth_edge_quantile=args.covis_depth_edge_quantile,
-        u_scale_percentile=args.u_scale_percentile,
-        u_scale_max_samples=args.u_scale_max_samples,
         u_scale=args.u_scale,
-        seed=args.seed,
     )
     precompute_sequence(cfg)
 

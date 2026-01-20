@@ -10,88 +10,111 @@ from typing import Iterable, List
 
 from tqdm import tqdm
 
-def _split_list(value: str) -> List[str]:
-    return [item.strip() for item in value.split(",") if item.strip()]
+from confidence.config_io import load_config
+
+_DEFAULT_OUT_SUBDIR = "pred"
+_DEFAULT_CKPT = Path("checkpoints/confidence/confnet_epoch004.pt")
+_DEFAULT_CALIBRATION = Path("calibrations/confidence.json")
+_DEFAULT_DEVICE = "cuda"
+_DEFAULT_PRECISION = "auto"
+_DEFAULT_RHO_SCALE = 2.0
+_DEFAULT_LOCAL_NORM_KSIZE = 5
+_DEFAULT_BATCH_SIZE = 1
+_DEFAULT_MAX_FRAMES = 0
+_DEFAULT_EU_LOG_EPS = 1e-3
+_DEFAULT_COVIS_SHARP_BETA = 0.5
+
+def _apply_config_defaults(parser: argparse.ArgumentParser, defaults: dict) -> None:
+    if not defaults:
+        return
+    valid = {action.dest for action in parser._actions}
+    unknown = sorted(set(defaults) - valid)
+    if unknown:
+        raise SystemExit(f"Unknown config keys: {', '.join(unknown)}")
+    parser.set_defaults(**defaults)
+
+
+def _ensure_path(value: object) -> Path:
+    if isinstance(value, Path):
+        return value
+    if value is None:
+        raise SystemExit("Missing required path value.")
+    return Path(value)
+
+
+def _split_list(value: object) -> List[str]:
+    if value is None:
+        return []
+    if isinstance(value, (list, tuple)):
+        return [str(item).strip() for item in value if str(item).strip()]
+    if isinstance(value, str):
+        return [item.strip() for item in value.split(",") if item.strip()]
+    raise SystemExit(f"Expected string or list for splits, got {type(value).__name__}")
 
 
 def _manifest_path(template: str, split: str) -> Path:
     return Path(template.format(split=split))
 
 
-def _build_command(args: argparse.Namespace, manifest: Path, script_path: Path) -> List[str]:
-    cmd = [args.python, str(script_path), "--manifest", str(manifest)]
-
-    if args.out_subdir:
-        cmd += ["--out-subdir", args.out_subdir]
-    if args.ckpt:
-        cmd += ["--ckpt", str(args.ckpt)]
-    if args.calibration:
-        cmd += ["--calibration", str(args.calibration)]
-    if args.device:
-        cmd += ["--device", args.device]
-    if args.precision:
-        cmd += ["--precision", args.precision]
-    if args.rho_scale is not None:
-        cmd += ["--rho-scale", str(args.rho_scale)]
-    if args.local_norm_ksize is not None:
-        cmd += ["--local-norm-ksize", str(args.local_norm_ksize)]
-    if args.batch_size is not None:
-        cmd += ["--batch-size", str(args.batch_size)]
-    if args.max_frames is not None:
-        cmd += ["--max-frames", str(args.max_frames)]
-    if args.skip_existing:
-        cmd.append("--skip-existing")
-    if args.eu_log_eps is not None:
-        cmd += ["--eu-log-eps", str(args.eu_log_eps)]
-    if args.covis_sharp_beta is not None:
-        cmd += ["--covis-sharp-beta", str(args.covis_sharp_beta)]
-
-    return cmd
+def _build_command(manifest: Path, script_path: Path, args: argparse.Namespace) -> List[str]:
+    return [
+        sys.executable,
+        str(script_path),
+        "--manifest",
+        str(manifest),
+        "--out-subdir",
+        str(args.out_subdir),
+        "--ckpt",
+        str(args.ckpt),
+        "--calibration",
+        str(args.calibration),
+        "--device",
+        str(args.device),
+        "--precision",
+        str(args.precision),
+        "--rho-scale",
+        str(args.rho_scale),
+        "--local-norm-ksize",
+        str(args.local_norm_ksize),
+        "--batch-size",
+        str(args.batch_size),
+        "--max-frames",
+        str(args.max_frames),
+        "--eu-log-eps",
+        str(args.eu_log_eps),
+        "--covis-sharp-beta",
+        str(args.covis_sharp_beta),
+    ]
 
 
 def parse_args() -> argparse.Namespace:
+    pre = argparse.ArgumentParser(add_help=False)
+    pre.add_argument("--config", type=Path, help="Optional YAML/JSON config.")
+    pre_args, _ = pre.parse_known_args()
+    defaults = load_config(pre_args.config)
+
     p = argparse.ArgumentParser(
         description="Precompute ConfidenceNet predictions for train/val/test manifests."
     )
+    p.add_argument("--config", type=Path, help="Optional YAML/JSON config.")
     p.add_argument(
         "--manifest-template",
-        default="manifests/ssm/hypersim_tartanair_ssm_{split}.json",
+        default="manifests/ssm/tartanair_ssm_{split}.json",
         help="Manifest path template with {split} placeholder.",
     )
     p.add_argument("--splits", default="train,val,test", help="Comma-separated split names.")
-    p.add_argument("--python", default=sys.executable, help="Python interpreter to use.")
-    p.add_argument(
-        "--script",
-        type=Path,
-        help="Path to precompute_confidence_predictions.py (auto-resolved if omitted).",
-    )
-    p.add_argument("--out-subdir", default="pred")
-    p.add_argument(
-        "--ckpt",
-        type=Path,
-        default=Path("checkpoints/confidence/confnet_epoch004.pt"),
-        help="ConfidenceNet checkpoint.",
-    )
-    p.add_argument(
-        "--calibration",
-        type=Path,
-        default=Path("calibrations/confidence.json"),
-        help="Calibration JSON (set to empty to disable).",
-    )
-    p.add_argument("--device", default="cuda")
-    p.add_argument(
-        "--precision",
-        default="auto",
-        choices=["auto", "float32", "bfloat16", "float16"],
-    )
-    p.add_argument("--rho-scale", type=float, default=2.0)
-    p.add_argument("--local-norm-ksize", type=int, default=5)
-    p.add_argument("--batch-size", type=int, default=1)
-    p.add_argument("--max-frames", type=int, default=0)
-    p.add_argument("--skip-existing", action="store_true")
-    p.add_argument("--eu-log-eps", type=float, default=1e-3)
-    p.add_argument("--covis-sharp-beta", type=float, default=0.5)
-    p.add_argument("--dry-run", action="store_true")
+    p.add_argument("--out-subdir", default=_DEFAULT_OUT_SUBDIR)
+    p.add_argument("--ckpt", type=Path, default=_DEFAULT_CKPT)
+    p.add_argument("--calibration", type=Path, default=_DEFAULT_CALIBRATION)
+    p.add_argument("--device", default=_DEFAULT_DEVICE)
+    p.add_argument("--precision", default=_DEFAULT_PRECISION)
+    p.add_argument("--rho-scale", type=float, default=_DEFAULT_RHO_SCALE)
+    p.add_argument("--local-norm-ksize", type=int, default=_DEFAULT_LOCAL_NORM_KSIZE)
+    p.add_argument("--batch-size", type=int, default=_DEFAULT_BATCH_SIZE)
+    p.add_argument("--max-frames", type=int, default=_DEFAULT_MAX_FRAMES)
+    p.add_argument("--eu-log-eps", type=float, default=_DEFAULT_EU_LOG_EPS)
+    p.add_argument("--covis-sharp-beta", type=float, default=_DEFAULT_COVIS_SHARP_BETA)
+    _apply_config_defaults(p, defaults)
     return p.parse_args()
 
 
@@ -104,19 +127,16 @@ def _iter_splits(splits: str) -> Iterable[str]:
 
 def main() -> None:
     args = parse_args()
-    script_path = args.script
-    if script_path is None:
-        repo_root = Path(__file__).resolve().parents[2]
-        script_path = repo_root / "scripts" / "confidence" / "precompute_confidence_predictions.py"
+    args.ckpt = _ensure_path(args.ckpt)
+    args.calibration = _ensure_path(args.calibration)
+    repo_root = Path(__file__).resolve().parents[2]
+    script_path = repo_root / "scripts" / "confidence" / "precompute_confidence_predictions.py"
 
     for split in tqdm(list(_iter_splits(args.splits)), desc="Splits"):
         manifest = _manifest_path(args.manifest_template, split)
         if not manifest.exists():
             raise SystemExit(f"Manifest not found: {manifest}")
-        cmd = _build_command(args, manifest, script_path)
-        if args.dry_run:
-            print("DRY_RUN:", " ".join(cmd))
-            continue
+        cmd = _build_command(manifest, script_path, args)
         subprocess.run(cmd, check=True)
 
 

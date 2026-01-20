@@ -98,6 +98,6 @@ class ConvexUpsampler(nn.Module):
         neighbors = F.unfold(delta, kernel_size=3, padding=1)
         neighbors = neighbors.view(bsz * time, 9, 1, 1, height_low, width_low)
         up = (mask * neighbors).sum(dim=1)
-        up = up.permute(0, 3, 4, 1, 2).contiguous()
+        up = up.permute(0, 3, 1, 4, 2).contiguous()
         up = up.view(bsz * time, height_low * s, width_low * s)
         return up.view(bsz, time, 1, height_low * s, width_low * s)

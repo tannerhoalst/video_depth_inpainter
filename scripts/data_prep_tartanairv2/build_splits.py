@@ -9,10 +9,18 @@ import random
 from pathlib import Path
 from typing import Dict, List
 
+from confidence.config_io import load_config
+
 
 def parse_args() -> argparse.Namespace:
+    pre = argparse.ArgumentParser(add_help=False)
+    pre.add_argument("--config", type=Path, help="Optional YAML/JSON config.")
+    pre_args, _ = pre.parse_known_args()
+    defaults = load_config(pre_args.config)
+
     p = argparse.ArgumentParser(description="Build train/val/test splits for TartanAir v2 prepared sequences.")
-    p.add_argument("--root", type=Path, required=True, help="Prepared TartanAir v2 sequences root.")
+    p.add_argument("--config", type=Path, help="Optional YAML/JSON config.")
+    p.add_argument("--root", type=Path, help="Prepared TartanAir v2 sequences root.")
     p.add_argument("--pattern", type=str, default="*", help="Glob for sequence folders.")
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--val-fraction", type=float, default=0.1)
@@ -27,6 +35,12 @@ def parse_args() -> argparse.Namespace:
     )
     p.add_argument("--out", type=Path, help="Output JSON path.")
     p.add_argument("--out-dir", type=Path, help="Directory for train/val/test txt files.")
+    if defaults:
+        valid = {action.dest for action in p._actions}
+        unknown = sorted(set(defaults) - valid)
+        if unknown:
+            raise SystemExit(f"Unknown config keys: {', '.join(unknown)}")
+        p.set_defaults(**defaults)
     return p.parse_args()
 
 
@@ -38,6 +52,14 @@ def _group_key(name: str, mode: str) -> str:
 
 def main() -> None:
     args = parse_args()
+    if args.root is None:
+        raise SystemExit("Provide --root (or set root in --config).")
+    if args.root is not None and not isinstance(args.root, Path):
+        args.root = Path(args.root)
+    if args.out is not None and not isinstance(args.out, Path):
+        args.out = Path(args.out)
+    if args.out_dir is not None and not isinstance(args.out_dir, Path):
+        args.out_dir = Path(args.out_dir)
     seq_dirs = [
         p
         for p in sorted(args.root.glob(args.pattern))

@@ -28,6 +28,7 @@ def _build_inputs(batch: int, time: int, height: int, width: int) -> SSMInputs:
         err_u=err_u,
         f_flicker=f_flicker,
         rgb=rgb,
+        u_scale=torch.tensor(1.0),
     )
 
 

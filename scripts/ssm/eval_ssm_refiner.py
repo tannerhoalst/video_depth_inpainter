@@ -35,93 +35,50 @@ from ssm.training import build_inputs_from_batch
 from ssm.config_io import load_config
 
 
-def parse_args() -> argparse.Namespace:
-    pre = argparse.ArgumentParser(add_help=False)
-    pre.add_argument("--config", type=Path, help="Optional YAML/JSON config.")
-    pre_args, _ = pre.parse_known_args()
-    defaults = load_config(pre_args.config)
+_DEFAULTS = {
+    "manifest": None,
+    "checkpoint": None,
+    "device": "cuda" if torch.cuda.is_available() else "cpu",
+    "confidence_subdir": "labels",
+    "use_precomputed_ssm": False,
+    "r_warp_downsample": "bilinear",
+    "r_warp_percentile": 0.9,
+    "r_warp_multiscale_pool": "max_pool",
+    "streaming": False,
+    "out": None,
+    "out_dir": Path("reports/ssm"),
+    "ema_alpha": 0.9,
+    "keyframe_interval": 120,
+    "keyframe_weight": 0.8,
+    "streaming_chunk_len": 0,
+    "state_decay": 0.05,
+    "state_decay_interval": 256,
+    "state_reset_interval": 0,
+    "curves_out": None,
+    "per_seq_out": None,
+    "weight_by": "frames",
+}
 
+
+def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Evaluate the SSM refiner on one or more sequences.")
-    p.add_argument("--config", type=Path, help="Optional YAML/JSON config.")
-    p.add_argument("--seq-dir", type=Path, help="Prepared sequence directory.")
-    p.add_argument("--manifest", type=Path, help="Manifest JSON listing sequences.")
-    p.add_argument("--checkpoint", type=Path)
-    p.add_argument("--device", type=str, default="cuda" if torch.cuda.is_available() else "cpu")
-    p.add_argument("--confidence-subdir", default="labels")
-    p.add_argument("--use-precomputed-ssm", action="store_true", help="Load r_warp/f_flicker from seq/ssm.")
-    p.add_argument(
-        "--r-warp-downsample",
-        choices=["bilinear", "max_pool", "percentile", "multiscale"],
-        default="bilinear",
-        help="Downsample mode for r_warp when computing low-res inputs.",
-    )
-    p.add_argument(
-        "--r-warp-percentile",
-        type=float,
-        default=0.9,
-        help="Percentile for r_warp pooling when using percentile modes.",
-    )
-    p.add_argument(
-        "--r-warp-multiscale-pool",
-        choices=["max_pool", "percentile"],
-        default="max_pool",
-        help="Pooling mode used for full-res r_warp in multiscale mode.",
-    )
-    p.add_argument("--streaming", action="store_true", help="Use frame-by-frame streaming inference.")
-    p.add_argument("--out", type=Path, help="Write metrics JSON to this path.")
-    p.add_argument(
-        "--out-dir",
-        type=Path,
-        default=Path("reports/ssm"),
-        help="Directory to write metrics.json when --out is not set.",
-    )
-    p.add_argument(
-        "--ema-alpha",
-        type=float,
-        default=0.9,
-        help="EMA smoothing factor for rho_pro baseline (0 disables EMA).",
-    )
-    p.add_argument("--keyframe-interval", type=int, default=120)
-    p.add_argument("--keyframe-weight", type=float, default=0.8)
-    p.add_argument(
-        "--streaming-chunk-len",
-        type=int,
-        default=0,
-        help="Chunk length for streaming inference (0 uses full sequence chunks).",
-    )
-    p.add_argument(
-        "--state-decay",
-        type=float,
-        default=0.05,
-        help="Decay factor for streaming state.",
-    )
-    p.add_argument(
-        "--state-decay-interval",
-        type=int,
-        default=256,
-        help="Apply state decay every N frames.",
-    )
-    p.add_argument(
-        "--state-reset-interval",
-        type=int,
-        default=0,
-        help="Reset streaming state every N frames (0 disables).",
-    )
-    p.add_argument(
-        "--curves-out",
-        type=Path,
-        help="Optional NPZ output for per-frame curves (MAE/stability/edge boil).",
-    )
-    p.add_argument("--per-seq-out", type=Path, help="Optional JSON output for per-sequence metrics.")
-    p.add_argument(
-        "--weight-by",
-        choices=["frames", "none"],
-        default="frames",
-        help="Weight summary metrics by frame count or treat sequences equally.",
-    )
-    if defaults:
-        p.set_defaults(**defaults)
-    return p.parse_args()
+    p.add_argument("--config", type=Path, required=True, help="YAML/JSON config file.")
+    args = p.parse_args()
+    cfg = dict(_DEFAULTS)
+    cfg.update(load_config(args.config))
+    if cfg.get("manifest") is not None:
+        cfg["manifest"] = Path(cfg["manifest"])
+    if cfg.get("checkpoint") is not None:
+        cfg["checkpoint"] = Path(cfg["checkpoint"])
+    if cfg.get("out") is not None:
+        cfg["out"] = Path(cfg["out"])
+    if cfg.get("out_dir") is not None:
+        cfg["out_dir"] = Path(cfg["out_dir"])
+    if cfg.get("curves_out") is not None:
+        cfg["curves_out"] = Path(cfg["curves_out"])
+    if cfg.get("per_seq_out") is not None:
+        cfg["per_seq_out"] = Path(cfg["per_seq_out"])
+    return argparse.Namespace(**cfg)
 
 
 def temporal_ema(rho: torch.Tensor, alpha: float) -> torch.Tensor:
@@ -1093,10 +1050,10 @@ def main() -> None:
     args = parse_args()
     if args.checkpoint is None:
         raise SystemExit("Provide --checkpoint (or set checkpoint in --config).")
-    if not args.seq_dir and not args.manifest:
-        raise SystemExit("Provide --seq-dir or --manifest.")
-    if args.manifest and args.curves_out:
-        raise SystemExit("--curves-out is only supported for single-sequence eval.")
+    if args.manifest is None:
+        raise SystemExit("Provide --manifest (or set manifest in --config).")
+    if args.curves_out:
+        raise SystemExit("--curves-out is not supported for manifest-driven eval.")
 
     device = torch.device(args.device)
     model_cfg = SSMRefinerConfig()
@@ -1112,25 +1069,8 @@ def main() -> None:
     model.eval()
 
     sequences: List[Tuple[SSMSequence, Optional[str]]] = []
-    if args.manifest:
-        for entry in _load_manifest(args.manifest):
-            sequences.append((_sequence_from_entry(entry), entry.get("dataset")))
-    else:
-        base = args.seq_dir
-        seq = SSMSequence(
-            name=base.name,
-            rgb_dir=base / "image",
-            depthpro_dir=base / "depthpro",
-            confidence_dir=base / "confidence",
-            dataset=None,
-            ssm_dir=(base / "ssm") if (base / "ssm").exists() else None,
-            geometry_dir=(base / "geometry") if (base / "geometry").exists() else None,
-            depth_gt_dir=(base / "depth") if (base / "depth").exists() else None,
-            K_path=(base / "K.npy") if (base / "K.npy").exists() else None,
-            poses_path=(base / "poses.npy") if (base / "poses.npy").exists() else None,
-            prefix="mono",
-        )
-        sequences.append((seq, None))
+    for entry in _load_manifest(args.manifest):
+        sequences.append((_sequence_from_entry(entry), entry.get("dataset")))
 
     per_seq: List[Dict[str, Any]] = []
     weights: List[float] = []

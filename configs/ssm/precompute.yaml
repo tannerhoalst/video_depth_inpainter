@@ -1,7 +1,4 @@
-root:
-  - /mnt/vrdata/depth_ground_truth/tartanairv2_prepared
-pattern: "*"
-workers: 4
+root: /mnt/vrdata/depth_ground_truth/tartanairv2_prepared
 prefix: mono
 confidence_subdir: pred
 rho_diff_scale: 0.1

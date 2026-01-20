@@ -7,13 +7,15 @@ Outputs (per frame t):
 - labels/{prefix}_covis_dist_XXXXXX.npy   : distance-to-boundary map d_covis
 - labels/{prefix}_e_u_XXXXXX.npy          : reprojection error proxy E_u
 - meta/{prefix}_sigma_rho.npy             : scalar σ_ρ used (same for all frames; saved once)
-- meta/{prefix}_u_scale.npy               : percentile scale for E_u normalization (saved once)
+- meta/{prefix}_u_scale.npy               : fixed scale for E_u normalization (saved once)
 
 Assumptions:
 - DepthPro depth maps were precomputed as {prefix}_depth_XXXXXX.npy.
 - GT depth available per frame.
 - Intrinsics fx, fy, cx, cy and baseline B are known.
 - Geometry maps stored as {prefix}_M_prev_XXXXXX.npy or m_covis_prev masks.
+Root mode expects the prepared layout:
+  <seq>/{image,depth,depthpro,geometry/} plus K.npy and baseline.txt.
 """
 
 import argparse
@@ -28,23 +30,22 @@ from tqdm import tqdm
 
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Precompute confidence supervision labels.")
-    p.add_argument("--rgb-dir", type=Path, required=True, help="Directory with RGB frames (png/jpg).")
-    p.add_argument("--depth-pro-dir", type=Path, required=True, help="Directory containing DepthPro npy files.")
-    p.add_argument("--gt-depth-dir", type=Path, required=True, help="Directory with GT depth files.")
-    p.add_argument("--mgt-dir", type=Path, help="Directory with m_gt masks (optional; otherwise computed from GT).")
-    p.add_argument("--mcovis-dir", type=Path, required=True, help="Directory with covisibility masks.")
-    p.add_argument("--mprev-dir", type=Path, help="Directory with M_prev maps (u_prev,v_prev,vflag).")
-    p.add_argument("--out-dir", type=Path, required=True, help="Root directory to write labels/ and meta/.")
+    p.add_argument(
+        "--root",
+        "--roots",
+        dest="roots",
+        type=Path,
+        nargs="+",
+        required=True,
+        help="Prepared dataset root(s) containing per-sequence folders.",
+    )
     p.add_argument("--prefix", default="mono", help="Filename prefix used in saved files.")
-
-    intr = p.add_mutually_exclusive_group(required=True)
-    intr.add_argument("--intrinsics-npy", type=Path, help="NPY/NPZ with 3x3 K.")
-    intr.add_argument("--fx", type=float, help="fx pixel focal length (requires fy/cx/cy).")
-    p.add_argument("--fy", type=float, help="fy pixel focal length.")
-    p.add_argument("--cx", type=float, help="Principal point cx.")
-    p.add_argument("--cy", type=float, help="Principal point cy.")
-
-    p.add_argument("--baseline", type=float, required=True, help="Baseline B in meters.")
+    p.add_argument(
+        "--baseline-default",
+        type=float,
+        default=0.065,
+        help="Fallback baseline B in meters when baseline.txt is missing.",
+    )
     p.add_argument("--delta-u-tol", type=float, default=1.5, help="Pixel reprojection tolerance δu_tol.")
     p.add_argument(
         "--lowres-factor",
@@ -77,20 +78,7 @@ def parse_args() -> argparse.Namespace:
         default=0.9,
         help="Quantile for inverse-depth edge threshold in covis boundary (0 disables).",
     )
-    p.add_argument(
-        "--u-scale-percentile",
-        type=float,
-        default=95.0,
-        help="Percentile for u_scale (e.g., 95).",
-    )
-    p.add_argument(
-        "--u-scale-max-samples",
-        type=int,
-        default=2_000_000,
-        help="Max E_u samples for u_scale estimation; <=0 uses all values.",
-    )
-    p.add_argument("--u-scale", type=float, help="Optional fixed u_scale value (skips percentile estimation).")
-    p.add_argument("--seed", type=int, default=0, help="Random seed for u_scale sampling.")
+    p.add_argument("--u-scale", type=float, help="Fixed u_scale value (required).")
     return p.parse_args()
 
 
@@ -123,18 +111,26 @@ def load_mask(path: Path) -> Optional[np.ndarray]:
     return arr.astype(np.uint8)
 
 
-def load_intrinsics(args: argparse.Namespace) -> np.ndarray:
-    if args.intrinsics_npy:
-        K = np.load(args.intrinsics_npy)
-        if K.shape == (3, 3):
-            return K.astype(np.float32)
-        if K.ndim == 3 and K.shape[0] == 1:
-            return K[0].astype(np.float32)
-        raise ValueError(f"Unexpected K shape {K.shape}")
-    req = [args.fx, args.fy, args.cx, args.cy]
-    if any(v is None for v in req):
-        raise ValueError("fx/fy/cx/cy must all be provided when not using --intrinsics-npy.")
-    return np.array([[args.fx, 0, args.cx], [0, args.fy, args.cy], [0, 0, 1]], dtype=np.float32)
+def load_intrinsics_file(path: Path) -> np.ndarray:
+    if not path.exists():
+        raise ValueError(f"Intrinsics file not found: {path}")
+    K = np.load(path)
+    if isinstance(K, np.lib.npyio.NpzFile):
+        K = K[list(K.files)[0]]
+    if K.ndim == 3 and K.shape[0] == 1:
+        K = K[0]
+    if K.shape != (3, 3):
+        raise ValueError(f"Expected intrinsics 3x3, got {K.shape} from {path}")
+    return K.astype(np.float32)
+
+
+def load_baseline(path: Path, default: float) -> float:
+    if not path.exists():
+        return float(default)
+    raw = path.read_text().strip().split()
+    if not raw:
+        raise ValueError(f"Baseline file is empty: {path}")
+    return float(raw[0])
 
 
 # -------- Label computation --------
@@ -256,13 +252,12 @@ def precompute_labels(
     covis_band_px: float = -1.0,
     covis_smooth_eps: float = 0.02,
     covis_depth_edge_quantile: float = 0.9,
-    u_scale_percentile: float = 95.0,
-    u_scale_max_samples: int = 2_000_000,
     u_scale: Optional[float] = None,
-    seed: int = 0,
     progress: Optional[tqdm] = None,
     progress_desc: Optional[str] = None,
 ) -> None:
+    if u_scale is None:
+        raise ValueError("u_scale is required; compute it once from training data and reuse it.")
     rgb_paths = list_rgb(rgb_dir)
     n = len(rgb_paths)
     K = _resolve_intrinsics(
@@ -296,13 +291,6 @@ def precompute_labels(
         candidate = mcovis_dir.parent / "maps"
         if candidate.exists():
             mprev_dir = candidate
-
-    collect_u_scale = u_scale is None
-    rng = np.random.default_rng(seed)
-    eu_samples: List[np.ndarray] = []
-    samples_per_frame: Optional[int] = None
-    if collect_u_scale and u_scale_max_samples > 0:
-        samples_per_frame = max(1, int(u_scale_max_samples) // max(1, n))
 
     if progress is None:
         desc = progress_desc or f"{rgb_dir.parent.name}"
@@ -395,63 +383,102 @@ def precompute_labels(
             np.save(labels_dir / f"{prefix}_covis_dist_{idx:06d}.npy", d_covis)
             np.save(labels_dir / f"{prefix}_e_u_{idx:06d}.npy", E_u.astype(np.float32))
 
-            if collect_u_scale:
-                valid_eu = E_u[m_gt > 0]
-                if valid_eu.size:
-                    if samples_per_frame is None:
-                        eu_samples.append(valid_eu.reshape(-1))
-                    else:
-                        flat = valid_eu.reshape(-1)
-                        if flat.size > samples_per_frame:
-                            take = rng.choice(flat.size, size=samples_per_frame, replace=False)
-                            eu_samples.append(flat[take])
-                        else:
-                            eu_samples.append(flat)
             if progress is not None:
                 progress.update(1)
     finally:
         if owns_progress:
             frame_iter.close()
 
-    if u_scale is not None:
-        u_scale_val = float(u_scale)
-    elif eu_samples:
-        all_eu = np.concatenate(eu_samples, axis=0)
-        u_scale_val = float(np.percentile(all_eu, u_scale_percentile))
-    else:
-        u_scale_val = 1.0
+    u_scale_val = float(u_scale)
     np.save(meta_dir / f"{prefix}_u_scale.npy", np.array([u_scale_val], dtype=np.float32))
 
 
 def main() -> None:
     args = parse_args()
-    precompute_labels(
-        rgb_dir=args.rgb_dir,
-        depth_pro_dir=args.depth_pro_dir,
-        gt_depth_dir=args.gt_depth_dir,
-        mcovis_dir=args.mcovis_dir,
-        mprev_dir=args.mprev_dir,
-        out_dir=args.out_dir,
-        baseline=float(args.baseline),
-        prefix=args.prefix,
-        mgt_dir=args.mgt_dir,
-        intrinsics_npy=args.intrinsics_npy,
-        fx=args.fx,
-        fy=args.fy,
-        cx=args.cx,
-        cy=args.cy,
-        delta_u_tol=args.delta_u_tol,
-        lowres_factor=args.lowres_factor,
-        strictness_scale=args.strictness_scale,
-        eps=args.eps,
-        covis_band_px=args.covis_band_px,
-        covis_smooth_eps=args.covis_smooth_eps,
-        covis_depth_edge_quantile=args.covis_depth_edge_quantile,
-        u_scale_percentile=args.u_scale_percentile,
-        u_scale_max_samples=args.u_scale_max_samples or 0,
-        u_scale=args.u_scale,
-        seed=args.seed,
-    )
+    if args.u_scale is None:
+        raise SystemExit("u_scale is required; compute it once from training data and pass --u-scale.")
+    failures: List[Tuple[str, str]] = []
+    total_sequences = 0
+    roots = [Path(r) for r in args.roots]
+
+    for root in roots:
+        seq_dirs = [p for p in sorted(root.iterdir()) if p.is_dir()]
+        if not seq_dirs:
+            failures.append((str(root), f"No sequence dirs under {root}"))
+            print(f"[error] No sequence dirs under {root}")
+            continue
+
+        seq_iter = tqdm(seq_dirs, desc=str(root), unit="seq", position=0, leave=True, dynamic_ncols=True)
+        for seq_dir in seq_iter:
+            seq_progress = tqdm(total=0, desc=seq_dir.name, unit="frame", position=1, leave=False, dynamic_ncols=True)
+            try:
+                rgb_dir = seq_dir / "image"
+                gt_depth_dir = seq_dir / "depth"
+                if not rgb_dir.exists() or not gt_depth_dir.exists():
+                    continue
+                total_sequences += 1
+
+                depth_pro_dir = seq_dir / "depthpro"
+                mcovis_dir = seq_dir / "geometry" / "masks"
+                mprev_dir = seq_dir / "geometry" / "maps"
+                intr_path = seq_dir / "K.npy"
+
+                missing = []
+                if not depth_pro_dir.exists():
+                    missing.append(str(depth_pro_dir))
+                if not mcovis_dir.exists():
+                    missing.append(str(mcovis_dir))
+                if not intr_path.exists():
+                    missing.append(str(intr_path))
+                if missing:
+                    failures.append((str(seq_dir), f"Missing: {', '.join(missing)}"))
+                    print(f"[error] {seq_dir}: missing {', '.join(missing)}")
+                    continue
+
+                mgt_dir = depth_pro_dir / "m_gt"
+                if not mgt_dir.exists():
+                    mgt_dir = None
+                if not mprev_dir.exists():
+                    mprev_dir = None
+
+                K = load_intrinsics_file(intr_path)
+                baseline = load_baseline(seq_dir / "baseline.txt", args.baseline_default)
+
+                precompute_labels(
+                    rgb_dir=rgb_dir,
+                    depth_pro_dir=depth_pro_dir,
+                    gt_depth_dir=gt_depth_dir,
+                    mcovis_dir=mcovis_dir,
+                    mprev_dir=mprev_dir,
+                    out_dir=seq_dir / "confidence",
+                    baseline=float(baseline),
+                    prefix=args.prefix,
+                    mgt_dir=mgt_dir,
+                    K=K,
+                    delta_u_tol=args.delta_u_tol,
+                    lowres_factor=args.lowres_factor,
+                    strictness_scale=args.strictness_scale,
+                    eps=args.eps,
+                    covis_band_px=args.covis_band_px,
+                    covis_smooth_eps=args.covis_smooth_eps,
+                    covis_depth_edge_quantile=args.covis_depth_edge_quantile,
+                    u_scale=args.u_scale,
+                    progress=seq_progress,
+                    progress_desc=f"{seq_dir.name}: labels",
+                )
+            except Exception as exc:  # noqa: BLE001
+                failures.append((str(seq_dir), repr(exc)))
+                print(f"[error] {seq_dir}: {exc}")
+            finally:
+                seq_progress.close()
+
+    if failures:
+        print(f"Finished with {len(failures)} failures (showing up to 20):")
+        for name, err in failures[:20]:
+            print(f"  - {name}: {err}")
+        raise SystemExit(1)
+
+    print(f"Finished preprocessing {total_sequences} sequences under {len(roots)} root(s)")
 
 
 if __name__ == "__main__":

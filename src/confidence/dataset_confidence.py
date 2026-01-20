@@ -169,7 +169,7 @@ class ConfidenceDataset(Dataset):
         return _to_tensor(arr, normalize_uint8=True)  # 3xHxW float in [0,1]
 
     def _load_invdepth(self, idx: int) -> torch.Tensor:
-        # Prefer explicit invdepth dir; fallback to depth dir / invdepth; else compute from depth.
+        # Prefer explicit invdepth dir; fallback to depth dir / invdepth.
         fname = f"{self.cfg.prefix}_invdepth_{idx:06d}.npy"
         if self.cfg.invdepth_dir:
             path = self.cfg.invdepth_dir / fname
@@ -182,15 +182,7 @@ class ConfidenceDataset(Dataset):
         if alt_path.exists():
             inv = np.load(alt_path).astype(np.float32)
             return _to_tensor(inv)
-
-        depth_path = self.cfg.depthpro_dir / f"{self.cfg.prefix}_depth_{idx:06d}.npy"
-        if not depth_path.exists():
-            raise FileNotFoundError(f"Missing invdepth and depth for frame {idx}: {depth_path}")
-        depth = np.load(depth_path).astype(np.float32)
-        inv = np.zeros_like(depth, dtype=np.float32)
-        valid = np.isfinite(depth) & (depth > 0)
-        inv[valid] = 1.0 / (depth[valid] + 1e-8)
-        return _to_tensor(inv)
+        raise FileNotFoundError(f"Missing invdepth for frame {idx}: {alt_path}")
 
     def _load_g_invdepth(self, idx: int) -> torch.Tensor:
         fname = f"{self.cfg.prefix}_g_invdepth_{idx:06d}.npy"
@@ -198,6 +190,7 @@ class ConfidenceDataset(Dataset):
             path = self.cfg.ginvdepth_dir / fname
             if path.exists():
                 return _to_tensor(np.load(path).astype(np.float32))
+            raise FileNotFoundError(f"Missing g_invdepth for frame {idx}: {path}")
         path = self.cfg.depthpro_dir / fname
         if not path.exists():
             raise FileNotFoundError(f"Missing g_invdepth for frame {idx}: {path}")
@@ -221,13 +214,12 @@ class ConfidenceDataset(Dataset):
         name: str = "m_gt",
         default_shape: Optional[Tuple[int, int]] = None,
     ) -> torch.Tensor:
-        if root:
-            path = root / f"{self.cfg.prefix}_{name}_{idx:06d}.npy"
-            if path.exists():
-                return _to_tensor(np.load(path).astype(np.float32))
-        if default_shape is None:
-            raise ValueError("default_shape must be provided when mask missing.")
-        return torch.ones(default_shape, dtype=torch.float32)
+        if root is None:
+            raise FileNotFoundError(f"Missing mask root for {name}; provide {name} directory.")
+        path = root / f"{self.cfg.prefix}_{name}_{idx:06d}.npy"
+        if not path.exists():
+            raise FileNotFoundError(f"Missing mask file {name} at {path}")
+        return _to_tensor(np.load(path).astype(np.float32))
 
     def _load_intrinsics(self) -> np.ndarray:
         if self.cfg.intrinsics_path:
@@ -269,6 +261,6 @@ class ConfidenceDataset(Dataset):
         if meta_path.exists():
             arr = np.load(meta_path)
             return float(arr.reshape(-1)[0])
-        return 1.0
+        raise FileNotFoundError("u_scale not found; provide u_scale_path or u_scale_value.")
 
 __all__ = ["ConfidenceDataset", "ConfidenceDatasetConfig"]

@@ -65,14 +65,7 @@ def _load_invdepth(depthpro_dir: Path, prefix: str, idx: int) -> torch.Tensor:
     if inv_path.exists():
         inv = np.load(inv_path).astype(np.float32)
         return torch.from_numpy(inv)
-    depth_path = depthpro_dir / f"{prefix}_depth_{idx:06d}.npy"
-    if not depth_path.exists():
-        raise FileNotFoundError(f"Missing DepthPro depth: {depth_path}")
-    depth = _load_depth(depth_path)
-    inv = np.zeros_like(depth, dtype=np.float32)
-    valid = np.isfinite(depth) & (depth > 0)
-    inv[valid] = 1.0 / (depth[valid] + 1e-8)
-    return torch.from_numpy(inv)
+    raise FileNotFoundError(f"Missing DepthPro invdepth: {inv_path}")
 
 
 def _load_g_invdepth(depthpro_dir: Path, prefix: str, idx: int) -> torch.Tensor:
@@ -122,8 +115,6 @@ def _save_outputs(
     prefix: str,
     frame_idx: int,
     outputs: Dict[str, torch.Tensor],
-    *,
-    skip_existing: bool,
 ) -> None:
     paths = {
         "c_depth": out_dir / f"{prefix}_c_depth_{frame_idx:06d}.npy",
@@ -132,8 +123,6 @@ def _save_outputs(
         "c_covis_sharp": out_dir / f"{prefix}_c_covis_sharp_{frame_idx:06d}.npy",
         "e_u": out_dir / f"{prefix}_e_u_{frame_idx:06d}.npy",
     }
-    if skip_existing and all(p.exists() for p in paths.values()):
-        return
     for key, path in paths.items():
         value = outputs[key].float().detach().cpu().numpy().astype(np.float32)
         np.save(path, value)
@@ -250,7 +239,6 @@ def _process_sequence(
                 spec.prefix,
                 frame_idx,
                 outputs,
-                skip_existing=bool(args.skip_existing),
             )
         pending_feats.clear()
         pending_ids.clear()
@@ -313,7 +301,6 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--local-norm-ksize", type=int, default=5)
     p.add_argument("--batch-size", type=int, default=1)
     p.add_argument("--max-frames", type=int, default=0)
-    p.add_argument("--skip-existing", action="store_true")
     p.add_argument("--eu-log-eps", type=float, default=1e-3)
     p.add_argument("--covis-sharp-beta", type=float, default=0.5)
     return p.parse_args()

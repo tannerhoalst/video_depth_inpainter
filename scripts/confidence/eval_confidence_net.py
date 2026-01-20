@@ -35,18 +35,6 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--config", type=Path, help="Optional YAML/JSON config.")
     p.add_argument("--ckpt", type=Path, help="Checkpoint to evaluate.")
     p.add_argument("--manifest", type=Path, help="Manifest for multi-sequence evaluation.")
-    p.add_argument("--rgb-dir", type=Path)
-    p.add_argument("--depthpro-dir", type=Path)
-    p.add_argument("--labels-dir", type=Path)
-    p.add_argument("--invdepth-dir", type=Path)
-    p.add_argument("--mgt-dir", type=Path)
-    p.add_argument("--mcovis-dir", type=Path)
-    p.add_argument("--intrinsics-npy", type=Path)
-    p.add_argument("--fx", type=float)
-    p.add_argument("--fy", type=float)
-    p.add_argument("--cx", type=float)
-    p.add_argument("--cy", type=float)
-    p.add_argument("--baseline", type=float)
     p.add_argument("--u-scale-path", type=Path, help="Optional u_scale path (overrides labels/meta).")
     p.add_argument("--u-scale", type=float, help="Optional fixed u_scale value (overrides labels/meta).")
     p.add_argument("--rho-scale", type=float, default=2.0)
@@ -114,44 +102,6 @@ def _file_sha256(path: Optional[Path]) -> Optional[str]:
         for chunk in iter(lambda: fh.read(1024 * 1024), b""):
             h.update(chunk)
     return h.hexdigest()
-
-
-def _validate_single_dataset_args(args: argparse.Namespace) -> None:
-    missing = []
-    for name in ("rgb_dir", "depthpro_dir", "labels_dir", "baseline"):
-        if getattr(args, name) is None:
-            missing.append("--" + name.replace("_", "-"))
-    if missing:
-        raise SystemExit(
-            "Missing required args for single-dataset eval: "
-            + ", ".join(missing)
-            + " (or provide --manifest)."
-        )
-
-
-def _create_dataset(args: argparse.Namespace) -> ConfidenceDataset:
-    _validate_single_dataset_args(args)
-    intrinsics = None
-    if args.intrinsics_npy is None:
-        intrinsics = (args.fx, args.fy, args.cx, args.cy)
-    cfg = ConfidenceDatasetConfig(
-        rgb_dir=args.rgb_dir,
-        depthpro_dir=args.depthpro_dir,
-        labels_dir=args.labels_dir,
-        baseline=args.baseline,
-        intrinsics=intrinsics,
-        intrinsics_path=args.intrinsics_npy,
-        invdepth_dir=args.invdepth_dir,
-        mgt_dir=args.mgt_dir,
-        mcovis_dir=args.mcovis_dir,
-        rho_scale=args.rho_scale,
-        lowres_factor=args.lowres_factor,
-        u_scale_path=args.u_scale_path,
-        u_scale_value=args.u_scale,
-        include_rgb_seq=True,
-        include_inv_seq=True,
-    )
-    return ConfidenceDataset(cfg)
 
 
 def _create_multi_dataset(args: argparse.Namespace) -> MultiSequenceConfidenceDataset:
@@ -488,28 +438,20 @@ def main() -> None:
     args = parse_args()
     if args.ckpt is None:
         raise SystemExit("Provide --ckpt (or set ckpt in --config).")
+    if args.manifest is None:
+        raise SystemExit("Provide --manifest (or set manifest in --config).")
     device = torch.device(args.device if torch.cuda.is_available() else "cpu")
     dtype_map = {"fp32": torch.float32, "bf16": torch.bfloat16, "fp16": torch.float16}
     amp_dtype = dtype_map[args.precision]
 
-    if args.manifest:
-        dataset = _create_multi_dataset(args)
-        loader = DataLoader(
-            dataset,
-            batch_size=args.batch_size,
-            shuffle=False,
-            num_workers=args.num_workers,
-            collate_fn=safe_collate,
-        )
-    else:
-        dataset = _create_dataset(args)
-        loader = DataLoader(
-            dataset,
-            batch_size=args.batch_size,
-            shuffle=False,
-            num_workers=args.num_workers,
-            collate_fn=safe_collate,
-        )
+    dataset = _create_multi_dataset(args)
+    loader = DataLoader(
+        dataset,
+        batch_size=args.batch_size,
+        shuffle=False,
+        num_workers=args.num_workers,
+        collate_fn=safe_collate,
+    )
 
     try:
         total_batches = len(loader)

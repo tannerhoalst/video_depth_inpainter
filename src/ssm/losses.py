@@ -151,6 +151,18 @@ def _upsample_weight(x: Optional[Tensor], size: Tuple[int, int]) -> Optional[Ten
     return x.reshape(bsz, time, height, width)
 
 
+def _warp_weight_from_r_warp(
+    r_warp_low: Optional[Tensor], size: Tuple[int, int], tau: float
+) -> Optional[Tensor]:
+    if r_warp_low is None:
+        return None
+    r_warp = _strip_channel(r_warp_low)
+    if r_warp is None:
+        return None
+    weight_low = torch.exp(-r_warp / max(tau, 1e-6))
+    return _upsample_weight(weight_low, size)
+
+
 def _normalize_err_u(err_u: Optional[Tensor], u_scale: Optional[Tensor]) -> Optional[Tensor]:
     if err_u is None:
         return None
@@ -158,7 +170,7 @@ def _normalize_err_u(err_u: Optional[Tensor], u_scale: Optional[Tensor]) -> Opti
     if err is None:
         return None
     if u_scale is None:
-        return torch.clamp(err, 0.0, 1.0)
+        raise ValueError("u_scale is required for err_u normalization.")
     scale = u_scale.to(device=err.device, dtype=err.dtype)
     if scale.dim() == 0:
         scale = scale.view(1, 1, 1, 1)
@@ -399,9 +411,9 @@ def loss_edge_static(
     g_rho_curr = g_rho[:, 1:]
 
     weight = vflag * m_edge[:, 1:]
-    r_warp_full = _upsample_weight(r_warp_low, g_rho.shape[-2:])
-    if r_warp_full is not None:
-        weight = weight * torch.exp(-r_warp_full[:, 1:] / max(cfg.tau_warp, 1e-6))
+    r_warp_weight = _warp_weight_from_r_warp(r_warp_low, g_rho.shape[-2:], cfg.tau_warp)
+    if r_warp_weight is not None:
+        weight = weight * r_warp_weight[:, 1:]
     if b_covis is not None:
         b_map = _strip_channel(b_covis)
         if b_map is not None:
@@ -428,9 +440,9 @@ def loss_flicker_mc(
     rho_prev_warp, vflag = _sample_prev_map(rho_prev, m_prev)
 
     weight = vflag
-    r_warp_full = _upsample_weight(r_warp_low, rho_final.shape[-2:])
-    if r_warp_full is not None:
-        weight = weight * torch.exp(-r_warp_full[:, 1:] / max(cfg.tau_warp, 1e-6))
+    r_warp_weight = _warp_weight_from_r_warp(r_warp_low, rho_final.shape[-2:], cfg.tau_warp)
+    if r_warp_weight is not None:
+        weight = weight * r_warp_weight[:, 1:]
     if b_covis is not None:
         b_map = _strip_channel(b_covis)
         if b_map is not None:

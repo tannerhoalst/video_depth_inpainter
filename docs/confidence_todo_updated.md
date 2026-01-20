@@ -346,7 +346,7 @@ Suggested start:
   - blur, noise
   - mild sharpening halos
 - Use temporally consistent augments across (t-1, t, t+1), with small per-frame exposure jitter.
-- Script: scripts/train_confidence_net.py (enable --augment)
+- Script: scripts/confidence/train_confidence_net.py (enable --augment)
 - Log grad_norm for confidence heads; watch for texture-copied confidence maps when tuning α and λ_smooth.
 
 ---

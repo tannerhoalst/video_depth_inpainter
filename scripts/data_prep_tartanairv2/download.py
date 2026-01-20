@@ -18,6 +18,8 @@ try:
 except ImportError:
     raise SystemExit("Error: Please install huggingface_hub (pip install huggingface_hub)")
 
+from confidence.config_io import load_config
+
 # --- V2 Repository ID ---
 REPO_ID = "theairlabcmu/tartanair2" 
 REPO_TYPE = "dataset"
@@ -29,18 +31,51 @@ class DownloadTask:
     path_in_repo: str
     size: int
 
-def parse_args():
+def _apply_config_defaults(parser: argparse.ArgumentParser, defaults: Dict[str, object]) -> None:
+    if not defaults:
+        return
+    valid = {action.dest for action in parser._actions}
+    unknown = sorted(set(defaults) - valid)
+    if unknown:
+        raise SystemExit(f"Unknown config keys: {', '.join(unknown)}")
+    parser.set_defaults(**defaults)
+
+
+def _ensure_path(value: object) -> Path:
+    if isinstance(value, Path):
+        return value
+    if value is None:
+        raise SystemExit("Missing required path value.")
+    return Path(value)
+
+
+def _split_csv(value: object) -> List[str]:
+    if value is None or value == "":
+        return []
+    if isinstance(value, (list, tuple)):
+        return [str(v).strip() for v in value if str(v).strip()]
+    if isinstance(value, str):
+        return [v.strip() for v in value.split(",") if v.strip()]
+    raise SystemExit(f"Expected string or list for CSV fields, got {type(value).__name__}")
+
+
+def parse_args() -> argparse.Namespace:
+    pre = argparse.ArgumentParser(add_help=False)
+    pre.add_argument("--config", type=Path, help="Optional YAML/JSON config.")
+    pre_args, _ = pre.parse_known_args()
+    defaults = load_config(pre_args.config)
+
     p = argparse.ArgumentParser(description="Direct download for TartanAir from Hugging Face.")
-    p.add_argument("--root", type=Path, required=True, help="Root directory to save data.")
-    p.add_argument("--env", type=str, required=True, help="Comma-separated environments (e.g. Office,Downtown).")
+    p.add_argument("--config", type=Path, help="Optional YAML/JSON config.")
+    p.add_argument("--root", type=Path, help="Root directory to save data.")
+    p.add_argument("--env", type=str, help="Comma-separated environments (e.g. Office,Downtown).")
     p.add_argument("--difficulty", type=str, default="easy", help="Comma-separated: easy, hard.")
     p.add_argument("--modalities", type=str, default="image,depth", help="Comma-separated: image, depth, flow, etc.")
     p.add_argument("--cameras", type=str, default="lcam_front", help="Comma-separated: lcam_front, lcam_right, etc.")
     p.add_argument("--num-workers", type=int, default=4, help="Number of parallel downloads.")
     p.add_argument("--keep-zips", action="store_true", help="Keep zip files after extraction.")
-    # Legacy flags
-    p.add_argument("--source", type=str, default="huggingface", help="Ignored.")
-    p.add_argument("--config", type=str, help="Ignored.")
+    # No legacy flags: keep CLI strict.
+    _apply_config_defaults(p, defaults)
     return p.parse_args()
 
 def get_target_filenames(modalities: List[str], cameras: List[str]) -> Set[str]:
@@ -167,11 +202,16 @@ def _worker_loop(
 
 def main():
     args = parse_args()
-    
-    envs = [e.strip() for e in args.env.split(",") if e.strip()]
-    diffs = [d.strip() for d in args.difficulty.split(",") if d.strip()]
-    mods = [m.strip() for m in args.modalities.split(",") if m.strip()]
-    cams = [c.strip() for c in args.cameras.split(",") if c.strip()]
+    if args.root is None:
+        raise SystemExit("Provide --root (or set root in --config).")
+    args.root = _ensure_path(args.root)
+
+    envs = _split_csv(args.env)
+    if not envs:
+        raise SystemExit("Provide --env (or set env in --config).")
+    diffs = _split_csv(args.difficulty)
+    mods = _split_csv(args.modalities)
+    cams = _split_csv(args.cameras)
     
     targets = get_target_filenames(mods, cams)
     download_tasks = []

@@ -1,0 +1,20 @@
+tartanair_root: /mnt/vrdata/depth_ground_truth/tartanairv2
+out_root: /mnt/vrdata/depth_ground_truth/tartanairv2_prepared
+env:
+  - AbandonedFactory
+  - AmericanDiner
+  - AmusementPark
+  - ArchVizTinyHouseDay
+  - CarWelding
+  - ConstructionSite
+  - CyberPunkDowntown
+  - DesertGasStation
+  - Downtown
+  - HongKong
+  - Office
+  - OldBrickHouseDay
+difficulty: easy
+camera_name: lcam_front
+stride: 1
+workers: 4
+baseline: 0.065

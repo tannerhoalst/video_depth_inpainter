@@ -129,7 +129,7 @@ can you help me implement these changes to the codebase (specifically the confid
   - configs/confidence/manifest.yaml: drop Hypersim paths; keep only TartanAir v2 root/splits/baseline.
   - configs/confidence/train.yaml: point to TartanAir v2 manifest only; remove dataset_weights; add lambda_boundary and boundary‑weight defaults.
   - configs/confidence/calibrate.yaml: use TartanAir v2 val manifest.
-  - scripts/build_confidence_manifest.py: remove Hypersim CLI args and split logic; keep only TartanAir v2.
+  - scripts/confidence/build_confidence_manifest.py: remove Hypersim CLI args and split logic; keep only TartanAir v2.
       - Functions: parse_args, _sequence_entry, collect*, main.
   - scripts/build_stage_manifests.py: delete (Hypersim‑only).
   - src/confidence/data/init.py: remove Hypersim exports and alias.
@@ -168,7 +168,7 @@ can you help me implement these changes to the codebase (specifically the confid
   - src/confidence/network/confidence_net.py:
       - Add head_boundary and return b_covis.
       - Keep in_channels=10.
-  - scripts/train_confidence_net.py:
+  - scripts/confidence/train_confidence_net.py:
       - Add weighted covis loss (w_class, w_bnd) using m_covis_prev + d_covis.
       - Add boundary loss (L_boundary) using b_covis.
       - Add CLI/config for lambda_boundary, w_pos, λ, σ.
@@ -178,7 +178,7 @@ can you help me implement these changes to the codebase (specifically the confid
   - scripts/confidence/eval_confidence_net.py:
       - Add boundary head eval (F1 / precision / recall vs b*_covis).
       - Evaluate c_covis_sharp for warp gating.
-  - scripts/ssm/precompute_ssm_inputs.py and src/ssm/precompute_inputs.py:
+  - src/ssm/precompute_inputs.py:
       - Load c_covis_sharp instead of c_covis.
 
   ———
@@ -229,7 +229,7 @@ can you help me implement these changes to the codebase (specifically the ssm mo
 
   Configs / manifests
 
-  - configs/ssm/train.yaml and configs/ssm/train_tuned.yaml: add lambda_flicker + flicker weight params (τ_warp, β, γ, w_max); ensure confidence_subdir points to sharpened covis outputs; add stride/
+  - configs/ssm/train.yaml: add lambda_flicker + flicker weight params (τ_warp, β, γ, w_max); ensure confidence_subdir points to sharpened covis outputs; add stride/
     low_res_factor notes.
   - configs/ssm/eval.yaml: compute c_final from c_covis_sharp (eval uses sharpened covis in gating).
   - manifests/ssm/*: prune to TartanAir‑only manifests.
@@ -243,7 +243,7 @@ can you help me implement these changes to the codebase (specifically the ssm mo
       - include M_prev + b_covis in batch dict.
       - downsample ĉ_depth_low with avg‑pool; ĉ_covis_low with min‑pool.
   - src/ssm/training.py: pass M_prev + b_covis into loss computation (no model input changes needed).
-  - scripts/ssm/precompute_ssm_inputs.py and src/ssm/precompute_inputs.py:
+  - src/ssm/precompute_inputs.py:
       - ensure any flicker precompute uses c_covis_sharp.
       - keep r_warp_low as canonical weighting field.
 
@@ -299,7 +299,7 @@ can you help me implement these changes to the codebase (specifically the ssm mo
      Files: src/ssm/data.py, configs/ssm/train*.yaml.
   7. Precompute updates
      Ensure SSM precompute uses c_covis_sharp and matches new inputs.
-     Files: scripts/ssm/precompute_ssm_inputs.py, src/ssm/precompute_inputs.py.
+     Files: src/ssm/precompute_inputs.py.
   8. Stage 1/2 training schedule
      Hard‑code state decay + keyframe anchoring defaults in configs.
      Files: configs/ssm/train*.yaml, scripts/ssm/train_ssm_refiner_streaming.py.
@@ -307,23 +307,6 @@ can you help me implement these changes to the codebase (specifically the ssm mo
 ___________________________________________________________________________
 
 
-  1) M_prev / m_covis_prev must align with r_warp_low (same geometry + sampling)
-  These three signals are used together to decide where flicker should be penalized:
-
-  - M_prev tells you which pixel in t−1 corresponds to pixel in t.
-  - m_covis_prev is the validity mask from that correspondence.
-  - r_warp_low tells you how much the DepthPro geometry disagrees with the warp (parallax/occlusion).
-
-  If they’re built at different resolutions or with different intrinsics/sampling, then:
-
-  - M_prev might say “valid”, but r_warp_low might still be large because it’s computed on a mismatched grid.
-  - That means your flicker loss weights will contradict each other (validity says “trust”, r_warp says “don’t trust”).
-
-  Consequence: The loss becomes noisy and the model can’t learn consistent smoothing.
-  Fix: Use consistent intrinsics + bilinear sampling, and if r_warp_low is low‑res, either:
-
-  - compute M_prev at the same low‑res grid, or
-  - upsample r_warp_low to match full‑res before weighting.
 
   ———
 

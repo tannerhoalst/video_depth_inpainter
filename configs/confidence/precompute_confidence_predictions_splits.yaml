@@ -1,0 +1,16 @@
+manifest_template: manifests/ssm/tartanair_ssm_{split}.json
+splits:
+  - train
+  - val
+  - test
+out_subdir: pred
+ckpt: checkpoints/confidence/confnet_epoch004.pt
+calibration: calibrations/confidence.json
+device: cuda
+precision: auto
+rho_scale: 2.0
+local_norm_ksize: 5
+batch_size: 1
+max_frames: 0
+eu_log_eps: 0.001
+covis_sharp_beta: 0.5

@@ -194,9 +194,6 @@ class RealStereoClipDataset(Dataset):
         subdir = self.cfg.depth_subdir if self.cfg.depth_source == "ssm" else self.cfg.depthpro_subdir
         fname = f"{self.cfg.confidence_prefix}_depth_{idx:06d}.npy"
         path = seq_dir / subdir / fname
-        if not path.exists() and self.cfg.depth_source == "ssm":
-            fallback = seq_dir / self.cfg.depthpro_subdir / fname
-            path = fallback if fallback.exists() else path
         if not path.exists():
             raise FileNotFoundError(f"Missing depth map at {path}")
         return _to_tensor(_load_depth(path))

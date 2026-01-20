@@ -6,15 +6,25 @@ import torch
 from torch import Tensor
 
 
-def scale_intrinsics(K: Tensor, scale_y: float, scale_x: float) -> Tensor:
-    """Scale intrinsics for resized images."""
+def scale_intrinsics(
+    K: Tensor, scale_y: float, scale_x: float, *, align_corners: bool = True
+) -> Tensor:
+    """Scale intrinsics for resized images.
+
+    When align_corners=False, include the half-pixel shift used by PyTorch's
+    bilinear resize to keep grid centers consistent across scales.
+    """
     if K.ndim == 2:
         K = K.unsqueeze(0)
     K = K.clone()
     K[:, 0, 0] *= scale_x
     K[:, 1, 1] *= scale_y
-    K[:, 0, 2] *= scale_x
-    K[:, 1, 2] *= scale_y
+    if align_corners:
+        K[:, 0, 2] *= scale_x
+        K[:, 1, 2] *= scale_y
+    else:
+        K[:, 0, 2] = (K[:, 0, 2] + 0.5) * scale_x - 0.5
+        K[:, 1, 2] = (K[:, 1, 2] + 0.5) * scale_y - 0.5
     return K
 
 
@@ -66,7 +76,7 @@ def forward_warp(
     if (out_h, out_w) != (height, width):
         scale_y = out_h / float(height)
         scale_x = out_w / float(width)
-        K = scale_intrinsics(K, scale_y=scale_y, scale_x=scale_x)
+        K = scale_intrinsics(K, scale_y=scale_y, scale_x=scale_x, align_corners=False)
 
     device = depth_prev.device
     dtype = depth_prev.dtype

@@ -284,7 +284,7 @@ Augment RGB before computing Y/gY/Y_diffs:
 - blur, noise
 - mild sharpening halos
 Use temporally consistent augments across (t-1, t, t+1), with small per-frame exposure jitter.
-Script: scripts/train_confidence_net.py (enable --augment)
+Script: scripts/confidence/train_confidence_net.py (enable --augment)
 
 ---
 

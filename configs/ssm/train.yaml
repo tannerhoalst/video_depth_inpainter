@@ -7,13 +7,20 @@ amp: true
 amp_dtype: bf16
 use_precomputed_ssm: true
 corrupt_inputs: true
-corruption_seed: 0
 state_dropout_prob: 0.1
 save_dir: checkpoints/ssm
 seed: 0
 confidence_subdir: pred
-# stride/low_res_factor: default 8; drop to 4 only if upsampled edges blur
-low_res_factor: 8
+# stride/low_res_factor: default 4 to match confidence low-res pack
+low_res_factor: 4
+lambda_temp: 4.0
+lambda_anchor: 0.3
+lambda_res_gate: 0.1
+lambda_drift: 0.1
+lambda_smooth: 0.1
+lambda_edge_align: 0.1
+lambda_edge_static: 0.5
+lambda_static: 4.0
 lambda_flicker: 1.0
 tau_warp: 0.02
 beta: 0.5

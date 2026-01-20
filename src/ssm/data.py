@@ -299,22 +299,15 @@ class SSMClipDataset(Dataset):
         if inv_path.exists():
             inv = np.load(inv_path).astype(np.float32)
             return _to_tensor(inv)
-        depth_path = self.depthpro_dir / f"{self.seq.prefix}_depth_{idx:06d}.npy"
-        if not depth_path.exists():
-            raise FileNotFoundError(f"Missing DepthPro depth: {depth_path}")
-        depth = _load_depth(depth_path)
-        inv = np.zeros_like(depth, dtype=np.float32)
-        valid = np.isfinite(depth) & (depth > 0)
-        inv[valid] = 1.0 / (depth[valid] + 1e-8)
-        return _to_tensor(inv)
+        raise FileNotFoundError(f"Missing DepthPro invdepth: {inv_path}")
 
     def _load_conf(self, name: str, idx: int) -> torch.Tensor:
         path = self.conf_dir / f"{self.cfg.confidence_prefix}_{name}_{idx:06d}.npy"
-        if not path.exists() and name == "c_covis_sharp":
-            path = self.conf_dir / f"{self.cfg.confidence_prefix}_c_covis_{idx:06d}.npy"
-        if not path.exists() and name == "b_covis":
-            path = self.conf_dir / f"{self.cfg.confidence_prefix}_covis_boundary_{idx:06d}.npy"
         if not path.exists():
+            if name == "c_covis_sharp":
+                raise FileNotFoundError(
+                    f"Missing confidence map {name} at {path}. Generate c_covis_sharp outputs to avoid raw c_covis."
+                )
             raise FileNotFoundError(f"Missing confidence map {name} at {path}")
         return _to_tensor(np.load(path).astype(np.float32))
 
@@ -341,12 +334,12 @@ class SSMClipDataset(Dataset):
 
     def _load_m_gt(self, idx: int, shape: Tuple[int, int]) -> torch.Tensor:
         if self.seq.depth_gt_dir is None:
-            return torch.ones(shape, dtype=torch.float32)
+            raise FileNotFoundError("depth_gt_dir is required for m_gt.")
         m_dir = self.depthpro_dir / "m_gt"
         path = m_dir / f"{self.seq.prefix}_m_gt_{idx:06d}.npy"
-        if path.exists():
-            return _to_tensor(np.load(path).astype(np.float32))
-        return torch.ones(shape, dtype=torch.float32)
+        if not path.exists():
+            raise FileNotFoundError(f"Missing m_gt at {path}")
+        return _to_tensor(np.load(path).astype(np.float32))
 
     def _load_m_covis_prev(self, idx: int, shape: Tuple[int, int]) -> torch.Tensor:
         if self.geometry_dir is None:
@@ -393,7 +386,7 @@ class SSMClipDataset(Dataset):
         if path.exists():
             arr = np.load(path)
             return float(arr.reshape(-1)[0])
-        return None
+        raise FileNotFoundError(f"Missing u_scale at {path}")
 
     def _resolve_f_flicker(
         self,
@@ -507,7 +500,7 @@ class SSMClipDataset(Dataset):
         if (height_low, width_low) != (height, width):
             scale_y = height_low / float(height)
             scale_x = width_low / float(width)
-            K = scale_intrinsics(K, scale_y=scale_y, scale_x=scale_x)
+            K = scale_intrinsics(K, scale_y=scale_y, scale_x=scale_x, align_corners=False)
         poses = torch.from_numpy(self.poses[ids]).float()
         for t in range(1, len(ids)):
             T_prev_to_curr = relative_transform(poses[t - 1], poses[t])

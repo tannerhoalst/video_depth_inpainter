@@ -1,7 +1,5 @@
 roots:
   - /mnt/vrdata/depth_ground_truth/tartanairv2_prepared
-pattern: "*"
-workers: 4
 prefix: mono
 baseline_default: 0.065
 delta_u_tol: 1.5
@@ -10,11 +8,10 @@ strictness_scale: 1.0
 covis_band_px: -1
 covis_smooth_eps: 0.02
 covis_depth_edge_quantile: 0.9
-u_scale_percentile: 95
-u_scale_max_samples: 2000000
-seed: 0
+u_scale: 1.0  # set from scripts/confidence/compute_u_scale.py output
 gpu_id: 0
 precision: auto
+skip_depthpro: true
 occlusion_tol: 0.0
 min_depth: 0.0001
 eps: 1e-8

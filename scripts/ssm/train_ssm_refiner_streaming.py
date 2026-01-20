@@ -28,92 +28,65 @@ from ssm.training import build_inputs_from_batch, _detach_state
 from ssm.config_io import load_config
 
 
-def parse_args() -> argparse.Namespace:
-    pre = argparse.ArgumentParser(add_help=False)
-    pre.add_argument("--config", type=Path, help="Optional YAML/JSON config.")
-    pre_args, _ = pre.parse_known_args()
-    defaults = load_config(pre_args.config)
-    loss_defaults = SSMLossConfig()
-    model_defaults = SSMRefinerConfig()
+_MODEL_DEFAULTS = SSMRefinerConfig()
+_LOSS_DEFAULTS = SSMLossConfig()
+_DEFAULTS = {
+    "manifest": None,
+    "epochs": 5,
+    "batch_size": 1,
+    "lr": 2e-4,
+    "chunk_len": 0,
+    "amp": False,
+    "amp_dtype": "bf16",
+    "save_dir": Path("checkpoints/ssm"),
+    "device": "cuda" if torch.cuda.is_available() else "cpu",
+    "no_checkpoint_temporal": False,
+    "low_res_factor": _MODEL_DEFAULTS.low_res_factor,
+    "confidence_subdir": "labels",
+    "confidence_prefix": "mono",
+    "use_precomputed_ssm": False,
+    "r_warp_downsample": "bilinear",
+    "r_warp_percentile": 0.9,
+    "r_warp_multiscale_pool": "max_pool",
+    "corrupt_inputs": False,
+    "corrupt_scale_std": 0.05,
+    "corrupt_bias_std": 0.02,
+    "corrupt_edge_std": 0.02,
+    "corrupt_breathing_std": 0.02,
+    "state_dropout_prob": 0.0,
+    "seed": 0,
+    "lambda_temp": _LOSS_DEFAULTS.lambda_temp,
+    "lambda_anchor": _LOSS_DEFAULTS.lambda_anchor,
+    "lambda_res_gate": _LOSS_DEFAULTS.lambda_res_gate,
+    "lambda_drift": _LOSS_DEFAULTS.lambda_drift,
+    "lambda_smooth": _LOSS_DEFAULTS.lambda_smooth,
+    "lambda_edge_align": _LOSS_DEFAULTS.lambda_edge_align,
+    "lambda_edge_static": _LOSS_DEFAULTS.lambda_edge_static,
+    "lambda_static": _LOSS_DEFAULTS.lambda_static,
+    "lambda_flicker": _LOSS_DEFAULTS.lambda_flicker,
+    "tau_warp": _LOSS_DEFAULTS.tau_warp,
+    "beta": _LOSS_DEFAULTS.beta,
+    "gamma": _LOSS_DEFAULTS.gamma,
+    "w_max": _LOSS_DEFAULTS.w_max,
+}
 
+
+def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Train the VideoMamba SSM refiner (streaming).")
-    p.add_argument("--config", type=Path, help="Optional YAML/JSON config.")
-    p.add_argument("--manifest", type=Path, help="JSON manifest with per-sequence entries.")
-    p.add_argument("--seq-dir", type=Path, help="Single sequence root (alternative to manifest).")
-    p.add_argument("--epochs", type=int, default=5)
-    p.add_argument("--batch-size", type=int, default=1)
-    p.add_argument("--lr", type=float, default=2e-4)
-    p.add_argument(
-        "--chunk-len",
-        type=int,
-        default=0,
-        help="Chunk length for truncated BPTT inside each window (0 disables).",
-    )
-    p.add_argument("--amp", action="store_true", help="Enable automatic mixed precision.")
-    p.add_argument(
-        "--amp-dtype",
-        choices=["fp16", "bf16"],
-        default="bf16",
-        help="AMP dtype to use when --amp is set.",
-    )
-    p.add_argument("--save-dir", type=Path, default=Path("checkpoints/ssm"))
-    p.add_argument("--device", type=str, default="cuda" if torch.cuda.is_available() else "cpu")
-    p.add_argument(
-        "--no-checkpoint-temporal",
-        action="store_true",
-        help="Disable temporal-core checkpointing (enabled by default).",
-    )
-    p.add_argument(
-        "--low-res-factor",
-        type=int,
-        default=model_defaults.low_res_factor,
-        help="Low-res stride factor (default: 8; drop to 4 only if edges blur).",
-    )
-    p.add_argument("--confidence-subdir", default="labels")
-    p.add_argument("--confidence-prefix", default="mono")
-    p.add_argument("--use-precomputed-ssm", action="store_true", help="Load r_warp/f_flicker from seq/ssm.")
-    p.add_argument(
-        "--r-warp-downsample",
-        choices=["bilinear", "max_pool", "percentile", "multiscale"],
-        default="bilinear",
-        help="Downsample mode for r_warp when computing low-res inputs.",
-    )
-    p.add_argument(
-        "--r-warp-percentile",
-        type=float,
-        default=0.9,
-        help="Percentile for r_warp pooling when using percentile modes.",
-    )
-    p.add_argument(
-        "--r-warp-multiscale-pool",
-        choices=["max_pool", "percentile"],
-        default="max_pool",
-        help="Pooling mode used for full-res r_warp in multiscale mode.",
-    )
-    p.add_argument("--corrupt-inputs", action="store_true")
-    p.add_argument("--corruption-seed", type=int)
-    p.add_argument("--corrupt-scale-std", type=float, default=0.05)
-    p.add_argument("--corrupt-bias-std", type=float, default=0.02)
-    p.add_argument("--corrupt-edge-std", type=float, default=0.02)
-    p.add_argument("--corrupt-breathing-std", type=float, default=0.02)
-    p.add_argument("--state-dropout-prob", type=float, default=0.0)
-    p.add_argument("--seed", type=int, help="Random seed for reproducibility.")
-    p.add_argument("--lambda-temp", type=float, default=loss_defaults.lambda_temp)
-    p.add_argument("--lambda-anchor", type=float, default=loss_defaults.lambda_anchor)
-    p.add_argument("--lambda-res-gate", type=float, default=loss_defaults.lambda_res_gate)
-    p.add_argument("--lambda-drift", type=float, default=loss_defaults.lambda_drift)
-    p.add_argument("--lambda-smooth", type=float, default=loss_defaults.lambda_smooth)
-    p.add_argument("--lambda-edge-align", type=float, default=loss_defaults.lambda_edge_align)
-    p.add_argument("--lambda-edge-static", type=float, default=loss_defaults.lambda_edge_static)
-    p.add_argument("--lambda-static", type=float, default=loss_defaults.lambda_static)
-    p.add_argument("--lambda-flicker", type=float, default=loss_defaults.lambda_flicker)
-    p.add_argument("--tau-warp", type=float, default=loss_defaults.tau_warp)
-    p.add_argument("--beta", type=float, default=loss_defaults.beta)
-    p.add_argument("--gamma", type=float, default=loss_defaults.gamma)
-    p.add_argument("--w-max", type=float, default=loss_defaults.w_max)
-    if defaults:
-        p.set_defaults(**defaults)
-    return p.parse_args()
+    p.add_argument("--config", type=Path, required=True, help="YAML/JSON config file.")
+    p.add_argument("--seed", type=int, help="Optional seed override (default: 0).")
+    args = p.parse_args()
+    cfg = dict(_DEFAULTS)
+    cfg.update(load_config(args.config))
+    if args.seed is not None:
+        cfg["seed"] = int(args.seed)
+    if cfg.get("seed") is None:
+        cfg["seed"] = 0
+    if cfg.get("manifest") is not None:
+        cfg["manifest"] = Path(cfg["manifest"])
+    if cfg.get("save_dir") is not None:
+        cfg["save_dir"] = Path(cfg["save_dir"])
+    return argparse.Namespace(**cfg)
 
 
 def _load_manifest(path: Path) -> List[Dict[str, str]]:
@@ -125,47 +98,26 @@ def _load_manifest(path: Path) -> List[Dict[str, str]]:
 
 
 def _build_sequences(args: argparse.Namespace) -> List[SSMSequence]:
-    if args.manifest:
-        seqs = []
-        for entry in _load_manifest(args.manifest):
-            seqs.append(
-                SSMSequence(
-                    name=entry["name"],
-                    rgb_dir=Path(entry["rgb_dir"]),
-                    depthpro_dir=Path(entry["depthpro_dir"]),
-                    confidence_dir=Path(
-                        entry.get("confidence_dir", Path(entry["depthpro_dir"]).parent / "confidence")
-                    ),
-                    dataset=entry.get("dataset"),
-                    ssm_dir=Path(entry["ssm_dir"]) if entry.get("ssm_dir") else None,
-                    geometry_dir=Path(
-                        entry.get("geometry_dir", Path(entry["depthpro_dir"]).parent / "geometry")
-                    ),
-                    depth_gt_dir=Path(entry.get("depth_gt_dir", Path(entry["depthpro_dir"]).parent / "depth")),
-                    K_path=Path(entry.get("K_path", Path(entry["depthpro_dir"]).parent / "K.npy")),
-                    poses_path=Path(entry.get("poses_path", Path(entry["depthpro_dir"]).parent / "poses.npy")),
-                    prefix=entry.get("prefix", "mono"),
-                )
-            )
-        return seqs
-    if args.seq_dir:
-        base = args.seq_dir
-        return [
+    if not args.manifest:
+        raise SystemExit("Provide manifest in the config.")
+    seqs = []
+    for entry in _load_manifest(args.manifest):
+        seqs.append(
             SSMSequence(
-                name=base.name,
-                rgb_dir=base / "image",
-                depthpro_dir=base / "depthpro",
-                confidence_dir=base / "confidence",
-                dataset=None,
-                ssm_dir=base / "ssm",
-                geometry_dir=base / "geometry",
-                depth_gt_dir=base / "depth",
-                K_path=base / "K.npy",
-                poses_path=base / "poses.npy",
-                prefix="mono",
+                name=entry["name"],
+                rgb_dir=Path(entry["rgb_dir"]),
+                depthpro_dir=Path(entry["depthpro_dir"]),
+                confidence_dir=Path(entry.get("confidence_dir", Path(entry["depthpro_dir"]).parent / "confidence")),
+                dataset=entry.get("dataset"),
+                ssm_dir=Path(entry["ssm_dir"]) if entry.get("ssm_dir") else None,
+                geometry_dir=Path(entry.get("geometry_dir", Path(entry["depthpro_dir"]).parent / "geometry")),
+                depth_gt_dir=Path(entry.get("depth_gt_dir", Path(entry["depthpro_dir"]).parent / "depth")),
+                K_path=Path(entry.get("K_path", Path(entry["depthpro_dir"]).parent / "K.npy")),
+                poses_path=Path(entry.get("poses_path", Path(entry["depthpro_dir"]).parent / "poses.npy")),
+                prefix=entry.get("prefix", "mono"),
             )
-        ]
-    raise SystemExit("Provide --manifest or --seq-dir.")
+        )
+    return seqs
 
 
 def _slice_batch_time(batch: Dict[str, torch.Tensor], start: int, end: int) -> Dict[str, torch.Tensor]:
@@ -243,7 +195,7 @@ def _make_streaming_cfg(
         confidence_prefix=args.confidence_prefix,
         use_precomputed_ssm=args.use_precomputed_ssm,
         corruption=corruption,
-        corruption_seed=args.corruption_seed,
+        corruption_seed=args.seed,
         r_warp_lowres_factor=low_res_factor,
         r_warp_downsample=args.r_warp_downsample,
         r_warp_pool_percentile=args.r_warp_percentile,
@@ -386,12 +338,11 @@ def _auto_window_len(
 
 def main() -> None:
     args = parse_args()
-    if args.seed is not None:
-        random.seed(args.seed)
-        np.random.seed(args.seed)
-        torch.manual_seed(args.seed)
-        if torch.cuda.is_available():
-            torch.cuda.manual_seed_all(args.seed)
+    random.seed(args.seed)
+    np.random.seed(args.seed)
+    torch.manual_seed(args.seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(args.seed)
     device = torch.device(args.device)
 
     sequences = _build_sequences(args)
@@ -489,6 +440,10 @@ def main() -> None:
             low_res_factor=model_cfg.low_res_factor,
         )
         datasets.append(SSMStreamingDataset(seq, cfg))
+
+    u_scales = {float(ds.u_scale) for ds in datasets}
+    if len(u_scales) != 1:
+        raise ValueError(f"Inconsistent u_scale values across sequences: {sorted(u_scales)}")
 
     dataset = datasets[0] if len(datasets) == 1 else ConcatDataset(datasets)
     batch_size = args.batch_size

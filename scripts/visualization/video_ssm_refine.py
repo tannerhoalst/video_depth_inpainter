@@ -414,6 +414,8 @@ def _infer_ssm(
 
 def main() -> None:
     args = parse_args()
+    if args.u_scale is None:
+        raise SystemExit("u_scale is required; provide --u-scale to normalize E_u consistently.")
     args.out_dir.mkdir(parents=True, exist_ok=True)
     if args.resize_scale != 1.0 and args.max_side:
         raise SystemExit("Use only one of --resize-scale or --max-side.")
@@ -594,8 +596,9 @@ def main() -> None:
             c_depth = conf["c_depth"]
             c_covis = conf["c_covis"]
             b_covis = conf.get("b_covis")
-            if "b_covis" in conf:
-                c_covis = compute_c_covis_sharp(c_covis, conf["b_covis"], beta=args.covis_sharp_beta)
+            if b_covis is None:
+                raise ValueError("b_covis is required to compute c_covis_sharp.")
+            c_covis = compute_c_covis_sharp(c_covis, b_covis, beta=args.covis_sharp_beta)
             e_u = conf["e_u"]
 
             rho = curr.invdepth

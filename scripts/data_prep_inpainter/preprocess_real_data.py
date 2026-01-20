@@ -33,7 +33,6 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--prefix", default="mono")
     p.add_argument("--gpu-id", type=int, default=0)
     p.add_argument("--precision", choices=["float32", "bfloat16", "float16"], default="bfloat16")
-    p.add_argument("--skip-existing", action="store_true")
     p.add_argument("--no-depthpro", action="store_true")
     p.add_argument("--run-ssm", action="store_true")
     p.add_argument("--ssm-checkpoint", type=Path, help="SSM refiner checkpoint (.pt).")
@@ -68,10 +67,6 @@ def _sequences_from_args(args: argparse.Namespace) -> List[Dict[str, Path]]:
 
 def _run_depthpro(seq_dir: Path, args: argparse.Namespace) -> None:
     depthpro_dir = seq_dir / "depthpro"
-    depth_exists = depthpro_dir.exists() and any(depthpro_dir.glob(f"{args.prefix}_depth_*.npy"))
-    if args.skip_existing and depth_exists:
-        print(f"[skip] DepthPro exists in {depthpro_dir}")
-        return
     cmd = [
         sys.executable,
         str(Path(__file__).resolve().parents[2] / "scripts" / "confidence" / "precompute_dataset_depthpro.py"),
@@ -151,8 +146,6 @@ def _run_ssm(seq_dir: Path, args: argparse.Namespace) -> None:
         for i in range(rho.shape[0]):
             idx = start + i
             path = out_dir / f"{args.prefix}_depth_{idx:06d}.npy"
-            if args.skip_existing and path.exists():
-                continue
             npy = rho[i].numpy().astype("float32")
             np.save(path, npy)
 

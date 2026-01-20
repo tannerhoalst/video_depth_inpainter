@@ -12,8 +12,17 @@ from tqdm import tqdm
 
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Precompute M_prev maps using GT depth + poses + intrinsics.")
-    p.add_argument("--depth-dir", type=Path, required=True, help="Directory with per-frame GT depth files (npy/npz/png).")
-    poses = p.add_mutually_exclusive_group(required=True)
+    targets = p.add_mutually_exclusive_group(required=True)
+    targets.add_argument("--depth-dir", type=Path, help="Directory with per-frame GT depth files (npy/npz/png).")
+    targets.add_argument(
+        "--root",
+        "--roots",
+        dest="roots",
+        type=Path,
+        nargs="+",
+        help="Prepared dataset root(s) containing per-sequence folders.",
+    )
+    poses = p.add_mutually_exclusive_group(required=False)
     poses.add_argument("--poses-npz", type=Path, help="NPZ/NPY with shape (N,4,4) camera-to-world (T_wc).")
     poses.add_argument("--poses-txt", type=Path, help="TXT with one 12/16-number pose per line (row-major 3x4 or 4x4).")
     poses.add_argument("--poses-dir", type=Path, help="Directory of per-frame pose files (npy/npz/txt, 3x4 or 4x4).")
@@ -22,7 +31,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--fy", type=float, help="Focal length fy (pixels).")
     p.add_argument("--cx", type=float, help="Principal point cx (pixels).")
     p.add_argument("--cy", type=float, help="Principal point cy (pixels).")
-    p.add_argument("--out-dir", type=Path, required=True, help="Root output directory (maps/ and masks/ inside).")
+    p.add_argument("--out-dir", type=Path, help="Root output directory (maps/ and masks/ inside).")
     p.add_argument("--prefix", default="mono", help="Filename prefix, e.g., mono.")
     p.add_argument("--occlusion-tol", type=float, default=0.0, help="Meters. Allowance for occlusion test.")
     p.add_argument("--min-depth", type=float, default=1e-4, help="Clamp invalid/non-positive depth.")
@@ -114,6 +123,46 @@ def pose_from_file(path: Path) -> np.ndarray:
     if M.shape != (4, 4):
         raise ValueError(f"Pose file {path} has shape {M.shape}, expected 4x4")
     return M.astype(np.float32)
+
+
+def load_intrinsics_file(path: Path) -> np.ndarray:
+    if not path.exists():
+        raise ValueError(f"Intrinsics file not found: {path}")
+    K = np.load(path)
+    if isinstance(K, np.lib.npyio.NpzFile):
+        K = K[list(K.files)[0]]
+    if K.ndim == 3 and K.shape[0] == 1:
+        K = K[0]
+    if K.shape != (3, 3):
+        raise ValueError(f"Expected intrinsics 3x3, got {K.shape} from {path}")
+    return K.astype(np.float32)
+
+
+def load_poses_file(path: Path) -> np.ndarray:
+    if not path.exists():
+        raise ValueError(f"Poses file not found: {path}")
+    if path.suffix.lower() in {".npy", ".npz"}:
+        poses = np.load(path)
+        if isinstance(poses, np.lib.npyio.NpzFile):
+            poses = poses[list(poses.files)[0]]
+    else:
+        lines = path.read_text().strip().splitlines()
+        poses_list = [pose_from_line(l) for l in lines if l.strip()]
+        poses = np.stack(poses_list, axis=0)
+
+    poses = poses.astype(np.float32)
+    if poses.ndim == 2:
+        if poses.shape == (4, 4):
+            poses = poses[None, ...]
+        elif poses.shape == (3, 4):
+            poses = np.vstack([poses, np.array([0, 0, 0, 1], dtype=np.float32)])[None, ...]
+    if poses.ndim == 3 and poses.shape[1:] == (3, 4):
+        pad = np.array([0, 0, 0, 1], dtype=np.float32).reshape(1, 1, 4)
+        pad = np.repeat(pad, poses.shape[0], axis=0)
+        poses = np.concatenate([poses, pad], axis=1)
+    if poses.ndim != 3 or poses.shape[1:] != (4, 4):
+        raise ValueError(f"Poses in {path} have shape {poses.shape}, expected (N,4,4).")
+    return poses
 
 
 # ---------- Geometry ----------
@@ -305,21 +354,108 @@ def precompute_geometry(
 
 def main() -> None:
     args = parse_args()
-    depth_files = list_depth_files(args.depth_dir)
-    K = load_intrinsics(args)
-    poses = load_poses(args, n=len(depth_files))
-    if poses is None:
-        raise SystemExit("Poses are required to compute correspondence maps.")
+    if args.depth_dir:
+        if args.roots:
+            raise SystemExit("Use either --depth-dir or --root/--roots, not both.")
+        if args.out_dir is None:
+            raise SystemExit("--out-dir is required when using --depth-dir.")
+        depth_files = list_depth_files(args.depth_dir)
+        K = load_intrinsics(args)
+        poses = load_poses(args, n=len(depth_files))
+        if poses is None:
+            raise SystemExit("Poses are required to compute correspondence maps.")
 
-    precompute_geometry(
-        depth_dir=args.depth_dir,
-        poses=poses,
-        K=K,
-        out_dir=args.out_dir,
-        prefix=args.prefix,
-        occlusion_tol=float(args.occlusion_tol),
-        min_depth=float(args.min_depth),
-    )
+        precompute_geometry(
+            depth_dir=args.depth_dir,
+            poses=poses,
+            K=K,
+            out_dir=args.out_dir,
+            prefix=args.prefix,
+            occlusion_tol=float(args.occlusion_tol),
+            min_depth=float(args.min_depth),
+        )
+        return
+
+    if args.out_dir is not None:
+        raise SystemExit("When using --root/--roots, use --out-subdir instead of --out-dir.")
+    disallowed = [
+        args.poses_npz,
+        args.poses_txt,
+        args.poses_dir,
+        args.intrinsics_npy,
+        args.fx,
+        args.fy,
+        args.cx,
+        args.cy,
+    ]
+    if any(v is not None for v in disallowed):
+        raise SystemExit("When using --root/--roots, poses/intrinsics are loaded per sequence (K.npy, poses.npy).")
+
+    failures: List[Tuple[str, str]] = []
+    total_sequences = 0
+    roots = [Path(r) for r in args.roots]
+
+    for root in roots:
+        seq_dirs = [p for p in sorted(root.iterdir()) if p.is_dir()]
+        if not seq_dirs:
+            failures.append((str(root), f"No sequence dirs under {root}"))
+            print(f"[error] No sequence dirs under {root}")
+            continue
+
+        seq_iter = tqdm(seq_dirs, desc=str(root), unit="seq", position=0, leave=True, dynamic_ncols=True)
+        for seq_dir in seq_iter:
+            seq_progress = tqdm(total=0, desc=seq_dir.name, unit="frame", position=1, leave=False, dynamic_ncols=True)
+            try:
+                depth_dir = seq_dir / "depth"
+                if not depth_dir.exists():
+                    continue
+                poses_path = seq_dir / "poses.npy"
+                intr_path = seq_dir / "K.npy"
+                out_dir = seq_dir / "geometry"
+
+                missing = []
+                if not depth_dir.exists():
+                    missing.append(str(depth_dir))
+                if not poses_path.exists():
+                    missing.append(str(poses_path))
+                if not intr_path.exists():
+                    missing.append(str(intr_path))
+                if missing:
+                    failures.append((str(seq_dir), f"Missing: {', '.join(missing)}"))
+                    print(f"[error] {seq_dir}: missing {', '.join(missing)}")
+                    continue
+                total_sequences += 1
+
+                depth_files = list_depth_files(depth_dir)
+                K = load_intrinsics_file(intr_path)
+                poses = load_poses_file(poses_path)
+                if poses.shape[0] < len(depth_files):
+                    raise ValueError(f"Poses count {poses.shape[0]} < depth frames {len(depth_files)}")
+
+                precompute_geometry(
+                    depth_dir=depth_dir,
+                    poses=poses,
+                    K=K,
+                    out_dir=out_dir,
+                    prefix=args.prefix,
+                    occlusion_tol=float(args.occlusion_tol),
+                    min_depth=float(args.min_depth),
+                    progress=seq_progress,
+                    progress_desc=f"{seq_dir.name}: geometry",
+                )
+            except Exception as exc:  # noqa: BLE001
+                failures.append((str(seq_dir), repr(exc)))
+                print(f"[error] {seq_dir}: {exc}")
+            finally:
+                seq_progress.close()
+
+    if failures:
+        print(f"Finished with {len(failures)} failures (showing up to 20):")
+        for name, err in failures[:20]:
+            print(f"  - {name}: {err}")
+        raise SystemExit(1)
+
+    print(f"Finished preprocessing {total_sequences} sequences under {len(roots)} root(s)")
 
 
 if __name__ == "__main__":
