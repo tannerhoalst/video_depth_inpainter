@@ -73,12 +73,6 @@ class ResBlock(nn.Module):
         return out + x
 
 
-def _upsample(x: torch.Tensor, skip: torch.Tensor, out_ch: int, norm: str, act: str) -> torch.Tensor:
-    x = F.interpolate(x, scale_factor=2.0, mode="bilinear", align_corners=False)
-    x = torch.cat([x, skip], dim=1)
-    return ConvBlock(x.shape[1], out_ch, k=3, d=1, norm=norm, act=act)(x)
-
-
 # ------------------ configuration ------------------ #
 
 
@@ -183,6 +177,7 @@ class ConfidenceNet(nn.Module):
         c_depth = torch.sigmoid(self.head_depth(x))
         c_covis = torch.sigmoid(self.head_covis(x))
         b_covis = torch.sigmoid(self.head_boundary(x))
+        # e_u is log(E_u + eps) in pixel-units; apply exp() downstream to recover E_u.
         e_u = self.head_eu(x)
 
         return {

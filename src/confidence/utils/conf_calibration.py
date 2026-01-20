@@ -110,9 +110,8 @@ def apply_calibration(
     outputs: Dict[str, torch.Tensor],
     calib: Optional[Dict[str, float]],
 ) -> Dict[str, torch.Tensor]:
-    if not calib:
-        return outputs
     out = dict(outputs)
+    calib = calib or {}
     temps = calib.get("temperature", {}) if isinstance(calib.get("temperature", {}), dict) else {}
     iso = calib.get("isotonic", {}) if isinstance(calib.get("isotonic", {}), dict) else {}
     for key, t in temps.items():
