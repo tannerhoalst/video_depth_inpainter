@@ -74,8 +74,40 @@ ___________________________________________________________________________
   - Keep config in sync with label generation
       - Ensure delta_u_tol, lowres_factor, strictness_scale, rho_scale, and coordconv
         flags match the precompute settings.
-      - Paths: configs/confidence/precompute.yaml, scripts/confidence/
+      - Paths: configs/confidence/precompute_geometry.yaml, scripts/confidence/
         eval_confidence_net.py.
 
   If you want, I can create a v2‑only calibration manifest + run calibration + re‑eval
   so we can separate “model quality” from “calibration mismatch” cleanly.
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+  source /mnt/vrdata/video_depth_inpainter/.venv/bin/activate
+thoalst@computer:/mnt/vrdata/video_depth_inpainter$ source /mnt/vrdata/video_depth_inpainter/.venv/bin/activate
+(.venv) thoalst@computer:/mnt/vrdata/video_depth_inpainter$ python scripts/data_prep_tartanairv2/download.py \
+  --config configs/data_prep/tartanairv2_download.yaml
+Failed: Downtown/Data_easy/image_lcam_front.zip | Error: ('Connection broken: IncompleteRead(5654407350 bytes read, 9491711103 more expected)', IncompleteRead(5654407350 bytes read, 9491711103 more expected))                                                                                                                                                              
+idle: 100%|███████████████████████████████████████████████████████████████████████████████████████████████████████████████████████████████████████| 2.57G/2.57G [05:13<00:00, 8.83MB/s]
+idle: 100%|███████████████████████████████████████████████████████████████████████████████████████████████████████████████████████████████████████| 3.32G/3.32G [04:04<00:00, 14.5MB/s]
+idle: 100%|█████████████████████████████████████████████████████████████████████████████████████████████████████████████████████████████████████████| 896M/896M [06:26<00:00, 2.43MB/s]
+idle:  37%|██████████████████████████████████████████████████▍                                                                                    | 5.27G/14.1G [11:43<19:41, 8.04MB/s]
+Scenes:  96%|█████████████████████████████████████████████████████████████████████████████████████████████████████████████████████████████████▍     | 23/24 [33:22<01:27, 87.08s/scene]
+(.venv) thoalst@computer:/mnt/vrdata/video_depth_inpainter$ 

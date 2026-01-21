@@ -335,6 +335,12 @@ class DepthPro(nn.Module):
                 align_corners=False,
             )
 
+        if f_px is not None:
+            if torch.is_tensor(f_px):
+                f_px = f_px.to(device=x.device, dtype=torch.float32)
+            else:
+                f_px = torch.tensor(float(f_px), device=x.device, dtype=torch.float32)
+
         with amp_ctx:
             canonical_inverse_depth, fov_deg = self.forward(x)
 

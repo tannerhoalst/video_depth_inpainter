@@ -147,7 +147,7 @@ can you help me implement these changes to the codebase (specifically the confid
       - Update geometry output paths (geometry/maps + geometry/masks).
       - Remove Hypersim conventions in args/config.
       - Ensure Depth Pro step uses fixed intrinsics.
-  - scripts/confidence/precompute_confidence_corpus.py:
+  - scripts/confidence/precompute_confidence_geometry_labels_corpus.py:
       - Remove Hypersim convention logic and args.
       - Pass new geometry/label options through.
   - scripts/confidence/precompute_dataset_confidence_labels.py:

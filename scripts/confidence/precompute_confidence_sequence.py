@@ -204,24 +204,19 @@ def precompute_sequence(
                     compile=cfg.compile,
                 )
             model, autocast_dtype, device = depthpro_ctx.ensure()
-            args = argparse.Namespace(
-                format="npy",
-                rgb_dir=rgb_dir,
-                out_dir=depthpro_dir,
+            depthpro_precompute.process_dataset_dir(
+                rgb_dir,
+                depthpro_dir,
+                gt_depth_dir,
                 prefix=cfg.prefix,
                 save_invdepth=not cfg.no_save_invdepth,
-                gt_dir=gt_depth_dir,
                 gt_scale=1.0,
-                gpu_id=cfg.gpu_id,
-                precision=cfg.precision,
-                compile=cfg.compile,
-            )
-            depthpro_precompute.process_dataset_dir(
-                args,
-                model,
-                autocast_dtype,
-                device,
+                output_format="npy",
+                model=model,
+                autocast_dtype=autocast_dtype,
+                device=device,
                 progress=progress,
+                progress_label=f"{seq_dir.name}: depthpro",
             )
 
         if not poses_path.exists():

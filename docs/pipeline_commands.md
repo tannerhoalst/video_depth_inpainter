@@ -108,6 +108,9 @@ python scripts/confidence/precompute_dataset_depthpro.py \
   --config configs/confidence/depthpro_precompute.yaml
 ```
 
+UPDATE THE CONFIG NAME ABOVE:
+
+
 Compute global u_scale (once, from training split):
 ```shell
 source .venv/bin/activate
@@ -117,18 +120,17 @@ python scripts/confidence/compute_u_scale.py \
   --config configs/confidence/compute_u_scale.yaml
 ```
 
-Precompute geometry + confidence labels (uses fixed u_scale; required before training):
+Precompute geometry + confidence labels (uses fixed u_scale; requires DepthPro outputs):
 ```shell
 source .venv/bin/activate
 
-# Edit configs/confidence/precompute.yaml for roots, label strictness, u_scale, and skip_depthpro.
-# If you ran precompute_dataset_depthpro above, keep skip_depthpro: true.
+# Edit configs/confidence/precompute_geometry.yaml for roots, label strictness, and u_scale.
 # Set u_scale to the value from the compute_u_scale step (e.g., from u_scale.json).
 # DepthPro uses fixed intrinsics (f=320, cx=cy=320 at 640x640) and emits g_invdepth.
 # Geometry writes geometry/maps (M_prev) and geometry/masks (m_covis_prev).
 # Labels include covis_boundary + covis_dist.
-python scripts/confidence/precompute_confidence_corpus.py \
-  --config configs/confidence/precompute.yaml
+python scripts/confidence/precompute_confidence_geometry_labels_corpus.py \
+  --config configs/confidence/precompute_geometry.yaml
 ```
 
 Build manifest (TartanAir v2):
@@ -173,7 +175,7 @@ ConfidenceNet pipeline scripts used:
 - scripts/data_prep_tartanairv2/download.py
 - scripts/data_prep_tartanairv2/prepare_tartanairv2.py
 - scripts/confidence/compute_u_scale.py
-- scripts/confidence/precompute_confidence_corpus.py
+- scripts/confidence/precompute_confidence_geometry_labels_corpus.py
 - scripts/confidence/precompute_dataset_depthpro.py
 - scripts/confidence/precompute_dataset_geometry.py
 - scripts/confidence/precompute_dataset_confidence_labels.py

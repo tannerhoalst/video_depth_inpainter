@@ -37,33 +37,31 @@ Why it matters:
 
 ---
 
-## 1) scripts/confidence/precompute_confidence_corpus.py
-Purpose: Build all per-frame inputs and supervision so training is fast and deterministic.
+## 1) scripts/confidence/precompute_confidence_geometry_labels_corpus.py
+Purpose: Build geometry maps and confidence labels (DepthPro outputs must already exist).
 
 What it does (per sequence):
-- Calls `scripts/confidence/precompute_confidence_sequence.py` for each sequence under --root.
-- Runs Depth Pro to get depth + inv-depth.
-- Computes covisibility masks from GT depth + poses.
+- Computes covisibility maps from GT depth + poses.
 - Builds confidence labels:
   - c_depth from inverse-depth error and --delta-u-tol.
   - c_covis softened by --covis-band-px (<0 auto-uses 2*lowres-factor) and depth-edge banding.
   - e_u reprojection error proxy (pixels).
 - Stores metadata like sigma_rho and u_scale (percentile scale for e_u).
 
+Requires beforehand:
+- DepthPro outputs in depthpro/ (depth + inv-depth + g_invdepth + m_gt).
+
 Why it matters:
 - This is where you control label strictness and label smoothness.
 - Any changes to --delta-u-tol, --covis-band-px, --covis-depth-edge-quantile, or --lowres-factor require re-running this step.
 
 Outputs (per sequence):
-- depthpro/mono_depth_*.npy and depthpro/invdepth/mono_invdepth_*.npy (plus depthpro/m_gt masks)
 - geometry/masks/mono_m_covis_prev_*.npy
+- geometry/maps/mono_M_prev_*.npy
 - confidence/labels/mono_c_depth_*.npy, mono_c_covis_*.npy, mono_e_u_*.npy
 - confidence/meta/mono_sigma_rho.npy, mono_u_scale.npy
 
-Sub-scripts used by the sequence runner:
-- scripts/confidence/precompute_dataset_depthpro.py:
-  - Runs Depth Pro on RGB frames.
-  - Saves depth (used for label generation) and inv-depth (used for features).
+Sub-scripts used:
 - scripts/confidence/precompute_dataset_geometry.py:
   - Computes covisibility masks using GT depth + poses + intrinsics.
 - scripts/confidence/precompute_dataset_confidence_labels.py:

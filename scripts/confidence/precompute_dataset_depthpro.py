@@ -17,6 +17,7 @@ import torch
 import subprocess
 import shutil
 from PIL import Image
+from tqdm import tqdm
 
 # Lazy imports for video pipeline; dataset mode should not require VPF.
 try:  # pragma: no cover - optional dependency
@@ -103,7 +104,7 @@ def _grad_mag(arr: np.ndarray) -> np.ndarray:
 def load_rgb_image(path: Path, device: torch.device) -> torch.Tensor:
     """Load an RGB image file to CUDA uint8 CHW tensor."""
     img = Image.open(path).convert("RGB")
-    arr = torch.from_numpy(np.array(img, copy=False)).to(device)
+    arr = torch.from_numpy(np.array(img, copy=True)).to(device)
     if arr.dim() != 3 or arr.shape[2] != 3:
         raise ValueError(f"Unexpected RGB shape for {path}: {arr.shape}")
     return arr.permute(2, 0, 1).contiguous()
@@ -211,7 +212,8 @@ def process_dataset_dir(
     model: depth_pro.DepthPro,
     autocast_dtype: torch.dtype,
     device: torch.device,
-    progress: Optional[object] = None,
+    progress: Optional[tqdm] = None,
+    progress_label: Optional[str] = None,
 ) -> None:
     if output_format != "npy":
         raise ValueError("Dataset mode supports only --format npy.")
@@ -222,6 +224,11 @@ def process_dataset_dir(
     rgb_paths = sorted([p for p in rgb_dir.iterdir() if p.suffix.lower() in {".png", ".jpg", ".jpeg"}])
     if not rgb_paths:
         raise ValueError(f"No RGB frames found in {rgb_dir}")
+    if progress is not None:
+        progress.reset(total=len(rgb_paths))
+        if progress_label:
+            progress.set_description_str(progress_label)
+        progress.refresh()
 
     depth_dir = out_dir
     mask_dir = depth_dir / "m_gt"
@@ -271,6 +278,8 @@ def process_dataset_dir(
 
     if progress is None:
         print(f"Finished dataset mode: {len(rgb_paths)} frames → {depth_dir}")
+    else:
+        progress.refresh()
 
 
 def collect_sequence_dirs(roots: Sequence[Path]) -> List[Path]:
@@ -357,15 +366,65 @@ def main() -> None:
         seq_dirs = collect_sequence_dirs(args.roots)
         if not seq_dirs:
             raise SystemExit("No sequences found under --roots.")
-        for idx, seq_dir in enumerate(seq_dirs):
-            rgb_dir = seq_dir / "image"
-            out_dir = seq_dir / "depthpro"
-            gt_dir = seq_dir / "depth"
-            print(f"[{idx+1}/{len(seq_dirs)}] {seq_dir}")
+        with tqdm(
+            total=len(seq_dirs),
+            desc="Scenes",
+            unit="scene",
+            position=0,
+            dynamic_ncols=True,
+            leave=True,
+        ) as macro_bar, tqdm(
+            total=0,
+            desc="Frames",
+            unit="frame",
+            position=1,
+            dynamic_ncols=True,
+            leave=False,
+        ) as micro_bar:
+            for seq_dir in seq_dirs:
+                rgb_dir = seq_dir / "image"
+                out_dir = seq_dir / "depthpro"
+                gt_dir = seq_dir / "depth"
+                process_dataset_dir(
+                    rgb_dir,
+                    out_dir,
+                    gt_dir,
+                    prefix=args.prefix,
+                    save_invdepth=args.save_invdepth,
+                    gt_scale=args.gt_scale,
+                    output_format=args.format,
+                    model=model,
+                    autocast_dtype=autocast_dtype,
+                    device=device,
+                    progress=micro_bar,
+                    progress_label=seq_dir.name,
+                )
+                macro_bar.update(1)
+        return
+
+    # Dataset mode
+    if args.rgb_dir is not None:
+        if args.out_dir is None:
+            raise ValueError("--out-dir is required with --rgb-dir.")
+        with tqdm(
+            total=1,
+            desc="Scenes",
+            unit="scene",
+            position=0,
+            dynamic_ncols=True,
+            leave=True,
+        ) as macro_bar, tqdm(
+            total=0,
+            desc="Frames",
+            unit="frame",
+            position=1,
+            dynamic_ncols=True,
+            leave=False,
+        ) as micro_bar:
             process_dataset_dir(
-                rgb_dir,
-                out_dir,
-                gt_dir,
+                args.rgb_dir,
+                args.out_dir,
+                args.gt_dir,
                 prefix=args.prefix,
                 save_invdepth=args.save_invdepth,
                 gt_scale=args.gt_scale,
@@ -373,25 +432,10 @@ def main() -> None:
                 model=model,
                 autocast_dtype=autocast_dtype,
                 device=device,
+                progress=micro_bar,
+                progress_label=args.rgb_dir.name,
             )
-        return
-
-    # Dataset mode
-    if args.rgb_dir is not None:
-        if args.out_dir is None:
-            raise ValueError("--out-dir is required with --rgb-dir.")
-        process_dataset_dir(
-            args.rgb_dir,
-            args.out_dir,
-            args.gt_dir,
-            prefix=args.prefix,
-            save_invdepth=args.save_invdepth,
-            gt_scale=args.gt_scale,
-            output_format=args.format,
-            model=model,
-            autocast_dtype=autocast_dtype,
-            device=device,
-        )
+            macro_bar.update(1)
         return
 
     # Video mode (VPF path)
