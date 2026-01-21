@@ -105,7 +105,7 @@ source .venv/bin/activate
 
 # Edit configs/confidence/depthpro_precompute.yaml for roots/gpu.
 python scripts/confidence/precompute_dataset_depthpro.py \
-  --config configs/confidence/depthpro_precompute.yaml
+  --config configs/confidence/precompute_depthpro.yaml
 ```
 
 UPDATE THE CONFIG NAME ABOVE:
@@ -117,7 +117,7 @@ source .venv/bin/activate
 
 # Edit configs/confidence/compute_u_scale.yaml for roots/splits/out path.
 python scripts/confidence/compute_u_scale.py \
-  --config configs/confidence/compute_u_scale.yaml
+  --config configs/confidence/precompute_u_scale.yaml
 ```
 
 Precompute geometry + confidence labels (uses fixed u_scale; requires DepthPro outputs):

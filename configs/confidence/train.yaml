@@ -1,10 +1,10 @@
 manifest: manifests/confidence/tartanairv2_train.json
 batch_size: 4
-epochs: 5
+epochs: 15
 lr: 0.001
-lambda_eu: 1.0
-lambda_smooth: 0.02
-lambda_prior: 0.01
+lambda_eu: 1.5
+lambda_smooth: 0.01
+lambda_prior: 0.005
 lambda_boundary: 0.25
 w_pos: 3.0
 lambda_bnd: 2.0
@@ -12,6 +12,6 @@ sigma_bnd: 4.0
 augment: true
 depth_loss: bce
 eu_log_eps: 0.001
-prior_anneal_epochs: 5
+prior_anneal_epochs: 8
 save_dir: checkpoints/confidence
 seed: 0

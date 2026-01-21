@@ -1,8 +1,12 @@
-ckpt: checkpoints/confidence/confnet_epoch004.pt
+ckpt: checkpoints/confidence/confnet_epoch015.pt
 manifest: manifests/confidence/tartanairv2_test.json
 calibration: calibrations/confidence.json
 out: reports/confidence/metrics.json
 per_seq_csv: reports/confidence/metrics_per_sequence.csv
+c_final_threshold: 0.05
+covis_sharp_beta: 0.3
+c_final_sweep_min: 0.01
+c_final_sweep_max: 0.9
 c_final_sweep_steps: 19
 c_final_target_warp: 0.1
 eu_log_eps: 0.001

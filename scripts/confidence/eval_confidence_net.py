@@ -319,9 +319,9 @@ class BoundaryStats:
         else:
             f1 = 0.0
         return {
-            \"precision\": float(prec),
-            \"recall\": float(rec),
-            \"f1\": float(f1),
+            "precision": float(prec),
+            "recall": float(rec),
+            "f1": float(f1),
         }
 
 class ReservoirSampler:

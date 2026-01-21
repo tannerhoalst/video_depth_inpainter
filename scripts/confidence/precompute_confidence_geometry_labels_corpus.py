@@ -6,8 +6,11 @@ Requires precomputed DepthPro outputs in <seq>/depthpro.
 from __future__ import annotations
 
 import argparse
+import json
 from pathlib import Path
 from typing import List, Tuple
+
+import numpy as np
 
 from confidence.config_io import load_config
 from tqdm import tqdm
@@ -26,6 +29,7 @@ _DEFAULTS = {
     "covis_smooth_eps": 0.02,
     "covis_depth_edge_quantile": 0.9,
     "u_scale": None,
+    "u_scale_path": None,
     "occlusion_tol": 0.01,
     "min_depth": 1e-4,
     "eps": 1e-8,
@@ -47,6 +51,8 @@ def parse_args() -> argparse.Namespace:
     if isinstance(roots, (str, Path)):
         roots = [roots]
     cfg["roots"] = [Path(r) for r in roots]
+    if cfg.get("u_scale_path"):
+        cfg["u_scale_path"] = Path(cfg["u_scale_path"])
     return argparse.Namespace(**cfg)
 
 
@@ -66,12 +72,31 @@ def _collect_sequence_dirs(roots: List[Path]) -> List[Path]:
     return seqs
 
 
+def _load_u_scale(path: Path) -> float:
+    if not path.exists():
+        raise FileNotFoundError(f"u_scale_path not found: {path}")
+    if path.suffix.lower() == ".npy":
+        arr = np.load(path)
+        return float(np.asarray(arr).reshape(-1)[0])
+    if path.suffix.lower() in {".json", ".jsn"}:
+        payload = json.loads(path.read_text())
+        if isinstance(payload, dict) and "u_scale" in payload:
+            return float(payload["u_scale"])
+        if isinstance(payload, (int, float)):
+            return float(payload)
+        raise ValueError(f"Unsupported JSON format for u_scale: {path}")
+    raise ValueError(f"Unsupported u_scale_path extension: {path}")
+
+
 def main() -> None:
     args = parse_args()
     if not args.roots:
         raise SystemExit("Provide roots in --config.")
-    if args.u_scale is None:
-        raise SystemExit("u_scale is required; compute it once from training data and set it in the config.")
+    u_scale_value = args.u_scale
+    if u_scale_value is None and args.u_scale_path is not None:
+        u_scale_value = _load_u_scale(Path(args.u_scale_path))
+    if u_scale_value is None:
+        raise SystemExit("u_scale is required; set u_scale or u_scale_path in the config.")
 
     failures: List[Tuple[str, str]] = []
     total_sequences = 0
@@ -141,7 +166,7 @@ def main() -> None:
                     covis_band_px=float(args.covis_band_px),
                     covis_smooth_eps=float(args.covis_smooth_eps),
                     covis_depth_edge_quantile=float(args.covis_depth_edge_quantile),
-                    u_scale=args.u_scale,
+                    u_scale=float(u_scale_value),
                     progress=micro,
                     progress_desc=f"{d.name}: labels",
                 )
