@@ -27,6 +27,8 @@ from PIL import Image
 from scipy import ndimage as ndi
 from tqdm import tqdm
 
+from confidence.utils.u_scale import resolve_u_scale_value
+
 
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Precompute confidence supervision labels.")
@@ -78,7 +80,8 @@ def parse_args() -> argparse.Namespace:
         default=0.9,
         help="Quantile for inverse-depth edge threshold in covis boundary (0 disables).",
     )
-    p.add_argument("--u-scale", type=float, help="Fixed u_scale value (required).")
+    p.add_argument("--u-scale", type=float, help="Fixed u_scale value.")
+    p.add_argument("--u-scale-path", type=Path, help="Path to u_scale JSON/NPY.")
     return p.parse_args()
 
 
@@ -395,8 +398,9 @@ def precompute_labels(
 
 def main() -> None:
     args = parse_args()
-    if args.u_scale is None:
-        raise SystemExit("u_scale is required; compute it once from training data and pass --u-scale.")
+    u_scale_value = resolve_u_scale_value(args.u_scale, args.u_scale_path)
+    if u_scale_value is None:
+        raise SystemExit("u_scale is required; compute it once and pass --u-scale or --u-scale-path.")
     failures: List[Tuple[str, str]] = []
     total_sequences = 0
     roots = [Path(r) for r in args.roots]
@@ -462,7 +466,7 @@ def main() -> None:
                     covis_band_px=args.covis_band_px,
                     covis_smooth_eps=args.covis_smooth_eps,
                     covis_depth_edge_quantile=args.covis_depth_edge_quantile,
-                    u_scale=args.u_scale,
+                    u_scale=u_scale_value,
                     progress=seq_progress,
                     progress_desc=f"{seq_dir.name}: labels",
                 )

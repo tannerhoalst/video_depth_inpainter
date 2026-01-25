@@ -1,0 +1,5 @@
+device: auto
+precision: auto
+compile: false
+channels_last: true
+flash_attn: true

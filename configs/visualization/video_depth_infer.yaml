@@ -1,0 +1,8 @@
+format: mp4
+gpu_id: 0
+bitrate: 10M
+gop: 30
+preset: P5
+surface_count: 8
+precision: auto
+compile: false

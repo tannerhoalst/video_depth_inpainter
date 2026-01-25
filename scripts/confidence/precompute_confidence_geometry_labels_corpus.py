@@ -6,13 +6,11 @@ Requires precomputed DepthPro outputs in <seq>/depthpro.
 from __future__ import annotations
 
 import argparse
-import json
 from pathlib import Path
 from typing import List, Tuple
 
-import numpy as np
-
 from confidence.config_io import load_config
+from confidence.utils.u_scale import resolve_u_scale_value
 from tqdm import tqdm
 import precompute_dataset_confidence_labels as labels_precompute
 import precompute_dataset_geometry as geometry_precompute
@@ -72,29 +70,11 @@ def _collect_sequence_dirs(roots: List[Path]) -> List[Path]:
     return seqs
 
 
-def _load_u_scale(path: Path) -> float:
-    if not path.exists():
-        raise FileNotFoundError(f"u_scale_path not found: {path}")
-    if path.suffix.lower() == ".npy":
-        arr = np.load(path)
-        return float(np.asarray(arr).reshape(-1)[0])
-    if path.suffix.lower() in {".json", ".jsn"}:
-        payload = json.loads(path.read_text())
-        if isinstance(payload, dict) and "u_scale" in payload:
-            return float(payload["u_scale"])
-        if isinstance(payload, (int, float)):
-            return float(payload)
-        raise ValueError(f"Unsupported JSON format for u_scale: {path}")
-    raise ValueError(f"Unsupported u_scale_path extension: {path}")
-
-
 def main() -> None:
     args = parse_args()
     if not args.roots:
         raise SystemExit("Provide roots in --config.")
-    u_scale_value = args.u_scale
-    if u_scale_value is None and args.u_scale_path is not None:
-        u_scale_value = _load_u_scale(Path(args.u_scale_path))
+    u_scale_value = resolve_u_scale_value(args.u_scale, args.u_scale_path)
     if u_scale_value is None:
         raise SystemExit("u_scale is required; set u_scale or u_scale_path in the config.")
 

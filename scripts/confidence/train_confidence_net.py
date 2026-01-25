@@ -29,6 +29,7 @@ from confidence.data.multi_sampler import (
 )
 from confidence.network.confidence_net import ConfidenceNet, ConfidenceNetConfig
 from confidence.utils.appearance_augment import AppearanceAugmentConfig, ConfidenceAppearanceAugment
+from confidence.utils.u_scale import parse_u_scale_spec, resolve_u_scale
 from confidence.config_io import load_config
 
 
@@ -324,6 +325,7 @@ def create_dataset(args: argparse.Namespace) -> ConfidenceDataset:
 
     appearance_augment = _build_appearance_augment(args)
 
+    u_scale_value, u_scale_path = resolve_u_scale(args.u_scale, args.u_scale_path)
     cfg = ConfidenceDatasetConfig(
         rgb_dir=args.rgb_dir,
         depthpro_dir=args.depthpro_dir,
@@ -340,8 +342,8 @@ def create_dataset(args: argparse.Namespace) -> ConfidenceDataset:
         include_rgb_seq=True,
         include_inv_seq=True,
         sigma_rho_path=args.sigma_rho,
-        u_scale_path=args.u_scale_path,
-        u_scale_value=args.u_scale,
+        u_scale_path=u_scale_path,
+        u_scale_value=u_scale_value,
         appearance_augment=appearance_augment,
     )
     return ConfidenceDataset(cfg)
@@ -367,16 +369,15 @@ def create_multi_dataset_and_sampler(
 
     wrapped: List[Tuple[ConfidenceDataset, SequenceMeta]] = []
     appearance_augment = _build_appearance_augment(args)
+    override_u_scale_value, override_u_scale_path = resolve_u_scale(args.u_scale, args.u_scale_path)
     for s in sequences:
         dataset_key = str(s.get("dataset", "dataset"))
         sequence_key = str(s.get("name") or s.get("env") or s.get("sequence") or "seq")
-        u_scale_value = None
-        u_scale_path = None
-        if s.get("u_scale") is not None:
-            if isinstance(s["u_scale"], (int, float)):
-                u_scale_value = float(s["u_scale"])
-            else:
-                u_scale_path = Path(s["u_scale"])
+        if override_u_scale_value is not None or override_u_scale_path is not None:
+            u_scale_value, u_scale_path = override_u_scale_value, override_u_scale_path
+        else:
+            u_scale_value, u_scale_path = parse_u_scale_spec(s.get("u_scale"))
+            u_scale_value, u_scale_path = resolve_u_scale(u_scale_value, u_scale_path)
 
         cfg = ConfidenceDatasetConfig(
             rgb_dir=Path(s["rgb_dir"]),

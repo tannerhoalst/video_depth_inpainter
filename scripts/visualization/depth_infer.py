@@ -9,10 +9,17 @@ from PIL import Image
 import matplotlib.cm as cm
 
 import depth_pro
+from confidence.config_io import load_config
 
 
 def parse_args() -> argparse.Namespace:
+    pre = argparse.ArgumentParser(add_help=False)
+    pre.add_argument("--config", type=Path, help="Optional YAML/JSON config.")
+    pre_args, _ = pre.parse_known_args()
+    defaults = load_config(pre_args.config)
+
     parser = argparse.ArgumentParser(description="Run DepthPro inference on one image.")
+    parser.add_argument("--config", type=Path, help="Optional YAML/JSON config.")
     parser.add_argument("image", type=Path, help="Path to an RGB image.")
     parser.add_argument("--out", type=Path, default=None,
                         help="Output file (.npy for raw depth, or .png/.jpg to save a visualization). "
@@ -46,6 +53,8 @@ def parse_args() -> argparse.Namespace:
         action="store_false",
         help="Disable flash/scaled-dot-product attention kernels.",
     )
+    if defaults:
+        parser.set_defaults(**defaults)
     return parser.parse_args()
 
 

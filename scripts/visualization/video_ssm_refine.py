@@ -25,6 +25,8 @@ from confidence.network.confidence_net import ConfidenceNet, ConfidenceNetConfig
 from confidence.utils.conf_calibration import apply_calibration
 from confidence.utils.conf_features import build_confidence_feature_stack, grad_mag
 from confidence.utils.runtime_gating import compute_c_covis_sharp
+from confidence.utils.u_scale import resolve_u_scale_value
+from confidence.config_io import load_config
 from ssm import SSMInputs, SSMRefiner, SSMRefinerConfig
 
 class _StreamMetadata(Protocol):
@@ -56,9 +58,15 @@ class FrameData:
 
 
 def parse_args() -> argparse.Namespace:
+    pre = argparse.ArgumentParser(add_help=False)
+    pre.add_argument("--config", type=Path, help="Optional YAML/JSON config.")
+    pre_args, _ = pre.parse_known_args()
+    defaults = load_config(pre_args.config)
+
     parser = argparse.ArgumentParser(
         description="Run DepthPro + ConfidenceNet + SSM refiner on a video."
     )
+    parser.add_argument("--config", type=Path, help="Optional YAML/JSON config.")
     parser.add_argument("--video", type=Path, required=True, help="Input video path.")
     parser.add_argument("--out-dir", type=Path, required=True, help="Directory for outputs.")
     parser.add_argument(
@@ -149,6 +157,12 @@ def parse_args() -> argparse.Namespace:
         help="Optional u_scale for normalizing E_u in SSM.",
     )
     parser.add_argument(
+        "--u-scale-path",
+        type=Path,
+        default=None,
+        help="Path to u_scale JSON/NPY (overrides --u-scale).",
+    )
+    parser.add_argument(
         "--eu-log-eps",
         type=float,
         default=1e-3,
@@ -160,6 +174,8 @@ def parse_args() -> argparse.Namespace:
         default=0,
         help="Optional max frames to process (0 = full video).",
     )
+    if defaults:
+        parser.set_defaults(**defaults)
     return parser.parse_args()
 
 
@@ -414,8 +430,9 @@ def _infer_ssm(
 
 def main() -> None:
     args = parse_args()
-    if args.u_scale is None:
-        raise SystemExit("u_scale is required; provide --u-scale to normalize E_u consistently.")
+    u_scale_value = resolve_u_scale_value(args.u_scale, args.u_scale_path)
+    if u_scale_value is None:
+        raise SystemExit("u_scale is required; provide --u-scale or --u-scale-path.")
     args.out_dir.mkdir(parents=True, exist_ok=True)
     if args.resize_scale != 1.0 and args.max_side:
         raise SystemExit("Use only one of --resize-scale or --max-side.")
@@ -578,7 +595,7 @@ def main() -> None:
                 single_frame = False
 
         state = None
-        u_scale = torch.tensor(args.u_scale, device=device) if args.u_scale is not None else None
+        u_scale = torch.tensor(u_scale_value, device=device) if u_scale_value is not None else None
         prev_rho = None
         processed = 0
 

@@ -22,6 +22,7 @@ from confidence.network.confidence_net import ConfidenceNet, ConfidenceNetConfig
 from confidence.utils.conf_calibration import apply_calibration
 from confidence.utils.conf_metrics import ause, sparsification_curve
 from confidence.utils.runtime_gating import compute_c_covis_sharp
+from confidence.utils.u_scale import parse_u_scale_spec, resolve_u_scale
 from confidence.config_io import load_config
 
 
@@ -107,16 +108,15 @@ def _file_sha256(path: Optional[Path]) -> Optional[str]:
 def _create_multi_dataset(args: argparse.Namespace) -> MultiSequenceConfidenceDataset:
     sequences = _load_manifest_sequences(args.manifest)
     wrapped: List[Tuple[ConfidenceDataset, SequenceMeta]] = []
+    override_u_scale_value, override_u_scale_path = resolve_u_scale(args.u_scale, args.u_scale_path)
     for s in sequences:
         dataset_key = str(s.get("dataset", "dataset"))
         sequence_key = str(s.get("name") or s.get("env") or s.get("sequence") or "seq")
-        u_scale_value = None
-        u_scale_path = None
-        if s.get("u_scale") is not None:
-            if isinstance(s["u_scale"], (int, float)):
-                u_scale_value = float(s["u_scale"])
-            else:
-                u_scale_path = Path(s["u_scale"])
+        if override_u_scale_value is not None or override_u_scale_path is not None:
+            u_scale_value, u_scale_path = override_u_scale_value, override_u_scale_path
+        else:
+            u_scale_value, u_scale_path = parse_u_scale_spec(s.get("u_scale"))
+            u_scale_value, u_scale_path = resolve_u_scale(u_scale_value, u_scale_path)
         cfg = ConfidenceDatasetConfig(
             rgb_dir=Path(s["rgb_dir"]),
             depthpro_dir=Path(s["depthpro_dir"]),

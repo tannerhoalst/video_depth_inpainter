@@ -14,10 +14,17 @@ import pycuda.driver as cuda
 import PyNvVideoCodec as nvc
 
 import depth_pro
+from confidence.config_io import load_config
 
 
 def parse_args() -> argparse.Namespace:
+    pre = argparse.ArgumentParser(add_help=False)
+    pre.add_argument("--config", type=Path, help="Optional YAML/JSON config.")
+    pre_args, _ = pre.parse_known_args()
+    defaults = load_config(pre_args.config)
+
     parser = argparse.ArgumentParser(description="Run DepthPro on every frame of a video (all-GPU VPF pipeline).")
+    parser.add_argument("--config", type=Path, help="Optional YAML/JSON config.")
     parser.add_argument("--video", type=Path, required=True, help="Input video path.")
     parser.add_argument("--out-dir", type=Path, required=True, help="Directory for outputs.")
     parser.add_argument(
@@ -47,6 +54,8 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Enable torch.compile for the depth model (CUDA only). First iteration will recompile.",
     )
+    if defaults:
+        parser.set_defaults(**defaults)
     return parser.parse_args()
 
 

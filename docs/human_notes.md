@@ -111,3 +111,66 @@ idle: 100%|███████████████████████
 idle:  37%|██████████████████████████████████████████████████▍                                                                                    | 5.27G/14.1G [11:43<19:41, 8.04MB/s]
 Scenes:  96%|█████████████████████████████████████████████████████████████████████████████████████████████████████████████████████████████████▍     | 23/24 [33:22<01:27, 87.08s/scene]
 (.venv) thoalst@computer:/mnt/vrdata/video_depth_inpainter$ 
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+___________________________________________________________________________
+  1) Recompute u_scale (if you changed training data or want it refreshed)
+
+  source .venv/bin/activate
+  python scripts/confidence/compute_u_scale.py \
+    --config configs/confidence/precompute_u_scale.yaml
+
+  2) Recompute geometry + labels (required because delta_u_tol/covis_band/u_scale_path changed)
+
+  source .venv/bin/activate
+  python scripts/confidence/precompute_confidence_geometry_labels_corpus.py \
+    --config configs/confidence/precompute_geometry.yaml
+
+  3) Train (longer + new lambdas)
+
+  source .venv/bin/activate
+  python scripts/confidence/train_confidence_net.py \
+    --config configs/confidence/train.yaml
+
+  4) Calibrate
+
+  source .venv/bin/activate
+  python scripts/confidence/calibrate_confidence_net.py \
+    --config configs/confidence/calibrate.yaml
+
+  5) Evaluate
+
+  source .venv/bin/activate
+  python scripts/confidence/eval_confidence_net.py \
+    --config configs/confidence/eval.yaml
+
+  Optional (only if SSM uses new confidence outputs):
+  6) Precompute confidence predictions for SSM
+
+  source .venv/bin/activate
+  python scripts/confidence/precompute_confidence_predictions_splits.py \
+    --config configs/confidence/precompute_confidence_predictions_splits.yaml
