@@ -396,6 +396,59 @@ Notes:
 
 ---
 
+## Training log fields (train_confidence_net.py)
+
+The tqdm postfix during training reports per-batch loss terms (not epoch averages). All losses are
+dimensionless and are averaged over valid pixels unless otherwise noted. Only `total` is used for
+backprop; `gn` is a diagnostic.
+
+Log fields:
+- total: weighted sum of the losses used for backprop.
+- d: depth confidence loss (c_depth vs target). For your config it is BCE.
+- c: covisibility loss (c_covis vs target), weighted BCE with boundary emphasis.
+- b: occlusion boundary loss (b_covis vs target), BCE.
+- eu: reprojection error regression loss on log(E_u + eps), Huber.
+- sm: edge-aware smoothness regularizer on c_depth and c_covis.
+- pr: prior regularizer pulling c_depth toward p0_depth (annealed over prior_anneal_epochs).
+- gn: diagnostic only - mean spatial gradient magnitude of c_depth (not part of total).
+
+Theoretical ranges and typical scales (very rough, per-batch):
+- d (depth BCE / Huber / L1)
+  - Theoretical range: [0, +inf)
+  - Typical scale: ~0.1-1.5 for BCE on probabilistic targets
+  - Objective: push c_depth to match target c*_depth (confidence about depth accuracy).
+- c (covis weighted BCE)
+  - Theoretical range: [0, +inf)
+  - Typical scale: ~0.1-1.5, can be higher due to boundary/occlusion weighting
+  - Objective: c_covis should match covisibility target (valid temporal warp).
+- b (boundary BCE)
+  - Theoretical range: [0, +inf)
+  - Typical scale: ~0.05-0.8 (often lower because boundary pixels are sparse)
+  - Objective: predict occlusion boundary map b_covis.
+- eu (Huber on log reprojection error)
+  - Theoretical range: [0, +inf)
+  - Typical scale: ~0.5-3.0 in log-space (can be larger early)
+  - Objective: predict log(E_u + eps) where E_u is reprojection error in pixels.
+- sm (edge-aware smoothness)
+  - Theoretical range: [0, +inf)
+  - Typical scale: ~0.001-0.1 (depends on image gradients)
+  - Objective: keep confidence maps spatially smooth except at image edges.
+- pr (prior L1)
+  - Theoretical range: [0, 1] if c_depth in [0, 1]
+  - Typical scale: ~0.1-0.6 early, decays as confidence matches prior
+  - Objective: nudge c_depth toward p0_depth (0.5 by default), annealed.
+- gn (grad norm diagnostic)
+  - Theoretical range: [0, ~1.5] if c_depth in [0, 1]
+  - Typical scale: ~0.0005-0.05 in typical runs
+  - Objective: not optimized, just a metric.
+
+Weighted objective (from training config):
+- total = d + lambda_covis * c + lambda_boundary * b + lambda_eu * eu
+         + lambda_smooth * sm + lambda_prior * pr * prior_weight
+  - where prior_weight decays to 0 over prior_anneal_epochs.
+
+---
+
 ## TODO checklist
 
 Data
