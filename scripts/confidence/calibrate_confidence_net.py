@@ -46,6 +46,12 @@ def parse_args() -> argparse.Namespace:
         default="temperature",
         help="Calibration strategy for c_covis head.",
     )
+    p.add_argument(
+        "--depth-calibration",
+        choices=["temperature", "isotonic"],
+        default="temperature",
+        help="Calibration strategy for c_depth head.",
+    )
     p.add_argument("--isotonic-max-points", type=int, default=200, help="Max points for isotonic knot list.")
     p.add_argument(
         "--max-pixels",
@@ -219,6 +225,13 @@ def main() -> None:
         raise SystemExit("Provide --out (or set out in --config).")
     if args.manifest is None:
         raise SystemExit("Provide --manifest (or set manifest in --config).")
+    ckpt_path = args.ckpt
+    if not ckpt_path.exists():
+        raise SystemExit(
+            f"Checkpoint not found: {ckpt_path}. "
+            "Checkpoints are saved with 0-based epoch indices (epoch000..epochNNN)."
+        )
+
     device = torch.device(args.device if torch.cuda.is_available() else "cpu")
     dtype_map = {"fp32": torch.float32, "bf16": torch.bfloat16, "fp16": torch.float16}
     amp_dtype = dtype_map[args.precision]
@@ -233,7 +246,7 @@ def main() -> None:
     )
 
     with torch.serialization.safe_globals([ConfidenceNetConfig]):
-        ckpt = torch.load(args.ckpt, map_location=device, weights_only=False)
+        ckpt = torch.load(ckpt_path, map_location=device, weights_only=False)
     conf_cfg = ckpt.get("config", ConfidenceNetConfig(in_channels=10))
     model = ConfidenceNet(conf_cfg).to(device)
     model.load_state_dict(ckpt["model"])
@@ -249,6 +262,8 @@ def main() -> None:
     use_reservoir = max_pixels is not None and max_pixels > 0
     if args.covis_calibration == "isotonic" and not use_reservoir:
         raise SystemExit("--covis-calibration isotonic requires --max-pixels > 0.")
+    if args.depth_calibration == "isotonic" and not use_reservoir:
+        raise SystemExit("--depth-calibration isotonic requires --max-pixels > 0.")
     reservoir = CalibReservoir(max_pixels, rng) if use_reservoir else None
 
     total_batches = None
@@ -299,10 +314,20 @@ def main() -> None:
             raise SystemExit("No valid pixels found for calibration.")
 
         device_cal = torch.device("cpu")
-        t_depth = fit_temperature(
-            logits_from_probs(torch.from_numpy(reservoir.c_depth[: reservoir.size]).to(device_cal)),
-            torch.from_numpy(reservoir.t_c_depth[: reservoir.size]).to(device_cal),
-        )
+        t_depth = None
+        iso_depth = None
+        if args.depth_calibration == "temperature":
+            t_depth = fit_temperature(
+                logits_from_probs(torch.from_numpy(reservoir.c_depth[: reservoir.size]).to(device_cal)),
+                torch.from_numpy(reservoir.t_c_depth[: reservoir.size]).to(device_cal),
+            )
+        else:
+            xs, ys = fit_isotonic(
+                reservoir.c_depth[: reservoir.size],
+                reservoir.t_c_depth[: reservoir.size],
+                max_points=args.isotonic_max_points,
+            )
+            iso_depth = {"x": xs.tolist(), "y": ys.tolist()}
         t_covis = None
         iso_covis = None
         if args.covis_calibration == "temperature":
@@ -426,17 +451,26 @@ def main() -> None:
 
         eu_scale, eu_bias = _fit_linear_streaming(eu_sum_x, eu_sum_y, eu_sum_xx, eu_sum_xy, eu_count)
         iso_covis = None
+        iso_depth = None
 
     calib = {
-        "temperature": {"c_depth": t_depth},
+        "temperature": {},
         "eu_scale": eu_scale,
         "eu_bias": eu_bias,
         "eu_log_eps": args.eu_log_eps,
     }
+    if args.depth_calibration == "temperature" and t_depth is not None:
+        calib["temperature"]["c_depth"] = t_depth
     if args.covis_calibration == "temperature" and t_covis is not None:
         calib["temperature"]["c_covis"] = t_covis
-    if iso_covis is not None:
-        calib["isotonic"] = {"c_covis": iso_covis}
+    if not calib["temperature"]:
+        calib.pop("temperature")
+    if iso_covis is not None or iso_depth is not None:
+        calib["isotonic"] = {}
+        if iso_covis is not None:
+            calib["isotonic"]["c_covis"] = iso_covis
+        if iso_depth is not None:
+            calib["isotonic"]["c_depth"] = iso_depth
 
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps(calib, indent=2))

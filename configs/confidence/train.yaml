@@ -1,8 +1,8 @@
 manifest: manifests/confidence/tartanairv2_train.json
 batch_size: 4
-epochs: 15
+epochs: 20
 lr: 0.001
-lambda_eu: 1.5
+lambda_eu: 2.0
 lambda_smooth: 0.01
 lambda_prior: 0.005
 lambda_boundary: 0.25

@@ -111,7 +111,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--conf-ckpt",
         type=Path,
-        default=Path("checkpoints/confidence/confnet_epoch004.pt"),
+        default=Path("checkpoints/confidence/confnet_epoch019.pt"),
         help="ConfidenceNet checkpoint.",
     )
     parser.add_argument(

@@ -1,4 +1,4 @@
-ckpt: checkpoints/confidence/confnet_epoch015.pt
+ckpt: checkpoints/confidence/confnet_epoch019.pt
 manifest: manifests/confidence/tartanairv2_test.json
 calibration: calibrations/confidence.json
 out: reports/confidence/metrics.json

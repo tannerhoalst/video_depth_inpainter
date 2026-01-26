@@ -440,6 +440,12 @@ def main() -> None:
         raise SystemExit("Provide --ckpt (or set ckpt in --config).")
     if args.manifest is None:
         raise SystemExit("Provide --manifest (or set manifest in --config).")
+    ckpt_path = args.ckpt
+    if not ckpt_path.exists():
+        raise SystemExit(
+            f"Checkpoint not found: {ckpt_path}. "
+            "Checkpoints are saved with 0-based epoch indices (epoch000..epochNNN)."
+        )
     device = torch.device(args.device if torch.cuda.is_available() else "cpu")
     dtype_map = {"fp32": torch.float32, "bf16": torch.bfloat16, "fp16": torch.float16}
     amp_dtype = dtype_map[args.precision]
@@ -459,7 +465,7 @@ def main() -> None:
         total_batches = None
 
     with torch.serialization.safe_globals([ConfidenceNetConfig]):
-        ckpt = torch.load(args.ckpt, map_location=device, weights_only=False)
+        ckpt = torch.load(ckpt_path, map_location=device, weights_only=False)
     conf_cfg = ckpt.get("config", ConfidenceNetConfig(in_channels=10))
     model = ConfidenceNet(conf_cfg).to(device)
     model.load_state_dict(ckpt["model"])
@@ -894,7 +900,7 @@ def main() -> None:
         _plot_histogram(hist_edges, hist_counts, plot_dir / "hist_c_final.png", "c_final")
 
     metrics["run_metadata"] = {
-        "checkpoint": {"path": str(args.ckpt), "sha256": _file_sha256(args.ckpt)},
+        "checkpoint": {"path": str(ckpt_path), "sha256": _file_sha256(ckpt_path)},
         "manifest": {
             "path": str(args.manifest) if args.manifest else None,
             "sha256": _file_sha256(args.manifest) if args.manifest else None,

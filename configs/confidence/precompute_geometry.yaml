@@ -2,7 +2,7 @@ roots:
   - /mnt/vrdata/depth_ground_truth/tartanairv2_prepared
 prefix: mono
 baseline_default: 0.065
-delta_u_tol: 2.0
+delta_u_tol: 1.5
 lowres_factor: 4
 strictness_scale: 1.0
 covis_band_px: 12

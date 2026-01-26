@@ -391,6 +391,7 @@ Calibrate ê_u with a simple scale/bias fit.
 Script: scripts/confidence/calibrate_confidence_net.py
 Notes:
 - For covisibility overconfidence, use --covis-calibration isotonic (monotonic post-hoc mapping).
+- For depth confidence calibration drift, you can also use --depth-calibration isotonic.
 - ê_u is calibrated in log space; keep eu_log_eps consistent between training, calibration, and eval.
 
 ---

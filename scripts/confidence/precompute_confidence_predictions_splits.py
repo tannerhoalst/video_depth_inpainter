@@ -13,7 +13,7 @@ from tqdm import tqdm
 from confidence.config_io import load_config
 
 _DEFAULT_OUT_SUBDIR = "pred"
-_DEFAULT_CKPT = Path("checkpoints/confidence/confnet_epoch004.pt")
+_DEFAULT_CKPT = Path("checkpoints/confidence/confnet_epoch019.pt")
 _DEFAULT_CALIBRATION = Path("calibrations/confidence.json")
 _DEFAULT_DEVICE = "cuda"
 _DEFAULT_PRECISION = "auto"

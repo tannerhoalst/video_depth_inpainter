@@ -137,6 +137,44 @@ source .venv/bin/activate
 # Edit configs/confidence/train.yaml to tune loss terms (lambda_boundary, w_pos, lambda_bnd, sigma_bnd).
 python scripts/confidence/train_confidence_net.py \
   --config configs/confidence/train.yaml
+
+  - total: weighted sum of the losses used for backprop.
+  - d: depth confidence loss (c_depth vs target). For your config it’s BCE.
+  - c: covisibility loss (c_covis vs target), weighted BCE with boundary emphasis.
+  - b: occlusion boundary loss (b_covis vs target), BCE.
+  - eu: reprojection error regression loss on log(E_u + eps), Huber.
+  - sm: edge‑aware smoothness regularizer on c_depth and c_covis.
+  - pr: prior regularizer pulling c_depth toward p0_depth (annealed over prior_anneal_epochs).
+  - gn: diagnostic only — mean spatial gradient magnitude of c_depth (not part of total).
+
+    - d (depth BCE / Huber / L1)
+      - Theoretical range: [0, ∞)
+      - Typical scale: ~0.1–1.5 for BCE on probabilistic targets
+      - Objective: push c_depth to match target c*_depth (confidence about depth accuracy).
+  - c (covis weighted BCE)
+      - Theoretical range: [0, ∞)
+      - Typical scale: ~0.1–1.5, but can be higher due to weighting near boundaries/occlusions.
+      - Objective: c_covis should match covisibility target (valid temporal warp).
+  - b (boundary BCE)
+      - Theoretical range: [0, ∞)
+      - Typical scale: ~0.05–0.8 (often lower because boundary pixels are sparse).
+      - Objective: predict occlusion boundary map b_covis.
+  - eu (Huber on log reprojection error)
+      - Theoretical range: [0, ∞)
+      - Typical scale: ~0.5–3.0 in log‑space (can be larger early).
+      - Objective: predict log(E_u + eps) where E_u is reprojection error in pixels.
+  - sm (edge‑aware smoothness)
+      - Theoretical range: [0, ∞)
+      - Typical scale: small, ~0.001–0.1 (depends on image gradients).
+      - Objective: keep confidence maps spatially smooth except at image edges.
+  - pr (prior L1)
+      - Theoretical range: [0, 1] if c_depth ∈ [0,1]
+      - Typical scale: ~0.1–0.6 early, decays as confidence matches prior.
+      - Objective: nudge c_depth toward p0_depth (0.5 by default), annealed.
+  - gn (grad norm diagnostic)
+      - Theoretical range: [0, ~1.5] if c_depth ∈ [0,1]
+      - Typical scale: ~0.0005–0.05 in your log
+      - Objective: not optimized, just a metric.
 ```
 
 Calibrate (temperature scaling + e_u scale/bias):
@@ -144,6 +182,7 @@ Calibrate (temperature scaling + e_u scale/bias):
 source .venv/bin/activate
 
 # Keep eu_log_eps identical across train/calibrate/eval.
+# depth_calibration and covis_calibration are configured in configs/confidence/calibrate.yaml.
 # Writes calibrations/confidence.json by default (used in eval below).
 python scripts/confidence/calibrate_confidence_net.py \
   --config configs/confidence/calibrate.yaml

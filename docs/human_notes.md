@@ -138,39 +138,16 @@ Scenes:  96%|██████████████████████�
 
 
 ___________________________________________________________________________
-  1) Recompute u_scale (if you changed training data or want it refreshed)
 
-  source .venv/bin/activate
-  python scripts/confidence/compute_u_scale.py \
-    --config configs/confidence/precompute_u_scale.yaml
 
-  2) Recompute geometry + labels (required because delta_u_tol/covis_band/u_scale_path changed)
+  1. python scripts/confidence/precompute_confidence_geometry_labels_corpus.py --config configs/confidence/precompute_geometry.yaml
+  2. python scripts/confidence/train_confidence_net.py --config configs/confidence/train.yaml
+  3. python scripts/confidence/calibrate_confidence_net.py --config configs/confidence/calibrate.yaml
+  4. python scripts/confidence/eval_confidence_net.py --config configs/confidence/eval.yaml
 
-  source .venv/bin/activate
-  python scripts/confidence/precompute_confidence_geometry_labels_corpus.py \
-    --config configs/confidence/precompute_geometry.yaml
 
-  3) Train (longer + new lambdas)
+ok so i reran all the scripts. the new eval is saved under "reports/confidence" and the old eval is saved under "reports/confidence_old". (i deleted the other older confidence one)
 
-  source .venv/bin/activate
-  python scripts/confidence/train_confidence_net.py \
-    --config configs/confidence/train.yaml
+can you tell me if the new confidence training evaluation/results looks better now, with those changes that we have made?
 
-  4) Calibrate
-
-  source .venv/bin/activate
-  python scripts/confidence/calibrate_confidence_net.py \
-    --config configs/confidence/calibrate.yaml
-
-  5) Evaluate
-
-  source .venv/bin/activate
-  python scripts/confidence/eval_confidence_net.py \
-    --config configs/confidence/eval.yaml
-
-  Optional (only if SSM uses new confidence outputs):
-  6) Precompute confidence predictions for SSM
-
-  source .venv/bin/activate
-  python scripts/confidence/precompute_confidence_predictions_splits.py \
-    --config configs/confidence/precompute_confidence_predictions_splits.yaml
+would you say i am now ready to move on to training the next phase of the pipeline (the ssm refiner phase)? or are there still improvements that need to be made? are the results solid now?

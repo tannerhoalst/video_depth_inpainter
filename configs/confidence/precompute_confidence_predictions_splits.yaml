@@ -4,7 +4,7 @@ splits:
   - val
   - test
 out_subdir: pred
-ckpt: checkpoints/confidence/confnet_epoch015.pt
+ckpt: checkpoints/confidence/confnet_epoch019.pt
 calibration: calibrations/confidence.json
 device: cuda
 precision: auto
