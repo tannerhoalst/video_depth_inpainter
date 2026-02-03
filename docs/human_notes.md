@@ -64,21 +64,44 @@ python scripts/confidence/run_confidence_sweep.py
 
 
 
-okay, i just ran these three commands that you gave me. can you verify that the outputs they created look solid? can you verify that the logic is correct of these scripts based on these outputs, and that we have everything properly and professionaly setup? :
+### Baseline pilot (2 epochs)
 
-1. Build manifest (required for global E_u clip):
+python scripts/confidence/precompute_confidence_geometry_labels_corpus.py \
+  --config configs/confidence/precompute_geometry.yaml
 
-python scripts/confidence/build_confidence_manifest.py \
-  --config configs/confidence/manifest.yaml
+python scripts/confidence/train_confidence_net.py \
+  --config configs/confidence/train.yaml \
+  --epochs 2 \
+  --save-dir checkpoints/confidence_baseline_pilot
 
-2. Recompute labels with global clip:
+python scripts/confidence/calibrate_confidence_net.py \
+  --config configs/confidence/calibrate.yaml \
+
+python scripts/confidence/eval_confidence_net.py \
+  --config configs/confidence/eval.yaml \
+  --ckpt checkpoints/confidence_baseline_pilot/confnet_epoch001.pt \
+  --calibration calibrations/confidence_baseline_pilot.json \
+  --out reports/confidence_baseline_pilot/metrics.json \
+  --per-seq-csv reports/confidence_baseline_pilot/metrics_per_sequence.csv
+
+### Sweep‑best pilot (2 epochs)
 
 python scripts/confidence/precompute_confidence_geometry_labels_corpus.py \
   --config reports/confidence_sweep/best/precompute_geometry.json
 
-3. Run label diagnostics (optional but recommended):
+python scripts/confidence/train_confidence_net.py \
+  --config reports/confidence_sweep/best/train.json \
+  --epochs 2 \
+  --save-dir checkpoints/confidence_sweep_best_pilot
 
-python scripts/confidence/label_health_check.py \
-  --manifest manifests/confidence/tartanairv2_train.json \
-  --out reports/confidence/label_health.json \
-  --plot-dir reports/confidence/label_plots
+python scripts/confidence/calibrate_confidence_net.py \
+  --config configs/confidence/calibrate.yaml \
+  --ckpt checkpoints/confidence_sweep_best_pilot/confnet_epoch001.pt \
+  --out calibrations/confidence_sweep_best_pilot.json
+
+python scripts/confidence/eval_confidence_net.py \
+  --config configs/confidence/eval.yaml \
+  --ckpt checkpoints/confidence_sweep_best_pilot/confnet_epoch001.pt \
+  --calibration calibrations/confidence_sweep_best_pilot.json \
+  --out reports/confidence_sweep_best_pilot/metrics.json \
+  --per-seq-csv reports/confidence_sweep_best_pilot/metrics_per_sequence.csv
