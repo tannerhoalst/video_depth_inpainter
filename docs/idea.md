@@ -127,7 +127,7 @@ can you help me implement these changes to the codebase (specifically the confid
   Codebase touchpoints
 
   - configs/confidence/manifest.yaml: drop Hypersim paths; keep only TartanAir v2 root/splits/baseline.
-  - configs/confidence/train.yaml: point to TartanAir v2 manifest only; remove dataset_weights; add lambda_boundary and boundary‑weight defaults.
+  - reports/confidence_sweep/best/train.json: point to TartanAir v2 manifest only; remove dataset_weights; add lambda_boundary and boundary‑weight defaults.
   - configs/confidence/calibrate.yaml: use TartanAir v2 val manifest.
   - scripts/confidence/build_confidence_manifest.py: remove Hypersim CLI args and split logic; keep only TartanAir v2.
       - Functions: parse_args, _sequence_entry, collect*, main.

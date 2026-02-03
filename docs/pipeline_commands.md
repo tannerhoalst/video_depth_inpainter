@@ -108,17 +108,28 @@ python scripts/confidence/compute_u_scale.py \
   --config configs/confidence/precompute_u_scale.yaml
 ```
 
+Optional tiny sweep (2x2) to pick delta_u_tol + lambda_eu:
+```shell
+source .venv/bin/activate
+
+# Run without constraints first to see the Pareto front:
+python scripts/confidence/run_confidence_sweep.py 
+```
+
 Precompute geometry + confidence labels (uses fixed u_scale; requires DepthPro outputs):
 ```shell
 source .venv/bin/activate
 
-# Edit configs/confidence/precompute_geometry.yaml for roots, label strictness, and u_scale_path.
+# Edit reports/confidence_sweep/best/precompute_geometry.json for roots, label strictness, and u_scale_path.
+# If eu_clip_global is enabled, make sure manifests/confidence/tartanairv2_train.json exists
+# (run the build manifest step first).
 # Set u_scale_path to the u_scale.json from the compute_u_scale step (no manual copy).
 # DepthPro uses fixed intrinsics (f=320, cx=cy=320 at 640x640) and emits g_invdepth.
 # Geometry writes geometry/maps (M_prev) and geometry/masks (m_covis_prev).
 # Labels include covis_boundary + covis_dist.
+# eu_clip_pct clamps E_u label outliers per sequence (see config).
 python scripts/confidence/precompute_confidence_geometry_labels_corpus.py \
-  --config configs/confidence/precompute_geometry.yaml
+  --config reports/confidence_sweep/best/precompute_geometry.json
 ```
 
 Build manifest (TartanAir v2):
@@ -130,13 +141,25 @@ python scripts/confidence/build_confidence_manifest.py \
   --config configs/confidence/manifest.yaml
 ```
 
+Label health check (no checkpoint required):
+```shell
+source .venv/bin/activate
+
+# Reads labels directly and reports c_depth + e_u stats.
+python scripts/confidence/label_health_check.py \
+  --manifest manifests/confidence/tartanairv2_train.json \
+  --out reports/confidence/label_health.json \
+  --plot-dir reports/confidence/label_plots
+```
+
 Train (TartanAir v2, full dataset):
 ```shell
 source .venv/bin/activate
 
-# Edit configs/confidence/train.yaml to tune loss terms (lambda_boundary, w_pos, lambda_bnd, sigma_bnd).
+# Edit reports/confidence_sweep/best/train.json to tune loss terms (lambda_boundary, w_pos, lambda_bnd, sigma_bnd).
 python scripts/confidence/train_confidence_net.py \
-  --config configs/confidence/train.yaml
+  --config reports/confidence_sweep/best/train.json
+```
 
   - total: weighted sum of the losses used for backprop.
   - d: depth confidence loss (c_depth vs target). For your config it’s BCE.
@@ -175,7 +198,6 @@ python scripts/confidence/train_confidence_net.py \
       - Theoretical range: [0, ~1.5] if c_depth ∈ [0,1]
       - Typical scale: ~0.0005–0.05 in your log
       - Objective: not optimized, just a metric.
-```
 
 Calibrate (temperature scaling + e_u scale/bias):
 ```shell
@@ -183,6 +205,7 @@ source .venv/bin/activate
 
 # Keep eu_log_eps identical across train/calibrate/eval.
 # depth_calibration and covis_calibration are configured in configs/confidence/calibrate.yaml.
+# eu_log_min/max clamp log(E_u + eps) to avoid overflow in exp().
 # Writes calibrations/confidence.json by default (used in eval below).
 python scripts/confidence/calibrate_confidence_net.py \
   --config configs/confidence/calibrate.yaml
@@ -193,6 +216,8 @@ Evaluate (metrics):
 source .venv/bin/activate
 
 # Edit configs/confidence/eval.yaml to switch manifests, thresholds, and outputs.
+# Guardrails (min_warp_fraction, min_cdepth_median) fail fast if confidence mass collapses.
+# label_hist_bins adds c_depth p50/p95; label_eu_percentiles uses reservoir samples for E_u percentiles.
 # Boundary metrics (precision/recall/F1) are included in the report.
 python scripts/confidence/eval_confidence_net.py \
   --config configs/confidence/eval.yaml

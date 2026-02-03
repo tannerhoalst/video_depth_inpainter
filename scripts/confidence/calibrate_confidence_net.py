@@ -41,6 +41,18 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--precision", choices=["fp32", "bf16", "fp16"], default="fp32")
     p.add_argument("--eu-log-eps", type=float, default=1e-3, help="Epsilon for log(E_u + eps).")
     p.add_argument(
+        "--eu-log-min",
+        type=float,
+        default=None,
+        help="Optional minimum clamp for log(E_u + eps) in the calibration output.",
+    )
+    p.add_argument(
+        "--eu-log-max",
+        type=float,
+        default=None,
+        help="Optional maximum clamp for log(E_u + eps) in the calibration output.",
+    )
+    p.add_argument(
         "--covis-calibration",
         choices=["temperature", "isotonic"],
         default="temperature",
@@ -459,6 +471,10 @@ def main() -> None:
         "eu_bias": eu_bias,
         "eu_log_eps": args.eu_log_eps,
     }
+    if args.eu_log_min is not None:
+        calib["eu_log_min"] = float(args.eu_log_min)
+    if args.eu_log_max is not None:
+        calib["eu_log_max"] = float(args.eu_log_max)
     if args.depth_calibration == "temperature" and t_depth is not None:
         calib["temperature"]["c_depth"] = t_depth
     if args.covis_calibration == "temperature" and t_covis is not None:

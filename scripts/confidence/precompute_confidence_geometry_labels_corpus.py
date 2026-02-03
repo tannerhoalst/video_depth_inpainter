@@ -31,6 +31,10 @@ _DEFAULTS = {
     "occlusion_tol": 0.01,
     "min_depth": 1e-4,
     "eps": 1e-8,
+    "eu_clip_pct": None,
+    "eu_clip_max_samples": 500000,
+    "eu_clip_global": False,
+    "eu_clip_manifest": None,
 }
 
 
@@ -77,6 +81,23 @@ def main() -> None:
     u_scale_value = resolve_u_scale_value(args.u_scale, args.u_scale_path)
     if u_scale_value is None:
         raise SystemExit("u_scale is required; set u_scale or u_scale_path in the config.")
+    eu_clip_value_global = None
+    if args.eu_clip_global and args.eu_clip_pct is not None:
+        if not args.eu_clip_manifest:
+            raise SystemExit("eu_clip_global requires eu_clip_manifest in the config.")
+        manifest_path = Path(args.eu_clip_manifest)
+        if not manifest_path.exists():
+            raise SystemExit(f"eu_clip_manifest not found: {manifest_path}")
+        eu_clip_value_global = labels_precompute.estimate_eu_clip_from_manifest(
+            manifest_path,
+            prefix=str(args.prefix),
+            pct=float(args.eu_clip_pct),
+            max_samples=int(args.eu_clip_max_samples),
+            baseline_default=float(args.baseline_default),
+            eps=float(args.eps),
+        )
+        if eu_clip_value_global is None:
+            raise SystemExit("Failed to estimate global E_u clip value (no valid samples).")
 
     failures: List[Tuple[str, str]] = []
     total_sequences = 0
@@ -147,6 +168,9 @@ def main() -> None:
                     covis_smooth_eps=float(args.covis_smooth_eps),
                     covis_depth_edge_quantile=float(args.covis_depth_edge_quantile),
                     u_scale=float(u_scale_value),
+                    eu_clip_pct=None if eu_clip_value_global is not None else args.eu_clip_pct,
+                    eu_clip_max_samples=int(args.eu_clip_max_samples),
+                    eu_clip_value=eu_clip_value_global,
                     progress=micro,
                     progress_desc=f"{d.name}: labels",
                 )

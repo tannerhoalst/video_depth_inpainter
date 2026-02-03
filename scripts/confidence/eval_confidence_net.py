@@ -77,6 +77,37 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--plot-dir", type=Path, help="Write reliability and sparsification plots here.")
     p.add_argument("--plot-bins", type=int, default=15)
     p.add_argument("--hist-bins", type=int, default=50, help="Histogram bins for c_final.")
+    p.add_argument("--label-hist-bins", type=int, default=0, help="Histogram bins for c_depth labels (0 disables).")
+    p.add_argument(
+        "--label-eu-percentiles",
+        type=str,
+        default="50,95,99",
+        help="Comma-separated percentiles for E_u label diagnostics (empty disables).",
+    )
+    p.add_argument(
+        "--label-eu-samples",
+        type=int,
+        default=0,
+        help="Optional reservoir size for E_u label percentiles (0 reuses AUSE reservoir).",
+    )
+    p.add_argument(
+        "--label-eu-hist-bins",
+        type=int,
+        default=0,
+        help="Histogram bins for E_u label plots (0 disables).",
+    )
+    p.add_argument(
+        "--min-warp-fraction",
+        type=float,
+        default=None,
+        help="Optional guardrail: fail if warp fraction falls below this.",
+    )
+    p.add_argument(
+        "--min-cdepth-median",
+        type=float,
+        default=None,
+        help="Optional guardrail: fail if median c_depth label is below this.",
+    )
     p.add_argument("--log-interval", type=int, default=50, help="Print progress every N batches.")
     p.add_argument("--seed", type=int, help="Random seed for sampling.")
     if defaults:
@@ -103,6 +134,25 @@ def _file_sha256(path: Optional[Path]) -> Optional[str]:
         for chunk in iter(lambda: fh.read(1024 * 1024), b""):
             h.update(chunk)
     return h.hexdigest()
+
+
+def _hist_quantile(edges: np.ndarray, counts: np.ndarray, q: float) -> float:
+    if counts.sum() <= 0:
+        return float("nan")
+    q = float(np.clip(q, 0.0, 1.0))
+    total = counts.sum()
+    target = q * total
+    cum = np.cumsum(counts)
+    idx = int(np.searchsorted(cum, target, side="left"))
+    idx = min(idx, counts.size - 1)
+    left = edges[idx]
+    right = edges[idx + 1]
+    prev = cum[idx - 1] if idx > 0 else 0
+    bin_count = counts[idx]
+    if bin_count <= 0:
+        return float(0.5 * (left + right))
+    frac = (target - prev) / bin_count
+    return float(left + frac * (right - left))
 
 
 def _create_multi_dataset(args: argparse.Namespace) -> MultiSequenceConfidenceDataset:
@@ -398,6 +448,55 @@ class ReservoirSampler:
         self.seen += remaining
 
 
+class ScalarReservoir:
+    def __init__(self, capacity: int, rng: np.random.Generator) -> None:
+        self.capacity = max(0, int(capacity))
+        self.rng = rng
+        self.size = 0
+        self.seen = 0
+        if self.capacity > 0:
+            self.values = np.empty(self.capacity, dtype=np.float32)
+        else:
+            self.values = np.empty(0, dtype=np.float32)
+
+    def update(self, values: np.ndarray) -> None:
+        if self.capacity <= 0:
+            self.seen += int(values.size)
+            return
+        values = np.asarray(values, dtype=np.float32).reshape(-1)
+        n = values.size
+        if n == 0:
+            return
+        start = 0
+        if self.size < self.capacity:
+            take = min(n, self.capacity - self.size)
+            if take > 0:
+                end = self.size + take
+                self.values[self.size:end] = values[:take]
+                self.size = end
+                self.seen += take
+                start = take
+        remaining = n - start
+        if remaining <= 0:
+            return
+        seen_before = self.seen
+        total_seen = seen_before + np.arange(1, remaining + 1, dtype=np.int64)
+        j = (self.rng.random(remaining) * total_seen).astype(np.int64)
+        sel = j < self.capacity
+        if np.any(sel):
+            j_sel = j[sel]
+            idx_sel = np.flatnonzero(sel)
+            order = np.argsort(j_sel, kind="stable")
+            j_sorted = j_sel[order]
+            idx_sorted = idx_sel[order]
+            unique, counts = np.unique(j_sorted, return_counts=True)
+            last_positions = np.cumsum(counts) - 1
+            last_idx = idx_sorted[last_positions]
+            src = start + last_idx
+            self.values[unique] = values[src]
+        self.seen += remaining
+
+
 class PerDatasetState(TypedDict):
     ece_depth: StreamingECE
     ece_covis: StreamingECE
@@ -537,6 +636,29 @@ def main() -> None:
         hist_edges = np.linspace(0.0, 1.0, args.hist_bins + 1)
         hist_counts = np.zeros(args.hist_bins, dtype=np.int64)
 
+    label_hist_edges: Optional[np.ndarray] = None
+    label_hist_counts: Optional[np.ndarray] = None
+    label_bins = int(args.label_hist_bins)
+    if label_bins <= 0 and args.min_cdepth_median is not None:
+        label_bins = 200
+    if label_bins > 0:
+        label_hist_edges = np.linspace(0.0, 1.0, label_bins + 1)
+        label_hist_counts = np.zeros(label_bins, dtype=np.int64)
+
+    label_eu_percentiles: List[float] = []
+    if args.label_eu_percentiles:
+        for raw in args.label_eu_percentiles.split(","):
+            if not raw.strip():
+                continue
+            val = float(raw)
+            if not 0.0 <= val <= 100.0:
+                raise SystemExit(f"Invalid label_eu_percentile {val}; expected [0, 100].")
+            label_eu_percentiles.append(val)
+    label_eu_reservoir: Optional[ScalarReservoir] = None
+    if int(args.label_eu_samples) > 0:
+        label_eu_reservoir = ScalarReservoir(int(args.label_eu_samples), rng)
+    label_eu_samples_np: Optional[np.ndarray] = None
+
     sweep_thresholds = _build_sweep_thresholds(args)
     sweep_warp_count = np.zeros(0, dtype=np.int64)
     sweep_eu_warp_sum = np.zeros(0, dtype=np.float64)
@@ -603,6 +725,10 @@ def main() -> None:
             brier_depth.update(c_depth_np, labels_c_depth_np, mask)
             brier_covis.update(c_covis_np, labels_c_covis_np, mask)
             boundary_stats.update(b_covis_np, labels_b_covis_np, mask)
+            if label_hist_counts is not None and label_hist_edges is not None and mask.any():
+                label_hist_counts += np.histogram(labels_c_depth_np[mask], bins=label_hist_edges)[0]
+            if label_eu_reservoir is not None and mask.any():
+                label_eu_reservoir.update(labels_eu_np[mask])
             dataset_ids = batch.get("dataset_id")
             if dataset_ids is not None and per_dataset and dataset_keys is not None:
                 ids_np = dataset_ids.detach().cpu().numpy().reshape(-1)
@@ -843,6 +969,49 @@ def main() -> None:
                     "warp_fraction": sweep_metrics[best_idx]["warp_fraction"],
                 }
 
+    if label_hist_counts is not None and label_hist_edges is not None and label_hist_counts.sum() > 0:
+        c_depth_median = _hist_quantile(label_hist_edges, label_hist_counts, 0.5)
+        c_depth_p95 = _hist_quantile(label_hist_edges, label_hist_counts, 0.95)
+        metrics["label_stats"] = {
+            "c_depth": {
+                "p50": c_depth_median,
+                "p95": c_depth_p95,
+                "bins": int(label_hist_counts.size),
+            }
+        }
+    if label_eu_percentiles:
+        eu_samples: Optional[np.ndarray] = None
+        if label_eu_reservoir is not None and label_eu_reservoir.size > 0:
+            eu_samples = label_eu_reservoir.values[: label_eu_reservoir.size]
+        elif reservoir.size > 0:
+            eu_samples = reservoir.tgts_eu[: reservoir.size]
+        if eu_samples is not None:
+            label_eu_samples_np = eu_samples
+        if eu_samples is not None and eu_samples.size > 0:
+            pct_vals = {}
+            for pct in label_eu_percentiles:
+                pct_vals[f"p{int(pct)}"] = float(np.quantile(eu_samples, pct / 100.0))
+            metrics.setdefault("label_stats", {})["e_u"] = {
+                "percentiles": pct_vals,
+                "samples": int(eu_samples.size),
+            }
+
+    if args.min_warp_fraction is not None and metrics.get("vr_proxy"):
+        warp_fraction = float(metrics["vr_proxy"]["warp_fraction"])
+        if warp_fraction < float(args.min_warp_fraction):
+            raise SystemExit(
+                f"Warp fraction {warp_fraction:.6f} < min_warp_fraction={args.min_warp_fraction:.6f}."
+            )
+    if args.min_cdepth_median is not None:
+        label_stats = metrics.get("label_stats", {}).get("c_depth") if metrics.get("label_stats") else None
+        if not label_stats or "p50" not in label_stats:
+            raise SystemExit("c_depth label median not available; enable --label-hist-bins.")
+        c_depth_median = float(label_stats["p50"])
+        if c_depth_median < float(args.min_cdepth_median):
+            raise SystemExit(
+                f"c_depth median {c_depth_median:.6f} < min_cdepth_median={args.min_cdepth_median:.6f}."
+            )
+
     if (
         erho is not None
         and unc_depth is not None
@@ -898,6 +1067,17 @@ def main() -> None:
     if args.plot_dir and hist_edges is not None and hist_counts is not None and hist_counts.sum() > 0:
         plot_dir = args.plot_dir
         _plot_histogram(hist_edges, hist_counts, plot_dir / "hist_c_final.png", "c_final")
+    if args.plot_dir and label_hist_edges is not None and label_hist_counts is not None and label_hist_counts.sum() > 0:
+        plot_dir = args.plot_dir
+        _plot_histogram(label_hist_edges, label_hist_counts, plot_dir / "hist_label_c_depth.png", "label c_depth")
+    if args.plot_dir and args.label_eu_hist_bins > 0 and label_eu_samples_np is not None and label_eu_samples_np.size > 0:
+        plot_dir = args.plot_dir
+        bins = int(args.label_eu_hist_bins)
+        lo = float(np.min(label_eu_samples_np))
+        hi = float(np.max(label_eu_samples_np))
+        edges = np.linspace(lo, hi, bins + 1)
+        counts = np.histogram(label_eu_samples_np, bins=edges)[0]
+        _plot_histogram(edges, counts, plot_dir / "hist_label_e_u.png", "label e_u")
 
     metrics["run_metadata"] = {
         "checkpoint": {"path": str(ckpt_path), "sha256": _file_sha256(ckpt_path)},

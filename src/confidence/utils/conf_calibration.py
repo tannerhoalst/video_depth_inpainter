@@ -129,6 +129,12 @@ def apply_calibration(
             scale = float(calib.get("eu_scale", 1.0))
             bias = float(calib.get("eu_bias", 0.0))
             log_eu = log_eu * scale + bias
+        log_min = calib.get("eu_log_min")
+        log_max = calib.get("eu_log_max")
+        if log_min is not None or log_max is not None:
+            min_val = float(log_min) if log_min is not None else -float("inf")
+            max_val = float(log_max) if log_max is not None else float("inf")
+            log_eu = torch.clamp(log_eu, min=min_val, max=max_val)
         out["e_u"] = torch.clamp(torch.exp(log_eu) - eu_eps, min=0.0)
     return out
 
