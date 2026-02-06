@@ -5,9 +5,12 @@ from __future__ import annotations
 import argparse
 import contextlib
 import json
+import pathlib
 import random
+import re
+import time
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 import torch
@@ -23,6 +26,7 @@ from ssm import (
     SSMStreamingDatasetConfig,
 )
 from ssm.corruption import SSMCorruptionConfig
+from ssm.geometry import forward_warp, relative_transform
 from ssm.losses import compute_supervised_losses
 from ssm.training import build_inputs_from_batch, _detach_state
 from ssm.config_io import load_config
@@ -32,7 +36,8 @@ _MODEL_DEFAULTS = SSMRefinerConfig()
 _LOSS_DEFAULTS = SSMLossConfig()
 _DEFAULTS = {
     "manifest": None,
-    "epochs": 5,
+    "val_manifest": Path("manifests/ssm/tartanair_ssm_val.json"),
+    "epochs": 12,
     "batch_size": 1,
     "lr": 2e-4,
     "chunk_len": 0,
@@ -42,8 +47,12 @@ _DEFAULTS = {
     "device": "cuda" if torch.cuda.is_available() else "cpu",
     "no_checkpoint_temporal": False,
     "low_res_factor": _MODEL_DEFAULTS.low_res_factor,
+    "c_final_floor": _MODEL_DEFAULTS.c_final_floor,
     "confidence_subdir": "labels",
     "confidence_prefix": "mono",
+    "confidence_calibration": None,
+    "covis_sharp_beta": 0.5,
+    "prefer_precomputed_covis_sharp": False,
     "use_precomputed_ssm": False,
     "r_warp_downsample": "bilinear",
     "r_warp_percentile": 0.9,
@@ -68,7 +77,17 @@ _DEFAULTS = {
     "beta": _LOSS_DEFAULTS.beta,
     "gamma": _LOSS_DEFAULTS.gamma,
     "w_max": _LOSS_DEFAULTS.w_max,
+    "curriculum_enable": True,
+    "curriculum_warmup_epochs": 3,
+    "curriculum_temporal_epochs": 4,
+    "checkpoint_metric": "temporal_stability_mc",
+    "eval_every": 1,
+    "resume": True,
+    "resume_checkpoint": None,
 }
+
+_CKPT_RE = re.compile(r"^ssm_refiner_epoch_(\d{3})\.pt$")
+_IN_PROGRESS_RE = re.compile(r"^ssm_refiner_epoch_(\d{3})\.in_progress$")
 
 
 def parse_args() -> argparse.Namespace:
@@ -84,9 +103,92 @@ def parse_args() -> argparse.Namespace:
         cfg["seed"] = 0
     if cfg.get("manifest") is not None:
         cfg["manifest"] = Path(cfg["manifest"])
+    if cfg.get("val_manifest") is not None:
+        cfg["val_manifest"] = Path(cfg["val_manifest"])
     if cfg.get("save_dir") is not None:
         cfg["save_dir"] = Path(cfg["save_dir"])
+    if cfg.get("resume_checkpoint") is not None:
+        cfg["resume_checkpoint"] = Path(cfg["resume_checkpoint"])
+    if cfg.get("confidence_calibration") is not None and str(cfg["confidence_calibration"]) != "":
+        cfg["confidence_calibration"] = Path(cfg["confidence_calibration"])
+    elif cfg.get("confidence_calibration") in {"", None}:
+        cfg["confidence_calibration"] = None
     return argparse.Namespace(**cfg)
+
+
+def _parse_epoch(pattern: re.Pattern[str], name: str) -> Optional[int]:
+    match = pattern.match(name)
+    if not match:
+        return None
+    return int(match.group(1))
+
+
+def _find_latest_checkpoint(save_dir: Path) -> Optional[Path]:
+    if not save_dir.exists():
+        return None
+    best_epoch = -1
+    best_path: Optional[Path] = None
+    for path in save_dir.iterdir():
+        epoch = _parse_epoch(_CKPT_RE, path.name)
+        if epoch is None:
+            continue
+        if epoch > best_epoch:
+            best_epoch = epoch
+            best_path = path
+    return best_path
+
+
+def _find_in_progress_marker(save_dir: Path) -> Optional[tuple[int, Path]]:
+    if not save_dir.exists():
+        return None
+    best_epoch = -1
+    best_path: Optional[Path] = None
+    for path in save_dir.iterdir():
+        epoch = _parse_epoch(_IN_PROGRESS_RE, path.name)
+        if epoch is None:
+            continue
+        if epoch > best_epoch:
+            best_epoch = epoch
+            best_path = path
+    if best_path is None:
+        return None
+    return best_epoch, best_path
+
+
+def _write_in_progress(save_dir: Path, epoch: int, *, resume_epoch: int) -> Path:
+    payload = {
+        "epoch": epoch,
+        "resume_from_epoch": resume_epoch,
+        "started_at": time.time(),
+    }
+    path = save_dir / f"ssm_refiner_epoch_{epoch:03d}.in_progress"
+    path.write_text(json.dumps(payload, indent=2, sort_keys=True))
+    return path
+
+
+def _safe_load_checkpoint(path: Path) -> dict:
+    if hasattr(torch.serialization, "safe_globals"):
+        with torch.serialization.safe_globals(
+            [SSMRefinerConfig, pathlib.PosixPath, pathlib.WindowsPath]
+        ):
+            return torch.load(path, map_location="cpu")
+    return torch.load(path, map_location="cpu")
+
+
+def _restore_checkpoint(
+    path: Path,
+    *,
+    model: SSMRefiner,
+    optimizer: torch.optim.Optimizer,
+    scaler: Optional[torch.amp.GradScaler],
+) -> dict:
+    ckpt = _safe_load_checkpoint(path)
+    model.load_state_dict(ckpt["model"], strict=False)
+    if "optimizer" in ckpt:
+        optimizer.load_state_dict(ckpt["optimizer"])
+    if scaler is not None and "scaler" in ckpt:
+        scaler.load_state_dict(ckpt["scaler"])
+    return ckpt
 
 
 def _load_manifest(path: Path) -> List[Dict[str, str]]:
@@ -97,11 +199,9 @@ def _load_manifest(path: Path) -> List[Dict[str, str]]:
     return seqs
 
 
-def _build_sequences(args: argparse.Namespace) -> List[SSMSequence]:
-    if not args.manifest:
-        raise SystemExit("Provide manifest in the config.")
+def _build_sequences_from_manifest(path: Path) -> List[SSMSequence]:
     seqs = []
-    for entry in _load_manifest(args.manifest):
+    for entry in _load_manifest(path):
         seqs.append(
             SSMSequence(
                 name=entry["name"],
@@ -118,6 +218,12 @@ def _build_sequences(args: argparse.Namespace) -> List[SSMSequence]:
             )
         )
     return seqs
+
+
+def _build_sequences(args: argparse.Namespace) -> List[SSMSequence]:
+    if not args.manifest:
+        raise SystemExit("Provide manifest in the config.")
+    return _build_sequences_from_manifest(args.manifest)
 
 
 def _slice_batch_time(batch: Dict[str, torch.Tensor], start: int, end: int) -> Dict[str, torch.Tensor]:
@@ -193,6 +299,9 @@ def _make_streaming_cfg(
         include_depth_gt=True,
         confidence_subdir=args.confidence_subdir,
         confidence_prefix=args.confidence_prefix,
+        confidence_calibration=args.confidence_calibration,
+        covis_sharp_beta=float(args.covis_sharp_beta),
+        prefer_precomputed_covis_sharp=bool(args.prefer_precomputed_covis_sharp),
         use_precomputed_ssm=args.use_precomputed_ssm,
         corruption=corruption,
         corruption_seed=args.seed,
@@ -336,6 +445,218 @@ def _auto_window_len(
     return max(1, min(max_len, n_frames))
 
 
+def _build_c_final(
+    conf_depth: torch.Tensor,
+    conf_covis: torch.Tensor,
+    *,
+    floor: float,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    c_pre = torch.clamp(conf_depth * conf_covis, 0.0, 1.0)
+    if floor <= 0.0:
+        return c_pre, c_pre
+    c_floor = max(0.0, min(1.0, float(floor)))
+    c_post = torch.clamp(c_pre, min=c_floor, max=1.0)
+    return c_pre, c_post
+
+
+def _clone_loss_cfg(cfg: SSMLossConfig) -> SSMLossConfig:
+    return SSMLossConfig(**vars(cfg))
+
+
+def _loss_cfg_for_epoch(
+    base_cfg: SSMLossConfig,
+    *,
+    epoch: int,
+    curriculum_enable: bool,
+    warmup_epochs: int,
+    temporal_epochs: int,
+) -> Tuple[SSMLossConfig, str]:
+    cfg = _clone_loss_cfg(base_cfg)
+    if not curriculum_enable:
+        return cfg, "full"
+
+    warmup = max(0, int(warmup_epochs))
+    temporal = max(0, int(temporal_epochs))
+
+    # Stage 1: L_gt + L_res_gate only.
+    if epoch < warmup:
+        cfg.lambda_temp = 0.0
+        cfg.lambda_flicker = 0.0
+        cfg.lambda_anchor = 0.0
+        cfg.lambda_drift = 0.0
+        cfg.lambda_smooth = 0.0
+        cfg.lambda_edge_align = 0.0
+        cfg.lambda_edge_static = 0.0
+        cfg.lambda_static = 0.0
+        return cfg, "warmup"
+
+    # Stage 2: add motion-compensated temporal objectives.
+    if epoch < warmup + temporal:
+        cfg.lambda_anchor = 0.0
+        cfg.lambda_drift = 0.0
+        cfg.lambda_smooth = 0.0
+        cfg.lambda_edge_align = 0.0
+        cfg.lambda_edge_static = 0.0
+        cfg.lambda_static = 0.0
+        return cfg, "temporal"
+
+    # Stage 3: full objective.
+    return cfg, "full"
+
+
+def _mc_metric_terms(
+    *,
+    prev_rho: torch.Tensor,
+    curr_rho: torch.Tensor,
+    prev_depth: torch.Tensor,
+    prev_pose: torch.Tensor,
+    curr_pose: torch.Tensor,
+    K: torch.Tensor,
+    mask: Optional[torch.Tensor],
+    covis: Optional[torch.Tensor],
+) -> Tuple[float, float]:
+    T_prev_to_curr = relative_transform(prev_pose, curr_pose)
+    warped, _ = forward_warp(
+        prev_rho.unsqueeze(1),
+        prev_depth.unsqueeze(1),
+        T_prev_to_curr,
+        K,
+    )
+    diff = (curr_rho - warped.squeeze(1)).abs()
+    w = mask
+    if covis is not None:
+        w = covis if w is None else w * covis
+    if w is None:
+        return float(diff.sum().item()), float(diff.numel())
+    denom = float(w.sum().clamp_min(1.0).item())
+    num = float((diff * w).sum().item())
+    return num, denom
+
+
+def _evaluate_temporal_stability_mc(
+    *,
+    model: SSMRefiner,
+    sequences: Sequence[SSMSequence],
+    args: argparse.Namespace,
+    device: torch.device,
+    window_len: int,
+) -> Optional[float]:
+    if not sequences:
+        return None
+    model.eval()
+    sum_mc = 0.0
+    denom_mc = 0.0
+
+    with torch.no_grad():
+        for seq in sequences:
+            cfg = _make_streaming_cfg(
+                args,
+                window_len=window_len,
+                corruption=None,
+                low_res_factor=model.config.low_res_factor,
+            )
+            dataset = SSMStreamingDataset(seq, cfg)
+            state = None
+            prev_rho: Optional[torch.Tensor] = None
+            prev_depth: Optional[torch.Tensor] = None
+            prev_pose: Optional[torch.Tensor] = None
+
+            for idx in range(len(dataset)):
+                batch = _add_batch_dim(dataset[idx])
+                batch = _move_batch_to_device(batch, device)
+                inputs = build_inputs_from_batch(batch)
+                out, state = model.forward_streaming(inputs, state)
+                state = _detach_state(state)
+
+                rho_pred = out.rho_final
+                if rho_pred.dim() == 5:
+                    rho_pred = rho_pred[:, :, 0]
+
+                depth_gt = batch.get("depth_gt")
+                poses = batch.get("poses")
+                K = batch.get("K")
+                if depth_gt is None or poses is None or K is None:
+                    prev_rho = rho_pred[:, -1]
+                    prev_depth = None if depth_gt is None else depth_gt[:, -1]
+                    prev_pose = poses[:, -1] if poses is not None else None
+                    continue
+                if depth_gt.dim() == 5:
+                    depth_gt = depth_gt[:, :, 0]
+                if K.dim() == 2:
+                    K = K.unsqueeze(0).expand(rho_pred.shape[0], -1, -1)
+
+                mask = batch.get("m_gt")
+                if mask is not None and mask.dim() == 5:
+                    mask = mask[:, :, 0]
+                m_covis_prev = batch.get("m_covis_prev")
+                if m_covis_prev is not None and m_covis_prev.dim() == 5:
+                    m_covis_prev = m_covis_prev[:, :, 0]
+
+                if prev_rho is not None and prev_depth is not None and prev_pose is not None:
+                    mask0 = mask[:, 0] if mask is not None else None
+                    covis0 = m_covis_prev[:, 0] if m_covis_prev is not None else None
+                    num, den = _mc_metric_terms(
+                        prev_rho=prev_rho,
+                        curr_rho=rho_pred[:, 0],
+                        prev_depth=prev_depth,
+                        prev_pose=prev_pose,
+                        curr_pose=poses[:, 0],
+                        K=K,
+                        mask=mask0,
+                        covis=covis0,
+                    )
+                    sum_mc += num
+                    denom_mc += den
+
+                for t in range(1, rho_pred.shape[1]):
+                    mask_t = mask[:, t] if mask is not None else None
+                    covis_t = m_covis_prev[:, t] if m_covis_prev is not None else None
+                    num, den = _mc_metric_terms(
+                        prev_rho=rho_pred[:, t - 1],
+                        curr_rho=rho_pred[:, t],
+                        prev_depth=depth_gt[:, t - 1],
+                        prev_pose=poses[:, t - 1],
+                        curr_pose=poses[:, t],
+                        K=K,
+                        mask=mask_t,
+                        covis=covis_t,
+                    )
+                    sum_mc += num
+                    denom_mc += den
+
+                prev_rho = rho_pred[:, -1]
+                prev_depth = depth_gt[:, -1]
+                prev_pose = poses[:, -1]
+
+    if denom_mc <= 0.0:
+        return None
+    return sum_mc / denom_mc
+
+
+def _collect_cfinal_stats(
+    conf_depth: torch.Tensor,
+    conf_covis: torch.Tensor,
+    *,
+    floor: float,
+) -> Dict[str, float]:
+    c_pre, c_post = _build_c_final(conf_depth, conf_covis, floor=floor)
+    flat_pre = c_pre.detach().reshape(-1).float()
+    q10 = float(torch.quantile(flat_pre, 0.10).item())
+    q50 = float(torch.quantile(flat_pre, 0.50).item())
+    q90 = float(torch.quantile(flat_pre, 0.90).item())
+    floor_frac = 0.0
+    if floor > 0.0:
+        floor_frac = float((c_pre < float(floor)).float().mean().item())
+    return {
+        "c_final_pre_mean": float(flat_pre.mean().item()),
+        "c_final_pre_q10": q10,
+        "c_final_pre_q50": q50,
+        "c_final_pre_q90": q90,
+        "c_final_post_mean": float(c_post.detach().mean().item()),
+        "c_final_floor_fraction": floor_frac,
+    }
+
+
 def main() -> None:
     args = parse_args()
     random.seed(args.seed)
@@ -346,14 +667,18 @@ def main() -> None:
     device = torch.device(args.device)
 
     sequences = _build_sequences(args)
+    val_sequences: List[SSMSequence] = []
+    if args.val_manifest is not None and Path(args.val_manifest).exists():
+        val_sequences = _build_sequences_from_manifest(Path(args.val_manifest))
 
     model_cfg = SSMRefinerConfig(
         temporal_checkpoint=not args.no_checkpoint_temporal,
         low_res_factor=args.low_res_factor,
+        c_final_floor=args.c_final_floor,
     )
     model = SSMRefiner(model_cfg).to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr)
-    loss_cfg = SSMLossConfig(
+    base_loss_cfg = SSMLossConfig(
         lambda_temp=args.lambda_temp,
         lambda_anchor=args.lambda_anchor,
         lambda_res_gate=args.lambda_res_gate,
@@ -376,11 +701,48 @@ def main() -> None:
         if use_amp
         else contextlib.nullcontext()
     )
+    resume_epoch = 0
+    start_epoch = 0
+    resume_ckpt: Optional[dict] = None
+    resume_ckpt_path: Optional[Path] = None
+    in_progress = _find_in_progress_marker(args.save_dir) if args.resume else None
+    if args.resume:
+        if args.resume_checkpoint is not None:
+            resume_ckpt_path = args.resume_checkpoint
+        elif in_progress is not None:
+            in_progress_epoch, _ = in_progress
+            if in_progress_epoch > 1:
+                candidate = args.save_dir / f"ssm_refiner_epoch_{in_progress_epoch - 1:03d}.pt"
+                if candidate.exists():
+                    resume_ckpt_path = candidate
+        if resume_ckpt_path is None:
+            resume_ckpt_path = _find_latest_checkpoint(args.save_dir)
+        if resume_ckpt_path is not None and resume_ckpt_path.exists():
+            resume_ckpt = _restore_checkpoint(
+                resume_ckpt_path,
+                model=model,
+                optimizer=optimizer,
+                scaler=scaler,
+            )
+            resume_epoch = int(resume_ckpt.get("epoch", 0))
+            rng_state = resume_ckpt.get("rng_state")
+            if isinstance(rng_state, dict):
+                if rng_state.get("torch") is not None:
+                    torch.set_rng_state(rng_state["torch"])
+                if torch.cuda.is_available() and rng_state.get("cuda") is not None:
+                    torch.cuda.set_rng_state_all(rng_state["cuda"])
+                if rng_state.get("numpy") is not None:
+                    np.random.set_state(rng_state["numpy"])
+                if rng_state.get("python") is not None:
+                    random.setstate(rng_state["python"])
+            print(f"Resumed from {resume_ckpt_path} (epoch {resume_epoch}).")
+        elif args.resume_checkpoint is not None:
+            raise SystemExit(f"Resume checkpoint not found: {args.resume_checkpoint}")
 
-    def loss_fn(*, rho_final, delta_rho_up, batch):
+    def compute_losses_with_cfg(*, rho_final, delta_rho_up, batch, loss_cfg: SSMLossConfig):
         conf_depth = batch["conf_depth"]
         conf_covis = batch["conf_covis"]
-        c_final = conf_depth * conf_covis
+        _, c_final = _build_c_final(conf_depth, conf_covis, floor=float(model_cfg.c_final_floor))
         b_covis = batch.get("b_covis")
         depth_gt = batch["depth_gt"]
         rho_gt = torch.zeros_like(depth_gt)
@@ -401,7 +763,7 @@ def main() -> None:
             err_u=batch.get("err_u"),
             u_scale=batch.get("u_scale"),
             f_flicker=batch.get("f_flicker"),
-            r_warp_low=batch.get("r_warp_low"),
+            r_warp_raw_low=batch.get("r_warp_raw_low"),
             poses=batch.get("poses"),
             K=batch.get("K"),
             cfg=loss_cfg,
@@ -409,18 +771,32 @@ def main() -> None:
 
         return losses
 
-    window_len = _auto_window_len(
-        sequences[0],
-        args,
-        model=model,
-        optimizer=optimizer,
-        loss_fn=loss_fn,
-        device=device,
-        use_amp=use_amp,
-        amp_dtype=amp_dtype,
-        scaler=scaler,
+    warmup_loss_cfg, _ = _loss_cfg_for_epoch(
+        base_loss_cfg,
+        epoch=0,
+        curriculum_enable=bool(args.curriculum_enable),
+        warmup_epochs=int(args.curriculum_warmup_epochs),
+        temporal_epochs=int(args.curriculum_temporal_epochs),
     )
-    print(f"Auto window_len={window_len}")
+
+    window_len = None
+    if resume_ckpt is not None:
+        window_len = resume_ckpt.get("window_len")
+    if window_len is None:
+        window_len = _auto_window_len(
+            sequences[0],
+            args,
+            model=model,
+            optimizer=optimizer,
+            loss_fn=lambda **kwargs: compute_losses_with_cfg(loss_cfg=warmup_loss_cfg, **kwargs),
+            device=device,
+            use_amp=use_amp,
+            amp_dtype=amp_dtype,
+            scaler=scaler,
+        )
+        print(f"Auto window_len={window_len}")
+    else:
+        print(f"Using window_len={window_len} from checkpoint.")
 
     datasets = []
     for seq in sequences:
@@ -452,9 +828,51 @@ def main() -> None:
         batch_size = 1
     loader = DataLoader(dataset, batch_size=batch_size, shuffle=False, num_workers=0)
 
-    args.save_dir.mkdir(parents=True, exist_ok=True)
+    preview_sample = _add_batch_dim(datasets[0][0])
+    c_stats = _collect_cfinal_stats(
+        preview_sample["conf_depth"],
+        preview_sample["conf_covis"],
+        floor=float(model_cfg.c_final_floor),
+    )
+    print(
+        "Initial c_final stats: "
+        + ", ".join(f"{k}={v:.4f}" for k, v in c_stats.items())
+    )
+    if model_cfg.c_final_floor > 0.0 and c_stats["c_final_floor_fraction"] > 0.5:
+        print(
+            "Warning: more than 50% of c_final is floor-clamped; "
+            "use SSM-domain confidence calibration to restore dynamic range."
+        )
 
-    def train_window_ssm_state(batch: Dict[str, torch.Tensor], state):
+    args.save_dir.mkdir(parents=True, exist_ok=True)
+    if args.val_manifest is not None and not Path(args.val_manifest).exists():
+        print(f"Validation manifest not found: {args.val_manifest}; best-checkpoint selection disabled.")
+
+    if args.resume and resume_epoch > 0:
+        if in_progress is not None:
+            in_progress_epoch, in_progress_path = in_progress
+            if resume_epoch >= in_progress_epoch:
+                if resume_ckpt_path is not None:
+                    ckpt_mtime = resume_ckpt_path.stat().st_mtime
+                    marker_mtime = in_progress_path.stat().st_mtime
+                    if ckpt_mtime >= marker_mtime:
+                        in_progress_path.unlink(missing_ok=True)
+                start_epoch = resume_epoch
+            else:
+                start_epoch = max(0, in_progress_epoch - 1)
+        else:
+            start_epoch = resume_epoch
+        if start_epoch >= args.epochs:
+            print(
+                f"Checkpoint epoch {resume_epoch} >= total epochs {args.epochs}; nothing to do."
+            )
+            return
+    elif args.resume and in_progress is not None:
+        _, in_progress_path = in_progress
+        print(f"Found in-progress marker without a checkpoint; removing {in_progress_path}.")
+        in_progress_path.unlink(missing_ok=True)
+
+    def train_window_ssm_state(batch: Dict[str, torch.Tensor], state, loss_cfg: SSMLossConfig):
         model.train()
         optimizer.zero_grad(set_to_none=True)
         state = _maybe_state_dropout(state, args.state_dropout_prob)
@@ -463,10 +881,11 @@ def main() -> None:
             with autocast_ctx:
                 inputs = build_inputs_from_batch(batch)
                 out, state = model.forward_streaming(inputs, state)
-                losses = loss_fn(
+                losses = compute_losses_with_cfg(
                     rho_final=out.rho_final,
                     delta_rho_up=out.delta_rho_up,
                     batch=batch,
+                    loss_cfg=loss_cfg,
                 )
                 total = losses["total"]
             if scaler is not None and use_amp and amp_dtype == torch.float16:
@@ -490,10 +909,11 @@ def main() -> None:
             with autocast_ctx:
                 inputs = build_inputs_from_batch(chunk)
                 out, state = model.forward_streaming(inputs, state)
-                losses = loss_fn(
+                losses = compute_losses_with_cfg(
                     rho_final=out.rho_final,
                     delta_rho_up=out.delta_rho_up,
                     batch=chunk,
+                    loss_cfg=loss_cfg,
                 )
                 total = losses["total"] * weight
             if scaler is not None and use_amp and amp_dtype == torch.float16:
@@ -514,14 +934,46 @@ def main() -> None:
             optimizer.step()
         return total_losses, state
 
-    def train_window(batch: Dict[str, torch.Tensor], state):
-        return train_window_ssm_state(batch, state)
+    def train_window(batch: Dict[str, torch.Tensor], state, loss_cfg: SSMLossConfig):
+        return train_window_ssm_state(batch, state, loss_cfg)
 
-    for epoch in range(args.epochs):
+    best_metric_name = str(args.checkpoint_metric)
+    best_metric_value = float("inf")
+    best_metric_epoch = 0
+    best_ckpt_path = args.save_dir / f"ssm_refiner_best_{best_metric_name}.pt"
+    if args.resume and best_ckpt_path.exists():
+        best_ckpt = _safe_load_checkpoint(best_ckpt_path)
+        val_metrics = best_ckpt.get("val_metrics", {})
+        if isinstance(val_metrics, dict) and best_metric_name in val_metrics:
+            best_metric_value = float(val_metrics[best_metric_name])
+            best_metric_epoch = int(best_ckpt.get("epoch", 0))
+            print(
+                f"Loaded best checkpoint metric {best_metric_name}={best_metric_value:.6f} "
+                f"(epoch {best_metric_epoch})."
+            )
+
+    last_completed_epoch = resume_epoch
+    for epoch in range(start_epoch, args.epochs):
+        epoch_loss_cfg, stage_name = _loss_cfg_for_epoch(
+            base_loss_cfg,
+            epoch=epoch,
+            curriculum_enable=bool(args.curriculum_enable),
+            warmup_epochs=int(args.curriculum_warmup_epochs),
+            temporal_epochs=int(args.curriculum_temporal_epochs),
+        )
+        in_progress_path = _write_in_progress(
+            args.save_dir,
+            epoch + 1,
+            resume_epoch=last_completed_epoch,
+        )
         running: Dict[str, float] = {}
         state = None
         last_seq_id = None
-        loader_iter = tqdm(loader, total=len(loader), desc=f"Epoch {epoch+1}/{args.epochs}")
+        loader_iter = tqdm(
+            loader,
+            total=len(loader),
+            desc=f"Epoch {epoch+1}/{args.epochs} [{stage_name}]",
+        )
         for step, batch in enumerate(loader_iter, start=1):
             seq_id = _extract_sequence_id(batch.get("sequence_id"))
             is_start = _extract_is_start(batch.get("is_start"))
@@ -529,7 +981,7 @@ def main() -> None:
                 state = None
             last_seq_id = seq_id
 
-            losses, state = train_window(batch, state)
+            losses, state = train_window(batch, state, epoch_loss_cfg)
             for k, v in losses.items():
                 running[k] = running.get(k, 0.0) + float(v.detach().cpu())
             if step % 5 == 0 or step == len(loader):
@@ -538,15 +990,67 @@ def main() -> None:
                 loader_iter.set_postfix({k: f"{v:.4f}" for k, v in summary.items()})
         denom = max(1, len(loader))
         summary = {k: v / denom for k, v in running.items()}
-        print(f"Epoch {epoch+1}/{args.epochs}: {summary}")
+        print(f"Epoch {epoch+1}/{args.epochs} ({stage_name}): {summary}")
+
+        val_metrics: Dict[str, float] = {}
+        should_eval = bool(val_sequences) and int(args.eval_every) > 0 and ((epoch + 1) % int(args.eval_every) == 0)
+        if should_eval:
+            metric_mc = _evaluate_temporal_stability_mc(
+                model=model,
+                sequences=val_sequences,
+                args=args,
+                device=device,
+                window_len=int(window_len),
+            )
+            if metric_mc is not None:
+                val_metrics["temporal_stability_mc"] = float(metric_mc)
+                print(
+                    f"Validation epoch {epoch+1}: temporal_stability_mc={metric_mc:.6f}"
+                )
 
         ckpt = {
             "model": model.state_dict(),
+            "optimizer": optimizer.state_dict(),
+            "scaler": scaler.state_dict() if scaler is not None else None,
             "epoch": epoch + 1,
             "config": model_cfg,
             "train_args": vars(args),
+            "window_len": int(window_len),
+            "loss_stage": stage_name,
+            "loss_cfg_epoch": vars(epoch_loss_cfg),
+            "val_metrics": val_metrics,
+            "rng_state": {
+                "torch": torch.get_rng_state(),
+                "cuda": torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None,
+                "numpy": np.random.get_state(),
+                "python": random.getstate(),
+            },
         }
-        torch.save(ckpt, args.save_dir / f"ssm_refiner_epoch_{epoch+1:03d}.pt")
+        epoch_ckpt_path = args.save_dir / f"ssm_refiner_epoch_{epoch+1:03d}.pt"
+        torch.save(ckpt, epoch_ckpt_path)
+
+        metric_val = val_metrics.get(best_metric_name)
+        if metric_val is not None and metric_val < best_metric_value:
+            best_metric_value = float(metric_val)
+            best_metric_epoch = epoch + 1
+            best_payload = dict(ckpt)
+            best_payload["best_metric_name"] = best_metric_name
+            best_payload["best_metric_value"] = best_metric_value
+            best_payload["best_metric_epoch"] = best_metric_epoch
+            torch.save(best_payload, best_ckpt_path)
+            print(
+                f"New best checkpoint at epoch {best_metric_epoch}: "
+                f"{best_metric_name}={best_metric_value:.6f} ({best_ckpt_path})"
+            )
+
+        in_progress_path.unlink(missing_ok=True)
+        last_completed_epoch = epoch + 1
+
+    if best_metric_epoch > 0:
+        print(
+            f"Best checkpoint by {best_metric_name}: "
+            f"epoch={best_metric_epoch}, value={best_metric_value:.6f}"
+        )
 
 
 if __name__ == "__main__":

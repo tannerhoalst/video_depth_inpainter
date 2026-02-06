@@ -36,6 +36,11 @@ class SSMInputs:
     rgb: Optional[torch.Tensor] = None
     luma: Optional[torch.Tensor] = None
     luma_grad: Optional[torch.Tensor] = None
+    r_warp_feat: Optional[torch.Tensor] = None
+    r_warp_feat_low: Optional[torch.Tensor] = None
+    r_warp_raw: Optional[torch.Tensor] = None
+    r_warp_raw_low: Optional[torch.Tensor] = None
+    # Backward-compatible legacy aliases.
     r_warp: Optional[torch.Tensor] = None
     r_warp_low: Optional[torch.Tensor] = None
     u_scale: Optional[torch.Tensor] = None
@@ -56,6 +61,10 @@ class SSMInputs:
             rgb=_slice(self.rgb),
             luma=_slice(self.luma),
             luma_grad=_slice(self.luma_grad),
+            r_warp_feat=_slice(self.r_warp_feat),
+            r_warp_feat_low=_slice(self.r_warp_feat_low),
+            r_warp_raw=_slice(self.r_warp_raw),
+            r_warp_raw_low=_slice(self.r_warp_raw_low),
             r_warp=_slice(self.r_warp),
             r_warp_low=_slice(self.r_warp_low),
             u_scale=self.u_scale,
@@ -228,9 +237,14 @@ class TemporalMambaCore(nn.Module):
     ) -> Sequence[Any]:
         states = []
         for layer in self.layers:
-            _, layer_state = layer.allocate_inference_cache(
-                batch_size, max_seqlen=1, dtype=dtype
-            )
+            if hasattr(layer, "mixer") and hasattr(layer.mixer, "allocate_state"):
+                layer_state = layer.mixer.allocate_state(
+                    batch_size, dtype=dtype, device=device
+                )
+            else:
+                _, layer_state = layer.allocate_inference_cache(
+                    batch_size, max_seqlen=1, dtype=dtype
+                )
             layer_state = self._move_state(layer_state, device, dtype)
             states.append(layer_state)
         return states
@@ -245,6 +259,8 @@ class TemporalMambaCore(nn.Module):
             raise ValueError("Provide either inference_params or ssm_state, not both.")
         residual = None
         hidden_states = x
+        new_states: Optional[dict[int, Any] | list[Any]] = None
+        return_tuple_state = False
         for idx, layer in enumerate(self.layers):
             if inference_params is not None:
                 hidden_states, residual = layer(
@@ -252,9 +268,29 @@ class TemporalMambaCore(nn.Module):
                 )
             else:
                 layer_state = self._get_layer_state(ssm_state, idx)
-                hidden_states, residual = layer(
-                    hidden_states, residual, inference_params=None, ssm_state=layer_state
-                )
+                is_full_state = isinstance(layer_state, (list, tuple)) and len(layer_state) == 2
+                if is_full_state:
+                    if new_states is None:
+                        if isinstance(ssm_state, dict):
+                            new_states = {}
+                        else:
+                            new_states = [None] * len(self.layers)
+                            return_tuple_state = isinstance(ssm_state, tuple)
+                    hidden_states, residual, layer_state = layer(
+                        hidden_states,
+                        residual,
+                        inference_params=None,
+                        state=layer_state,
+                        return_state=True,
+                    )
+                    if isinstance(new_states, dict):
+                        new_states[idx] = layer_state
+                    else:
+                        new_states[idx] = layer_state
+                else:
+                    hidden_states, residual = layer(
+                        hidden_states, residual, inference_params=None, ssm_state=layer_state
+                    )
         if not self.fused_add_norm:
             if residual is None:
                 residual = hidden_states
@@ -272,6 +308,11 @@ class TemporalMambaCore(nn.Module):
                 prenorm=False,
                 residual_in_fp32=self.residual_in_fp32,
             )
+        if new_states is not None:
+            if return_tuple_state:
+                ssm_state = tuple(new_states)
+            else:
+                ssm_state = new_states
         return hidden_states, ssm_state
 
 
@@ -483,7 +524,10 @@ class SSMRefiner(nn.Module):
             rho_source = rho_source[:, :, 0]
         conf_depth_full = self._ensure_5d(inputs.conf_depth)
         conf_covis_full = self._ensure_5d(inputs.conf_covis)
-        c_final = conf_depth_full * conf_covis_full
+        c_final = torch.clamp(conf_depth_full * conf_covis_full, 0.0, 1.0)
+        if self.config.c_final_floor > 0.0:
+            c_floor = max(0.0, min(1.0, float(self.config.c_final_floor)))
+            c_final = torch.clamp(c_final, min=c_floor, max=1.0)
         rho_final = rho_source + (1.0 - c_final[:, :, 0]) * delta_up[:, :, 0]
 
         output = SSMRefinerOutput(
@@ -534,15 +578,18 @@ class SSMRefiner(nn.Module):
         err_u_low = torch.clamp(err_u_low / (scale + 1e-8), 0.0, 1.0)
         f_flicker_low = self._normalize_clip(f_flicker_low, self.config.flicker_clip)
 
-        if inputs.r_warp_low is not None:
-            r_warp_low = self._ensure_5d(inputs.r_warp_low)
+        r_warp_feat_low_src = inputs.r_warp_feat_low if inputs.r_warp_feat_low is not None else inputs.r_warp_low
+        r_warp_feat_src = inputs.r_warp_feat if inputs.r_warp_feat is not None else inputs.r_warp
+
+        if r_warp_feat_low_src is not None:
+            r_warp_low = self._ensure_5d(r_warp_feat_low_src)
             if (r_warp_low.shape[-2], r_warp_low.shape[-1]) != (height_low, width_low):
                 r_warp_low = self._resize_tensor(r_warp_low, (height_low, width_low))
-        elif inputs.r_warp is None:
+        elif r_warp_feat_src is None:
             r_warp_low = torch.zeros_like(rho_low)
         else:
             r_warp_low = self._resize_tensor(
-                self._ensure_5d(inputs.r_warp), (height_low, width_low)
+                self._ensure_5d(r_warp_feat_src), (height_low, width_low)
             )
 
         luma_full = self._build_luma_full(inputs, height, width)

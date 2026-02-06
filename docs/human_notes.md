@@ -10,98 +10,47 @@ ___________________________________________________________________________
 
 
 
-ok so i reran all the scripts. the new eval 3 epoch is saved under "reports/confidence" 
-
-# Recompute labels (delta_u_tol changed)
-
-source .venv/bin/activate
-python scripts/confidence/precompute_confidence_geometry_labels_corpus.py \
-  --config reports/confidence_sweep/best/precompute_geometry.json
-
-# train 3 epochs (writes confnet_epoch002.pt)
-python scripts/confidence/train_confidence_net.py \
-  --config reports/confidence_sweep/best/train.json \
-  --epochs 3
-
-# calibrate on the 3‑epoch ckpt
-python scripts/confidence/calibrate_confidence_net.py \
-  --config configs/confidence/calibrate.yaml \
-  --ckpt checkpoints/confidence/confnet_epoch002.pt
-
-# eval on the 3‑epoch ckpt
-python scripts/confidence/eval_confidence_net.py \
-  --config configs/confidence/eval.yaml \
-  --ckpt checkpoints/confidence/confnet_epoch002.pt
-
-
-can you tell me if the new confidence training evaluation/results looks better now, with those changes that we have made?
-
-would you say i am now ready to do full training? or do we need to make another adjustment?
-
-___________________________________________________________________________
-
-# Tiny ConfidenceNet sweep (delta_u_tol x lambda_eu)
-
-The new sweep runner keeps all sweep outputs in reports/confidence_sweep/ and uses a small subset.
-
-Example:
-
-source .venv/bin/activate
-python scripts/confidence/run_confidence_sweep.py
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-### Baseline pilot (2 epochs)
-
-python scripts/confidence/precompute_confidence_geometry_labels_corpus.py \
-  --config configs/confidence/precompute_geometry.yaml
-
-python scripts/confidence/train_confidence_net.py \
-  --config configs/confidence/train.yaml \
-  --epochs 2 \
-  --save-dir checkpoints/confidence_baseline_pilot
+1. Recalibrate confidence for your SSM domain:
 
 python scripts/confidence/calibrate_confidence_net.py \
-  --config configs/confidence/calibrate.yaml \
+  --config configs/confidence/calibrate_ssm.yaml
 
-python scripts/confidence/eval_confidence_net.py \
-  --config configs/confidence/eval.yaml \
-  --ckpt checkpoints/confidence_baseline_pilot/confnet_epoch001.pt \
-  --calibration calibrations/confidence_baseline_pilot.json \
-  --out reports/confidence_baseline_pilot/metrics.json \
-  --per-seq-csv reports/confidence_baseline_pilot/metrics_per_sequence.csv
+2. Recompute confidence predictions (pred/) using that new calibration:
 
-### Sweep‑best pilot (2 epochs)
+python scripts/confidence/precompute_confidence_predictions_splits.py \
+  --config configs/confidence/precompute_confidence_predictions_splits.yaml \
+  --calibration calibrations/confidence_ssm.json
 
-python scripts/confidence/precompute_confidence_geometry_labels_corpus.py \
-  --config reports/confidence_sweep/best/precompute_geometry.json
+3. Recompute SSM precomputed inputs (now includes r_warp_raw):
 
-python scripts/confidence/train_confidence_net.py \
-  --config reports/confidence_sweep/best/train.json \
-  --epochs 2 \
-  --save-dir checkpoints/confidence_sweep_best_pilot
+python scripts/ssm/precompute_ssm_corpus.py \
+  --config configs/ssm/precompute.yaml
 
-python scripts/confidence/calibrate_confidence_net.py \
-  --config configs/confidence/calibrate.yaml \
-  --ckpt checkpoints/confidence_sweep_best_pilot/confnet_epoch001.pt \
-  --out calibrations/confidence_sweep_best_pilot.json
+4. Train SSM refiner (curriculum + best ckpt by temporal_stability_mc):
 
-python scripts/confidence/eval_confidence_net.py \
-  --config configs/confidence/eval.yaml \
-  --ckpt checkpoints/confidence_sweep_best_pilot/confnet_epoch001.pt \
-  --calibration calibrations/confidence_sweep_best_pilot.json \
-  --out reports/confidence_sweep_best_pilot/metrics.json \
-  --per-seq-csv reports/confidence_sweep_best_pilot/metrics_per_sequence.csv
+python scripts/ssm/train_ssm_refiner_streaming.py \
+  --config configs/ssm/train.yaml
+
+5. Evaluate best checkpoint:
+
+python scripts/ssm/eval_ssm_refiner.py \
+  --config configs/ssm/eval.yaml
+
+
+
+please read agents.md file for context. also please read any other docs refereced for context.
+
+then please read reports/ssm to see the evaluation of me trainng the ssm refiner model...
+
+scripts ran for training and eval:
+
+python scripts/ssm/train_ssm_refiner_streaming.py \
+  --config configs/ssm/train.yaml
+
+python scripts/ssm/eval_ssm_refiner.py \
+  --config configs/ssm/eval.yaml
+
+would you say the results from this training evaluation are strong enough to move on to the next phase (training the ssm)? would you say these confidence net training results are
+successful? does it make the depth have less flicker? is the depth smoother temporally? does the depth prediction itself get better overall after the ssm? is it better than the identity? 
+
+how do these results compare to reports/ssm_old ?

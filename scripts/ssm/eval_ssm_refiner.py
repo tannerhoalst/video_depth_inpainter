@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import argparse
+import inspect
 import json
 import math
 import pathlib
+import re
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple, cast
 
@@ -35,11 +37,15 @@ from ssm.training import build_inputs_from_batch
 from ssm.config_io import load_config
 
 
+_MODEL_DEFAULTS = SSMRefinerConfig()
 _DEFAULTS = {
     "manifest": None,
     "checkpoint": None,
     "device": "cuda" if torch.cuda.is_available() else "cpu",
     "confidence_subdir": "labels",
+    "confidence_calibration": None,
+    "covis_sharp_beta": 0.5,
+    "prefer_precomputed_covis_sharp": False,
     "use_precomputed_ssm": False,
     "r_warp_downsample": "bilinear",
     "r_warp_percentile": 0.9,
@@ -50,14 +56,18 @@ _DEFAULTS = {
     "ema_alpha": 0.9,
     "keyframe_interval": 120,
     "keyframe_weight": 0.8,
+    "use_keyframe_weight_floor": False,
     "streaming_chunk_len": 0,
     "state_decay": 0.05,
     "state_decay_interval": 256,
     "state_reset_interval": 0,
+    "c_final_floor": _MODEL_DEFAULTS.c_final_floor,
     "curves_out": None,
     "per_seq_out": None,
     "weight_by": "frames",
 }
+
+_CKPT_RE = re.compile(r"^ssm_refiner_epoch_(\d{3})\.pt$")
 
 
 def parse_args() -> argparse.Namespace:
@@ -70,6 +80,10 @@ def parse_args() -> argparse.Namespace:
         cfg["manifest"] = Path(cfg["manifest"])
     if cfg.get("checkpoint") is not None:
         cfg["checkpoint"] = Path(cfg["checkpoint"])
+    if cfg.get("confidence_calibration") is not None and str(cfg["confidence_calibration"]) != "":
+        cfg["confidence_calibration"] = Path(cfg["confidence_calibration"])
+    elif cfg.get("confidence_calibration") in {"", None}:
+        cfg["confidence_calibration"] = None
     if cfg.get("out") is not None:
         cfg["out"] = Path(cfg["out"])
     if cfg.get("out_dir") is not None:
@@ -79,6 +93,60 @@ def parse_args() -> argparse.Namespace:
     if cfg.get("per_seq_out") is not None:
         cfg["per_seq_out"] = Path(cfg["per_seq_out"])
     return argparse.Namespace(**cfg)
+
+
+def _parse_epoch_from_name(name: str) -> Optional[int]:
+    match = _CKPT_RE.match(name)
+    if not match:
+        return None
+    return int(match.group(1))
+
+
+def _find_latest_checkpoint(path: Path) -> Optional[Path]:
+    if not path.exists():
+        return None
+    candidates: List[Tuple[int, Path]] = []
+    for child in path.iterdir():
+        epoch = _parse_epoch_from_name(child.name)
+        if epoch is None:
+            continue
+        candidates.append((epoch, child))
+    if candidates:
+        return max(candidates, key=lambda item: item[0])[1]
+    pt_files = sorted(path.glob("*.pt"), key=lambda p: p.stat().st_mtime, reverse=True)
+    return pt_files[0] if pt_files else None
+
+
+def _resolve_checkpoint(path: Path) -> Path:
+    if path.is_dir():
+        latest = _find_latest_checkpoint(path)
+        if latest is None:
+            raise SystemExit(f"No checkpoints found in {path}.")
+        print(f"Using latest checkpoint {latest}.")
+        return latest
+    if path.exists():
+        return path
+    parent = path.parent
+    if parent.is_dir():
+        latest = _find_latest_checkpoint(parent)
+        if latest is not None:
+            print(f"Checkpoint {path} not found. Using latest checkpoint {latest}.")
+            return latest
+    raise SystemExit(f"Checkpoint not found: {path}")
+
+
+def _safe_load_checkpoint(path: Path) -> Dict[str, Any]:
+    load_kwargs: Dict[str, Any] = {"map_location": "cpu"}
+    if "weights_only" in inspect.signature(torch.load).parameters:
+        # Training checkpoints contain optimizer/scaler/RNG Python objects.
+        # Force legacy behavior on PyTorch >=2.6 where default became True.
+        load_kwargs["weights_only"] = False
+    if hasattr(torch.serialization, "safe_globals"):
+        with torch.serialization.safe_globals(
+            [SSMRefinerConfig, pathlib.PosixPath, pathlib.WindowsPath]
+        ):
+            return cast(Dict[str, Any], torch.load(path, **load_kwargs))
+    return cast(Dict[str, Any], torch.load(path, **load_kwargs))
 
 
 def temporal_ema(rho: torch.Tensor, alpha: float) -> torch.Tensor:
@@ -110,6 +178,10 @@ def _move_inputs_to_device(inputs: SSMInputs, device: torch.device) -> SSMInputs
         rgb=_move_optional(inputs.rgb),
         luma=_move_optional(inputs.luma),
         luma_grad=_move_optional(inputs.luma_grad),
+        r_warp_feat=_move_optional(inputs.r_warp_feat),
+        r_warp_feat_low=_move_optional(inputs.r_warp_feat_low),
+        r_warp_raw=_move_optional(inputs.r_warp_raw),
+        r_warp_raw_low=_move_optional(inputs.r_warp_raw_low),
         r_warp=_move_optional(inputs.r_warp),
         r_warp_low=_move_optional(inputs.r_warp_low),
         u_scale=_move_optional(inputs.u_scale),
@@ -201,15 +273,17 @@ def _load_chunk(
     depth_gt = []
     m_gt = []
     m_covis_prev = []
-    r_warp = []
+    r_warp_feat = []
+    r_warp_raw = []
     f_flicker = []
 
     for frame_idx in ids_ctx:
         rho_pro.append(dataset._load_invdepth(frame_idx))
-        conf_depth.append(dataset._load_conf("c_depth", frame_idx))
-        conf_covis.append(dataset._load_conf("c_covis_sharp", frame_idx))
-        b_covis.append(dataset._load_conf("b_covis", frame_idx))
-        err_u.append(dataset._load_conf("e_u", frame_idx))
+        conf_depth_i, conf_covis_i, b_covis_i, err_u_i = dataset._load_confidence_bundle(frame_idx)
+        conf_depth.append(conf_depth_i)
+        conf_covis.append(conf_covis_i)
+        b_covis.append(b_covis_i)
+        err_u.append(err_u_i)
 
         if dataset.cfg.include_rgb:
             rgb.append(dataset._load_rgb(frame_idx))
@@ -222,7 +296,8 @@ def _load_chunk(
             m_covis_prev.append(dataset._load_m_covis_prev(frame_idx, rho_pro[-1].shape[-2:]))
 
         if dataset.cfg.compute_r_warp:
-            r_warp.append(dataset._load_ssm("r_warp", frame_idx))
+            r_warp_feat.append(dataset._load_ssm("r_warp", frame_idx))
+            r_warp_raw.append(dataset._load_ssm("r_warp_raw", frame_idx))
         if dataset.cfg.compute_f_flicker:
             f_flicker.append(dataset._load_ssm("f_flicker", frame_idx))
 
@@ -233,7 +308,13 @@ def _load_chunk(
     err_u_t = torch.stack(err_u, dim=0)
 
     f_flicker_t = dataset._resolve_f_flicker(ids_ctx, rho_pro_t, conf_covis_t, f_flicker)
-    r_warp_t, r_warp_low_t = dataset._resolve_r_warp(ids_ctx, rho_pro_t, conf_covis_t, r_warp)
+    r_warp_raw_t, r_warp_raw_low_t, r_warp_feat_t, r_warp_feat_low_t = dataset._resolve_r_warp(
+        ids_ctx,
+        rho_pro_t,
+        conf_covis_t,
+        r_warp_feat,
+        r_warp_raw,
+    )
 
     rho_pro_t = dataset._maybe_corrupt_rho(rho_pro_t, start)
 
@@ -244,8 +325,13 @@ def _load_chunk(
         "b_covis": b_covis_t,
         "err_u": err_u_t,
         "f_flicker": f_flicker_t,
-        "r_warp": r_warp_t,
-        "r_warp_low": r_warp_low_t,
+        "r_warp_raw": r_warp_raw_t,
+        "r_warp_raw_low": r_warp_raw_low_t,
+        "r_warp_feat": r_warp_feat_t,
+        "r_warp_feat_low": r_warp_feat_low_t,
+        # Backward-compatible aliases.
+        "r_warp": r_warp_feat_t,
+        "r_warp_low": r_warp_feat_low_t,
         "index_start": torch.tensor(start, dtype=torch.int32),
     }
     if dataset.u_scale is not None:
@@ -673,6 +759,8 @@ def _evaluate_sequence_streaming(
     device: torch.device,
     model: SSMRefiner,
     model_cfg: SSMRefinerConfig,
+    *,
+    micro_desc: str,
 ) -> Tuple[Dict[str, Any], int]:
     depth_gt_dir = seq.depth_gt_dir if (seq.depth_gt_dir and seq.depth_gt_dir.exists()) else None
     geometry_dir = seq.geometry_dir if (seq.geometry_dir and seq.geometry_dir.exists()) else None
@@ -699,6 +787,9 @@ def _evaluate_sequence_streaming(
         stride=1,
         random_start=False,
         confidence_subdir=args.confidence_subdir,
+        confidence_calibration=args.confidence_calibration,
+        covis_sharp_beta=float(args.covis_sharp_beta),
+        prefer_precomputed_covis_sharp=bool(args.prefer_precomputed_covis_sharp),
         use_precomputed_ssm=args.use_precomputed_ssm,
         include_depth_gt=depth_gt_dir is not None,
         r_warp_lowres_factor=model_cfg.low_res_factor,
@@ -710,6 +801,7 @@ def _evaluate_sequence_streaming(
     runtime_cfg = SSMRuntimeConfig(
         keyframe_interval=args.keyframe_interval,
         keyframe_weight=args.keyframe_weight,
+        use_keyframe_weight_floor=args.use_keyframe_weight_floor,
         state_decay=args.state_decay,
         state_decay_interval=args.state_decay_interval,
         state_reset_interval=args.state_reset_interval,
@@ -730,84 +822,69 @@ def _evaluate_sequence_streaming(
     frame_idx = 0
 
     model.eval()
-    with torch.no_grad():
-        while frame_idx < dataset.n_frames:
-            end_idx = min(frame_idx + chunk_len, dataset.n_frames)
-            end_idx = _next_boundary(frame_idx, end_idx, runtime_cfg.state_decay_interval)
-            end_idx = _next_boundary(frame_idx, end_idx, runtime_cfg.state_reset_interval)
+    with tqdm(
+        total=dataset.n_frames,
+        desc=f"{micro_desc} [frames]",
+        position=1,
+        leave=False,
+        unit="fr",
+        dynamic_ncols=True,
+    ) as micro_pbar:
+        with torch.no_grad():
+            while frame_idx < dataset.n_frames:
+                start_idx = frame_idx
+                end_idx = min(frame_idx + chunk_len, dataset.n_frames)
+                end_idx = _next_boundary(frame_idx, end_idx, runtime_cfg.state_decay_interval)
+                end_idx = _next_boundary(frame_idx, end_idx, runtime_cfg.state_reset_interval)
 
-            batch = _load_chunk(dataset, start=frame_idx, end=end_idx)
-            batch = {k: (v.unsqueeze(0) if isinstance(v, torch.Tensor) else v) for k, v in batch.items()}
-            inputs = build_inputs_from_batch(batch)
-            inputs_gpu = _move_inputs_to_device(inputs, device)
-            if state is None:
-                state = _init_streaming_state(model, inputs_gpu)
+                batch = _load_chunk(dataset, start=frame_idx, end=end_idx)
+                batch = {k: (v.unsqueeze(0) if isinstance(v, torch.Tensor) else v) for k, v in batch.items()}
+                inputs = build_inputs_from_batch(batch)
+                inputs_gpu = _move_inputs_to_device(inputs, device)
+                if state is None:
+                    state = _init_streaming_state(model, inputs_gpu)
 
-            out, state = model.forward_streaming(inputs_gpu, state)
-            rho_chunk = out.rho_final.detach().cpu()
+                out, state = model.forward_streaming(inputs_gpu, state)
+                rho_chunk = out.rho_final.detach().cpu()
 
-            chunk_rho_pro = batch["rho_pro"]
-            if chunk_rho_pro.dim() == 5:
-                chunk_rho_pro = chunk_rho_pro[:, :, 0]
+                chunk_rho_pro = batch["rho_pro"]
+                if chunk_rho_pro.dim() == 5:
+                    chunk_rho_pro = chunk_rho_pro[:, :, 0]
 
-            if runtime_cfg.keyframe_interval > 0:
-                chunk_c_final = batch["conf_depth"] * batch["conf_covis"]
-                if chunk_c_final.dim() == 5:
-                    chunk_c_final = chunk_c_final[:, :, 0]
-                first_k = (
-                    (frame_idx + runtime_cfg.keyframe_interval - 1) // runtime_cfg.keyframe_interval
-                ) * runtime_cfg.keyframe_interval
-                for k in range(first_k, end_idx, runtime_cfg.keyframe_interval):
-                    rel = k - frame_idx
-                    w = chunk_c_final[:, rel].clamp(0.0, 1.0)
-                    rho_chunk[:, rel] = rho_chunk[:, rel] * (1.0 - w) + chunk_rho_pro[:, rel] * w
+                if runtime_cfg.keyframe_interval > 0:
+                    chunk_c_final = torch.clamp(batch["conf_depth"] * batch["conf_covis"], 0.0, 1.0)
+                    if model_cfg.c_final_floor > 0.0:
+                        c_floor = max(0.0, min(1.0, float(model_cfg.c_final_floor)))
+                        chunk_c_final = torch.clamp(chunk_c_final, min=c_floor, max=1.0)
+                    if chunk_c_final.dim() == 5:
+                        chunk_c_final = chunk_c_final[:, :, 0]
+                    first_k = (
+                        (frame_idx + runtime_cfg.keyframe_interval - 1) // runtime_cfg.keyframe_interval
+                    ) * runtime_cfg.keyframe_interval
+                    for k in range(first_k, end_idx, runtime_cfg.keyframe_interval):
+                        rel = k - frame_idx
+                        w = chunk_c_final[:, rel].clamp(0.0, 1.0)
+                        if runtime_cfg.use_keyframe_weight_floor:
+                            w_floor = max(0.0, min(1.0, float(runtime_cfg.keyframe_weight)))
+                            w = torch.clamp(w, min=w_floor, max=1.0)
+                        rho_chunk[:, rel] = rho_chunk[:, rel] * (1.0 - w) + chunk_rho_pro[:, rel] * w
 
-            depth_gt = batch.get("depth_gt")
-            rho_gt = None
-            if depth_gt is not None:
-                rho_gt = torch.zeros_like(depth_gt)
-                valid = depth_gt > 0
-                rho_gt[valid] = 1.0 / (depth_gt[valid] + 1e-8)
+                depth_gt = batch.get("depth_gt")
+                rho_gt = None
+                if depth_gt is not None:
+                    rho_gt = torch.zeros_like(depth_gt)
+                    valid = depth_gt > 0
+                    rho_gt[valid] = 1.0 / (depth_gt[valid] + 1e-8)
 
-            mask = batch.get("m_gt")
-            rgb = batch.get("rgb")
-            poses = batch.get("poses")
-            K = batch.get("K")
-            m_covis_prev = batch.get("m_covis_prev")
-            g_y = _grad_mag(_luma_from_rgb(rgb)) if rgb is not None else None
+                mask = batch.get("m_gt")
+                rgb = batch.get("rgb")
+                poses = batch.get("poses")
+                K = batch.get("K")
+                m_covis_prev = batch.get("m_covis_prev")
+                g_y = _grad_mag(_luma_from_rgb(rgb)) if rgb is not None else None
 
-            refined_metrics.update(
-                rho_chunk,
-                rho_gt=rho_gt,
-                mask=mask,
-                rgb=rgb,
-                g_y=g_y,
-                prev_g_y=prev_g_y,
-                poses=poses,
-                K=K,
-                depth_ref=depth_gt,
-                m_covis_prev=m_covis_prev,
-                prev_pose=prev_pose,
-                prev_depth_ref=prev_depth_ref,
-            )
-            depthpro_metrics.update(
-                chunk_rho_pro,
-                rho_gt=rho_gt,
-                mask=mask,
-                rgb=rgb,
-                g_y=g_y,
-                prev_g_y=prev_g_y,
-                poses=poses,
-                K=K,
-                depth_ref=depth_gt,
-                m_covis_prev=m_covis_prev,
-                prev_pose=prev_pose,
-                prev_depth_ref=prev_depth_ref,
-            )
-            if ema_metrics is not None:
-                rho_ema, ema_prev = _ema_chunk(chunk_rho_pro, args.ema_alpha, ema_prev)
-                ema_metrics.update(
-                    rho_ema,
+                refined_metrics.update(
+                    rho_chunk,
                     rho_gt=rho_gt,
                     mask=mask,
                     rgb=rgb,
@@ -820,16 +897,47 @@ def _evaluate_sequence_streaming(
                     prev_pose=prev_pose,
                     prev_depth_ref=prev_depth_ref,
                 )
+                depthpro_metrics.update(
+                    chunk_rho_pro,
+                    rho_gt=rho_gt,
+                    mask=mask,
+                    rgb=rgb,
+                    g_y=g_y,
+                    prev_g_y=prev_g_y,
+                    poses=poses,
+                    K=K,
+                    depth_ref=depth_gt,
+                    m_covis_prev=m_covis_prev,
+                    prev_pose=prev_pose,
+                    prev_depth_ref=prev_depth_ref,
+                )
+                if ema_metrics is not None:
+                    rho_ema, ema_prev = _ema_chunk(chunk_rho_pro, args.ema_alpha, ema_prev)
+                    ema_metrics.update(
+                        rho_ema,
+                        rho_gt=rho_gt,
+                        mask=mask,
+                        rgb=rgb,
+                        g_y=g_y,
+                        prev_g_y=prev_g_y,
+                        poses=poses,
+                        K=K,
+                        depth_ref=depth_gt,
+                        m_covis_prev=m_covis_prev,
+                        prev_pose=prev_pose,
+                        prev_depth_ref=prev_depth_ref,
+                    )
 
-            prev_pose = poses[:, -1] if poses is not None else None
-            prev_depth_ref = depth_gt[:, -1] if depth_gt is not None else None
-            prev_g_y = g_y[:, -1] if g_y is not None else None
+                prev_pose = poses[:, -1] if poses is not None else None
+                prev_depth_ref = depth_gt[:, -1] if depth_gt is not None else None
+                prev_g_y = g_y[:, -1] if g_y is not None else None
 
-            frame_idx = end_idx
-            if runtime_cfg.state_reset_interval > 0 and frame_idx % runtime_cfg.state_reset_interval == 0:
-                state = _init_streaming_state(model, inputs_gpu)
-            elif runtime_cfg.state_decay_interval > 0 and frame_idx % runtime_cfg.state_decay_interval == 0:
-                _decay_streaming_state(state, runtime_cfg.state_decay)
+                frame_idx = end_idx
+                micro_pbar.update(frame_idx - start_idx)
+                if runtime_cfg.state_reset_interval > 0 and frame_idx % runtime_cfg.state_reset_interval == 0:
+                    state = _init_streaming_state(model, inputs_gpu)
+                elif runtime_cfg.state_decay_interval > 0 and frame_idx % runtime_cfg.state_decay_interval == 0:
+                    _decay_streaming_state(state, runtime_cfg.state_decay)
 
     metrics_refined = refined_metrics.finalize()
     metrics_depthpro = depthpro_metrics.finalize()
@@ -874,9 +982,20 @@ def _evaluate_sequence(
     device: torch.device,
     model: SSMRefiner,
     model_cfg: SSMRefinerConfig,
+    *,
+    seq_idx: int,
+    seq_total: int,
 ) -> Tuple[Dict[str, Any], int]:
+    micro_desc = f"Seq {seq_idx}/{seq_total}: {seq.name}"
     if args.streaming:
-        return _evaluate_sequence_streaming(seq, args, device, model, model_cfg)
+        return _evaluate_sequence_streaming(
+            seq,
+            args,
+            device,
+            model,
+            model_cfg,
+            micro_desc=micro_desc,
+        )
 
     depth_gt_dir = seq.depth_gt_dir if (seq.depth_gt_dir and seq.depth_gt_dir.exists()) else None
     geometry_dir = seq.geometry_dir if (seq.geometry_dir and seq.geometry_dir.exists()) else None
@@ -903,6 +1022,9 @@ def _evaluate_sequence(
         stride=1,
         random_start=False,
         confidence_subdir=args.confidence_subdir,
+        confidence_calibration=args.confidence_calibration,
+        covis_sharp_beta=float(args.covis_sharp_beta),
+        prefer_precomputed_covis_sharp=bool(args.prefer_precomputed_covis_sharp),
         use_precomputed_ssm=args.use_precomputed_ssm,
         include_depth_gt=depth_gt_dir is not None,
         r_warp_lowres_factor=model_cfg.low_res_factor,
@@ -911,63 +1033,47 @@ def _evaluate_sequence(
         r_warp_multiscale_pool=args.r_warp_multiscale_pool,
     )
     dataset = SSMClipDataset(seq, cfg)
+    micro_steps = 5 + int(args.curves_out is not None)
+    micro_pbar = tqdm(
+        total=micro_steps,
+        desc=f"{micro_desc} [steps]",
+        position=1,
+        leave=False,
+        unit="step",
+        dynamic_ncols=True,
+    )
     batch: Dict[str, Any] = {}
-    for _ in tqdm(range(1), desc=f"Loading clip {seq.name}"):
+    try:
         batch = dataset[0]
-    if not batch:
-        raise RuntimeError(f"Empty clip for sequence {seq.name}")
-    batch = {k: (v.unsqueeze(0) if isinstance(v, torch.Tensor) else v) for k, v in batch.items()}
-    runtime_cfg = SSMRuntimeConfig(
-        keyframe_interval=args.keyframe_interval,
-        keyframe_weight=args.keyframe_weight,
-        state_decay=args.state_decay,
-        state_decay_interval=args.state_decay_interval,
-        state_reset_interval=args.state_reset_interval,
-        streaming_chunk_len=args.streaming_chunk_len,
-    )
-    batch = {k: (v.to(device) if isinstance(v, torch.Tensor) else v) for k, v in batch.items()}
-    inputs = build_inputs_from_batch(batch)
-    c_final = batch["conf_depth"] * batch["conf_covis"]
-    rho_final, _ = refine_sequence(model, inputs, runtime_cfg, c_final=c_final)
+        micro_pbar.update(1)
+        if not batch:
+            raise RuntimeError(f"Empty clip for sequence {seq.name}")
+        batch = {k: (v.unsqueeze(0) if isinstance(v, torch.Tensor) else v) for k, v in batch.items()}
+        runtime_cfg = SSMRuntimeConfig(
+            keyframe_interval=args.keyframe_interval,
+            keyframe_weight=args.keyframe_weight,
+            use_keyframe_weight_floor=args.use_keyframe_weight_floor,
+            state_decay=args.state_decay,
+            state_decay_interval=args.state_decay_interval,
+            state_reset_interval=args.state_reset_interval,
+            streaming_chunk_len=args.streaming_chunk_len,
+        )
+        batch = {k: (v.to(device) if isinstance(v, torch.Tensor) else v) for k, v in batch.items()}
+        inputs = build_inputs_from_batch(batch)
+        c_final = batch["conf_depth"] * batch["conf_covis"]
+        micro_pbar.update(1)
+        rho_final, _ = refine_sequence(model, inputs, runtime_cfg, c_final=c_final)
+        micro_pbar.update(1)
 
-    depth_gt = batch.get("depth_gt")
-    rho_gt = None
-    if depth_gt is not None:
-        rho_gt = torch.zeros_like(depth_gt)
-        valid = depth_gt > 0
-        rho_gt[valid] = 1.0 / (depth_gt[valid] + 1e-8)
+        depth_gt = batch.get("depth_gt")
+        rho_gt = None
+        if depth_gt is not None:
+            rho_gt = torch.zeros_like(depth_gt)
+            valid = depth_gt > 0
+            rho_gt[valid] = 1.0 / (depth_gt[valid] + 1e-8)
 
-    metrics_refined = compute_metrics(
-        rho_pred=rho_final,
-        rho_gt=rho_gt,
-        mask=batch.get("m_gt"),
-        rgb=batch.get("rgb"),
-        poses=batch.get("poses"),
-        K=batch.get("K"),
-        depth_ref=depth_gt,
-        m_covis_prev=batch.get("m_covis_prev"),
-    )
-
-    rho_pro = batch["rho_pro"]
-    if rho_pro.dim() == 5:
-        rho_pro = rho_pro[:, :, 0]
-    metrics_depthpro = compute_metrics(
-        rho_pred=rho_pro,
-        rho_gt=rho_gt,
-        mask=batch.get("m_gt"),
-        rgb=batch.get("rgb"),
-        poses=batch.get("poses"),
-        K=batch.get("K"),
-        depth_ref=depth_gt,
-        m_covis_prev=batch.get("m_covis_prev"),
-    )
-
-    metrics_ema = None
-    rho_ema = None
-    if 0.0 < args.ema_alpha < 1.0:
-        rho_ema = temporal_ema(rho_pro, args.ema_alpha)
-        metrics_ema = compute_metrics(
-            rho_pred=rho_ema,
+        metrics_refined = compute_metrics(
+            rho_pred=rho_final,
             rho_gt=rho_gt,
             mask=batch.get("m_gt"),
             rgb=batch.get("rgb"),
@@ -977,29 +1083,26 @@ def _evaluate_sequence(
             m_covis_prev=batch.get("m_covis_prev"),
         )
 
-    refined_out = _metrics_to_floats(metrics_refined)
-    payload: Dict[str, Any] = {
-        "sequence": seq.name,
-        "metrics": {
-            "refined": refined_out,
-            "depthpro": _metrics_to_floats(metrics_depthpro),
-        },
-        "improvement_over_depthpro": {
-            key: _metrics_to_floats(metrics_depthpro)[key] - refined_out[key]
-            for key in refined_out
-            if key in _metrics_to_floats(metrics_depthpro)
-        },
-        "frames": int(dataset.n_frames),
-    }
-    if metrics_ema is not None:
-        payload["metrics"]["ema_rho_pro"] = _metrics_to_floats(metrics_ema)
+        rho_pro = batch["rho_pro"]
+        if rho_pro.dim() == 5:
+            rho_pro = rho_pro[:, :, 0]
+        metrics_depthpro = compute_metrics(
+            rho_pred=rho_pro,
+            rho_gt=rho_gt,
+            mask=batch.get("m_gt"),
+            rgb=batch.get("rgb"),
+            poses=batch.get("poses"),
+            K=batch.get("K"),
+            depth_ref=depth_gt,
+            m_covis_prev=batch.get("m_covis_prev"),
+        )
 
-    if args.curves_out:
-        curves: Dict[str, np.ndarray | torch.Tensor] = {"frame_index": np.arange(rho_final.shape[1])}
-        curves.update(
-            _collect_curves(
-                "refined",
-                rho_final,
+        metrics_ema = None
+        rho_ema = None
+        if 0.0 < args.ema_alpha < 1.0:
+            rho_ema = temporal_ema(rho_pro, args.ema_alpha)
+            metrics_ema = compute_metrics(
+                rho_pred=rho_ema,
                 rho_gt=rho_gt,
                 mask=batch.get("m_gt"),
                 rgb=batch.get("rgb"),
@@ -1008,25 +1111,32 @@ def _evaluate_sequence(
                 depth_ref=depth_gt,
                 m_covis_prev=batch.get("m_covis_prev"),
             )
-        )
-        curves.update(
-            _collect_curves(
-                "depthpro",
-                rho_pro,
-                rho_gt=rho_gt,
-                mask=batch.get("m_gt"),
-                rgb=batch.get("rgb"),
-                poses=batch.get("poses"),
-                K=batch.get("K"),
-                depth_ref=depth_gt,
-                m_covis_prev=batch.get("m_covis_prev"),
-            )
-        )
-        if rho_ema is not None:
+        micro_pbar.update(1)
+
+        refined_out = _metrics_to_floats(metrics_refined)
+        payload: Dict[str, Any] = {
+            "sequence": seq.name,
+            "metrics": {
+                "refined": refined_out,
+                "depthpro": _metrics_to_floats(metrics_depthpro),
+            },
+            "improvement_over_depthpro": {
+                key: _metrics_to_floats(metrics_depthpro)[key] - refined_out[key]
+                for key in refined_out
+                if key in _metrics_to_floats(metrics_depthpro)
+            },
+            "frames": int(dataset.n_frames),
+        }
+        if metrics_ema is not None:
+            payload["metrics"]["ema_rho_pro"] = _metrics_to_floats(metrics_ema)
+        micro_pbar.update(1)
+
+        if args.curves_out:
+            curves: Dict[str, np.ndarray | torch.Tensor] = {"frame_index": np.arange(rho_final.shape[1])}
             curves.update(
                 _collect_curves(
-                    "ema",
-                    rho_ema,
+                    "refined",
+                    rho_final,
                     rho_gt=rho_gt,
                     mask=batch.get("m_gt"),
                     rgb=batch.get("rgb"),
@@ -1036,35 +1146,60 @@ def _evaluate_sequence(
                     m_covis_prev=batch.get("m_covis_prev"),
                 )
             )
-        curves_out: Dict[str, np.ndarray] = {
-            k: (v.detach().cpu().numpy() if torch.is_tensor(v) else np.asarray(v)) for k, v in curves.items()
-        }
-        args.curves_out.parent.mkdir(parents=True, exist_ok=True)
-        np.savez(args.curves_out, **cast(Dict[str, Any], curves_out))
-        print(f"Wrote per-frame curves to {args.curves_out}")
+            curves.update(
+                _collect_curves(
+                    "depthpro",
+                    rho_pro,
+                    rho_gt=rho_gt,
+                    mask=batch.get("m_gt"),
+                    rgb=batch.get("rgb"),
+                    poses=batch.get("poses"),
+                    K=batch.get("K"),
+                    depth_ref=depth_gt,
+                    m_covis_prev=batch.get("m_covis_prev"),
+                )
+            )
+            if rho_ema is not None:
+                curves.update(
+                    _collect_curves(
+                        "ema",
+                        rho_ema,
+                        rho_gt=rho_gt,
+                        mask=batch.get("m_gt"),
+                        rgb=batch.get("rgb"),
+                        poses=batch.get("poses"),
+                        K=batch.get("K"),
+                        depth_ref=depth_gt,
+                        m_covis_prev=batch.get("m_covis_prev"),
+                    )
+                )
+            curves_out: Dict[str, np.ndarray] = {
+                k: (v.detach().cpu().numpy() if torch.is_tensor(v) else np.asarray(v)) for k, v in curves.items()
+            }
+            args.curves_out.parent.mkdir(parents=True, exist_ok=True)
+            np.savez(args.curves_out, **cast(Dict[str, Any], curves_out))
+            print(f"Wrote per-frame curves to {args.curves_out}")
+            micro_pbar.update(1)
 
-    return payload, int(dataset.n_frames)
+        return payload, int(dataset.n_frames)
+    finally:
+        micro_pbar.close()
 
 
 def main() -> None:
     args = parse_args()
     if args.checkpoint is None:
         raise SystemExit("Provide --checkpoint (or set checkpoint in --config).")
+    args.checkpoint = _resolve_checkpoint(args.checkpoint)
     if args.manifest is None:
         raise SystemExit("Provide --manifest (or set manifest in --config).")
     if args.curves_out:
         raise SystemExit("--curves-out is not supported for manifest-driven eval.")
 
     device = torch.device(args.device)
-    model_cfg = SSMRefinerConfig()
+    model_cfg = SSMRefinerConfig(c_final_floor=args.c_final_floor)
     model = SSMRefiner(model_cfg).to(device)
-    if hasattr(torch.serialization, "safe_globals"):
-        with torch.serialization.safe_globals(
-            [SSMRefinerConfig, pathlib.PosixPath, pathlib.WindowsPath]
-        ):
-            ckpt = torch.load(args.checkpoint, map_location="cpu")
-    else:
-        ckpt = torch.load(args.checkpoint, map_location="cpu")
+    ckpt = _safe_load_checkpoint(args.checkpoint)
     model.load_state_dict(ckpt["model"], strict=False)
     model.eval()
 
@@ -1074,12 +1209,28 @@ def main() -> None:
 
     per_seq: List[Dict[str, Any]] = []
     weights: List[float] = []
-    for seq, dataset in tqdm(sequences, desc="Evaluating sequences"):
-        payload, frames = _evaluate_sequence(seq, args, device, model, model_cfg)
-        if dataset:
-            payload["dataset"] = dataset
-        per_seq.append(payload)
-        weights.append(float(frames) if args.weight_by == "frames" else 1.0)
+    with tqdm(
+        list(enumerate(sequences, start=1)),
+        total=len(sequences),
+        desc="Evaluating sequences",
+        position=0,
+        dynamic_ncols=True,
+    ) as macro_pbar:
+        for seq_idx, (seq, dataset) in macro_pbar:
+            macro_pbar.set_postfix_str(seq.name)
+            payload, frames = _evaluate_sequence(
+                seq,
+                args,
+                device,
+                model,
+                model_cfg,
+                seq_idx=seq_idx,
+                seq_total=len(sequences),
+            )
+            if dataset:
+                payload["dataset"] = dataset
+            per_seq.append(payload)
+            weights.append(float(frames) if args.weight_by == "frames" else 1.0)
 
     summary: Dict[str, Dict[str, float]] = {}
     if per_seq:
@@ -1118,15 +1269,23 @@ def main() -> None:
         "checkpoint": str(args.checkpoint),
         "manifest": str(args.manifest) if args.manifest else None,
         "use_precomputed_ssm": bool(args.use_precomputed_ssm),
+        "confidence_subdir": str(args.confidence_subdir),
+        "confidence_calibration": str(args.confidence_calibration) if args.confidence_calibration else None,
+        "covis_sharp_beta": float(args.covis_sharp_beta),
+        "prefer_precomputed_covis_sharp": bool(args.prefer_precomputed_covis_sharp),
         "streaming": bool(args.streaming),
         "device": str(device),
         "runtime": {
             "keyframe_interval": args.keyframe_interval,
             "keyframe_weight": args.keyframe_weight,
+            "use_keyframe_weight_floor": bool(args.use_keyframe_weight_floor),
             "state_decay": args.state_decay,
             "state_decay_interval": args.state_decay_interval,
             "state_reset_interval": args.state_reset_interval,
             "streaming_chunk_len": args.streaming_chunk_len,
+        },
+        "model": {
+            "c_final_floor": float(args.c_final_floor),
         },
         "baselines": {
             "ema_alpha": args.ema_alpha,

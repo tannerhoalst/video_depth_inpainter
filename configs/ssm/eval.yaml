@@ -1,5 +1,5 @@
 manifest: manifests/ssm/tartanair_ssm_val.json
-checkpoint: checkpoints/ssm/ssm_refiner_epoch_005.pt
+checkpoint: checkpoints/ssm/ssm_refiner_best_temporal_stability_mc.pt
 use_precomputed_ssm: true
 device: cuda
 streaming: true
@@ -8,8 +8,11 @@ keyframe_interval: 120
 keyframe_weight: 0.8
 state_decay: 0.05
 state_decay_interval: 256
+c_final_floor: 0.05
+confidence_subdir: pred
+confidence_calibration: calibrations/confidence_ssm.json
+covis_sharp_beta: 0.2
+prefer_precomputed_covis_sharp: false
 weight_by: frames
 out: reports/ssm/metrics_val.json
 per_seq_out: reports/ssm/metrics_val_per_sequence.json
-confidence_subdir: pred
-# c_final uses c_covis_sharp from confidence_subdir outputs

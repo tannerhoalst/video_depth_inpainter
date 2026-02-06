@@ -11,7 +11,7 @@ covis_depth_edge_quantile: 0.9
 u_scale_path: /mnt/vrdata/depth_ground_truth/tartanairv2_prepared/u_scale.json
 occlusion_tol: 0.0
 min_depth: 0.0001
-eps: 1e-8
+eps: 1.0e-8
 eu_clip_pct: 99.5
 eu_clip_max_samples: 500000
 eu_clip_global: true

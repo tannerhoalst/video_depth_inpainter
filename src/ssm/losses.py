@@ -152,11 +152,11 @@ def _upsample_weight(x: Optional[Tensor], size: Tuple[int, int]) -> Optional[Ten
 
 
 def _warp_weight_from_r_warp(
-    r_warp_low: Optional[Tensor], size: Tuple[int, int], tau: float
+    r_warp_raw_low: Optional[Tensor], size: Tuple[int, int], tau: float
 ) -> Optional[Tensor]:
-    if r_warp_low is None:
+    if r_warp_raw_low is None:
         return None
-    r_warp = _strip_channel(r_warp_low)
+    r_warp = _strip_channel(r_warp_raw_low)
     if r_warp is None:
         return None
     weight_low = torch.exp(-r_warp / max(tau, 1e-6))
@@ -397,7 +397,7 @@ def loss_edge_static(
     rgb: Tensor,
     m_prev: Tensor,
     b_covis: Optional[Tensor],
-    r_warp_low: Optional[Tensor],
+    r_warp_raw_low: Optional[Tensor],
     cfg: SSMLossConfig,
 ) -> Tensor:
     if rho_final.shape[1] < 2:
@@ -411,7 +411,7 @@ def loss_edge_static(
     g_rho_curr = g_rho[:, 1:]
 
     weight = vflag * m_edge[:, 1:]
-    r_warp_weight = _warp_weight_from_r_warp(r_warp_low, g_rho.shape[-2:], cfg.tau_warp)
+    r_warp_weight = _warp_weight_from_r_warp(r_warp_raw_low, g_rho.shape[-2:], cfg.tau_warp)
     if r_warp_weight is not None:
         weight = weight * r_warp_weight[:, 1:]
     if b_covis is not None:
@@ -427,7 +427,7 @@ def loss_flicker_mc(
     rho_final: Tensor,
     m_prev: Tensor,
     f_flicker: Optional[Tensor],
-    r_warp_low: Optional[Tensor],
+    r_warp_raw_low: Optional[Tensor],
     b_covis: Optional[Tensor],
     err_u: Optional[Tensor],
     u_scale: Optional[Tensor],
@@ -440,7 +440,7 @@ def loss_flicker_mc(
     rho_prev_warp, vflag = _sample_prev_map(rho_prev, m_prev)
 
     weight = vflag
-    r_warp_weight = _warp_weight_from_r_warp(r_warp_low, rho_final.shape[-2:], cfg.tau_warp)
+    r_warp_weight = _warp_weight_from_r_warp(r_warp_raw_low, rho_final.shape[-2:], cfg.tau_warp)
     if r_warp_weight is not None:
         weight = weight * r_warp_weight[:, 1:]
     if b_covis is not None:
@@ -496,7 +496,7 @@ def compute_supervised_losses(
     err_u: Optional[Tensor],
     u_scale: Optional[Tensor],
     f_flicker: Optional[Tensor],
-    r_warp_low: Optional[Tensor],
+    r_warp_raw_low: Optional[Tensor],
     poses: Optional[Tensor],
     K: Optional[Tensor],
     cfg: SSMLossConfig,
@@ -507,13 +507,13 @@ def compute_supervised_losses(
     if cfg.lambda_flicker > 0:
         if m_prev is None:
             raise ValueError("L_flicker_mc requires M_prev.")
-        if r_warp_low is None:
-            raise ValueError("L_flicker_mc requires r_warp_low.")
+        if r_warp_raw_low is None:
+            raise ValueError("L_flicker_mc requires r_warp_raw_low.")
         losses["flicker_mc"] = loss_flicker_mc(
             rho_final,
             m_prev,
             f_flicker,
-            r_warp_low,
+            r_warp_raw_low,
             b_covis,
             err_u,
             u_scale,
@@ -529,9 +529,9 @@ def compute_supervised_losses(
     if cfg.lambda_edge_static > 0:
         if m_prev is None:
             raise ValueError("L_edge_static requires M_prev.")
-        if r_warp_low is None:
-            raise ValueError("L_edge_static requires r_warp_low.")
-        losses["edge_static"] = loss_edge_static(rho_final, rgb, m_prev, b_covis, r_warp_low, cfg)
+        if r_warp_raw_low is None:
+            raise ValueError("L_edge_static requires r_warp_raw_low.")
+        losses["edge_static"] = loss_edge_static(rho_final, rgb, m_prev, b_covis, r_warp_raw_low, cfg)
     else:
         losses["edge_static"] = rho_final.new_tensor(0.0)
     losses["static"] = loss_static(rho_final, rgb, cfg)

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import json
 import math
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
@@ -10,6 +11,9 @@ import torch
 from PIL import Image
 from torch.nn import functional as F
 from torch.utils.data import Dataset
+
+from confidence.utils.conf_calibration import apply_calibration
+from confidence.utils.runtime_gating import compute_c_covis_sharp
 
 from .corruption import SSMCorruptionConfig, apply_corruption
 from .geometry import compute_r_warp, relative_transform, scale_intrinsics
@@ -40,6 +44,9 @@ class SSMClipDatasetConfig:
     max_samples: Optional[int] = None
     confidence_subdir: str = "labels"
     confidence_prefix: str = "mono"
+    confidence_calibration: Optional[Path] = None
+    covis_sharp_beta: float = 0.5
+    prefer_precomputed_covis_sharp: bool = False
     rho_diff_scale: float = 0.1
     occlusion_tol: float = 0.01
     min_depth: float = 1e-4
@@ -65,6 +72,9 @@ class SSMStreamingDatasetConfig:
     max_samples: Optional[int] = None
     confidence_subdir: str = "labels"
     confidence_prefix: str = "mono"
+    confidence_calibration: Optional[Path] = None
+    covis_sharp_beta: float = 0.5
+    prefer_precomputed_covis_sharp: bool = False
     rho_diff_scale: float = 0.1
     occlusion_tol: float = 0.01
     min_depth: float = 1e-4
@@ -160,6 +170,7 @@ class SSMClipDataset(Dataset):
 
         self.depthpro_dir = seq.depthpro_dir
         self.conf_dir = seq.confidence_dir / cfg.confidence_subdir
+        self.conf_calibration = self._load_conf_calibration(cfg.confidence_calibration)
         self.geometry_dir = seq.geometry_dir
         self.ssm_dir = self._resolve_ssm_dir(seq) if cfg.use_precomputed_ssm else None
         self.u_scale = self._load_u_scale()
@@ -204,7 +215,8 @@ class SSMClipDataset(Dataset):
             start = int(torch.randint(0, max_start + 1, (1,)).item())
         else:
             start = int(self.starts[idx])
-        ids = list(range(start, start + self.clip_len))
+        end = min(start + self.clip_len, self.n_frames)
+        ids = list(range(start, end))
 
         rho_pro = []
         conf_depth = []
@@ -216,15 +228,17 @@ class SSMClipDataset(Dataset):
         m_gt = []
         m_covis_prev = []
         m_prev = []
-        r_warp = []
+        r_warp_feat = []
+        r_warp_raw = []
         f_flicker = []
 
         for i, frame_idx in enumerate(ids):
             rho_pro.append(self._load_invdepth(frame_idx))
-            conf_depth.append(self._load_conf("c_depth", frame_idx))
-            conf_covis.append(self._load_conf("c_covis_sharp", frame_idx))
-            b_covis.append(self._load_conf("b_covis", frame_idx))
-            err_u.append(self._load_conf("e_u", frame_idx))
+            conf_depth_i, conf_covis_i, b_covis_i, err_u_i = self._load_confidence_bundle(frame_idx)
+            conf_depth.append(conf_depth_i)
+            conf_covis.append(conf_covis_i)
+            b_covis.append(b_covis_i)
+            err_u.append(err_u_i)
 
             if self.cfg.include_rgb:
                 rgb.append(self._load_rgb(frame_idx))
@@ -238,7 +252,8 @@ class SSMClipDataset(Dataset):
                 m_prev.append(self._load_m_prev(frame_idx, rho_pro[-1].shape[-2:]))
 
             if self.cfg.compute_r_warp:
-                r_warp.append(self._load_ssm("r_warp", frame_idx))
+                r_warp_feat.append(self._load_ssm("r_warp", frame_idx))
+                r_warp_raw.append(self._load_ssm("r_warp_raw", frame_idx))
             if self.cfg.compute_f_flicker:
                 f_flicker.append(self._load_ssm("f_flicker", frame_idx))
 
@@ -249,7 +264,13 @@ class SSMClipDataset(Dataset):
         err_u_t = torch.stack(err_u, dim=0)
 
         f_flicker_t = self._resolve_f_flicker(ids, rho_pro_t, conf_covis_t, f_flicker)
-        r_warp_t, r_warp_low_t = self._resolve_r_warp(ids, rho_pro_t, conf_covis_t, r_warp)
+        r_warp_raw_t, r_warp_raw_low_t, r_warp_feat_t, r_warp_feat_low_t = self._resolve_r_warp(
+            ids,
+            rho_pro_t,
+            conf_covis_t,
+            r_warp_feat,
+            r_warp_raw,
+        )
 
         rho_pro_t = self._maybe_corrupt_rho(rho_pro_t, idx)
 
@@ -260,8 +281,13 @@ class SSMClipDataset(Dataset):
             "b_covis": b_covis_t,
             "err_u": err_u_t,
             "f_flicker": f_flicker_t,
-            "r_warp": r_warp_t,
-            "r_warp_low": r_warp_low_t,
+            "r_warp_raw": r_warp_raw_t,
+            "r_warp_raw_low": r_warp_raw_low_t,
+            "r_warp_feat": r_warp_feat_t,
+            "r_warp_feat_low": r_warp_feat_low_t,
+            # Backward-compatible aliases.
+            "r_warp": r_warp_feat_t,
+            "r_warp_low": r_warp_feat_low_t,
             "index_start": torch.tensor(start, dtype=torch.int32),
         }
         if self.u_scale is not None:
@@ -302,14 +328,90 @@ class SSMClipDataset(Dataset):
         raise FileNotFoundError(f"Missing DepthPro invdepth: {inv_path}")
 
     def _load_conf(self, name: str, idx: int) -> torch.Tensor:
-        path = self.conf_dir / f"{self.cfg.confidence_prefix}_{name}_{idx:06d}.npy"
+        arr = self._load_conf_array(name, idx, required=True)
+        if arr is None:
+            raise FileNotFoundError(f"Missing confidence map {name} for frame {idx}.")
+        return _to_tensor(arr)
+
+    def _load_conf_calibration(self, path: Optional[Path]) -> Optional[Dict[str, object]]:
+        if path is None:
+            return None
+        if not isinstance(path, Path):
+            path = Path(path)
         if not path.exists():
-            if name == "c_covis_sharp":
+            raise FileNotFoundError(f"Confidence calibration file not found: {path}")
+        payload = json.loads(path.read_text())
+        if "eu_log_eps" not in payload:
+            payload["eu_log_eps"] = 1e-3
+        return payload
+
+    def _load_conf_array(
+        self,
+        name: str,
+        idx: int,
+        *,
+        aliases: Tuple[str, ...] = (),
+        required: bool = True,
+    ) -> Optional[np.ndarray]:
+        names = (name,) + tuple(aliases)
+        for key in names:
+            path = self.conf_dir / f"{self.cfg.confidence_prefix}_{key}_{idx:06d}.npy"
+            if path.exists():
+                return np.load(path).astype(np.float32)
+        if required:
+            tried = ", ".join(str(self.conf_dir / f"{self.cfg.confidence_prefix}_{k}_{idx:06d}.npy") for k in names)
+            raise FileNotFoundError(f"Missing confidence map(s): {tried}")
+        return None
+
+    def _load_confidence_bundle(
+        self,
+        idx: int,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        c_depth = self._load_conf_array("c_depth", idx, required=True)
+        c_covis = self._load_conf_array("c_covis", idx, required=False)
+        b_covis = self._load_conf_array("b_covis", idx, aliases=("covis_boundary",), required=False)
+        c_covis_sharp_pre = self._load_conf_array("c_covis_sharp", idx, required=False)
+        e_u = self._load_conf_array("e_u", idx, required=True)
+
+        if c_covis is None:
+            if c_covis_sharp_pre is not None and b_covis is None and self.conf_calibration is None:
+                c_covis = c_covis_sharp_pre
+                b_covis = np.zeros_like(c_covis, dtype=np.float32)
+            else:
                 raise FileNotFoundError(
-                    f"Missing confidence map {name} at {path}. Generate c_covis_sharp outputs to avoid raw c_covis."
+                    f"Missing c_covis for frame {idx}; required for calibrated covisibility sharpening."
                 )
-            raise FileNotFoundError(f"Missing confidence map {name} at {path}")
-        return _to_tensor(np.load(path).astype(np.float32))
+
+        if b_covis is None:
+            b_covis = np.zeros_like(c_covis, dtype=np.float32)
+
+        if self.conf_calibration is not None:
+            outputs = {
+                "c_depth": torch.from_numpy(c_depth).unsqueeze(0).unsqueeze(0),
+                "c_covis": torch.from_numpy(c_covis).unsqueeze(0).unsqueeze(0),
+                "e_u": torch.from_numpy(e_u).unsqueeze(0).unsqueeze(0),
+            }
+            outputs = apply_calibration(outputs, self.conf_calibration)
+            c_depth = outputs["c_depth"][0, 0].detach().cpu().numpy().astype(np.float32)
+            c_covis = outputs["c_covis"][0, 0].detach().cpu().numpy().astype(np.float32)
+            e_u = outputs["e_u"][0, 0].detach().cpu().numpy().astype(np.float32)
+
+        if self.cfg.prefer_precomputed_covis_sharp and c_covis_sharp_pre is not None and self.conf_calibration is None:
+            c_covis_sharp = c_covis_sharp_pre
+        else:
+            c_covis_sharp_t = compute_c_covis_sharp(
+                torch.from_numpy(c_covis),
+                torch.from_numpy(b_covis),
+                beta=float(self.cfg.covis_sharp_beta),
+            )
+            c_covis_sharp = c_covis_sharp_t.detach().cpu().numpy().astype(np.float32)
+
+        return (
+            _to_tensor(c_depth),
+            _to_tensor(c_covis_sharp),
+            _to_tensor(b_covis),
+            _to_tensor(e_u),
+        )
 
     def _load_depth_gt(self, idx: int) -> torch.Tensor:
         if self.seq.depth_gt_dir is None:
@@ -412,42 +514,63 @@ class SSMClipDataset(Dataset):
         ids: List[int],
         rho_seq: torch.Tensor,
         c_covis: torch.Tensor,
-        precomputed: List[Optional[torch.Tensor]],
-    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        precomputed_feat: List[Optional[torch.Tensor]],
+        precomputed_raw: List[Optional[torch.Tensor]],
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         if not self.cfg.compute_r_warp:
             height_low, width_low = self._lowres_size(rho_seq.shape[-2], rho_seq.shape[-1])
             low = torch.zeros((rho_seq.shape[0], height_low, width_low), dtype=rho_seq.dtype)
-            return torch.zeros_like(rho_seq), low
-        needs_compute = any(v is None for v in precomputed)
+            zero = torch.zeros_like(rho_seq)
+            return zero, low, zero, low
+        needs_compute = any(v is None for v in precomputed_feat) or any(v is None for v in precomputed_raw)
         height, width = rho_seq.shape[-2], rho_seq.shape[-1]
         height_low, width_low = self._lowres_size(height, width)
-        r_warp_full = torch.zeros_like(rho_seq)
-        r_warp_low = None
+        r_warp_raw_full = torch.zeros_like(rho_seq)
+        r_warp_raw_low = None
         mode = str(self.cfg.r_warp_downsample).lower()
         if needs_compute:
             if self.K is None or self.poses is None:
                 raise FileNotFoundError("r_warp requires K.npy and poses.npy.")
             if mode == "bilinear":
-                r_warp_low = self._compute_r_warp_low(ids, rho_seq, c_covis, height_low, width_low)
-                r_warp_full = self._resize_hw(r_warp_low, (height, width))
+                r_warp_raw_low = self._compute_r_warp_low(ids, rho_seq, height_low, width_low)
+                r_warp_raw_full = self._resize_hw(r_warp_raw_low, (height, width))
             else:
-                r_warp_full = self._compute_r_warp_full(ids, rho_seq, c_covis)
+                r_warp_raw_full = self._compute_r_warp_full(ids, rho_seq)
 
-        if precomputed:
-            out = []
-            for i, frame_idx in enumerate(ids):
-                if precomputed[i] is not None:
-                    out.append(precomputed[i])
+        if precomputed_raw:
+            out_raw = []
+            for i in range(len(ids)):
+                if precomputed_raw[i] is not None:
+                    out_raw.append(precomputed_raw[i])
+                elif precomputed_feat and precomputed_feat[i] is not None:
+                    # Fallback for older precomputes that only store gated r_warp.
+                    out_raw.append(precomputed_feat[i])
                 else:
-                    out.append(r_warp_full[i])
-            r_warp_full = torch.stack(out, dim=0)
-            r_warp_low = None
-        if r_warp_low is None:
-            r_warp_low = self._downsample_r_warp(r_warp_full, height_low, width_low)
+                    out_raw.append(r_warp_raw_full[i])
+            r_warp_raw_full = torch.stack(out_raw, dim=0)
+            r_warp_raw_low = None
+        if r_warp_raw_low is None:
+            r_warp_raw_low = self._downsample_r_warp(r_warp_raw_full, height_low, width_low)
         if mode == "multiscale":
-            r_warp_low_alt = self._compute_r_warp_low(ids, rho_seq, c_covis, height_low, width_low)
-            r_warp_low = torch.maximum(r_warp_low, r_warp_low_alt)
-        return r_warp_full, r_warp_low
+            r_warp_low_alt = self._compute_r_warp_low(ids, rho_seq, height_low, width_low)
+            r_warp_raw_low = torch.maximum(r_warp_raw_low, r_warp_low_alt)
+            r_warp_raw_full = self._resize_hw(r_warp_raw_low, (height, width))
+
+        r_warp_feat_full = self._apply_covis_gate(r_warp_raw_full, c_covis)
+        c_covis_low = self._resize_hw(c_covis, (height_low, width_low))
+        r_warp_feat_low = self._apply_covis_gate(r_warp_raw_low, c_covis_low)
+
+        if precomputed_feat:
+            out_feat = []
+            for i in range(len(ids)):
+                if precomputed_feat[i] is not None:
+                    out_feat.append(precomputed_feat[i])
+                else:
+                    out_feat.append(r_warp_feat_full[i])
+            r_warp_feat_full = torch.stack(out_feat, dim=0)
+            r_warp_feat_low = self._downsample_r_warp(r_warp_feat_full, height_low, width_low)
+
+        return r_warp_raw_full, r_warp_raw_low, r_warp_feat_full, r_warp_feat_low
 
     def _compute_f_flicker(self, rho_seq: torch.Tensor, c_covis: torch.Tensor) -> torch.Tensor:
         diffs = torch.zeros_like(rho_seq)
@@ -456,15 +579,18 @@ class SSMClipDataset(Dataset):
         flicker = torch.clamp(diffs / scale, 0.0, 1.0)
         return flicker * c_covis
 
+    @staticmethod
+    def _apply_covis_gate(r_warp: torch.Tensor, c_covis: torch.Tensor) -> torch.Tensor:
+        c_covis_prev = torch.zeros_like(c_covis)
+        c_covis_prev[1:] = c_covis[:-1]
+        return r_warp * c_covis_prev
+
     def _compute_r_warp_full(
         self,
         ids: List[int],
         rho_seq: torch.Tensor,
-        c_covis: torch.Tensor,
     ) -> torch.Tensor:
         r_warp = torch.zeros_like(rho_seq)
-        c_covis_prev = torch.zeros_like(c_covis)
-        c_covis_prev[1:] = c_covis[:-1]
 
         K = torch.from_numpy(self.K.copy()).float()
         poses = torch.from_numpy(self.poses[ids]).float()
@@ -478,23 +604,18 @@ class SSMClipDataset(Dataset):
                 occlusion_tol=self.cfg.occlusion_tol,
                 min_depth=self.cfg.min_depth,
             ).squeeze(0).squeeze(0)
-            r_warp[t] = r_warp[t] * c_covis_prev[t]
         return r_warp
 
     def _compute_r_warp_low(
         self,
         ids: List[int],
         rho_seq: torch.Tensor,
-        c_covis: torch.Tensor,
         height_low: int,
         width_low: int,
     ) -> torch.Tensor:
         r_warp = torch.zeros((rho_seq.shape[0], height_low, width_low), dtype=rho_seq.dtype)
         height, width = rho_seq.shape[-2], rho_seq.shape[-1]
         rho_low = self._resize_hw(rho_seq, (height_low, width_low))
-        c_covis_low = self._resize_hw(c_covis, (height_low, width_low))
-        c_covis_prev = torch.zeros_like(c_covis_low)
-        c_covis_prev[1:] = c_covis_low[:-1]
 
         K = torch.from_numpy(self.K.copy()).float()
         if (height_low, width_low) != (height, width):
@@ -512,7 +633,6 @@ class SSMClipDataset(Dataset):
                 occlusion_tol=self.cfg.occlusion_tol,
                 min_depth=self.cfg.min_depth,
             ).squeeze(0).squeeze(0)
-            r_warp[t] = r_warp[t] * c_covis_prev[t]
         return r_warp
 
     def _downsample_r_warp(self, r_warp_full: torch.Tensor, height_low: int, width_low: int) -> torch.Tensor:
@@ -599,6 +719,9 @@ class SSMStreamingDataset(SSMClipDataset):
             max_samples=cfg.max_samples,
             confidence_subdir=cfg.confidence_subdir,
             confidence_prefix=cfg.confidence_prefix,
+            confidence_calibration=cfg.confidence_calibration,
+            covis_sharp_beta=cfg.covis_sharp_beta,
+            prefer_precomputed_covis_sharp=cfg.prefer_precomputed_covis_sharp,
             rho_diff_scale=cfg.rho_diff_scale,
             occlusion_tol=cfg.occlusion_tol,
             min_depth=cfg.min_depth,
@@ -619,6 +742,10 @@ class SSMStreamingDataset(SSMClipDataset):
         super().__init__(seq, clip_cfg)
         self.sequence_id = seq.name
         self.window_len = self.clip_len
+        # Cover full sequences in streaming mode, including tail frames.
+        self.starts = list(range(0, self.n_frames, self.window_len))
+        if cfg.max_samples is not None:
+            self.starts = self.starts[: cfg.max_samples]
 
     def __getitem__(self, idx: int) -> Dict[str, torch.Tensor]:
         sample = super().__getitem__(idx)

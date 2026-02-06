@@ -28,6 +28,7 @@ class SSMRefinerConfig:
     flicker_bias: float = 0.3
     err_u_clip: float = 10.0
     flicker_clip: float = 1.0
+    c_final_floor: float = 0.0
 
     guided_upsample_mode: str = "convex"
     mask_hidden_channels: int = 256

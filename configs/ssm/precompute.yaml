@@ -5,5 +5,6 @@ rho_diff_scale: 0.1
 compute_r_warp: true
 compute_f_flicker: true
 compute_c_final: false
+save_r_warp_raw: true
 occlusion_tol: 0.01
 min_depth: 0.0001

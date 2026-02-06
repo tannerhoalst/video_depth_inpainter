@@ -14,6 +14,7 @@ from .model import SSMInputs, SSMRefiner
 class SSMRuntimeConfig:
     keyframe_interval: int = 120
     keyframe_weight: float = 0.8
+    use_keyframe_weight_floor: bool = False
     state_decay: float = 0.05
     state_decay_interval: int = 256
     state_reset_interval: int = 0
@@ -109,6 +110,10 @@ def refine_sequence_streaming(
         c_final = conf_depth * conf_covis
     elif c_final.dim() == 5:
         c_final = c_final[:, :, 0]
+    c_final = torch.clamp(c_final, 0.0, 1.0)
+    if model.config.c_final_floor > 0.0:
+        c_floor = max(0.0, min(1.0, float(model.config.c_final_floor)))
+        c_final = torch.clamp(c_final, min=c_floor, max=1.0)
 
     time = rho_pro.shape[1]
     if ssm_state is None:
@@ -133,6 +138,10 @@ def refine_sequence_streaming(
                     rel = k - frame_idx
                     if c_final is not None:
                         w = c_final[:, k].clamp(0.0, 1.0)
+                        if cfg.use_keyframe_weight_floor:
+                            # Keep keyframe anchoring effective even when confidence is under-confident.
+                            w_floor = max(0.0, min(1.0, float(cfg.keyframe_weight)))
+                            w = torch.clamp(w, min=w_floor, max=1.0)
                     else:
                         w = torch.full_like(rho_chunk[:, rel], cfg.keyframe_weight)
                     rho_chunk[:, rel] = rho_chunk[:, rel] * (1.0 - w) + rho_pro[:, k] * w
