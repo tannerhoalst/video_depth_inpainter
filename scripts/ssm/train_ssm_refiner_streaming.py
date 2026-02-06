@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import inspect
 import json
 import pathlib
 import random
 import re
 import time
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 import torch
@@ -167,12 +168,15 @@ def _write_in_progress(save_dir: Path, epoch: int, *, resume_epoch: int) -> Path
 
 
 def _safe_load_checkpoint(path: Path) -> dict:
+    load_kwargs: Dict[str, Any] = {"map_location": "cpu"}
+    if "weights_only" in inspect.signature(torch.load).parameters:
+        load_kwargs["weights_only"] = False
     if hasattr(torch.serialization, "safe_globals"):
         with torch.serialization.safe_globals(
             [SSMRefinerConfig, pathlib.PosixPath, pathlib.WindowsPath]
         ):
-            return torch.load(path, map_location="cpu")
-    return torch.load(path, map_location="cpu")
+            return torch.load(path, **load_kwargs)
+    return torch.load(path, **load_kwargs)
 
 
 def _restore_checkpoint(
@@ -191,7 +195,7 @@ def _restore_checkpoint(
     return ckpt
 
 
-def _load_manifest(path: Path) -> List[Dict[str, str]]:
+def _load_manifest(path: Path) -> List[Dict[str, Any]]:
     data = json.loads(path.read_text())
     seqs = data.get("sequences", data)
     if not isinstance(seqs, list):
@@ -209,6 +213,8 @@ def _build_sequences_from_manifest(path: Path) -> List[SSMSequence]:
                 depthpro_dir=Path(entry["depthpro_dir"]),
                 confidence_dir=Path(entry.get("confidence_dir", Path(entry["depthpro_dir"]).parent / "confidence")),
                 dataset=entry.get("dataset"),
+                camera_forward_neg_z=entry.get("camera_forward_neg_z"),
+                depth_is_euclidean=entry.get("depth_is_euclidean"),
                 ssm_dir=Path(entry["ssm_dir"]) if entry.get("ssm_dir") else None,
                 geometry_dir=Path(entry.get("geometry_dir", Path(entry["depthpro_dir"]).parent / "geometry")),
                 depth_gt_dir=Path(entry.get("depth_gt_dir", Path(entry["depthpro_dir"]).parent / "depth")),
@@ -528,7 +534,9 @@ def _mc_metric_terms(
         w = covis if w is None else w * covis
     if w is None:
         return float(diff.sum().item()), float(diff.numel())
-    denom = float(w.sum().clamp_min(1.0).item())
+    denom = float(w.sum().item())
+    if denom <= 0.0:
+        return 0.0, 0.0
     num = float((diff * w).sum().item())
     return num, denom
 

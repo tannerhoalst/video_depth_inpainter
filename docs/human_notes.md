@@ -10,31 +10,34 @@ ___________________________________________________________________________
 
 
 
-1. Recalibrate confidence for your SSM domain:
+1. Recalibrate confidence for SSM domain:
 
 python scripts/confidence/calibrate_confidence_net.py \
   --config configs/confidence/calibrate_ssm.yaml
 
-2. Recompute confidence predictions (pred/) using that new calibration:
+2. Recompute confidence predictions with that calibration:
 
 python scripts/confidence/precompute_confidence_predictions_splits.py \
-  --config configs/confidence/precompute_confidence_predictions_splits.yaml \
-  --calibration calibrations/confidence_ssm.json
+  --config configs/confidence/precompute_confidence_predictions_splits.yaml
 
-3. Recompute SSM precomputed inputs (now includes r_warp_raw):
+3. Recompute SSM precompute inputs (now includes raw warp):
 
 python scripts/ssm/precompute_ssm_corpus.py \
   --config configs/ssm/precompute.yaml
 
-4. Train SSM refiner (curriculum + best ckpt by temporal_stability_mc):
+4. Quick guard check (should print True True):
+
+python - <<'PY'
+from pathlib import Path
+print(Path("calibrations/confidence_ssm.json").exists(),
+      Path("/mnt/vrdata/depth_ground_truth/tartanairv2_prepared/HongKong_easy_P001_lcam_front/ssm/
+mono_r_warp_raw_000001.npy").exists())
+PY
+
+5. Then run full training:
 
 python scripts/ssm/train_ssm_refiner_streaming.py \
   --config configs/ssm/train.yaml
-
-5. Evaluate best checkpoint:
-
-python scripts/ssm/eval_ssm_refiner.py \
-  --config configs/ssm/eval.yaml
 
 
 

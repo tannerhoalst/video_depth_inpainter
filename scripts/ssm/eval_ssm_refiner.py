@@ -43,6 +43,7 @@ _DEFAULTS = {
     "checkpoint": None,
     "device": "cuda" if torch.cuda.is_available() else "cpu",
     "confidence_subdir": "labels",
+    "confidence_prefix": "mono",
     "confidence_calibration": None,
     "covis_sharp_beta": 0.5,
     "prefer_precomputed_covis_sharp": False,
@@ -68,6 +69,27 @@ _DEFAULTS = {
 }
 
 _CKPT_RE = re.compile(r"^ssm_refiner_epoch_(\d{3})\.pt$")
+_RGB_EXTS = {".png", ".jpg", ".jpeg"}
+_TIME_MAJOR_KEYS = {
+    "rho_pro",
+    "conf_depth",
+    "conf_covis",
+    "b_covis",
+    "err_u",
+    "f_flicker",
+    "r_warp_raw",
+    "r_warp_raw_low",
+    "r_warp_feat",
+    "r_warp_feat_low",
+    "r_warp",
+    "r_warp_low",
+    "rgb",
+    "depth_gt",
+    "m_gt",
+    "m_covis_prev",
+    "M_prev",
+    "poses",
+}
 
 
 def parse_args() -> argparse.Namespace:
@@ -115,6 +137,33 @@ def _find_latest_checkpoint(path: Path) -> Optional[Path]:
         return max(candidates, key=lambda item: item[0])[1]
     pt_files = sorted(path.glob("*.pt"), key=lambda p: p.stat().st_mtime, reverse=True)
     return pt_files[0] if pt_files else None
+
+
+def _count_rgb_frames(rgb_dir: Path) -> int:
+    return len([p for p in rgb_dir.iterdir() if p.suffix.lower() in _RGB_EXTS])
+
+
+def _has_full_precomputed_r_warp(seq: SSMSequence) -> bool:
+    if seq.ssm_dir is None or not seq.ssm_dir.exists():
+        return False
+    frame_count = _count_rgb_frames(seq.rgb_dir)
+    if frame_count <= 0:
+        return False
+    for idx in range(frame_count):
+        feat = seq.ssm_dir / f"{seq.prefix}_r_warp_{idx:06d}.npy"
+        raw = seq.ssm_dir / f"{seq.prefix}_r_warp_raw_{idx:06d}.npy"
+        if not feat.exists() and not raw.exists():
+            return False
+    return True
+
+
+def _should_enable_r_warp(seq: SSMSequence, *, use_precomputed_ssm: bool) -> bool:
+    has_geometry = seq.K_path is not None and seq.poses_path is not None
+    if has_geometry:
+        return True
+    if not use_precomputed_ssm:
+        return False
+    return _has_full_precomputed_r_warp(seq)
 
 
 def _resolve_checkpoint(path: Path) -> Path:
@@ -227,6 +276,20 @@ def _next_boundary(start: int, end: int, interval: int) -> int:
     return min(end, next_idx)
 
 
+def _keyframe_mix_weight(
+    cfg: SSMRuntimeConfig,
+    rho_ref: torch.Tensor,
+    c_value: Optional[torch.Tensor],
+) -> torch.Tensor:
+    base = max(0.0, min(1.0, float(cfg.keyframe_weight)))
+    if c_value is None:
+        return torch.full_like(rho_ref, base)
+    w = c_value.clamp(0.0, 1.0) * base
+    if cfg.use_keyframe_weight_floor:
+        w = torch.clamp(w, min=base, max=1.0)
+    return w
+
+
 def _masked_mean_per_frame(values: torch.Tensor, mask: Optional[torch.Tensor]) -> torch.Tensor:
     if mask is None:
         return values.mean(dim=(0, 2, 3))
@@ -245,7 +308,12 @@ def _slice_sample_time(
         return sample
     sliced = {}
     for key, value in sample.items():
-        if isinstance(value, torch.Tensor) and value.dim() >= 1 and value.shape[0] == total:
+        if (
+            isinstance(value, torch.Tensor)
+            and key in _TIME_MAJOR_KEYS
+            and value.dim() >= 1
+            and value.shape[0] == total
+        ):
             sliced[key] = value[offset:]
         else:
             sliced[key] = value
@@ -519,7 +587,10 @@ class _StreamingMetrics:
                     w = covis_step if w is None else w * covis_step
                 if w is None:
                     return diff.sum(), diff.new_tensor(float(diff.numel())), diff.mean()
-                denom = w.sum().clamp_min(1.0)
+                denom = w.sum()
+                if float(denom.item()) <= 0.0:
+                    zero = diff.new_tensor(0.0)
+                    return zero, zero, zero
                 return (diff * w).sum(), denom, (diff * w).sum() / denom
 
             mc_curve = []
@@ -721,7 +792,7 @@ def _collect_curves(
     return curves
 
 
-def _load_manifest(path: Path) -> List[Dict[str, str]]:
+def _load_manifest(path: Path) -> List[Dict[str, Any]]:
     payload = json.loads(path.read_text())
     seqs = payload.get("sequences", payload)
     if not isinstance(seqs, list):
@@ -736,7 +807,7 @@ def _maybe_path(value: Optional[str]) -> Optional[Path]:
     return path if path.exists() else None
 
 
-def _sequence_from_entry(entry: Dict[str, str]) -> SSMSequence:
+def _sequence_from_entry(entry: Dict[str, Any]) -> SSMSequence:
     depthpro_dir = Path(entry["depthpro_dir"])
     return SSMSequence(
         name=entry.get("name", depthpro_dir.parent.name),
@@ -744,6 +815,8 @@ def _sequence_from_entry(entry: Dict[str, str]) -> SSMSequence:
         depthpro_dir=depthpro_dir,
         confidence_dir=Path(entry.get("confidence_dir", depthpro_dir.parent / "confidence")),
         dataset=entry.get("dataset"),
+        camera_forward_neg_z=entry.get("camera_forward_neg_z"),
+        depth_is_euclidean=entry.get("depth_is_euclidean"),
         ssm_dir=_maybe_path(entry.get("ssm_dir")),
         geometry_dir=_maybe_path(entry.get("geometry_dir")),
         depth_gt_dir=_maybe_path(entry.get("depth_gt_dir")),
@@ -774,6 +847,8 @@ def _evaluate_sequence_streaming(
         depthpro_dir=seq.depthpro_dir,
         confidence_dir=seq.confidence_dir,
         dataset=seq.dataset,
+        camera_forward_neg_z=seq.camera_forward_neg_z,
+        depth_is_euclidean=seq.depth_is_euclidean,
         ssm_dir=ssm_dir,
         geometry_dir=geometry_dir,
         depth_gt_dir=depth_gt_dir,
@@ -781,17 +856,21 @@ def _evaluate_sequence_streaming(
         poses_path=poses_path,
         prefix=seq.prefix,
     )
+    compute_r_warp = _should_enable_r_warp(seq, use_precomputed_ssm=bool(args.use_precomputed_ssm))
 
     cfg = SSMClipDatasetConfig(
         clip_len=1_000_000,
         stride=1,
         random_start=False,
         confidence_subdir=args.confidence_subdir,
+        confidence_prefix=args.confidence_prefix,
         confidence_calibration=args.confidence_calibration,
         covis_sharp_beta=float(args.covis_sharp_beta),
         prefer_precomputed_covis_sharp=bool(args.prefer_precomputed_covis_sharp),
         use_precomputed_ssm=args.use_precomputed_ssm,
         include_depth_gt=depth_gt_dir is not None,
+        include_masks=geometry_dir is not None,
+        compute_r_warp=compute_r_warp,
         r_warp_lowres_factor=model_cfg.low_res_factor,
         r_warp_downsample=args.r_warp_downsample,
         r_warp_pool_percentile=args.r_warp_percentile,
@@ -863,10 +942,7 @@ def _evaluate_sequence_streaming(
                     ) * runtime_cfg.keyframe_interval
                     for k in range(first_k, end_idx, runtime_cfg.keyframe_interval):
                         rel = k - frame_idx
-                        w = chunk_c_final[:, rel].clamp(0.0, 1.0)
-                        if runtime_cfg.use_keyframe_weight_floor:
-                            w_floor = max(0.0, min(1.0, float(runtime_cfg.keyframe_weight)))
-                            w = torch.clamp(w, min=w_floor, max=1.0)
+                        w = _keyframe_mix_weight(runtime_cfg, rho_chunk[:, rel], chunk_c_final[:, rel])
                         rho_chunk[:, rel] = rho_chunk[:, rel] * (1.0 - w) + chunk_rho_pro[:, rel] * w
 
                 depth_gt = batch.get("depth_gt")
@@ -1009,6 +1085,8 @@ def _evaluate_sequence(
         depthpro_dir=seq.depthpro_dir,
         confidence_dir=seq.confidence_dir,
         dataset=seq.dataset,
+        camera_forward_neg_z=seq.camera_forward_neg_z,
+        depth_is_euclidean=seq.depth_is_euclidean,
         ssm_dir=ssm_dir,
         geometry_dir=geometry_dir,
         depth_gt_dir=depth_gt_dir,
@@ -1016,17 +1094,21 @@ def _evaluate_sequence(
         poses_path=poses_path,
         prefix=seq.prefix,
     )
+    compute_r_warp = _should_enable_r_warp(seq, use_precomputed_ssm=bool(args.use_precomputed_ssm))
 
     cfg = SSMClipDatasetConfig(
         clip_len=1_000_000,
         stride=1,
         random_start=False,
         confidence_subdir=args.confidence_subdir,
+        confidence_prefix=args.confidence_prefix,
         confidence_calibration=args.confidence_calibration,
         covis_sharp_beta=float(args.covis_sharp_beta),
         prefer_precomputed_covis_sharp=bool(args.prefer_precomputed_covis_sharp),
         use_precomputed_ssm=args.use_precomputed_ssm,
         include_depth_gt=depth_gt_dir is not None,
+        include_masks=geometry_dir is not None,
+        compute_r_warp=compute_r_warp,
         r_warp_lowres_factor=model_cfg.low_res_factor,
         r_warp_downsample=args.r_warp_downsample,
         r_warp_pool_percentile=args.r_warp_percentile,

@@ -210,7 +210,10 @@ def precompute_sequence(seq_dir: Path, cfg: PrecomputeSSMInputsConfig) -> Path:
             r_warp = r_warp * c_covis_prev
             np.save(out_dir / f"{cfg.prefix}_r_warp_{idx:06d}.npy", r_warp.astype(np.float32))
         elif cfg.compute_r_warp and idx == 0:
-            np.save(out_dir / f"{cfg.prefix}_r_warp_{idx:06d}.npy", np.zeros_like(rho, dtype=np.float32))
+            zero = np.zeros_like(rho, dtype=np.float32)
+            np.save(out_dir / f"{cfg.prefix}_r_warp_{idx:06d}.npy", zero)
+            if cfg.save_r_warp_raw:
+                np.save(out_dir / f"{cfg.prefix}_r_warp_raw_{idx:06d}.npy", zero)
 
         rho_prev = rho
 

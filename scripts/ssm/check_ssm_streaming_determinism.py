@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 import argparse
+import inspect
 import json
+import pathlib
 from pathlib import Path
 
 import torch
 
 from ssm import SSMClipDataset, SSMClipDatasetConfig, SSMRefiner, SSMRefinerConfig, SSMSequence
-from ssm.runtime import SSMRuntimeConfig, refine_sequence, refine_sequence_streaming
+from ssm.runtime import SSMRuntimeConfig, refine_sequence_streaming
 from ssm.training import build_inputs_from_batch
 
 
@@ -68,14 +70,16 @@ def _load_batch(
     device: torch.device,
     low_res_factor: int,
 ):
+    depth_gt_dir = seq_dir / "depth"
+    geometry_dir = seq_dir / "geometry"
     seq = SSMSequence(
         name=seq_dir.name,
         rgb_dir=seq_dir / "image",
         depthpro_dir=seq_dir / "depthpro",
         confidence_dir=seq_dir / "confidence",
         ssm_dir=seq_dir / "ssm",
-        geometry_dir=seq_dir / "geometry",
-        depth_gt_dir=seq_dir / "depth",
+        geometry_dir=geometry_dir if geometry_dir.exists() else None,
+        depth_gt_dir=depth_gt_dir if depth_gt_dir.exists() else None,
         K_path=seq_dir / "K.npy",
         poses_path=seq_dir / "poses.npy",
         prefix="mono",
@@ -86,6 +90,10 @@ def _load_batch(
         random_start=False,
         confidence_subdir=confidence_subdir,
         use_precomputed_ssm=use_precomputed_ssm,
+        include_depth_gt=False,
+        include_masks=False,
+        compute_r_warp=False,
+        compute_f_flicker=False,
         r_warp_lowres_factor=low_res_factor,
         r_warp_downsample=r_warp_downsample,
         r_warp_pool_percentile=r_warp_percentile,
@@ -96,6 +104,18 @@ def _load_batch(
     batch = {k: (v.unsqueeze(0) if isinstance(v, torch.Tensor) else v) for k, v in batch.items()}
     batch = {k: (v.to(device) if isinstance(v, torch.Tensor) else v) for k, v in batch.items()}
     return batch
+
+
+def _safe_load_checkpoint(path: Path) -> dict:
+    load_kwargs = {"map_location": "cpu"}
+    if "weights_only" in inspect.signature(torch.load).parameters:
+        load_kwargs["weights_only"] = False
+    if hasattr(torch.serialization, "safe_globals"):
+        with torch.serialization.safe_globals(
+            [SSMRefinerConfig, pathlib.PosixPath, pathlib.WindowsPath]
+        ):
+            return torch.load(path, **load_kwargs)
+    return torch.load(path, **load_kwargs)
 
 
 def main() -> None:
@@ -117,23 +137,24 @@ def main() -> None:
     c_final = batch["conf_depth"] * batch["conf_covis"]
 
     model = SSMRefiner(model_cfg).to(device)
-    if hasattr(torch.serialization, "safe_globals"):
-        with torch.serialization.safe_globals([SSMRefinerConfig]):
-            ckpt = torch.load(args.checkpoint, map_location="cpu")
-    else:
-        ckpt = torch.load(args.checkpoint, map_location="cpu")
+    ckpt = _safe_load_checkpoint(args.checkpoint)
     model.load_state_dict(ckpt["model"], strict=False)
     model.eval()
 
-    runtime_cfg = SSMRuntimeConfig(
+    runtime_cfg_base = SSMRuntimeConfig(
+        keyframe_interval=args.keyframe_interval,
+        keyframe_weight=args.keyframe_weight,
+        streaming_chunk_len=0,
+    )
+    runtime_cfg_test = SSMRuntimeConfig(
         keyframe_interval=args.keyframe_interval,
         keyframe_weight=args.keyframe_weight,
         streaming_chunk_len=args.streaming_chunk_len,
     )
-    rho_full, _ = refine_sequence(model, inputs, runtime_cfg, c_final=c_final)
-    rho_stream, _ = refine_sequence_streaming(model, inputs, runtime_cfg, c_final=c_final)
+    rho_base, _ = refine_sequence_streaming(model, inputs, runtime_cfg_base, c_final=c_final)
+    rho_test, _ = refine_sequence_streaming(model, inputs, runtime_cfg_test, c_final=c_final)
 
-    diff = (rho_full - rho_stream).abs()
+    diff = (rho_base - rho_test).abs()
     mean_abs = float(diff.mean().item()) if diff.numel() > 0 else 0.0
     max_abs = float(diff.max().item()) if diff.numel() > 0 else 0.0
     p99_abs = float(torch.quantile(diff, 0.99).item()) if diff.numel() > 0 else 0.0
@@ -147,6 +168,7 @@ def main() -> None:
         "runtime": {
             "keyframe_interval": args.keyframe_interval,
             "keyframe_weight": args.keyframe_weight,
+            "base_streaming_chunk_len": 0,
             "streaming_chunk_len": args.streaming_chunk_len,
         },
         "tolerances": {

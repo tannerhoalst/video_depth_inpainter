@@ -522,7 +522,11 @@ class SSMClipDataset(Dataset):
             low = torch.zeros((rho_seq.shape[0], height_low, width_low), dtype=rho_seq.dtype)
             zero = torch.zeros_like(rho_seq)
             return zero, low, zero, low
-        needs_compute = any(v is None for v in precomputed_feat) or any(v is None for v in precomputed_raw)
+        # Compute only where both raw and gated precomputes are missing.
+        # If raw is missing but gated exists, we can safely fall back without geometry.
+        needs_compute = any(
+            precomputed_feat[i] is None and precomputed_raw[i] is None for i in range(len(ids))
+        )
         height, width = rho_seq.shape[-2], rho_seq.shape[-1]
         height_low, width_low = self._lowres_size(height, width)
         r_warp_raw_full = torch.zeros_like(rho_seq)

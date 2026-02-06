@@ -21,6 +21,20 @@ class SSMRuntimeConfig:
     streaming_chunk_len: int = 0
 
 
+def _keyframe_mix_weight(
+    cfg: SSMRuntimeConfig,
+    rho_ref: Tensor,
+    c_value: Optional[Tensor],
+) -> Tensor:
+    base = max(0.0, min(1.0, float(cfg.keyframe_weight)))
+    if c_value is None:
+        return torch.full_like(rho_ref, base)
+    w = c_value.clamp(0.0, 1.0) * base
+    if cfg.use_keyframe_weight_floor:
+        w = torch.clamp(w, min=base, max=1.0)
+    return w
+
+
 def refine_sequence(
     model: SSMRefiner,
     inputs: SSMInputs,
@@ -96,6 +110,7 @@ def refine_sequence_streaming(
         raise ValueError("keyframe_interval must be > 0 (fixed Stage-1 schedule).")
     if cfg.state_decay_interval <= 0 or cfg.state_decay <= 0.0:
         raise ValueError("state decay schedule is fixed and must be enabled (interval > 0, decay > 0).")
+    was_training = model.training
     model.eval()
     rho_pro = inputs.rho_pro
     if rho_pro.dim() == 5:
@@ -121,40 +136,37 @@ def refine_sequence_streaming(
             model, inputs, device=rho_pro.device, dtype=rho_pro.dtype
         )
 
-    outputs = []
-    chunk_len = cfg.streaming_chunk_len if cfg.streaming_chunk_len > 0 else time
-    frame_idx = 0
-    with torch.no_grad():
-        while frame_idx < time:
-            end_idx = min(frame_idx + chunk_len, time)
-            end_idx = _next_boundary(frame_idx, end_idx, cfg.state_decay_interval)
-            end_idx = _next_boundary(frame_idx, end_idx, cfg.state_reset_interval)
-            chunk_inputs = inputs.slice_time(frame_idx, end_idx)
-            out, ssm_state = model.forward_streaming(chunk_inputs, ssm_state)
-            rho_chunk = out.rho_final
-            if cfg.keyframe_interval > 0:
-                first_k = ((frame_idx + cfg.keyframe_interval - 1) // cfg.keyframe_interval) * cfg.keyframe_interval
-                for k in range(first_k, end_idx, cfg.keyframe_interval):
-                    rel = k - frame_idx
-                    if c_final is not None:
-                        w = c_final[:, k].clamp(0.0, 1.0)
-                        if cfg.use_keyframe_weight_floor:
-                            # Keep keyframe anchoring effective even when confidence is under-confident.
-                            w_floor = max(0.0, min(1.0, float(cfg.keyframe_weight)))
-                            w = torch.clamp(w, min=w_floor, max=1.0)
-                    else:
-                        w = torch.full_like(rho_chunk[:, rel], cfg.keyframe_weight)
-                    rho_chunk[:, rel] = rho_chunk[:, rel] * (1.0 - w) + rho_pro[:, k] * w
-            outputs.append(rho_chunk)
-            frame_idx = end_idx
-            if cfg.state_reset_interval > 0 and frame_idx % cfg.state_reset_interval == 0:
-                ssm_state = _init_streaming_state(
-                    model, inputs, device=rho_pro.device, dtype=rho_pro.dtype
-                )
-            elif cfg.state_decay_interval > 0 and frame_idx % cfg.state_decay_interval == 0:
-                _decay_streaming_state(ssm_state, cfg.state_decay)
-
-    return torch.cat(outputs, dim=1), ssm_state
+    try:
+        outputs = []
+        chunk_len = cfg.streaming_chunk_len if cfg.streaming_chunk_len > 0 else time
+        frame_idx = 0
+        with torch.no_grad():
+            while frame_idx < time:
+                end_idx = min(frame_idx + chunk_len, time)
+                end_idx = _next_boundary(frame_idx, end_idx, cfg.state_decay_interval)
+                end_idx = _next_boundary(frame_idx, end_idx, cfg.state_reset_interval)
+                chunk_inputs = inputs.slice_time(frame_idx, end_idx)
+                out, ssm_state = model.forward_streaming(chunk_inputs, ssm_state)
+                rho_chunk = out.rho_final
+                if cfg.keyframe_interval > 0:
+                    first_k = ((frame_idx + cfg.keyframe_interval - 1) // cfg.keyframe_interval) * cfg.keyframe_interval
+                    for k in range(first_k, end_idx, cfg.keyframe_interval):
+                        rel = k - frame_idx
+                        c_value = c_final[:, k] if c_final is not None else None
+                        w = _keyframe_mix_weight(cfg, rho_chunk[:, rel], c_value)
+                        rho_chunk[:, rel] = rho_chunk[:, rel] * (1.0 - w) + rho_pro[:, k] * w
+                outputs.append(rho_chunk)
+                frame_idx = end_idx
+                if cfg.state_reset_interval > 0 and frame_idx % cfg.state_reset_interval == 0:
+                    ssm_state = _init_streaming_state(
+                        model, inputs, device=rho_pro.device, dtype=rho_pro.dtype
+                    )
+                elif cfg.state_decay_interval > 0 and frame_idx % cfg.state_decay_interval == 0:
+                    _decay_streaming_state(ssm_state, cfg.state_decay)
+        return torch.cat(outputs, dim=1), ssm_state
+    finally:
+        if was_training:
+            model.train()
 
 
 __all__ = ["SSMRuntimeConfig", "refine_sequence", "refine_sequence_streaming"]

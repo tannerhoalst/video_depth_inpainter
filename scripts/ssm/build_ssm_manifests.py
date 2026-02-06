@@ -26,28 +26,52 @@ def _sequence_entry(seq_dir: Path, include_incomplete: bool) -> Optional[Dict[st
     if not rgb_dir.exists():
         return None
     intr = seq_dir / "K.npy"
-    if not intr.exists():
-        raise SystemExit(f"Missing K.npy in {seq_dir}")
-
     depthpro_dir = seq_dir / "depthpro"
+    depthpro_m_gt_dir = depthpro_dir / "m_gt"
     confidence_dir = seq_dir / "confidence"
+    geometry_dir = seq_dir / "geometry"
+    geometry_masks_dir = geometry_dir / "masks"
+    geometry_maps_dir = geometry_dir / "maps"
+    depth_gt_dir = seq_dir / "depth"
+    poses_path = seq_dir / "poses.npy"
+    ssm_dir = seq_dir / "ssm"
+
+    missing: List[str] = []
+    if not intr.exists():
+        missing.append("K.npy")
+    if not geometry_dir.exists():
+        missing.append("geometry/")
+    if not geometry_masks_dir.exists():
+        missing.append("geometry/masks/")
+    if not geometry_maps_dir.exists():
+        missing.append("geometry/maps/")
+    if not poses_path.exists():
+        missing.append("poses.npy")
     if not include_incomplete:
         if not depthpro_dir.exists():
-            return None
+            missing.append("depthpro/")
+        if not depthpro_m_gt_dir.exists():
+            missing.append("depthpro/m_gt/")
         if not confidence_dir.exists():
-            return None
+            missing.append("confidence/")
+        if not depth_gt_dir.exists():
+            missing.append("depth/")
+    if missing:
+        print(f"[warn] Skipping incomplete sequence: {seq_dir} (missing: {', '.join(missing)})")
+        return None
 
     return {
-        "dataset": "hypersim",
+        # Keep dataset unset so current TartanAir-only SSM loader does not reject the manifest.
+        "dataset": "",
         "name": seq_dir.name,
         "rgb_dir": str(rgb_dir),
         "depthpro_dir": str(depthpro_dir),
         "confidence_dir": str(confidence_dir),
-        "geometry_dir": str(seq_dir / "geometry"),
-        "ssm_dir": str(seq_dir / "ssm"),
-        "depth_gt_dir": str(seq_dir / "depth"),
+        "geometry_dir": str(geometry_dir),
+        "ssm_dir": str(ssm_dir),
+        "depth_gt_dir": str(depth_gt_dir),
         "K_path": str(intr),
-        "poses_path": str(seq_dir / "poses.npy"),
+        "poses_path": str(poses_path),
         "prefix": "mono",
     }
 

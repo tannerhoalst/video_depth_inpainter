@@ -79,7 +79,9 @@ def motion_compensated_temporal_stability(
         w = m_covis_prev[:, 1:] if w is None else w * m_covis_prev[:, 1:]
     if w is None:
         return diff.mean()
-    denom = w.sum().clamp_min(1.0)
+    denom = w.sum()
+    if float(denom.item()) <= 0.0:
+        return diff.new_tensor(0.0)
     return (diff * w).sum() / denom
 
 

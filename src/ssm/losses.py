@@ -184,16 +184,34 @@ def _normalize_err_u(err_u: Optional[Tensor], u_scale: Optional[Tensor]) -> Opti
 def _split_m_prev(m_prev: Tensor) -> Tuple[Tensor, Tensor, Tensor]:
     if m_prev.ndim != 5:
         raise ValueError("Expected M_prev shaped (B,T,3,H,W) or (B,T,H,W,3).")
-    if m_prev.shape[2] >= 3:
+    c_first = 3 <= int(m_prev.shape[2]) <= 8
+    c_last = 3 <= int(m_prev.shape[-1]) <= 8
+    if c_first and not c_last:
         u = m_prev[:, :, 0]
         v = m_prev[:, :, 1]
         vflag = m_prev[:, :, 2]
         return u, v, vflag
-    if m_prev.shape[-1] >= 3:
+    if c_last and not c_first:
         u = m_prev[..., 0]
         v = m_prev[..., 1]
         vflag = m_prev[..., 2]
         return u, v, vflag
+    if c_first and c_last:
+        # Ambiguous tiny shapes (e.g., H/W <= 8): prefer explicit channel=3 hints.
+        if int(m_prev.shape[2]) == 3 and int(m_prev.shape[-1]) != 3:
+            u = m_prev[:, :, 0]
+            v = m_prev[:, :, 1]
+            vflag = m_prev[:, :, 2]
+            return u, v, vflag
+        if int(m_prev.shape[-1]) == 3 and int(m_prev.shape[2]) != 3:
+            u = m_prev[..., 0]
+            v = m_prev[..., 1]
+            vflag = m_prev[..., 2]
+            return u, v, vflag
+        raise ValueError(
+            "Ambiguous M_prev layout; cannot disambiguate channel-first vs channel-last "
+            f"for shape {tuple(m_prev.shape)}."
+        )
     raise ValueError(f"Unexpected M_prev shape {m_prev.shape}.")
 
 
@@ -503,7 +521,10 @@ def compute_supervised_losses(
 ) -> Dict[str, Tensor]:
     losses: Dict[str, Tensor] = {}
     losses["gt"] = loss_gt(rho_final, rho_gt, m_gt, cfg)
-    losses["temp"] = loss_temp(rho_final, rho_gt, depth_gt, poses, K, m_covis_prev, cfg)
+    if cfg.lambda_temp > 0:
+        losses["temp"] = loss_temp(rho_final, rho_gt, depth_gt, poses, K, m_covis_prev, cfg)
+    else:
+        losses["temp"] = rho_final.new_tensor(0.0)
     if cfg.lambda_flicker > 0:
         if m_prev is None:
             raise ValueError("L_flicker_mc requires M_prev.")
@@ -521,11 +542,26 @@ def compute_supervised_losses(
         )
     else:
         losses["flicker_mc"] = rho_final.new_tensor(0.0)
-    losses["anchor"] = loss_anchor(rho_final, rho_pro, c_final, m_gt, cfg)
-    losses["res_gate"] = loss_res_gate(delta_rho_up, c_final, m_gt, cfg)
-    losses["drift"] = loss_drift(rho_final, c_final, m_gt, cfg)
-    losses["smooth"] = loss_smooth(delta_rho_up, rgb, cfg)
-    losses["edge_align"] = loss_edge_align(delta_rho_up, rgb, b_covis, None, cfg)
+    if cfg.lambda_anchor > 0:
+        losses["anchor"] = loss_anchor(rho_final, rho_pro, c_final, m_gt, cfg)
+    else:
+        losses["anchor"] = rho_final.new_tensor(0.0)
+    if cfg.lambda_res_gate > 0:
+        losses["res_gate"] = loss_res_gate(delta_rho_up, c_final, m_gt, cfg)
+    else:
+        losses["res_gate"] = rho_final.new_tensor(0.0)
+    if cfg.lambda_drift > 0:
+        losses["drift"] = loss_drift(rho_final, c_final, m_gt, cfg)
+    else:
+        losses["drift"] = rho_final.new_tensor(0.0)
+    if cfg.lambda_smooth > 0:
+        losses["smooth"] = loss_smooth(delta_rho_up, rgb, cfg)
+    else:
+        losses["smooth"] = rho_final.new_tensor(0.0)
+    if cfg.lambda_edge_align > 0:
+        losses["edge_align"] = loss_edge_align(delta_rho_up, rgb, b_covis, None, cfg)
+    else:
+        losses["edge_align"] = rho_final.new_tensor(0.0)
     if cfg.lambda_edge_static > 0:
         if m_prev is None:
             raise ValueError("L_edge_static requires M_prev.")
@@ -534,7 +570,10 @@ def compute_supervised_losses(
         losses["edge_static"] = loss_edge_static(rho_final, rgb, m_prev, b_covis, r_warp_raw_low, cfg)
     else:
         losses["edge_static"] = rho_final.new_tensor(0.0)
-    losses["static"] = loss_static(rho_final, rgb, cfg)
+    if cfg.lambda_static > 0:
+        losses["static"] = loss_static(rho_final, rgb, cfg)
+    else:
+        losses["static"] = rho_final.new_tensor(0.0)
 
     total = (
         losses["gt"]

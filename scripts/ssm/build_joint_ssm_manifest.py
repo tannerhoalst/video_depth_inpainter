@@ -53,14 +53,36 @@ def _tartanair_entries(root: Path) -> List[Dict[str, Any]]:
         if not rgb_dir.exists():
             continue
         intr = seq_dir / "K.npy"
-        if not intr.exists():
-            print(f"[error] Missing K.npy in {seq_dir}")
-            continue
         depthpro_dir = seq_dir / "depthpro"
+        depthpro_m_gt_dir = depthpro_dir / "m_gt"
         confidence_dir = seq_dir / "confidence"
         depth_gt_dir = seq_dir / "depth"
-        if not (depthpro_dir.exists() and confidence_dir.exists() and depth_gt_dir.exists()):
-            print(f"[warn] Skipping incomplete sequence: {seq_dir}")
+        geometry_dir = seq_dir / "geometry"
+        geometry_masks_dir = geometry_dir / "masks"
+        geometry_maps_dir = geometry_dir / "maps"
+        poses_path = seq_dir / "poses.npy"
+
+        missing: List[str] = []
+        if not intr.exists():
+            missing.append("K.npy")
+        if not depthpro_dir.exists():
+            missing.append("depthpro/")
+        if not depthpro_m_gt_dir.exists():
+            missing.append("depthpro/m_gt/")
+        if not confidence_dir.exists():
+            missing.append("confidence/")
+        if not depth_gt_dir.exists():
+            missing.append("depth/")
+        if not geometry_dir.exists():
+            missing.append("geometry/")
+        if not geometry_masks_dir.exists():
+            missing.append("geometry/masks/")
+        if not geometry_maps_dir.exists():
+            missing.append("geometry/maps/")
+        if not poses_path.exists():
+            missing.append("poses.npy")
+        if missing:
+            print(f"[warn] Skipping incomplete sequence: {seq_dir} (missing: {', '.join(missing)})")
             continue
         seqs.append(
             {
@@ -69,11 +91,11 @@ def _tartanair_entries(root: Path) -> List[Dict[str, Any]]:
                 "rgb_dir": str(rgb_dir),
                 "depthpro_dir": str(depthpro_dir),
                 "confidence_dir": str(confidence_dir),
-                "geometry_dir": str(seq_dir / "geometry"),
+                "geometry_dir": str(geometry_dir),
                 "ssm_dir": str(seq_dir / "ssm"),
                 "depth_gt_dir": str(depth_gt_dir),
                 "K_path": str(intr),
-                "poses_path": str(seq_dir / "poses.npy"),
+                "poses_path": str(poses_path),
                 "prefix": "mono",
             }
         )

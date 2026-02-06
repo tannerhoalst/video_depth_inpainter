@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import inspect
 import json
 import math
 import pathlib
@@ -147,6 +148,7 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--keyframe-interval", type=int, default=120)
     parser.add_argument("--keyframe-weight", type=float, default=0.8)
+    parser.add_argument("--use-keyframe-weight-floor", action="store_true")
     parser.add_argument("--state-decay", type=float, default=0.05)
     parser.add_argument("--state-decay-interval", type=int, default=256)
     parser.add_argument("--state-reset-interval", type=int, default=0)
@@ -282,14 +284,21 @@ def _compute_invdepth(depth: torch.Tensor) -> torch.Tensor:
     return inv
 
 
-def _load_confidence_model(device: torch.device, ckpt_path: Path) -> tuple[ConfidenceNet, ConfidenceNetConfig]:
+def _safe_load_checkpoint(path: Path, safe_types: list[type]) -> dict:
+    load_kwargs = {"map_location": "cpu"}
+    if "weights_only" in inspect.signature(torch.load).parameters:
+        load_kwargs["weights_only"] = False
     if hasattr(torch.serialization, "safe_globals"):
-        with torch.serialization.safe_globals(
-            [ConfidenceNetConfig, pathlib.PosixPath, pathlib.WindowsPath]
-        ):
-            ckpt = torch.load(ckpt_path, map_location="cpu")
-    else:
-        ckpt = torch.load(ckpt_path, map_location="cpu")
+        with torch.serialization.safe_globals(safe_types):
+            return torch.load(path, **load_kwargs)
+    return torch.load(path, **load_kwargs)
+
+
+def _load_confidence_model(device: torch.device, ckpt_path: Path) -> tuple[ConfidenceNet, ConfidenceNetConfig]:
+    ckpt = _safe_load_checkpoint(
+        ckpt_path,
+        [ConfidenceNetConfig, pathlib.PosixPath, pathlib.WindowsPath],
+    )
     cfg = ckpt.get("config", ConfidenceNetConfig())
     model = ConfidenceNet(cfg).to(device)
     model.load_state_dict(ckpt["model"], strict=False)
@@ -298,13 +307,10 @@ def _load_confidence_model(device: torch.device, ckpt_path: Path) -> tuple[Confi
 
 
 def _load_ssm_model(device: torch.device, ckpt_path: Path) -> tuple[SSMRefiner, SSMRefinerConfig]:
-    if hasattr(torch.serialization, "safe_globals"):
-        with torch.serialization.safe_globals(
-            [SSMRefinerConfig, pathlib.PosixPath, pathlib.WindowsPath]
-        ):
-            ckpt = torch.load(ckpt_path, map_location="cpu")
-    else:
-        ckpt = torch.load(ckpt_path, map_location="cpu")
+    ckpt = _safe_load_checkpoint(
+        ckpt_path,
+        [SSMRefinerConfig, pathlib.PosixPath, pathlib.WindowsPath],
+    )
     cfg = ckpt.get("config", SSMRefinerConfig())
     model = SSMRefiner(cfg).to(device)
     model.load_state_dict(ckpt["model"], strict=False)
@@ -401,6 +407,7 @@ def _infer_ssm(
     state,
     keyframe_interval: int,
     keyframe_weight: float,
+    use_keyframe_weight_floor: bool,
     frame_idx: int,
     u_scale: Optional[torch.Tensor],
 ) -> tuple[torch.Tensor, Optional[object]]:
@@ -417,13 +424,20 @@ def _infer_ssm(
     out, state = model.forward_streaming(inputs, state)
     rho_final = out.rho_final
     if keyframe_interval > 0 and frame_idx % keyframe_interval == 0:
-        w = torch.clamp(conf_depth * conf_covis, 0.0, 1.0)
+        base = max(0.0, min(1.0, float(keyframe_weight)))
+        c_final = torch.clamp(conf_depth * conf_covis, 0.0, 1.0)
+        if model.config.c_final_floor > 0.0:
+            c_floor = max(0.0, min(1.0, float(model.config.c_final_floor)))
+            c_final = torch.clamp(c_final, min=c_floor, max=1.0)
+        w = c_final * base
+        if use_keyframe_weight_floor:
+            w = torch.clamp(w, min=base, max=1.0)
         if w.dim() == 5:
             w = w[:, 0, 0]
         elif w.dim() == 4:
             w = w[:, 0]
         if w.numel() == 0:
-            w = torch.full_like(rho_final[:, 0], keyframe_weight)
+            w = torch.full_like(rho_final[:, 0], base)
         rho_final[:, 0] = rho_final[:, 0] * (1.0 - w) + rho_pro[:, 0] * w
     return rho_final, state
 
@@ -647,6 +661,7 @@ def main() -> None:
                 state=state,
                 keyframe_interval=args.keyframe_interval,
                 keyframe_weight=args.keyframe_weight,
+                use_keyframe_weight_floor=args.use_keyframe_weight_floor,
                 frame_idx=idx,
                 u_scale=u_scale,
             )

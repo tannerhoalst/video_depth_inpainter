@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import argparse
 import csv
+import inspect
 import json
+import pathlib
 import time
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
@@ -28,6 +30,18 @@ from ssm.metrics import (
 )
 from ssm.runtime import SSMRuntimeConfig, refine_sequence, refine_sequence_streaming
 from ssm.training import build_inputs_from_batch
+
+
+def _safe_load_checkpoint(path: Path) -> dict:
+    load_kwargs = {"map_location": "cpu"}
+    if "weights_only" in inspect.signature(torch.load).parameters:
+        load_kwargs["weights_only"] = False
+    if hasattr(torch.serialization, "safe_globals"):
+        with torch.serialization.safe_globals(
+            [SSMRefinerConfig, pathlib.PosixPath, pathlib.WindowsPath]
+        ):
+            return torch.load(path, **load_kwargs)
+    return torch.load(path, **load_kwargs)
 
 
 def parse_args() -> argparse.Namespace:
@@ -57,6 +71,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--repeat-iters", type=int, default=5)
     p.add_argument("--keyframe-interval", type=int, default=120)
     p.add_argument("--keyframe-weight", type=float, default=0.8)
+    p.add_argument("--use-keyframe-weight-floor", action="store_true")
     p.add_argument("--state-decay", type=float, default=0.05)
     p.add_argument("--state-decay-interval", type=int, default=256)
     p.add_argument("--state-reset-interval", type=int, default=0)
@@ -116,6 +131,8 @@ def _load_sequences(args: argparse.Namespace) -> List[SSMSequence]:
                         entry.get("confidence_dir", Path(entry["depthpro_dir"]).parent / "confidence")
                     ),
                     dataset=entry.get("dataset"),
+                    camera_forward_neg_z=entry.get("camera_forward_neg_z"),
+                    depth_is_euclidean=entry.get("depth_is_euclidean"),
                     ssm_dir=Path(entry["ssm_dir"]) if entry.get("ssm_dir") else None,
                     geometry_dir=Path(
                         entry.get("geometry_dir", Path(entry["depthpro_dir"]).parent / "geometry")
@@ -219,6 +236,20 @@ def _init_streaming_state(model: SSMRefiner, inputs) -> Sequence[torch.Tensor]:
     )
 
 
+def _keyframe_mix_weight(
+    cfg: SSMRuntimeConfig,
+    rho_ref: torch.Tensor,
+    c_value: Optional[torch.Tensor],
+) -> torch.Tensor:
+    base = max(0.0, min(1.0, float(cfg.keyframe_weight)))
+    if c_value is None:
+        return torch.full_like(rho_ref, base)
+    w = c_value.clamp(0.0, 1.0) * base
+    if cfg.use_keyframe_weight_floor:
+        w = torch.clamp(w, min=base, max=1.0)
+    return w
+
+
 def _run_streaming_manual(
     model: SSMRefiner,
     inputs,
@@ -249,10 +280,8 @@ def _run_streaming_manual(
                 first_k = ((frame_idx + cfg.keyframe_interval - 1) // cfg.keyframe_interval) * cfg.keyframe_interval
                 for k in range(first_k, end_idx, cfg.keyframe_interval):
                     rel = k - frame_idx
-                    if c_final is not None:
-                        w = c_final[:, k].clamp(0.0, 1.0)
-                    else:
-                        w = torch.full_like(rho_chunk[:, rel], cfg.keyframe_weight)
+                    c_value = c_final[:, k] if c_final is not None else None
+                    w = _keyframe_mix_weight(cfg, rho_chunk[:, rel], c_value)
                     rho_chunk[:, rel] = rho_chunk[:, rel] * (1.0 - w) + rho_pro[:, k] * w
             outputs.append(rho_chunk)
             frame_idx = end_idx
@@ -329,16 +358,13 @@ def main() -> None:
     sequences = _load_sequences(args)
     model_cfg = SSMRefinerConfig()
     model = SSMRefiner(model_cfg).to(device)
-    if hasattr(torch.serialization, "safe_globals"):
-        with torch.serialization.safe_globals([SSMRefinerConfig]):
-            ckpt = torch.load(args.checkpoint, map_location="cpu")
-    else:
-        ckpt = torch.load(args.checkpoint, map_location="cpu")
+    ckpt = _safe_load_checkpoint(args.checkpoint)
     model.load_state_dict(ckpt["model"], strict=False)
     model.eval()
 
     results: Dict[str, object] = {"checkpoint": str(args.checkpoint), "device": str(device)}
 
+    needs_quality_targets = not args.skip_quality
     dataset_cfg = SSMClipDatasetConfig(
         clip_len=1_000_000,
         stride=1,
@@ -346,7 +372,9 @@ def main() -> None:
         confidence_subdir=args.confidence_subdir,
         confidence_prefix=args.confidence_prefix,
         use_precomputed_ssm=args.use_precomputed_ssm,
-        include_depth_gt=True,
+        include_depth_gt=needs_quality_targets,
+        include_masks=needs_quality_targets,
+        compute_r_warp=needs_quality_targets,
         r_warp_lowres_factor=model_cfg.low_res_factor,
         r_warp_downsample=args.r_warp_downsample,
         r_warp_pool_percentile=args.r_warp_percentile,
@@ -370,6 +398,7 @@ def main() -> None:
             runtime_cfg = SSMRuntimeConfig(
                 keyframe_interval=args.keyframe_interval,
                 keyframe_weight=args.keyframe_weight,
+                use_keyframe_weight_floor=args.use_keyframe_weight_floor,
             )
             with torch.no_grad():
                 rho_full, _ = refine_sequence(model, inputs, runtime_cfg)
@@ -398,6 +427,7 @@ def main() -> None:
             runtime_cfg = SSMRuntimeConfig(
                 keyframe_interval=args.keyframe_interval,
                 keyframe_weight=args.keyframe_weight,
+                use_keyframe_weight_floor=args.use_keyframe_weight_floor,
             )
             def run_full():
                 with torch.no_grad():
@@ -449,6 +479,7 @@ def main() -> None:
             runtime_cfg = SSMRuntimeConfig(
                 keyframe_interval=args.keyframe_interval,
                 keyframe_weight=args.keyframe_weight,
+                use_keyframe_weight_floor=args.use_keyframe_weight_floor,
             )
             torch.cuda.reset_peak_memory_stats(device)
             with torch.no_grad():
@@ -486,6 +517,7 @@ def main() -> None:
         runtime_cfg = SSMRuntimeConfig(
             keyframe_interval=args.keyframe_interval,
             keyframe_weight=args.keyframe_weight,
+            use_keyframe_weight_floor=args.use_keyframe_weight_floor,
             state_decay=args.state_decay,
             state_decay_interval=args.state_decay_interval,
             state_reset_interval=args.state_reset_interval,
@@ -587,11 +619,13 @@ def main() -> None:
             base_cfg = SSMRuntimeConfig(
                 keyframe_interval=args.keyframe_interval,
                 keyframe_weight=args.keyframe_weight,
+                use_keyframe_weight_floor=args.use_keyframe_weight_floor,
                 streaming_chunk_len=0,
             )
             test_cfg = SSMRuntimeConfig(
                 keyframe_interval=args.keyframe_interval,
                 keyframe_weight=args.keyframe_weight,
+                use_keyframe_weight_floor=args.use_keyframe_weight_floor,
                 state_decay=args.state_decay,
                 state_decay_interval=args.state_decay_interval,
                 state_reset_interval=args.state_reset_interval,
@@ -644,6 +678,7 @@ def main() -> None:
             runtime_cfg = SSMRuntimeConfig(
                 keyframe_interval=args.keyframe_interval,
                 keyframe_weight=args.keyframe_weight,
+                use_keyframe_weight_floor=args.use_keyframe_weight_floor,
                 streaming_chunk_len=16,
             )
             torch.manual_seed(0)
