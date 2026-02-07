@@ -1,8 +1,10 @@
 import importlib.util
+import contextlib
 import subprocess
 import sys
 from pathlib import Path
 from types import ModuleType
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -54,6 +56,73 @@ def test_eval_model_config_does_not_mutate_checkpoint_object() -> None:
 def test_train_checkpoint_metric_validation_is_strict() -> None:
     with pytest.raises(ValueError, match="Unsupported checkpoint_metric"):
         _TRAIN_SCRIPT._validate_checkpoint_metric("mae_rho")  # noqa: SLF001
+
+
+def test_train_defaults_keep_chunk_gradients_connected() -> None:
+    assert _TRAIN_SCRIPT._DEFAULTS["detach_state_between_chunks"] is False  # noqa: SLF001
+
+
+def test_train_chunk_rollout_matches_full_grad_when_detach_disabled() -> None:
+    class _TinyStateModel(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.scale = torch.nn.Parameter(torch.tensor(1.0))
+            self.config = SimpleNamespace(c_final_floor=0.0)
+
+        def forward_streaming(self, inputs, state):
+            rho = inputs.rho_pro
+            if state is None:
+                state = torch.zeros((rho.shape[0], 1, 1, 1), dtype=rho.dtype, device=rho.device)
+            outs = []
+            next_state = state
+            for t in range(rho.shape[1]):
+                next_state = next_state + self.scale * rho[:, t : t + 1, :1, :1]
+                outs.append(rho[:, t : t + 1] + next_state)
+            rho_out = torch.cat(outs, dim=1)
+            delta = torch.zeros_like(rho_out).unsqueeze(2)
+            return SimpleNamespace(rho_final=rho_out, delta_rho_up=delta), next_state
+
+    def _batch() -> dict[str, torch.Tensor]:
+        rho = torch.arange(16, dtype=torch.float32).view(1, 4, 2, 2)
+        zeros = torch.zeros_like(rho)
+        return {
+            "rho_pro": rho,
+            "conf_depth": zeros,
+            "conf_covis": zeros,
+            "err_u": zeros,
+            "f_flicker": zeros,
+        }
+
+    def _grad_for(chunk_len: int, detach_state_between_chunks: bool) -> float:
+        model = _TinyStateModel()
+        runtime_cfg = SSMRuntimeConfig(
+            keyframe_interval=0,
+            keyframe_weight=0.8,
+            use_keyframe_weight_floor=False,
+        )
+        rho_chunks, _, _ = _TRAIN_SCRIPT._forward_streaming_train_chunks(  # noqa: SLF001
+            model=model,
+            batch=_batch(),
+            state=None,
+            start_idx=0,
+            chunk_len=chunk_len,
+            runtime_cfg=runtime_cfg,
+            state_decay=0.0,
+            state_decay_interval=0,
+            state_reset_interval=0,
+            detach_state_between_chunks=detach_state_between_chunks,
+            autocast_ctx=contextlib.nullcontext(),
+        )
+        loss = torch.cat(rho_chunks, dim=1)[:, -1].sum()
+        loss.backward()
+        return float(model.scale.grad.item())
+
+    grad_full = _grad_for(chunk_len=4, detach_state_between_chunks=False)
+    grad_chunk_connected = _grad_for(chunk_len=2, detach_state_between_chunks=False)
+    grad_chunk_detached = _grad_for(chunk_len=2, detach_state_between_chunks=True)
+
+    assert grad_chunk_connected == pytest.approx(grad_full, rel=1e-6, abs=1e-6)
+    assert grad_chunk_detached != pytest.approx(grad_full, rel=1e-4, abs=1e-4)
 
 
 def test_streaming_metrics_omits_mc_for_zero_denom() -> None:

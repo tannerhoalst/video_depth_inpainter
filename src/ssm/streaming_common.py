@@ -22,6 +22,48 @@ def keyframe_mix_weight(
     return base * c
 
 
+def apply_keyframe_anchoring(
+    *,
+    rho_pred: Tensor,
+    rho_ref: Tensor,
+    c_final: Optional[Tensor],
+    chunk_start_idx: int,
+    keyframe_interval: int,
+    keyframe_weight: float,
+    use_keyframe_weight_floor: bool,
+) -> Tensor:
+    if keyframe_interval <= 0 or rho_pred.shape[1] == 0:
+        return rho_pred
+    if rho_pred.shape != rho_ref.shape:
+        raise ValueError(
+            "rho_pred and rho_ref must have matching shapes for keyframe anchoring; "
+            f"got {tuple(rho_pred.shape)} vs {tuple(rho_ref.shape)}."
+        )
+    if c_final is not None and c_final.shape != rho_pred.shape:
+        raise ValueError(
+            "c_final must match rho_pred shape for keyframe anchoring; "
+            f"got {tuple(c_final.shape)} vs {tuple(rho_pred.shape)}."
+        )
+
+    chunk_end_idx = chunk_start_idx + int(rho_pred.shape[1])
+    first_k = ((chunk_start_idx + keyframe_interval - 1) // keyframe_interval) * keyframe_interval
+    if first_k >= chunk_end_idx:
+        return rho_pred
+
+    blend = torch.zeros_like(rho_pred)
+    for k in range(first_k, chunk_end_idx, keyframe_interval):
+        rel = k - chunk_start_idx
+        c_value = c_final[:, rel] if c_final is not None else None
+        w = keyframe_mix_weight(
+            keyframe_weight=keyframe_weight,
+            use_keyframe_weight_floor=use_keyframe_weight_floor,
+            rho_ref=rho_pred[:, rel],
+            c_value=c_value,
+        )
+        blend[:, rel] = w
+    return rho_pred * (1.0 - blend) + rho_ref * blend
+
+
 def apply_state_decay(value: object, factor: float) -> None:
     if isinstance(value, torch.Tensor):
         value.mul_(factor)
@@ -85,6 +127,7 @@ def iter_time_segments(
 
 
 __all__ = [
+    "apply_keyframe_anchoring",
     "apply_state_decay",
     "decay_streaming_state",
     "iter_time_segments",

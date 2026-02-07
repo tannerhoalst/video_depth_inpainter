@@ -1,6 +1,7 @@
 import pytest
 import torch
 from ssm.streaming_common import (
+    apply_keyframe_anchoring,
     decay_streaming_state,
     iter_time_segments,
     keyframe_mix_weight,
@@ -42,6 +43,43 @@ def test_keyframe_mix_weight_floor_and_non_floor_modes() -> None:
     assert float(w_non_floor_hi.mean()) == pytest.approx(0.8)
     assert float(w_floor_lo.mean()) == pytest.approx(0.8)
     assert float(w_floor_hi.mean()) == pytest.approx(1.0)
+
+
+def test_apply_keyframe_anchoring_is_functional_and_selective() -> None:
+    rho_pred = torch.arange(12, dtype=torch.float32).view(1, 4, 1, 3)
+    rho_ref = torch.zeros_like(rho_pred)
+    c_final = torch.ones_like(rho_pred)
+    anchored = apply_keyframe_anchoring(
+        rho_pred=rho_pred,
+        rho_ref=rho_ref,
+        c_final=c_final,
+        chunk_start_idx=0,
+        keyframe_interval=2,
+        keyframe_weight=0.5,
+        use_keyframe_weight_floor=False,
+    )
+
+    expected = rho_pred.clone()
+    expected[:, 0] = 0.5 * rho_pred[:, 0]
+    expected[:, 2] = 0.5 * rho_pred[:, 2]
+
+    torch.testing.assert_close(anchored, expected, rtol=0.0, atol=0.0)
+    torch.testing.assert_close(rho_pred, torch.arange(12, dtype=torch.float32).view(1, 4, 1, 3))
+
+
+def test_apply_keyframe_anchoring_validates_shapes() -> None:
+    rho_pred = torch.zeros(1, 2, 3, 3)
+    rho_ref = torch.zeros(1, 3, 3, 3)
+    with pytest.raises(ValueError, match="matching shapes"):
+        apply_keyframe_anchoring(
+            rho_pred=rho_pred,
+            rho_ref=rho_ref,
+            c_final=None,
+            chunk_start_idx=0,
+            keyframe_interval=2,
+            keyframe_weight=0.5,
+            use_keyframe_weight_floor=False,
+        )
 
 
 def test_iter_time_segments_splits_on_decay_and_reset_boundaries() -> None:

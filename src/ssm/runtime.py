@@ -9,9 +9,9 @@ from torch import Tensor
 
 from .model import SSMInputs, SSMRefiner
 from .streaming_common import (
+    apply_keyframe_anchoring,
     decay_streaming_state,
     iter_time_segments,
-    keyframe_mix_weight,
     validate_state_controls,
 )
 
@@ -139,20 +139,16 @@ def refine_sequence_streaming(
                 out, ssm_state = model.forward_streaming(chunk_inputs, ssm_state)
                 rho_chunk = out.rho_final
                 if cfg.keyframe_interval > 0:
-                    first_k = (
-                        (global_start + cfg.keyframe_interval - 1) // cfg.keyframe_interval
-                    ) * cfg.keyframe_interval
-                    for k in range(first_k, global_end, cfg.keyframe_interval):
-                        rel = k - global_start
-                        k_local = k - base_frame_idx
-                        c_value = c_final[:, k_local] if c_final is not None else None
-                        w = keyframe_mix_weight(
-                            keyframe_weight=cfg.keyframe_weight,
-                            use_keyframe_weight_floor=cfg.use_keyframe_weight_floor,
-                            rho_ref=rho_chunk[:, rel],
-                            c_value=c_value,
-                        )
-                        rho_chunk[:, rel] = rho_chunk[:, rel] * (1.0 - w) + rho_pro[:, k_local] * w
+                    c_chunk = c_final[:, cursor:end_idx]
+                    rho_chunk = apply_keyframe_anchoring(
+                        rho_pred=rho_chunk,
+                        rho_ref=rho_pro[:, cursor:end_idx],
+                        c_final=c_chunk,
+                        chunk_start_idx=global_start,
+                        keyframe_interval=cfg.keyframe_interval,
+                        keyframe_weight=cfg.keyframe_weight,
+                        use_keyframe_weight_floor=cfg.use_keyframe_weight_floor,
+                    )
                 outputs.append(rho_chunk)
                 if cfg.state_reset_interval > 0 and global_end % cfg.state_reset_interval == 0:
                     ssm_state = _init_streaming_state(

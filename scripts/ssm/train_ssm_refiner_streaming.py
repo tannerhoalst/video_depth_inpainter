@@ -20,9 +20,9 @@ from ssm.geometry import forward_warp, relative_transform
 from ssm.losses import compute_supervised_losses
 from ssm.manifest import load_manifest_entries, load_train_sequences
 from ssm.streaming_common import (
+    apply_keyframe_anchoring,
     decay_streaming_state,
     iter_time_segments,
-    keyframe_mix_weight,
     validate_state_controls,
 )
 from ssm.training import _detach_state, build_inputs_from_batch
@@ -78,6 +78,7 @@ _DEFAULTS = {
     "state_decay": 0.05,
     "state_decay_interval": 256,
     "state_reset_interval": 0,
+    "detach_state_between_chunks": False,
     "seed": 0,
     "lambda_temp": _LOSS_DEFAULTS.lambda_temp,
     "lambda_anchor": _LOSS_DEFAULTS.lambda_anchor,
@@ -638,7 +639,6 @@ def _evaluate_temporal_stability_mc(
                 ):
                     chunk = _slice_batch_time(batch, chunk_start, chunk_end)
                     chunk_start_idx = start_idx + chunk_start
-                    chunk_end_idx = start_idx + chunk_end
                     inputs = build_inputs_from_batch(chunk)
                     out, state = model.forward_streaming(inputs, state)
                     state = _detach_state(state)
@@ -657,19 +657,15 @@ def _evaluate_temporal_stability_mc(
                             c_final = torch.clamp(c_final, min=c_floor, max=1.0)
                         if c_final.dim() == 5:
                             c_final = c_final[:, :, 0]
-                        first_k = (
-                            (chunk_start_idx + runtime_cfg.keyframe_interval - 1)
-                            // runtime_cfg.keyframe_interval
-                        ) * runtime_cfg.keyframe_interval
-                        for k in range(first_k, chunk_end_idx, runtime_cfg.keyframe_interval):
-                            rel = k - chunk_start_idx
-                            w = keyframe_mix_weight(
-                                keyframe_weight=runtime_cfg.keyframe_weight,
-                                use_keyframe_weight_floor=runtime_cfg.use_keyframe_weight_floor,
-                                rho_ref=rho_pred[:, rel],
-                                c_value=c_final[:, rel],
-                            )
-                            rho_pred[:, rel] = rho_pred[:, rel] * (1.0 - w) + rho_pro[:, rel] * w
+                        rho_pred = apply_keyframe_anchoring(
+                            rho_pred=rho_pred,
+                            rho_ref=rho_pro,
+                            c_final=c_final,
+                            chunk_start_idx=chunk_start_idx,
+                            keyframe_interval=runtime_cfg.keyframe_interval,
+                            keyframe_weight=runtime_cfg.keyframe_weight,
+                            use_keyframe_weight_floor=runtime_cfg.use_keyframe_weight_floor,
+                        )
 
                     depth_gt = chunk.get("depth_gt")
                     poses = chunk.get("poses")
@@ -799,6 +795,70 @@ def _resolve_c_final_floor(
     relaxed_floor = max(0.0, min(floor, float(relaxed_floor)))
     relaxed_stats = _collect_cfinal_stats(conf_depth, conf_covis, floor=relaxed_floor)
     return relaxed_floor, relaxed_stats
+
+
+def _forward_streaming_train_chunks(
+    *,
+    model: SSMRefiner,
+    batch: Dict[str, torch.Tensor],
+    state,
+    start_idx: int,
+    chunk_len: int,
+    runtime_cfg: SSMRuntimeConfig,
+    state_decay: float,
+    state_decay_interval: int,
+    state_reset_interval: int,
+    detach_state_between_chunks: bool,
+    autocast_ctx,
+) -> Tuple[List[torch.Tensor], List[torch.Tensor], Any]:
+    rho_chunks: List[torch.Tensor] = []
+    delta_chunks: List[torch.Tensor] = []
+    time = int(batch["rho_pro"].shape[1])
+    for start, end, global_end in iter_time_segments(
+        start_idx=start_idx,
+        time=time,
+        chunk_len=chunk_len,
+        state_decay_interval=state_decay_interval,
+        state_reset_interval=state_reset_interval,
+    ):
+        chunk = _slice_batch_time(batch, start, end)
+        with autocast_ctx:
+            inputs = build_inputs_from_batch(chunk)
+            out, state = model.forward_streaming(inputs, state)
+            rho_chunk = out.rho_final
+            if runtime_cfg.keyframe_interval > 0:
+                rho_pro = chunk["rho_pro"]
+                if rho_pro.dim() == 5:
+                    rho_pro = rho_pro[:, :, 0]
+                c_final = torch.clamp(chunk["conf_depth"] * chunk["conf_covis"], 0.0, 1.0)
+                if model.config.c_final_floor > 0.0:
+                    c_floor = max(0.0, min(1.0, float(model.config.c_final_floor)))
+                    c_final = torch.clamp(c_final, min=c_floor, max=1.0)
+                if c_final.dim() == 5:
+                    c_final = c_final[:, :, 0]
+                rho_chunk = apply_keyframe_anchoring(
+                    rho_pred=rho_chunk,
+                    rho_ref=rho_pro,
+                    c_final=c_final,
+                    chunk_start_idx=start_idx + start,
+                    keyframe_interval=runtime_cfg.keyframe_interval,
+                    keyframe_weight=runtime_cfg.keyframe_weight,
+                    use_keyframe_weight_floor=runtime_cfg.use_keyframe_weight_floor,
+                )
+            rho_chunks.append(rho_chunk)
+            delta_chunks.append(out.delta_rho_up)
+
+        hit_reset = state_reset_interval > 0 and global_end % state_reset_interval == 0
+        hit_decay = state_decay_interval > 0 and global_end % state_decay_interval == 0
+        should_detach = detach_state_between_chunks or hit_reset or hit_decay
+        if should_detach:
+            state = _detach_state(state)
+        if hit_reset:
+            state = None
+        elif hit_decay:
+            decay_streaming_state(state, state_decay)
+
+    return rho_chunks, delta_chunks, state
 
 
 def main() -> None:
@@ -1044,58 +1104,19 @@ def main() -> None:
         time = int(batch["rho_pro"].shape[1])
         start_idx = int(batch["index_start"].view(-1)[0].item())
         chunk_len = int(args.chunk_len) if args.chunk_len and args.chunk_len > 0 else time
-        rho_chunks: List[torch.Tensor] = []
-        delta_chunks: List[torch.Tensor] = []
-        for start, end, global_end in iter_time_segments(
+        rho_chunks, delta_chunks, state = _forward_streaming_train_chunks(
+            model=model,
+            batch=batch,
+            state=state,
             start_idx=start_idx,
-            time=time,
             chunk_len=chunk_len,
+            runtime_cfg=train_runtime_cfg,
+            state_decay=float(args.state_decay),
             state_decay_interval=int(args.state_decay_interval),
             state_reset_interval=int(args.state_reset_interval),
-        ):
-            chunk = _slice_batch_time(batch, start, end)
-            with autocast_ctx:
-                inputs = build_inputs_from_batch(chunk)
-                out, state = model.forward_streaming(inputs, state)
-                rho_chunk = out.rho_final
-                if train_runtime_cfg.keyframe_interval > 0:
-                    rho_pro = chunk["rho_pro"]
-                    if rho_pro.dim() == 5:
-                        rho_pro = rho_pro[:, :, 0]
-                    c_final = torch.clamp(chunk["conf_depth"] * chunk["conf_covis"], 0.0, 1.0)
-                    if model.config.c_final_floor > 0.0:
-                        c_floor = max(0.0, min(1.0, float(model.config.c_final_floor)))
-                        c_final = torch.clamp(c_final, min=c_floor, max=1.0)
-                    if c_final.dim() == 5:
-                        c_final = c_final[:, :, 0]
-                    chunk_start_idx = start_idx + start
-                    chunk_end_idx = start_idx + end
-                    first_k = (
-                        (chunk_start_idx + train_runtime_cfg.keyframe_interval - 1)
-                        // train_runtime_cfg.keyframe_interval
-                    ) * train_runtime_cfg.keyframe_interval
-                    for k in range(first_k, chunk_end_idx, train_runtime_cfg.keyframe_interval):
-                        rel = k - chunk_start_idx
-                        w = keyframe_mix_weight(
-                            keyframe_weight=train_runtime_cfg.keyframe_weight,
-                            use_keyframe_weight_floor=train_runtime_cfg.use_keyframe_weight_floor,
-                            rho_ref=rho_chunk[:, rel],
-                            c_value=c_final[:, rel],
-                        )
-                        rho_chunk[:, rel] = rho_chunk[:, rel] * (1.0 - w) + rho_pro[:, rel] * w
-                rho_chunks.append(rho_chunk)
-                delta_chunks.append(out.delta_rho_up)
-            state = _detach_state(state)
-            if (
-                int(args.state_reset_interval) > 0
-                and global_end % int(args.state_reset_interval) == 0
-            ):
-                state = None
-            elif (
-                int(args.state_decay_interval) > 0
-                and global_end % int(args.state_decay_interval) == 0
-            ):
-                decay_streaming_state(state, float(args.state_decay))
+            detach_state_between_chunks=bool(args.detach_state_between_chunks),
+            autocast_ctx=autocast_ctx,
+        )
 
         with autocast_ctx:
             losses = compute_losses_with_cfg(
@@ -1115,6 +1136,7 @@ def main() -> None:
             scaler.update()
         else:
             optimizer.step()
+        state = _detach_state(state)
         return {k: v.detach() for k, v in losses.items()}, state
 
     def train_window(batch: Dict[str, torch.Tensor], state, loss_cfg: SSMLossConfig):

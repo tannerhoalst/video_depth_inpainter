@@ -26,8 +26,8 @@ from ssm.metrics import (
 )
 from ssm.runtime import SSMRuntimeConfig, refine_sequence
 from ssm.streaming_common import (
+    apply_keyframe_anchoring,
     decay_streaming_state,
-    keyframe_mix_weight,
     next_boundary,
     validate_state_controls,
 )
@@ -860,21 +860,15 @@ def _evaluate_sequence_streaming(
                         chunk_c_final = torch.clamp(chunk_c_final, min=c_floor, max=1.0)
                     if chunk_c_final.dim() == 5:
                         chunk_c_final = chunk_c_final[:, :, 0]
-                    first_k = (
-                        (frame_idx + runtime_cfg.keyframe_interval - 1)
-                        // runtime_cfg.keyframe_interval
-                    ) * runtime_cfg.keyframe_interval
-                    for k in range(first_k, end_idx, runtime_cfg.keyframe_interval):
-                        rel = k - frame_idx
-                        w = keyframe_mix_weight(
-                            keyframe_weight=runtime_cfg.keyframe_weight,
-                            use_keyframe_weight_floor=runtime_cfg.use_keyframe_weight_floor,
-                            rho_ref=rho_chunk[:, rel],
-                            c_value=chunk_c_final[:, rel],
-                        )
-                        rho_chunk[:, rel] = (
-                            rho_chunk[:, rel] * (1.0 - w) + chunk_rho_pro[:, rel] * w
-                        )
+                    rho_chunk = apply_keyframe_anchoring(
+                        rho_pred=rho_chunk,
+                        rho_ref=chunk_rho_pro,
+                        c_final=chunk_c_final,
+                        chunk_start_idx=frame_idx,
+                        keyframe_interval=runtime_cfg.keyframe_interval,
+                        keyframe_weight=runtime_cfg.keyframe_weight,
+                        use_keyframe_weight_floor=runtime_cfg.use_keyframe_weight_floor,
+                    )
 
                 depth_gt = batch.get("depth_gt")
                 rho_gt = None
