@@ -4,6 +4,7 @@ import numpy as np
 import pytest
 import torch
 from PIL import Image
+from ssm.data import _to_tensor
 from torch.nn import functional as F
 
 from ssm import SSMClipDataset, SSMClipDatasetConfig, SSMSequence
@@ -436,3 +437,23 @@ def test_precomputed_r_warp_raw_shape_mismatch_raises(tmp_path: Path) -> None:
     )
     with pytest.raises(ValueError, match="Shape mismatch for precomputed r_warp_raw maps"):
         _ = SSMClipDataset(seq, cfg)[0]
+
+
+def test_to_tensor_shares_storage_for_contiguous_arrays() -> None:
+    arr = np.arange(16, dtype=np.float32).reshape(4, 4)
+    tensor = _to_tensor(arr)
+
+    assert tensor.data_ptr() == arr.ctypes.data
+    arr[1, 2] = 123.0
+    assert float(tensor[1, 2]) == pytest.approx(123.0)
+
+
+def test_to_tensor_handles_non_contiguous_color_arrays() -> None:
+    rgb = np.arange(4 * 6 * 3, dtype=np.uint8).reshape(4, 6, 3)
+    rgb_strided = rgb[:, ::2, :]
+    tensor = _to_tensor(rgb_strided)
+
+    expected = torch.from_numpy(np.ascontiguousarray(rgb_strided)).permute(2, 0, 1)
+    assert tensor.shape == (3, 4, 3)
+    assert tensor.dtype == torch.uint8
+    assert torch.equal(tensor, expected)

@@ -66,6 +66,19 @@ def _init_streaming_state(
     return model.init_ssm_state(batch_size, low_res_shape, device=device, dtype=dtype)
 
 
+def _flatten_temporal_input(x: Tensor) -> Tensor:
+    if x.dim() == 5:
+        return x[:, :, 0]
+    return x
+
+
+def _validate_time_axis(name: str, x: Tensor, expected_time: int) -> None:
+    if x.shape[1] != expected_time:
+        raise ValueError(
+            f"{name} time dimension mismatch: expected {expected_time}, got {x.shape[1]}."
+        )
+
+
 def refine_sequence_streaming(
     model: SSMRefiner,
     inputs: SSMInputs,
@@ -83,29 +96,33 @@ def refine_sequence_streaming(
     )
     was_training = model.training
     model.eval()
-    rho_pro = inputs.rho_pro
-    if rho_pro.dim() == 5:
-        rho_pro = rho_pro[:, :, 0]
-    if c_final is None:
-        conf_depth = inputs.conf_depth
-        conf_covis = inputs.conf_covis
-        if conf_depth.dim() == 5:
-            conf_depth = conf_depth[:, :, 0]
-        if conf_covis.dim() == 5:
-            conf_covis = conf_covis[:, :, 0]
-        c_final = conf_depth * conf_covis
-    elif c_final.dim() == 5:
-        c_final = c_final[:, :, 0]
-    c_final = torch.clamp(c_final, 0.0, 1.0)
-    if model.config.c_final_floor > 0.0:
-        c_floor = max(0.0, min(1.0, float(model.config.c_final_floor)))
-        c_final = torch.clamp(c_final, min=c_floor, max=1.0)
-
-    time = rho_pro.shape[1]
-    if ssm_state is None:
-        ssm_state = _init_streaming_state(model, inputs, device=rho_pro.device, dtype=rho_pro.dtype)
-
     try:
+        rho_pro = _flatten_temporal_input(inputs.rho_pro)
+        time = rho_pro.shape[1]
+        if ssm_state is None:
+            ssm_state = _init_streaming_state(
+                model,
+                inputs,
+                device=rho_pro.device,
+                dtype=rho_pro.dtype,
+            )
+        if time == 0:
+            return rho_pro[:, :0], ssm_state
+
+        if c_final is None:
+            conf_depth = _flatten_temporal_input(inputs.conf_depth)
+            conf_covis = _flatten_temporal_input(inputs.conf_covis)
+            _validate_time_axis("conf_depth", conf_depth, time)
+            _validate_time_axis("conf_covis", conf_covis, time)
+            c_final = conf_depth * conf_covis
+        else:
+            c_final = _flatten_temporal_input(c_final)
+            _validate_time_axis("c_final", c_final, time)
+        c_final = torch.clamp(c_final, 0.0, 1.0)
+        if model.config.c_final_floor > 0.0:
+            c_floor = max(0.0, min(1.0, float(model.config.c_final_floor)))
+            c_final = torch.clamp(c_final, min=c_floor, max=1.0)
+
         outputs = []
         chunk_len = cfg.streaming_chunk_len if cfg.streaming_chunk_len > 0 else time
         base_frame_idx = int(start_frame_idx)

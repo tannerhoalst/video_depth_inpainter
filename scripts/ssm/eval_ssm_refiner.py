@@ -3,10 +3,8 @@
 from __future__ import annotations
 
 import argparse
-import inspect
 import json
 import math
-import pathlib
 import re
 from dataclasses import replace
 from pathlib import Path
@@ -14,9 +12,11 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple, cast
 
 import numpy as np
 import torch
+from ssm.checkpoint_io import safe_load_checkpoint
 from ssm.config_io import load_config
 from ssm.geometry import forward_warp, relative_transform
 from ssm.losses import _grad_mag, _luma_from_rgb
+from ssm.manifest import load_manifest_entries, sequence_from_entry_eval
 from ssm.metrics import (
     compute_metrics,
     per_frame_edge_boiling,
@@ -161,16 +161,7 @@ def _resolve_checkpoint(path: Path) -> Path:
 
 
 def _safe_load_checkpoint(path: Path) -> Dict[str, Any]:
-    load_kwargs: Dict[str, Any] = {"map_location": "cpu"}
-    if "weights_only" in inspect.signature(torch.load).parameters:
-        # Training checkpoints include non-tensor Python objects.
-        load_kwargs["weights_only"] = False
-    if hasattr(torch.serialization, "safe_globals"):
-        with torch.serialization.safe_globals(
-            [SSMRefinerConfig, pathlib.PosixPath, pathlib.WindowsPath]
-        ):
-            return cast(Dict[str, Any], torch.load(path, **load_kwargs))
-    return cast(Dict[str, Any], torch.load(path, **load_kwargs))
+    return cast(Dict[str, Any], safe_load_checkpoint(path, trusted_types=[SSMRefinerConfig]))
 
 
 def _model_config_from_checkpoint(
@@ -742,39 +733,11 @@ def _collect_curves(
 
 
 def _load_manifest(path: Path) -> List[Dict[str, Any]]:
-    payload = json.loads(path.read_text())
-    seqs = payload.get("sequences", payload)
-    if not isinstance(seqs, list):
-        raise ValueError("Manifest must contain a list or a dict with 'sequences'.")
-    return seqs
-
-
-def _maybe_path(value: Optional[str]) -> Optional[Path]:
-    if not value:
-        return None
-    path = Path(value)
-    if not path.exists():
-        raise FileNotFoundError(f"Manifest path does not exist: {path}")
-    return path
+    return load_manifest_entries(path)
 
 
 def _sequence_from_entry(entry: Dict[str, Any]) -> SSMSequence:
-    depthpro_dir = Path(entry["depthpro_dir"])
-    return SSMSequence(
-        name=entry.get("name", depthpro_dir.parent.name),
-        rgb_dir=Path(entry["rgb_dir"]),
-        depthpro_dir=depthpro_dir,
-        confidence_dir=Path(entry.get("confidence_dir", depthpro_dir.parent / "confidence")),
-        dataset=entry.get("dataset"),
-        camera_forward_neg_z=entry.get("camera_forward_neg_z"),
-        depth_is_euclidean=entry.get("depth_is_euclidean"),
-        ssm_dir=_maybe_path(entry.get("ssm_dir")),
-        geometry_dir=_maybe_path(entry.get("geometry_dir")),
-        depth_gt_dir=_maybe_path(entry.get("depth_gt_dir")),
-        K_path=_maybe_path(entry.get("K_path")),
-        poses_path=_maybe_path(entry.get("poses_path")),
-        prefix=entry.get("prefix", "mono"),
-    )
+    return sequence_from_entry_eval(entry)
 
 
 def _evaluate_sequence_streaming(

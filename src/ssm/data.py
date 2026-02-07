@@ -16,6 +16,7 @@ from torch.utils.data import Dataset
 
 from .corruption import SSMCorruptionConfig, apply_corruption
 from .geometry import compute_r_warp, relative_transform, scale_intrinsics
+from .io_common import apply_camera_convention, list_rgb_frames, load_depth_array, load_pose_array
 
 
 @dataclass
@@ -91,48 +92,6 @@ class SSMStreamingDatasetConfig:
     corruption_seed: Optional[int] = None
     device: Optional[torch.device] = None
 
-
-def _list_rgb(rgb_dir: Path) -> List[Path]:
-    exts = {".png", ".jpg", ".jpeg"}
-    files = sorted([p for p in rgb_dir.iterdir() if p.suffix.lower() in exts])
-    if not files:
-        raise ValueError(f"No RGB frames found in {rgb_dir}")
-    return files
-
-
-def _load_depth(path: Path) -> np.ndarray:
-    if path.suffix.lower() == ".npy":
-        return np.load(path).astype(np.float32)
-    if path.suffix.lower() == ".npz":
-        with np.load(path) as data:
-            return data[list(data.files)[0]].astype(np.float32)
-    arr = np.array(Image.open(path), dtype=np.float32)
-    return arr
-
-
-def _load_pose_array(path: Path) -> np.ndarray:
-    poses = np.load(path)
-    if isinstance(poses, np.lib.npyio.NpzFile):
-        poses = poses[list(poses.files)[0]]
-    poses = poses.astype(np.float32)
-    if poses.ndim != 3 or poses.shape[1:] != (4, 4):
-        raise ValueError(f"Expected poses (N,4,4), got {poses.shape}")
-    return poses
-
-
-def _camera_to_cv_transform() -> np.ndarray:
-    """Map camera coords (+Z back, +Y up) to CV coords (+Z forward, +Y down)."""
-    T = np.eye(4, dtype=np.float32)
-    T[1, 1] = -1.0
-    T[2, 2] = -1.0
-    return T
-
-
-def _apply_camera_convention(poses: np.ndarray) -> np.ndarray:
-    T_cam = _camera_to_cv_transform()
-    return poses @ T_cam
-
-
 def _ray_norm_map(K_inv: np.ndarray, height: int, width: int) -> np.ndarray:
     u, v = np.meshgrid(np.arange(width, dtype=np.float32), np.arange(height, dtype=np.float32))
     ones = np.ones_like(u)
@@ -150,10 +109,11 @@ def _euclidean_to_planar(depth: np.ndarray, ray_norm: np.ndarray, min_depth: flo
 
 
 def _to_tensor(arr: np.ndarray) -> torch.Tensor:
+    arr = np.ascontiguousarray(arr)
     if arr.ndim == 2:
-        return torch.from_numpy(arr.copy()).float()
+        return torch.from_numpy(arr)
     if arr.ndim == 3:
-        return torch.from_numpy(arr.copy()).float().permute(2, 0, 1)
+        return torch.from_numpy(arr).permute(2, 0, 1)
     raise ValueError(f"Unexpected array shape {arr.shape}")
 
 
@@ -163,7 +123,7 @@ class SSMClipDataset(Dataset):
     def __init__(self, seq: SSMSequence, cfg: SSMClipDatasetConfig) -> None:
         self.seq = seq
         self.cfg = cfg
-        self.rgb_paths = _list_rgb(seq.rgb_dir)
+        self.rgb_paths = list_rgb_frames(seq.rgb_dir)
         self.n_frames = len(self.rgb_paths)
         self.clip_len = min(cfg.clip_len, self.n_frames)
 
@@ -179,7 +139,7 @@ class SSMClipDataset(Dataset):
         if seq.K_path and seq.K_path.exists():
             self.K = np.load(seq.K_path).astype(np.float32)
         self.poses = (
-            _load_pose_array(seq.poses_path)
+            load_pose_array(seq.poses_path)
             if (seq.poses_path and seq.poses_path.exists())
             else None
         )
@@ -195,7 +155,7 @@ class SSMClipDataset(Dataset):
         )
 
         if self.camera_forward_neg_z and self.poses is not None:
-            self.poses = _apply_camera_convention(self.poses)
+            self.poses = apply_camera_convention(self.poses)
 
         self._K_torch = torch.from_numpy(self.K.copy()).float() if self.K is not None else None
         self._poses_torch = (
@@ -317,10 +277,10 @@ class SSMClipDataset(Dataset):
         if self.cfg.include_masks and m_prev:
             sample["M_prev"] = torch.stack(m_prev, dim=0)
 
-        if self.K is not None:
-            sample["K"] = torch.from_numpy(self.K.copy()).float()
-        if self.poses is not None:
-            sample["poses"] = torch.from_numpy(self.poses[ids]).float()
+        if self._K_torch is not None:
+            sample["K"] = self._K_torch.clone()
+        if self._poses_torch is not None:
+            sample["poses"] = self._poses_torch[ids]
 
         if self.cfg.device is not None:
             sample = {
@@ -402,37 +362,36 @@ class SSMClipDataset(Dataset):
         c_covis_sharp_pre = self._load_conf_array("c_covis_sharp", idx, required=False)
         e_u = self._load_conf_array("e_u", idx, required=True)
 
+        c_depth_t = _to_tensor(c_depth).float()
+        c_covis_t = _to_tensor(c_covis).float()
+        b_covis_t = _to_tensor(b_covis).float()
+        e_u_t = _to_tensor(e_u).float()
+
         if self.runtime_conf_calibration is not None:
             outputs = {
-                "c_depth": torch.from_numpy(c_depth).unsqueeze(0).unsqueeze(0),
-                "c_covis": torch.from_numpy(c_covis).unsqueeze(0).unsqueeze(0),
-                "e_u": torch.from_numpy(e_u).unsqueeze(0).unsqueeze(0),
+                "c_depth": c_depth_t.unsqueeze(0).unsqueeze(0),
+                "c_covis": c_covis_t.unsqueeze(0).unsqueeze(0),
+                "e_u": e_u_t.unsqueeze(0).unsqueeze(0),
             }
             outputs = apply_calibration(outputs, self.runtime_conf_calibration)
-            c_depth = outputs["c_depth"][0, 0].detach().cpu().numpy().astype(np.float32)
-            c_covis = outputs["c_covis"][0, 0].detach().cpu().numpy().astype(np.float32)
-            e_u = outputs["e_u"][0, 0].detach().cpu().numpy().astype(np.float32)
+            c_depth_t = outputs["c_depth"][0, 0].detach().to(dtype=torch.float32)
+            c_covis_t = outputs["c_covis"][0, 0].detach().to(dtype=torch.float32)
+            e_u_t = outputs["e_u"][0, 0].detach().to(dtype=torch.float32)
 
         if (
             self.cfg.prefer_precomputed_covis_sharp
             and c_covis_sharp_pre is not None
             and self.runtime_conf_calibration is None
         ):
-            c_covis_sharp = c_covis_sharp_pre
+            c_covis_sharp_t = _to_tensor(c_covis_sharp_pre).float()
         else:
             c_covis_sharp_t = compute_c_covis_sharp(
-                torch.from_numpy(c_covis),
-                torch.from_numpy(b_covis),
+                c_covis_t,
+                b_covis_t,
                 beta=float(self.cfg.covis_sharp_beta),
-            )
-            c_covis_sharp = c_covis_sharp_t.detach().cpu().numpy().astype(np.float32)
+            ).to(dtype=torch.float32)
 
-        return (
-            _to_tensor(c_depth),
-            _to_tensor(c_covis_sharp),
-            _to_tensor(b_covis),
-            _to_tensor(e_u),
-        )
+        return c_depth_t, c_covis_sharp_t, b_covis_t, e_u_t
 
     def _load_depth_gt(self, idx: int) -> torch.Tensor:
         if self.seq.depth_gt_dir is None:
@@ -440,7 +399,7 @@ class SSMClipDataset(Dataset):
         path = self.seq.depth_gt_dir / f"{idx:06d}.npy"
         if not path.exists():
             raise FileNotFoundError(f"Missing GT depth at {path}")
-        depth = _load_depth(path)
+        depth = load_depth_array(path)
         if self.depth_is_euclidean:
             depth = self._convert_depth(depth)
         return _to_tensor(depth)

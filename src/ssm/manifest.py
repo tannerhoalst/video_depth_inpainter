@@ -1,0 +1,159 @@
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any, Mapping
+
+from .data import SSMSequence
+
+_OPTIONAL_PATH_KEYS = {
+    "confidence_dir",
+    "ssm_dir",
+    "geometry_dir",
+    "depth_gt_dir",
+    "K_path",
+    "poses_path",
+}
+_OPTIONAL_BOOL_KEYS = {"camera_forward_neg_z", "depth_is_euclidean"}
+_OPTIONAL_STR_KEYS = {"name", "dataset", "prefix"}
+_REQUIRED_PATH_KEYS = {"rgb_dir", "depthpro_dir"}
+
+
+def _coerce_path_value(value: Any, *, field: str) -> str:
+    if isinstance(value, Path):
+        value = str(value)
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"Manifest field '{field}' must be a non-empty path string.")
+    return value
+
+
+def _validate_entry(entry: Any, *, index: int) -> dict[str, Any]:
+    if not isinstance(entry, dict):
+        raise ValueError(f"Manifest sequence entry at index {index} must be a mapping.")
+    normalized = dict(entry)
+
+    for key in _REQUIRED_PATH_KEYS:
+        if key not in normalized:
+            raise ValueError(f"Manifest sequence entry at index {index} is missing '{key}'.")
+        normalized[key] = _coerce_path_value(normalized[key], field=key)
+
+    for key in _OPTIONAL_PATH_KEYS:
+        if key not in normalized or normalized[key] is None:
+            continue
+        normalized[key] = _coerce_path_value(normalized[key], field=key)
+
+    for key in _OPTIONAL_BOOL_KEYS:
+        if key not in normalized or normalized[key] is None:
+            continue
+        if not isinstance(normalized[key], bool):
+            raise ValueError(f"Manifest field '{key}' must be a boolean when provided.")
+
+    for key in _OPTIONAL_STR_KEYS:
+        if key not in normalized or normalized[key] is None:
+            continue
+        if not isinstance(normalized[key], str):
+            raise ValueError(f"Manifest field '{key}' must be a string when provided.")
+        if key == "prefix" and not normalized[key].strip():
+            raise ValueError("Manifest field 'prefix' must be a non-empty string.")
+    return normalized
+
+
+def load_manifest_entries(path: Path) -> list[dict[str, Any]]:
+    payload = json.loads(path.read_text())
+    entries = payload.get("sequences", payload) if isinstance(payload, dict) else payload
+    if not isinstance(entries, list):
+        raise ValueError("Manifest must contain a list or a dict with 'sequences'.")
+    return [_validate_entry(entry, index=i) for i, entry in enumerate(entries)]
+
+
+def _maybe_existing_path(
+    raw_value: Any,
+    *,
+    key: str,
+    require_exists: bool,
+) -> Path | None:
+    if raw_value is None:
+        return None
+    path = Path(_coerce_path_value(raw_value, field=key))
+    if require_exists and not path.exists():
+        raise FileNotFoundError(f"Manifest path does not exist: {path}")
+    return path
+
+
+def sequence_from_entry_eval(entry: Mapping[str, Any]) -> SSMSequence:
+    depthpro_dir = Path(_coerce_path_value(entry.get("depthpro_dir"), field="depthpro_dir"))
+
+    def _path_or_default(key: str, default: Path) -> Path:
+        raw = entry.get(key, default)
+        return Path(_coerce_path_value(raw, field=key))
+
+    return SSMSequence(
+        name=str(entry.get("name", depthpro_dir.parent.name)),
+        rgb_dir=Path(_coerce_path_value(entry.get("rgb_dir"), field="rgb_dir")),
+        depthpro_dir=depthpro_dir,
+        confidence_dir=_path_or_default("confidence_dir", depthpro_dir.parent / "confidence"),
+        dataset=entry.get("dataset"),
+        camera_forward_neg_z=entry.get("camera_forward_neg_z"),
+        depth_is_euclidean=entry.get("depth_is_euclidean"),
+        ssm_dir=_maybe_existing_path(entry.get("ssm_dir"), key="ssm_dir", require_exists=True),
+        geometry_dir=_maybe_existing_path(
+            entry.get("geometry_dir"),
+            key="geometry_dir",
+            require_exists=True,
+        ),
+        depth_gt_dir=_maybe_existing_path(
+            entry.get("depth_gt_dir"),
+            key="depth_gt_dir",
+            require_exists=True,
+        ),
+        K_path=_maybe_existing_path(entry.get("K_path"), key="K_path", require_exists=True),
+        poses_path=_maybe_existing_path(
+            entry.get("poses_path"),
+            key="poses_path",
+            require_exists=True,
+        ),
+        prefix=str(entry.get("prefix", "mono")),
+    )
+
+
+def sequence_from_entry_train(entry: Mapping[str, Any]) -> SSMSequence:
+    depthpro_dir = Path(_coerce_path_value(entry.get("depthpro_dir"), field="depthpro_dir"))
+
+    def _path_or_default(key: str, default: Path) -> Path:
+        raw = entry.get(key, default)
+        return Path(_coerce_path_value(raw, field=key))
+
+    ssm_raw = entry.get("ssm_dir")
+    ssm_dir = None if ssm_raw in {None, ""} else Path(_coerce_path_value(ssm_raw, field="ssm_dir"))
+    return SSMSequence(
+        name=str(entry.get("name", depthpro_dir.parent.name)),
+        rgb_dir=Path(_coerce_path_value(entry.get("rgb_dir"), field="rgb_dir")),
+        depthpro_dir=depthpro_dir,
+        confidence_dir=_path_or_default("confidence_dir", depthpro_dir.parent / "confidence"),
+        dataset=entry.get("dataset"),
+        camera_forward_neg_z=entry.get("camera_forward_neg_z"),
+        depth_is_euclidean=entry.get("depth_is_euclidean"),
+        ssm_dir=ssm_dir,
+        geometry_dir=_path_or_default("geometry_dir", depthpro_dir.parent / "geometry"),
+        depth_gt_dir=_path_or_default("depth_gt_dir", depthpro_dir.parent / "depth"),
+        K_path=_path_or_default("K_path", depthpro_dir.parent / "K.npy"),
+        poses_path=_path_or_default("poses_path", depthpro_dir.parent / "poses.npy"),
+        prefix=str(entry.get("prefix", "mono")),
+    )
+
+
+def load_eval_sequences(path: Path) -> list[SSMSequence]:
+    return [sequence_from_entry_eval(entry) for entry in load_manifest_entries(path)]
+
+
+def load_train_sequences(path: Path) -> list[SSMSequence]:
+    return [sequence_from_entry_train(entry) for entry in load_manifest_entries(path)]
+
+
+__all__ = [
+    "load_eval_sequences",
+    "load_manifest_entries",
+    "load_train_sequences",
+    "sequence_from_entry_eval",
+    "sequence_from_entry_train",
+]

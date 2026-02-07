@@ -4,15 +4,15 @@ from __future__ import annotations
 
 import argparse
 import csv
-import inspect
 import json
-import pathlib
 import time
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 import torch
+from ssm.checkpoint_io import safe_load_checkpoint
+from ssm.manifest import load_manifest_entries, load_train_sequences
 from ssm.metrics import (
     compute_metrics,
     per_frame_edge_boiling,
@@ -34,15 +34,7 @@ from ssm import (
 
 
 def _safe_load_checkpoint(path: Path) -> dict:
-    load_kwargs = {"map_location": "cpu"}
-    if "weights_only" in inspect.signature(torch.load).parameters:
-        load_kwargs["weights_only"] = False
-    if hasattr(torch.serialization, "safe_globals"):
-        with torch.serialization.safe_globals(
-            [SSMRefinerConfig, pathlib.PosixPath, pathlib.WindowsPath]
-        ):
-            return torch.load(path, **load_kwargs)
-    return torch.load(path, **load_kwargs)
+    return safe_load_checkpoint(path, trusted_types=[SSMRefinerConfig])
 
 
 def parse_args() -> argparse.Namespace:
@@ -91,11 +83,7 @@ def parse_args() -> argparse.Namespace:
 
 
 def _load_manifest(path: Path) -> List[Dict[str, str]]:
-    data = json.loads(path.read_text())
-    seqs = data.get("sequences", data)
-    if not isinstance(seqs, list):
-        raise ValueError("Manifest must contain a list or a dict with 'sequences'.")
-    return seqs
+    return load_manifest_entries(path)
 
 
 def _sequence_from_dir(base: Path) -> SSMSequence:
@@ -122,34 +110,7 @@ def _sequence_from_dir(base: Path) -> SSMSequence:
 def _load_sequences(args: argparse.Namespace) -> List[SSMSequence]:
     sequences: List[SSMSequence] = []
     if args.manifest:
-        for entry in _load_manifest(args.manifest):
-            sequences.append(
-                SSMSequence(
-                    name=entry["name"],
-                    rgb_dir=Path(entry["rgb_dir"]),
-                    depthpro_dir=Path(entry["depthpro_dir"]),
-                    confidence_dir=Path(
-                        entry.get(
-                            "confidence_dir", Path(entry["depthpro_dir"]).parent / "confidence"
-                        )
-                    ),
-                    dataset=entry.get("dataset"),
-                    camera_forward_neg_z=entry.get("camera_forward_neg_z"),
-                    depth_is_euclidean=entry.get("depth_is_euclidean"),
-                    ssm_dir=Path(entry["ssm_dir"]) if entry.get("ssm_dir") else None,
-                    geometry_dir=Path(
-                        entry.get("geometry_dir", Path(entry["depthpro_dir"]).parent / "geometry")
-                    ),
-                    depth_gt_dir=Path(
-                        entry.get("depth_gt_dir", Path(entry["depthpro_dir"]).parent / "depth")
-                    ),
-                    K_path=Path(entry.get("K_path", Path(entry["depthpro_dir"]).parent / "K.npy")),
-                    poses_path=Path(
-                        entry.get("poses_path", Path(entry["depthpro_dir"]).parent / "poses.npy")
-                    ),
-                    prefix=entry.get("prefix", "mono"),
-                )
-            )
+        sequences.extend(load_train_sequences(args.manifest))
     if args.seq_dirs:
         for seq_dir in args.seq_dirs:
             sequences.append(_sequence_from_dir(seq_dir))

@@ -4,9 +4,11 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
-from typing import List, Optional, Tuple
+from typing import Optional, Tuple
 
 import numpy as np
+
+from .io_common import apply_camera_convention, list_rgb_frames, load_depth_array, load_pose_array
 
 
 @dataclass(frozen=True)
@@ -24,23 +26,12 @@ class PrecomputeSSMInputsConfig:
     camera_forward_neg_z: bool = False
 
 
-def list_frames(rgb_dir: Path) -> List[Path]:
-    exts = {".png", ".jpg", ".jpeg"}
-    files = sorted([p for p in rgb_dir.iterdir() if p.suffix.lower() in exts])
-    if not files:
-        raise ValueError(f"No RGB frames found in {rgb_dir}")
-    return files
+def list_frames(rgb_dir: Path) -> list[Path]:
+    return list_rgb_frames(rgb_dir)
 
 
 def load_depth(path: Path) -> np.ndarray:
-    if path.suffix.lower() == ".npy":
-        return np.load(path).astype(np.float32)
-    if path.suffix.lower() == ".npz":
-        with np.load(path) as data:
-            return data[list(data.files)[0]].astype(np.float32)
-    import imageio.v2 as imageio
-
-    return imageio.imread(path).astype(np.float32)
+    return load_depth_array(path, use_imageio=True)
 
 
 def load_invdepth(depthpro_dir: Path, prefix: str, idx: int) -> np.ndarray:
@@ -63,26 +54,7 @@ def load_conf(conf_dir: Path, prefix: str, name: str, idx: int) -> np.ndarray:
 
 
 def load_poses(path: Path) -> np.ndarray:
-    poses = np.load(path)
-    if isinstance(poses, np.lib.npyio.NpzFile):
-        poses = poses[list(poses.files)[0]]
-    poses = poses.astype(np.float32)
-    if poses.ndim != 3 or poses.shape[1:] != (4, 4):
-        raise ValueError(f"Expected poses (N,4,4), got {poses.shape}")
-    return poses
-
-
-def _camera_to_cv_transform() -> np.ndarray:
-    """Map camera coords (+Z back, +Y up) to CV coords (+Z forward, +Y down)."""
-    T = np.eye(4, dtype=np.float32)
-    T[1, 1] = -1.0
-    T[2, 2] = -1.0
-    return T
-
-
-def _apply_camera_convention(poses: np.ndarray) -> np.ndarray:
-    T_cam = _camera_to_cv_transform()
-    return poses @ T_cam
+    return load_pose_array(path)
 
 
 def compute_rel(prev_Twc: np.ndarray, curr_Twc: np.ndarray) -> np.ndarray:
@@ -171,7 +143,7 @@ def precompute_sequence(seq_dir: Path, cfg: PrecomputeSSMInputsConfig) -> Path:
     K = np.load(K_path).astype(np.float32) if K_path.exists() else None
     poses = load_poses(poses_path) if poses_path.exists() else None
     if poses is not None and cfg.camera_forward_neg_z:
-        poses = _apply_camera_convention(poses)
+        poses = apply_camera_convention(poses)
 
     rho_prev = None
     for idx in range(n):
