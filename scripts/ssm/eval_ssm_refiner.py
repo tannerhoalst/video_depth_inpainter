@@ -69,7 +69,6 @@ _DEFAULTS = {
 }
 
 _CKPT_RE = re.compile(r"^ssm_refiner_epoch_(\d{3})\.pt$")
-_RGB_EXTS = {".png", ".jpg", ".jpeg"}
 _TIME_MAJOR_KEYS = {
     "rho_pro",
     "conf_depth",
@@ -81,8 +80,6 @@ _TIME_MAJOR_KEYS = {
     "r_warp_raw_low",
     "r_warp_feat",
     "r_warp_feat_low",
-    "r_warp",
-    "r_warp_low",
     "rgb",
     "depth_gt",
     "m_gt",
@@ -139,35 +136,11 @@ def _find_latest_checkpoint(path: Path) -> Optional[Path]:
     return pt_files[0] if pt_files else None
 
 
-def _count_rgb_frames(rgb_dir: Path) -> int:
-    return len([p for p in rgb_dir.iterdir() if p.suffix.lower() in _RGB_EXTS])
-
-
-def _has_full_precomputed_r_warp(seq: SSMSequence) -> bool:
-    ssm_dir = seq.ssm_dir
-    if ssm_dir is None:
-        inferred = seq.depthpro_dir.parent / "ssm"
-        ssm_dir = inferred if inferred.exists() else None
-    if ssm_dir is None or not ssm_dir.exists():
-        return False
-    frame_count = _count_rgb_frames(seq.rgb_dir)
-    if frame_count <= 0:
-        return False
-    for idx in range(frame_count):
-        feat = ssm_dir / f"{seq.prefix}_r_warp_{idx:06d}.npy"
-        raw = ssm_dir / f"{seq.prefix}_r_warp_raw_{idx:06d}.npy"
-        if not feat.exists() and not raw.exists():
-            return False
-    return True
-
-
 def _should_enable_r_warp(seq: SSMSequence, *, use_precomputed_ssm: bool) -> bool:
     has_geometry = seq.K_path is not None and seq.poses_path is not None
     if has_geometry:
         return True
-    if not use_precomputed_ssm:
-        return False
-    return _has_full_precomputed_r_warp(seq)
+    return bool(use_precomputed_ssm)
 
 
 def _resolve_checkpoint(path: Path) -> Path:
@@ -179,20 +152,13 @@ def _resolve_checkpoint(path: Path) -> Path:
         return latest
     if path.exists():
         return path
-    parent = path.parent
-    if parent.is_dir():
-        latest = _find_latest_checkpoint(parent)
-        if latest is not None:
-            print(f"Checkpoint {path} not found. Using latest checkpoint {latest}.")
-            return latest
     raise SystemExit(f"Checkpoint not found: {path}")
 
 
 def _safe_load_checkpoint(path: Path) -> Dict[str, Any]:
     load_kwargs: Dict[str, Any] = {"map_location": "cpu"}
     if "weights_only" in inspect.signature(torch.load).parameters:
-        # Training checkpoints contain optimizer/scaler/RNG Python objects.
-        # Force legacy behavior on PyTorch >=2.6 where default became True.
+        # Training checkpoints include non-tensor Python objects.
         load_kwargs["weights_only"] = False
     if hasattr(torch.serialization, "safe_globals"):
         with torch.serialization.safe_globals(
@@ -252,8 +218,6 @@ def _move_inputs_to_device(inputs: SSMInputs, device: torch.device) -> SSMInputs
         r_warp_feat_low=_move_optional(inputs.r_warp_feat_low),
         r_warp_raw=_move_optional(inputs.r_warp_raw),
         r_warp_raw_low=_move_optional(inputs.r_warp_raw_low),
-        r_warp=_move_optional(inputs.r_warp),
-        r_warp_low=_move_optional(inputs.r_warp_low),
         u_scale=_move_optional(inputs.u_scale),
     )
 
@@ -295,6 +259,7 @@ def _validate_state_controls(
     state_decay: float,
     state_decay_interval: int,
     state_reset_interval: int,
+    keyframe_interval: Optional[int] = None,
 ) -> None:
     if not (0.0 <= float(state_decay) <= 1.0):
         raise ValueError(f"state_decay must be in [0, 1], got {state_decay}.")
@@ -302,6 +267,8 @@ def _validate_state_controls(
         raise ValueError(f"state_decay_interval must be >= 0, got {state_decay_interval}.")
     if int(state_reset_interval) < 0:
         raise ValueError(f"state_reset_interval must be >= 0, got {state_reset_interval}.")
+    if keyframe_interval is not None and int(keyframe_interval) < 0:
+        raise ValueError(f"keyframe_interval must be >= 0, got {keyframe_interval}.")
 
 
 def _next_boundary(start: int, end: int, interval: int) -> int:
@@ -434,9 +401,6 @@ def _load_chunk(
         "r_warp_raw_low": r_warp_raw_low_t,
         "r_warp_feat": r_warp_feat_t,
         "r_warp_feat_low": r_warp_feat_low_t,
-        # Backward-compatible aliases.
-        "r_warp": r_warp_feat_t,
-        "r_warp_low": r_warp_feat_low_t,
         "index_start": torch.tensor(start, dtype=torch.int32),
     }
     if dataset.u_scale is not None:
@@ -1311,6 +1275,7 @@ def main() -> None:
         state_decay=float(args.state_decay),
         state_decay_interval=int(args.state_decay_interval),
         state_reset_interval=int(args.state_reset_interval),
+        keyframe_interval=int(args.keyframe_interval),
     )
     if args.checkpoint is None:
         raise SystemExit("Provide --checkpoint (or set checkpoint in --config).")

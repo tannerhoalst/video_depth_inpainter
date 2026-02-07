@@ -58,10 +58,12 @@ def _write_minimal_sequence(
         np.save(root / "depthpro" / "invdepth" / f"mono_invdepth_{idx:06d}.npy", invdepth)
         np.save(root / "confidence" / "labels" / f"mono_c_depth_{idx:06d}.npy", np.ones((4, 4), dtype=np.float32))
         np.save(root / "confidence" / "labels" / f"mono_c_covis_{idx:06d}.npy", np.ones((4, 4), dtype=np.float32))
+        np.save(root / "confidence" / "labels" / f"mono_b_covis_{idx:06d}.npy", np.zeros((4, 4), dtype=np.float32))
         np.save(root / "confidence" / "labels" / f"mono_e_u_{idx:06d}.npy", np.zeros((4, 4), dtype=np.float32))
 
         if with_precomputed_ssm:
             np.save(root / "ssm" / f"mono_r_warp_{idx:06d}.npy", np.zeros((4, 4), dtype=np.float32))
+            np.save(root / "ssm" / f"mono_r_warp_raw_{idx:06d}.npy", np.zeros((4, 4), dtype=np.float32))
         if with_geometry:
             np.save(root / "geometry" / "masks" / f"mono_m_covis_prev_{idx:06d}.npy", np.ones((4, 4), dtype=np.float32))
             m_prev = np.zeros((4, 4, 3), dtype=np.float32)
@@ -130,6 +132,10 @@ def test_eval_r_warp_policy_matrix_loads_samples(
             compute_f_flicker=False,
             use_precomputed_ssm=use_precomputed_ssm,
         )
+        if compute_r_warp and not use_precomputed_ssm:
+            with pytest.raises(ValueError, match="requires precomputed temporal features"):
+                _ = SSMStreamingDataset(seq, cfg)
+            return
         dataset = SSMStreamingDataset(seq, cfg)
     else:
         cfg = SSMClipDatasetConfig(
@@ -149,7 +155,7 @@ def test_eval_r_warp_policy_matrix_loads_samples(
     assert "r_warp_raw" in sample
 
 
-def test_eval_r_warp_policy_disables_incomplete_precompute_without_kposes(tmp_path: Path) -> None:
+def test_eval_r_warp_policy_is_strict_for_incomplete_precompute_without_kposes(tmp_path: Path) -> None:
     seq = _write_minimal_sequence(
         tmp_path,
         with_geometry=False,
@@ -163,7 +169,7 @@ def test_eval_r_warp_policy_disables_incomplete_precompute_without_kposes(tmp_pa
         seq,
         use_precomputed_ssm=True,
     )
-    assert compute_r_warp is False
+    assert compute_r_warp is True
 
     cfg = SSMClipDatasetConfig(
         clip_len=3,
@@ -175,8 +181,8 @@ def test_eval_r_warp_policy_disables_incomplete_precompute_without_kposes(tmp_pa
         compute_f_flicker=False,
         use_precomputed_ssm=True,
     )
-    sample = SSMClipDataset(seq, cfg)[0]
-    assert sample["r_warp_raw"].shape[0] == 3
+    with pytest.raises(FileNotFoundError, match="complete precomputed r_warp and r_warp_raw coverage"):
+        _ = SSMClipDataset(seq, cfg)[0]
 
 
 def test_slice_sample_time_keeps_intrinsics_matrix_shape() -> None:

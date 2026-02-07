@@ -169,20 +169,18 @@ class ConfidenceDataset(Dataset):
         return _to_tensor(arr, normalize_uint8=True)  # 3xHxW float in [0,1]
 
     def _load_invdepth(self, idx: int) -> torch.Tensor:
-        # Prefer explicit invdepth dir; fallback to depth dir / invdepth.
         fname = f"{self.cfg.prefix}_invdepth_{idx:06d}.npy"
-        if self.cfg.invdepth_dir:
+        if self.cfg.invdepth_dir is not None:
             path = self.cfg.invdepth_dir / fname
-            if path.exists():
-                inv = np.load(path).astype(np.float32)
-                return _to_tensor(inv)
-        # fallback: maybe invdepth saved alongside depthpro_dir/invdepth/
-        alt_dir = self.cfg.depthpro_dir / "invdepth"
-        alt_path = alt_dir / fname
-        if alt_path.exists():
-            inv = np.load(alt_path).astype(np.float32)
+            if not path.exists():
+                raise FileNotFoundError(f"Missing invdepth for frame {idx}: {path}")
+            inv = np.load(path).astype(np.float32)
             return _to_tensor(inv)
-        raise FileNotFoundError(f"Missing invdepth for frame {idx}: {alt_path}")
+        path = self.cfg.depthpro_dir / "invdepth" / fname
+        if not path.exists():
+            raise FileNotFoundError(f"Missing invdepth for frame {idx}: {path}")
+        inv = np.load(path).astype(np.float32)
+        return _to_tensor(inv)
 
     def _load_g_invdepth(self, idx: int) -> torch.Tensor:
         fname = f"{self.cfg.prefix}_g_invdepth_{idx:06d}.npy"
@@ -235,26 +233,24 @@ class ConfidenceDataset(Dataset):
         return np.array([[fx, 0, cx], [0, fy, cy], [0, 0, 1]], dtype=np.float32)
 
     def _load_sigma_rho(self) -> float:
-        if self.cfg.sigma_rho_path and self.cfg.sigma_rho_path.exists():
+        if self.cfg.sigma_rho_path is not None:
+            if not self.cfg.sigma_rho_path.exists():
+                raise FileNotFoundError(f"sigma_rho_path not found: {self.cfg.sigma_rho_path}")
             arr = np.load(self.cfg.sigma_rho_path)
             return float(arr.reshape(-1)[0])
-        # compute from delta_u_tol if provided
         if self.cfg.delta_u_tol is not None:
             fx = float(self.K[0, 0])
             lowres_factor = max(float(self.cfg.lowres_factor), 1e-8)
             delta_u_tol = float(self.cfg.delta_u_tol) / lowres_factor
             return delta_u_tol / (fx * float(self.cfg.baseline) + 1e-8)
-        # fallback: try meta file under labels_dir/meta
-        meta_path = self.cfg.labels_dir.parent / "meta" / f"{self.cfg.prefix}_sigma_rho.npy"
-        if meta_path.exists():
-            arr = np.load(meta_path)
-            return float(arr.reshape(-1)[0])
         raise FileNotFoundError("sigma_rho not found; provide sigma_rho_path or delta_u_tol.")
 
     def _load_u_scale(self) -> float:
         if self.cfg.u_scale_value is not None:
             return float(self.cfg.u_scale_value)
-        if self.cfg.u_scale_path and self.cfg.u_scale_path.exists():
+        if self.cfg.u_scale_path is not None:
+            if not self.cfg.u_scale_path.exists():
+                raise FileNotFoundError(f"u_scale_path not found: {self.cfg.u_scale_path}")
             arr = np.load(self.cfg.u_scale_path)
             return float(arr.reshape(-1)[0])
         meta_path = self.cfg.labels_dir.parent / "meta" / f"{self.cfg.prefix}_u_scale.npy"

@@ -140,18 +140,14 @@ def _override_prefix(seqs: Sequence[Dict[str, Any]], prefix: str) -> List[Dict[s
     return out
 
 
-def _link_with_fallback(dst: Path, src: Path) -> None:
+def _link_strict(dst: Path, src: Path) -> None:
     if dst.exists():
         return
     try:
         dst.symlink_to(src)
         return
     except OSError:
-        try:
-            dst.hardlink_to(src)
-            return
-        except OSError:
-            raise RuntimeError(f"Failed to link {src} -> {dst}")
+        raise RuntimeError(f"Failed to symlink {src} -> {dst}")
 
 
 def _mirror_depthpro_prefix(
@@ -176,7 +172,7 @@ def _mirror_depthpro_prefix(
                 continue
             for src in base_dir.glob(pattern):
                 dst = src.with_name(src.name.replace(f"{old_prefix}_", f"{new_prefix}_", 1))
-                _link_with_fallback(dst, src)
+                _link_strict(dst, src)
 
 
 def _write_json(path: Path, payload: Any) -> None:

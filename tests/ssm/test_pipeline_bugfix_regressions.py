@@ -133,3 +133,13 @@ def test_curves_out_requires_single_sequence_manifest(tmp_path: Path) -> None:
     )
     assert proc.returncode != 0
     assert "--curves-out requires a manifest with exactly one sequence." in proc.stderr
+
+
+def test_eval_resolve_checkpoint_does_not_fallback_to_parent_latest(tmp_path: Path) -> None:
+    ckpt_dir = tmp_path / "checkpoints"
+    ckpt_dir.mkdir(parents=True, exist_ok=True)
+    torch.save({"model": {}}, ckpt_dir / "ssm_refiner_epoch_001.pt")
+    missing = ckpt_dir / "ssm_refiner_epoch_999.pt"
+
+    with pytest.raises(SystemExit, match="Checkpoint not found"):
+        _EVAL_SCRIPT._resolve_checkpoint(missing)  # noqa: SLF001

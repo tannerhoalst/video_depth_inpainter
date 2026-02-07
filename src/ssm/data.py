@@ -286,9 +286,6 @@ class SSMClipDataset(Dataset):
             "r_warp_raw_low": r_warp_raw_low_t,
             "r_warp_feat": r_warp_feat_t,
             "r_warp_feat_low": r_warp_feat_low_t,
-            # Backward-compatible aliases.
-            "r_warp": r_warp_feat_t,
-            "r_warp_low": r_warp_feat_low_t,
             "index_start": torch.tensor(start, dtype=torch.int32),
         }
         if self.u_scale is not None:
@@ -370,17 +367,13 @@ class SSMClipDataset(Dataset):
         name: str,
         idx: int,
         *,
-        aliases: Tuple[str, ...] = (),
         required: bool = True,
     ) -> Optional[np.ndarray]:
-        names = (name,) + tuple(aliases)
-        for key in names:
-            path = self.conf_dir / f"{self.cfg.confidence_prefix}_{key}_{idx:06d}.npy"
-            if path.exists():
-                return np.load(path).astype(np.float32)
+        path = self.conf_dir / f"{self.cfg.confidence_prefix}_{name}_{idx:06d}.npy"
+        if path.exists():
+            return np.load(path).astype(np.float32)
         if required:
-            tried = ", ".join(str(self.conf_dir / f"{self.cfg.confidence_prefix}_{k}_{idx:06d}.npy") for k in names)
-            raise FileNotFoundError(f"Missing confidence map(s): {tried}")
+            raise FileNotFoundError(f"Missing confidence map: {path}")
         return None
 
     def _load_confidence_bundle(
@@ -388,26 +381,10 @@ class SSMClipDataset(Dataset):
         idx: int,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         c_depth = self._load_conf_array("c_depth", idx, required=True)
-        c_covis = self._load_conf_array("c_covis", idx, required=False)
-        b_covis = self._load_conf_array("b_covis", idx, aliases=("covis_boundary",), required=False)
+        c_covis = self._load_conf_array("c_covis", idx, required=True)
+        b_covis = self._load_conf_array("b_covis", idx, required=True)
         c_covis_sharp_pre = self._load_conf_array("c_covis_sharp", idx, required=False)
         e_u = self._load_conf_array("e_u", idx, required=True)
-
-        if c_covis is None:
-            if (
-                c_covis_sharp_pre is not None
-                and b_covis is None
-                and self.runtime_conf_calibration is None
-            ):
-                c_covis = c_covis_sharp_pre
-                b_covis = np.zeros_like(c_covis, dtype=np.float32)
-            else:
-                raise FileNotFoundError(
-                    f"Missing c_covis for frame {idx}; required for calibrated covisibility sharpening."
-                )
-
-        if b_covis is None:
-            b_covis = np.zeros_like(c_covis, dtype=np.float32)
 
         if self.runtime_conf_calibration is not None:
             outputs = {
@@ -445,9 +422,6 @@ class SSMClipDataset(Dataset):
         if self.seq.depth_gt_dir is None:
             raise FileNotFoundError("depth_gt_dir is not set.")
         path = self.seq.depth_gt_dir / f"{idx:06d}.npy"
-        if not path.exists():
-            alt = self.seq.depth_gt_dir / f"{self.seq.prefix}_depth_{idx:06d}.npy"
-            path = alt if alt.exists() else path
         if not path.exists():
             raise FileNotFoundError(f"Missing GT depth at {path}")
         depth = _load_depth(path)
@@ -528,6 +502,14 @@ class SSMClipDataset(Dataset):
         if not self.cfg.compute_f_flicker:
             return torch.zeros_like(rho_seq)
         needs_compute = any(v is None for v in precomputed)
+        if self.cfg.use_precomputed_ssm and needs_compute:
+            missing = [ids[i] for i, v in enumerate(precomputed) if v is None]
+            preview = ", ".join(str(idx) for idx in missing[:8])
+            suffix = " ..." if len(missing) > 8 else ""
+            raise FileNotFoundError(
+                "use_precomputed_ssm=True requires complete precomputed f_flicker coverage; "
+                f"missing frame indices: {preview}{suffix}"
+            )
         computed = self._compute_f_flicker(rho_seq, c_covis) if needs_compute else None
         out = []
         for i, frame_idx in enumerate(ids):
@@ -550,40 +532,37 @@ class SSMClipDataset(Dataset):
             low = torch.zeros((rho_seq.shape[0], height_low, width_low), dtype=rho_seq.dtype)
             zero = torch.zeros_like(rho_seq)
             return zero, low, zero, low
-        # Compute only where both raw and gated precomputes are missing.
-        # If raw is missing but gated exists, we can safely fall back without geometry.
-        needs_compute = any(
-            precomputed_feat[i] is None and precomputed_raw[i] is None for i in range(len(ids))
-        )
-        height, width = rho_seq.shape[-2], rho_seq.shape[-1]
-        height_low, width_low = self._lowres_size(height, width)
-        r_warp_raw_full = torch.zeros_like(rho_seq)
-        r_warp_raw_low = None
         mode = str(self.cfg.r_warp_downsample).lower()
-        if needs_compute:
+        if self.cfg.use_precomputed_ssm:
+            missing_feat = [ids[i] for i in range(len(ids)) if precomputed_feat[i] is None]
+            missing_raw = [ids[i] for i in range(len(ids)) if precomputed_raw[i] is None]
+            if missing_feat or missing_raw:
+                missing = sorted(set(missing_feat + missing_raw))
+                preview = ", ".join(str(idx) for idx in missing[:8])
+                suffix = " ..." if len(missing) > 8 else ""
+                raise FileNotFoundError(
+                    "use_precomputed_ssm=True requires complete precomputed r_warp and r_warp_raw coverage; "
+                    f"missing frame indices: {preview}{suffix}"
+                )
+            r_warp_raw_full = torch.stack([precomputed_raw[i] for i in range(len(ids))], dim=0)
+            r_warp_raw_low = None
+        else:
             if self.K is None or self.poses is None:
                 raise FileNotFoundError("r_warp requires K.npy and poses.npy.")
+            height, width = rho_seq.shape[-2], rho_seq.shape[-1]
+            height_low, width_low = self._lowres_size(height, width)
             if mode == "bilinear":
                 r_warp_raw_low = self._compute_r_warp_low(ids, rho_seq, height_low, width_low)
                 r_warp_raw_full = self._resize_hw(r_warp_raw_low, (height, width))
             else:
                 r_warp_raw_full = self._compute_r_warp_full(ids, rho_seq)
+                r_warp_raw_low = None
 
-        if precomputed_raw:
-            out_raw = []
-            for i in range(len(ids)):
-                if precomputed_raw[i] is not None:
-                    out_raw.append(precomputed_raw[i])
-                elif precomputed_feat and precomputed_feat[i] is not None:
-                    # Fallback for older precomputes that only store gated r_warp.
-                    out_raw.append(precomputed_feat[i])
-                else:
-                    out_raw.append(r_warp_raw_full[i])
-            r_warp_raw_full = torch.stack(out_raw, dim=0)
-            r_warp_raw_low = None
+        height, width = rho_seq.shape[-2], rho_seq.shape[-1]
+        height_low, width_low = self._lowres_size(height, width)
         if r_warp_raw_low is None:
             r_warp_raw_low = self._downsample_r_warp(r_warp_raw_full, height_low, width_low)
-        if mode == "multiscale" and needs_compute:
+        if mode == "multiscale" and not self.cfg.use_precomputed_ssm:
             r_warp_low_alt = self._compute_r_warp_low(ids, rho_seq, height_low, width_low)
             r_warp_raw_low = torch.maximum(r_warp_raw_low, r_warp_low_alt)
             r_warp_raw_full = self._resize_hw(r_warp_raw_low, (height, width))
@@ -591,16 +570,6 @@ class SSMClipDataset(Dataset):
         r_warp_feat_full = self._apply_covis_gate(r_warp_raw_full, c_covis)
         c_covis_low = self._resize_hw(c_covis, (height_low, width_low))
         r_warp_feat_low = self._apply_covis_gate(r_warp_raw_low, c_covis_low)
-
-        if precomputed_feat:
-            out_feat = []
-            for i in range(len(ids)):
-                if precomputed_feat[i] is not None:
-                    out_feat.append(precomputed_feat[i])
-                else:
-                    out_feat.append(r_warp_feat_full[i])
-            r_warp_feat_full = torch.stack(out_feat, dim=0)
-            r_warp_feat_low = self._downsample_r_warp(r_warp_feat_full, height_low, width_low)
 
         return r_warp_raw_full, r_warp_raw_low, r_warp_feat_full, r_warp_feat_low
 
@@ -804,8 +773,10 @@ class SSMStreamingDataset(SSMClipDataset):
             if cfg.compute_r_warp:
                 feat_path = self.ssm_dir / f"{prefix}_r_warp_{idx:06d}.npy"
                 raw_path = self.ssm_dir / f"{prefix}_r_warp_raw_{idx:06d}.npy"
-                if not feat_path.exists() and not raw_path.exists():
-                    missing.append(f"{feat_path} (or {raw_path})")
+                if not raw_path.exists():
+                    missing.append(str(raw_path))
+                if not feat_path.exists():
+                    missing.append(str(feat_path))
             if len(missing) >= 8:
                 break
         if missing:

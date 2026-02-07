@@ -182,37 +182,15 @@ def _normalize_err_u(err_u: Optional[Tensor], u_scale: Optional[Tensor]) -> Opti
 
 
 def _split_m_prev(m_prev: Tensor) -> Tuple[Tensor, Tensor, Tensor]:
-    if m_prev.ndim != 5:
-        raise ValueError("Expected M_prev shaped (B,T,3,H,W) or (B,T,H,W,3).")
-    c_first = 3 <= int(m_prev.shape[2]) <= 8
-    c_last = 3 <= int(m_prev.shape[-1]) <= 8
-    if c_first and not c_last:
-        u = m_prev[:, :, 0]
-        v = m_prev[:, :, 1]
-        vflag = m_prev[:, :, 2]
-        return u, v, vflag
-    if c_last and not c_first:
-        u = m_prev[..., 0]
-        v = m_prev[..., 1]
-        vflag = m_prev[..., 2]
-        return u, v, vflag
-    if c_first and c_last:
-        # Ambiguous tiny shapes (e.g., H/W <= 8): prefer explicit channel=3 hints.
-        if int(m_prev.shape[2]) == 3 and int(m_prev.shape[-1]) != 3:
-            u = m_prev[:, :, 0]
-            v = m_prev[:, :, 1]
-            vflag = m_prev[:, :, 2]
-            return u, v, vflag
-        if int(m_prev.shape[-1]) == 3 and int(m_prev.shape[2]) != 3:
-            u = m_prev[..., 0]
-            v = m_prev[..., 1]
-            vflag = m_prev[..., 2]
-            return u, v, vflag
+    if m_prev.ndim != 5 or int(m_prev.shape[2]) != 3:
         raise ValueError(
-            "Ambiguous M_prev layout; cannot disambiguate channel-first vs channel-last "
-            f"for shape {tuple(m_prev.shape)}."
+            "Expected M_prev shaped (B,T,3,H,W) with channel-first layout; "
+            f"got {tuple(m_prev.shape)}."
         )
-    raise ValueError(f"Unexpected M_prev shape {m_prev.shape}.")
+    u = m_prev[:, :, 0]
+    v = m_prev[:, :, 1]
+    vflag = m_prev[:, :, 2]
+    return u, v, vflag
 
 
 def _sample_prev_map(value_prev: Tensor, m_prev: Tensor) -> Tuple[Tensor, Tensor]:

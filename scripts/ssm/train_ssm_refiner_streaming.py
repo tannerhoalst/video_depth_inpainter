@@ -90,7 +90,7 @@ _DEFAULTS = {
     "curriculum_temporal_epochs": 4,
     "checkpoint_metric": "temporal_stability_mc",
     "eval_every": 1,
-    "resume": True,
+    "resume": False,
     "resume_checkpoint": None,
 }
 
@@ -626,6 +626,7 @@ def _validate_state_controls(
     state_decay: float,
     state_decay_interval: int,
     state_reset_interval: int,
+    keyframe_interval: Optional[int] = None,
 ) -> None:
     if not (0.0 <= float(state_decay) <= 1.0):
         raise ValueError(f"state_decay must be in [0, 1], got {state_decay}.")
@@ -633,6 +634,8 @@ def _validate_state_controls(
         raise ValueError(f"state_decay_interval must be >= 0, got {state_decay_interval}.")
     if int(state_reset_interval) < 0:
         raise ValueError(f"state_reset_interval must be >= 0, got {state_reset_interval}.")
+    if keyframe_interval is not None and int(keyframe_interval) < 0:
+        raise ValueError(f"keyframe_interval must be >= 0, got {keyframe_interval}.")
 
 
 def _next_boundary(start: int, end: int, interval: int) -> int:
@@ -677,6 +680,7 @@ def _evaluate_temporal_stability_mc(
         state_decay=float(args.state_decay),
         state_decay_interval=int(args.state_decay_interval),
         state_reset_interval=int(args.state_reset_interval),
+        keyframe_interval=int(args.keyframe_interval),
     )
     model.eval()
     seq_scores: List[float] = []
@@ -848,6 +852,7 @@ def main() -> None:
         state_decay=float(args.state_decay),
         state_decay_interval=int(args.state_decay_interval),
         state_reset_interval=int(args.state_reset_interval),
+        keyframe_interval=int(args.keyframe_interval),
     )
     random.seed(args.seed)
     np.random.seed(args.seed)

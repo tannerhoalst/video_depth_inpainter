@@ -44,6 +44,7 @@ def refine_sequence(
     *,
     c_final: Optional[Tensor] = None,
     ssm_state: Optional[Sequence[Any]] = None,
+    start_frame_idx: int = 0,
 ) -> Tuple[Tensor, Optional[Sequence[Any]]]:
     return refine_sequence_streaming(
         model,
@@ -51,6 +52,7 @@ def refine_sequence(
         cfg,
         c_final=c_final,
         ssm_state=ssm_state,
+        start_frame_idx=start_frame_idx,
     )
 
 
@@ -107,11 +109,14 @@ def refine_sequence_streaming(
     *,
     c_final: Optional[Tensor] = None,
     ssm_state: Optional[Sequence[Any]] = None,
+    start_frame_idx: int = 0,
 ) -> Tuple[Tensor, Optional[Sequence[Any]]]:
-    if cfg.keyframe_interval <= 0:
-        raise ValueError("keyframe_interval must be > 0 (fixed Stage-1 schedule).")
+    if cfg.keyframe_interval < 0:
+        raise ValueError("keyframe_interval must be >= 0.")
     if cfg.state_decay_interval < 0:
         raise ValueError("state_decay_interval must be >= 0.")
+    if cfg.state_reset_interval < 0:
+        raise ValueError("state_reset_interval must be >= 0.")
     if not (0.0 <= cfg.state_decay <= 1.0):
         raise ValueError("state_decay must be in [0, 1].")
     was_training = model.training
@@ -143,32 +148,39 @@ def refine_sequence_streaming(
     try:
         outputs = []
         chunk_len = cfg.streaming_chunk_len if cfg.streaming_chunk_len > 0 else time
-        frame_idx = 0
+        cursor = 0
+        global_frame_idx = int(start_frame_idx)
         with torch.no_grad():
-            while frame_idx < time:
-                end_idx = min(frame_idx + chunk_len, time)
-                end_idx = _next_boundary(frame_idx, end_idx, cfg.state_decay_interval)
-                end_idx = _next_boundary(frame_idx, end_idx, cfg.state_reset_interval)
-                chunk_inputs = inputs.slice_time(frame_idx, end_idx)
+            while cursor < time:
+                global_start = global_frame_idx
+                global_end = min(global_start + chunk_len, int(start_frame_idx) + time)
+                global_end = _next_boundary(global_start, global_end, cfg.state_decay_interval)
+                global_end = _next_boundary(global_start, global_end, cfg.state_reset_interval)
+                end_idx = global_end - int(start_frame_idx)
+                chunk_inputs = inputs.slice_time(cursor, end_idx)
                 out, ssm_state = model.forward_streaming(chunk_inputs, ssm_state)
                 rho_chunk = out.rho_final
                 if cfg.keyframe_interval > 0:
-                    first_k = ((frame_idx + cfg.keyframe_interval - 1) // cfg.keyframe_interval) * cfg.keyframe_interval
-                    for k in range(first_k, end_idx, cfg.keyframe_interval):
-                        rel = k - frame_idx
-                        c_value = c_final[:, k] if c_final is not None else None
+                    first_k = (
+                        (global_start + cfg.keyframe_interval - 1) // cfg.keyframe_interval
+                    ) * cfg.keyframe_interval
+                    for k in range(first_k, global_end, cfg.keyframe_interval):
+                        rel = k - global_start
+                        k_local = k - int(start_frame_idx)
+                        c_value = c_final[:, k_local] if c_final is not None else None
                         w = _keyframe_mix_weight(cfg, rho_chunk[:, rel], c_value)
-                        rho_chunk[:, rel] = rho_chunk[:, rel] * (1.0 - w) + rho_pro[:, k] * w
+                        rho_chunk[:, rel] = rho_chunk[:, rel] * (1.0 - w) + rho_pro[:, k_local] * w
                 outputs.append(rho_chunk)
-                frame_idx = end_idx
-                if cfg.state_reset_interval > 0 and frame_idx % cfg.state_reset_interval == 0:
+                cursor = end_idx
+                global_frame_idx = int(start_frame_idx) + cursor
+                if cfg.state_reset_interval > 0 and global_frame_idx % cfg.state_reset_interval == 0:
                     ssm_state = _init_streaming_state(
                         model, inputs, device=rho_pro.device, dtype=rho_pro.dtype
                     )
                 elif (
                     cfg.state_decay_interval > 0
                     and cfg.state_decay > 0.0
-                    and frame_idx % cfg.state_decay_interval == 0
+                    and global_frame_idx % cfg.state_decay_interval == 0
                 ):
                     _decay_streaming_state(ssm_state, cfg.state_decay)
         return torch.cat(outputs, dim=1), ssm_state

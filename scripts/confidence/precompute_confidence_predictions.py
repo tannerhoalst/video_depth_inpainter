@@ -102,8 +102,7 @@ def _load_calibration(path: Optional[Path], eu_log_eps: float) -> Dict[str, obje
     if path is None:
         return {"eu_log_eps": eu_log_eps}
     if not path.exists():
-        print(f"Calibration not found: {path}. Using default EU conversion.")
-        return {"eu_log_eps": eu_log_eps}
+        raise FileNotFoundError(f"Calibration file not found: {path}")
     calib = json.loads(path.read_text())
     if "eu_log_eps" not in calib:
         calib["eu_log_eps"] = eu_log_eps
@@ -286,8 +285,8 @@ def parse_args() -> argparse.Namespace:
     )
     p.add_argument(
         "--calibration",
-        type=Path,
-        default=Path("calibrations/confidence.json"),
+        type=str,
+        default="calibrations/confidence.json",
         help="Calibration JSON (set to empty to disable).",
     )
     p.add_argument("--device", type=str, default="cuda" if torch.cuda.is_available() else "cpu")
@@ -335,7 +334,8 @@ def main() -> None:
     model.load_state_dict(ckpt["model"], strict=True)
     model.eval()
 
-    calib_path = args.calibration if args.calibration and str(args.calibration) else None
+    calib_raw = str(args.calibration).strip() if args.calibration is not None else ""
+    calib_path = Path(calib_raw) if calib_raw else None
     calib = _load_calibration(calib_path, args.eu_log_eps)
 
     sequences = _iter_sequences(args)

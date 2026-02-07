@@ -19,7 +19,7 @@ _DEFAULTS = {
     "compute_r_warp": False,
     "compute_f_flicker": False,
     "compute_c_final": False,
-    "save_r_warp_raw": False,
+    "save_r_warp_raw": True,
     "occlusion_tol": 0.01,
     "min_depth": 1e-4,
     "camera_forward_neg_z": False,

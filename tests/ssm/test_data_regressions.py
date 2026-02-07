@@ -1,7 +1,10 @@
 from pathlib import Path
 
 import numpy as np
+import pytest
 from PIL import Image
+import torch
+from torch.nn import functional as F
 
 from ssm import SSMClipDataset, SSMClipDatasetConfig, SSMSequence
 
@@ -25,11 +28,11 @@ def _write_minimal_frame_tree(root: Path) -> None:
     np.save(root / "confidence" / "labels" / "mono_e_u_000000.npy", np.zeros((4, 4), dtype=np.float32))
     np.save(root / "confidence" / "meta" / "mono_u_scale.npy", np.array([1.0], dtype=np.float32))
 
-    # Simulate old precompute layout: r_warp exists but r_warp_raw is missing.
+    # Intentionally incomplete precompute layout: r_warp exists but r_warp_raw is missing.
     np.save(root / "ssm" / "mono_r_warp_000000.npy", np.zeros((4, 4), dtype=np.float32))
 
 
-def test_missing_r_warp_raw_falls_back_to_precomputed_gated_without_geometry(tmp_path: Path):
+def test_missing_r_warp_raw_raises_in_strict_precomputed_mode(tmp_path: Path):
     _write_minimal_frame_tree(tmp_path)
 
     seq = SSMSequence(
@@ -50,7 +53,72 @@ def test_missing_r_warp_raw_falls_back_to_precomputed_gated_without_geometry(tmp
         use_precomputed_ssm=True,
     )
 
+    with pytest.raises(FileNotFoundError, match="complete precomputed r_warp and r_warp_raw coverage"):
+        _ = SSMClipDataset(seq, cfg)[0]
+
+
+def test_non_precomputed_r_warp_feature_low_matches_raw_gate(tmp_path: Path) -> None:
+    (tmp_path / "image").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "depthpro" / "invdepth").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "confidence" / "labels").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "confidence" / "meta").mkdir(parents=True, exist_ok=True)
+
+    for idx in range(3):
+        Image.fromarray(np.zeros((8, 8, 3), dtype=np.uint8)).save(tmp_path / "image" / f"{idx:06d}.png")
+        np.save(
+            tmp_path / "depthpro" / "invdepth" / f"mono_invdepth_{idx:06d}.npy",
+            np.full((8, 8), 1.0 + 0.01 * idx, dtype=np.float32),
+        )
+        np.save(
+            tmp_path / "confidence" / "labels" / f"mono_c_depth_{idx:06d}.npy",
+            np.ones((8, 8), dtype=np.float32),
+        )
+        covis = np.linspace(0.0, 1.0, 64, dtype=np.float32).reshape(8, 8)
+        np.save(tmp_path / "confidence" / "labels" / f"mono_c_covis_{idx:06d}.npy", covis)
+        np.save(
+            tmp_path / "confidence" / "labels" / f"mono_b_covis_{idx:06d}.npy",
+            np.zeros((8, 8), dtype=np.float32),
+        )
+        np.save(
+            tmp_path / "confidence" / "labels" / f"mono_e_u_{idx:06d}.npy",
+            np.zeros((8, 8), dtype=np.float32),
+        )
+
+    np.save(tmp_path / "confidence" / "meta" / "mono_u_scale.npy", np.array([1.0], dtype=np.float32))
+    np.save(
+        tmp_path / "K.npy",
+        np.array([[4.0, 0.0, 3.5], [0.0, 4.0, 3.5], [0.0, 0.0, 1.0]], dtype=np.float32),
+    )
+    poses = np.repeat(np.eye(4, dtype=np.float32)[None], 3, axis=0)
+    poses[:, 0, 3] = np.array([0.0, 0.01, 0.02], dtype=np.float32)
+    np.save(tmp_path / "poses.npy", poses)
+
+    seq = SSMSequence(
+        name="seq0",
+        rgb_dir=tmp_path / "image",
+        depthpro_dir=tmp_path / "depthpro",
+        confidence_dir=tmp_path / "confidence",
+        K_path=tmp_path / "K.npy",
+        poses_path=tmp_path / "poses.npy",
+        prefix="mono",
+    )
+    cfg = SSMClipDatasetConfig(
+        clip_len=3,
+        stride=1,
+        random_start=False,
+        include_depth_gt=False,
+        include_masks=False,
+        compute_f_flicker=False,
+        use_precomputed_ssm=False,
+        r_warp_lowres_factor=2,
+        r_warp_downsample="bilinear",
+    )
     sample = SSMClipDataset(seq, cfg)[0]
-    assert "r_warp_raw" in sample
-    assert sample["r_warp_raw"].shape[-2:] == (4, 4)
-    assert float(sample["r_warp_raw"].abs().max().item()) == 0.0
+
+    conf_covis = sample["conf_covis"]
+    low_size = sample["r_warp_raw_low"].shape[-2:]
+    covis_low = F.interpolate(conf_covis.unsqueeze(1), size=low_size, mode="bilinear", align_corners=False).squeeze(1)
+    covis_prev_low = torch.zeros_like(covis_low)
+    covis_prev_low[1:] = covis_low[:-1]
+    expected = sample["r_warp_raw_low"] * covis_prev_low
+    torch.testing.assert_close(sample["r_warp_feat_low"], expected, rtol=0.0, atol=0.0)

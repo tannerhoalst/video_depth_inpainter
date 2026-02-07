@@ -40,9 +40,6 @@ class SSMInputs:
     r_warp_feat_low: Optional[torch.Tensor] = None
     r_warp_raw: Optional[torch.Tensor] = None
     r_warp_raw_low: Optional[torch.Tensor] = None
-    # Backward-compatible legacy aliases.
-    r_warp: Optional[torch.Tensor] = None
-    r_warp_low: Optional[torch.Tensor] = None
     u_scale: Optional[torch.Tensor] = None
 
     def slice_time(self, start: int, end: int) -> "SSMInputs":
@@ -65,8 +62,6 @@ class SSMInputs:
             r_warp_feat_low=_slice(self.r_warp_feat_low),
             r_warp_raw=_slice(self.r_warp_raw),
             r_warp_raw_low=_slice(self.r_warp_raw_low),
-            r_warp=_slice(self.r_warp),
-            r_warp_low=_slice(self.r_warp_low),
             u_scale=self.u_scale,
         )
 
@@ -578,18 +573,15 @@ class SSMRefiner(nn.Module):
         err_u_low = torch.clamp(err_u_low / (scale + 1e-8), 0.0, 1.0)
         f_flicker_low = self._normalize_clip(f_flicker_low, self.config.flicker_clip)
 
-        r_warp_feat_low_src = inputs.r_warp_feat_low if inputs.r_warp_feat_low is not None else inputs.r_warp_low
-        r_warp_feat_src = inputs.r_warp_feat if inputs.r_warp_feat is not None else inputs.r_warp
-
-        if r_warp_feat_low_src is not None:
-            r_warp_low = self._ensure_5d(r_warp_feat_low_src)
+        if inputs.r_warp_feat_low is not None:
+            r_warp_low = self._ensure_5d(inputs.r_warp_feat_low)
             if (r_warp_low.shape[-2], r_warp_low.shape[-1]) != (height_low, width_low):
                 r_warp_low = self._resize_tensor(r_warp_low, (height_low, width_low))
-        elif r_warp_feat_src is None:
+        elif inputs.r_warp_feat is None:
             r_warp_low = torch.zeros_like(rho_low)
         else:
             r_warp_low = self._resize_tensor(
-                self._ensure_5d(r_warp_feat_src), (height_low, width_low)
+                self._ensure_5d(inputs.r_warp_feat), (height_low, width_low)
             )
 
         luma_full = self._build_luma_full(inputs, height, width)

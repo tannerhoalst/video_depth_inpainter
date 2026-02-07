@@ -18,7 +18,7 @@ class PrecomputeSSMInputsConfig:
     compute_r_warp: bool = False
     compute_f_flicker: bool = False
     compute_c_final: bool = False
-    save_r_warp_raw: bool = False
+    save_r_warp_raw: bool = True
     occlusion_tol: float = 0.01
     min_depth: float = 1e-4
     camera_forward_neg_z: bool = False
@@ -154,6 +154,8 @@ def precompute_sequence(seq_dir: Path, cfg: PrecomputeSSMInputsConfig) -> Path:
         raise SystemExit(f"Missing {depthpro_dir}")
     if not conf_dir.exists():
         raise SystemExit(f"Missing {conf_dir}")
+    if cfg.compute_r_warp and not cfg.save_r_warp_raw:
+        raise ValueError("compute_r_warp requires save_r_warp_raw=True for strict SSM format.")
 
     out_dir = cfg.out_dir or (seq_dir / "ssm")
     out_dir.mkdir(parents=True, exist_ok=True)

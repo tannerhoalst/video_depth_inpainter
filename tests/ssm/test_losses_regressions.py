@@ -1,19 +1,20 @@
+import pytest
 import torch
 
 from ssm.losses import SSMLossConfig, _split_m_prev, compute_supervised_losses
 
 
-def test_split_m_prev_supports_channel_first_and_last():
+def test_split_m_prev_requires_channel_first_layout():
     torch.manual_seed(0)
     m_prev_cf = torch.randn(2, 4, 3, 5, 6)
     u_cf, v_cf, vflag_cf = _split_m_prev(m_prev_cf)
+    assert u_cf.shape == (2, 4, 5, 6)
+    assert v_cf.shape == (2, 4, 5, 6)
+    assert vflag_cf.shape == (2, 4, 5, 6)
 
     m_prev_cl = m_prev_cf.permute(0, 1, 3, 4, 2).contiguous()
-    u_cl, v_cl, vflag_cl = _split_m_prev(m_prev_cl)
-
-    torch.testing.assert_close(u_cf, u_cl, rtol=0.0, atol=0.0)
-    torch.testing.assert_close(v_cf, v_cl, rtol=0.0, atol=0.0)
-    torch.testing.assert_close(vflag_cf, vflag_cl, rtol=0.0, atol=0.0)
+    with pytest.raises(ValueError, match="channel-first layout"):
+        _split_m_prev(m_prev_cl)
 
 
 def test_compute_supervised_losses_skips_zero_weight_terms():
@@ -69,4 +70,3 @@ def test_compute_supervised_losses_skips_zero_weight_terms():
     assert losses["edge_align"].item() == 0.0
     assert losses["edge_static"].item() == 0.0
     assert losses["static"].item() == 0.0
-
