@@ -1010,40 +1010,39 @@ def main() -> None:
             return {k: v.detach() for k, v in losses.items()}, state
 
         time = batch["rho_pro"].shape[1]
-        total_losses: Dict[str, torch.Tensor] = {}
+        batch = _move_batch_to_device(batch, device)
+        rho_chunks: List[torch.Tensor] = []
+        delta_chunks: List[torch.Tensor] = []
         for start in range(0, time, args.chunk_len):
             end = min(time, start + args.chunk_len)
-            weight = float(end - start) / max(1, time)
             state = _maybe_state_dropout(state, args.state_dropout_prob)
             chunk = _slice_batch_time(batch, start, end)
-            chunk = _move_batch_to_device(chunk, device)
             with autocast_ctx:
                 inputs = build_inputs_from_batch(chunk)
                 out, state = model.forward_streaming(inputs, state)
-                losses = compute_losses_with_cfg(
-                    rho_final=out.rho_final,
-                    delta_rho_up=out.delta_rho_up,
-                    batch=chunk,
-                    loss_cfg=loss_cfg,
-                )
-                total = losses["total"] * weight
-            if scaler is not None and use_amp and amp_dtype == torch.float16:
-                scaler.scale(total).backward()
-            else:
-                total.backward()
+                rho_chunks.append(out.rho_final)
+                delta_chunks.append(out.delta_rho_up)
             state = _detach_state(state)
-            for key, value in losses.items():
-                if key in total_losses:
-                    total_losses[key] = total_losses[key] + value.detach() * weight
-                else:
-                    total_losses[key] = value.detach() * weight
+
+        with autocast_ctx:
+            losses = compute_losses_with_cfg(
+                rho_final=torch.cat(rho_chunks, dim=1),
+                delta_rho_up=torch.cat(delta_chunks, dim=1),
+                batch=batch,
+                loss_cfg=loss_cfg,
+            )
+            total = losses["total"]
+        if scaler is not None and use_amp and amp_dtype == torch.float16:
+            scaler.scale(total).backward()
+        else:
+            total.backward()
 
         if scaler is not None and use_amp and amp_dtype == torch.float16:
             scaler.step(optimizer)
             scaler.update()
         else:
             optimizer.step()
-        return total_losses, state
+        return {k: v.detach() for k, v in losses.items()}, state
 
     def train_window(batch: Dict[str, torch.Tensor], state, loss_cfg: SSMLossConfig):
         return train_window_ssm_state(batch, state, loss_cfg)
@@ -1093,6 +1092,11 @@ def main() -> None:
             last_seq_id = seq_id
 
             losses, state = train_window(batch, state, epoch_loss_cfg)
+            end_idx = int(batch["index_start"].view(-1)[0].item()) + int(batch["rho_pro"].shape[1])
+            if int(args.state_reset_interval) > 0 and end_idx % int(args.state_reset_interval) == 0:
+                state = None
+            elif int(args.state_decay_interval) > 0 and end_idx % int(args.state_decay_interval) == 0:
+                _decay_streaming_state(state, float(args.state_decay))
             for k, v in losses.items():
                 running[k] = running.get(k, 0.0) + float(v.detach().cpu())
             if step % 5 == 0 or step == len(loader):

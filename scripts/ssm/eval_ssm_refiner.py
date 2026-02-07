@@ -144,14 +144,18 @@ def _count_rgb_frames(rgb_dir: Path) -> int:
 
 
 def _has_full_precomputed_r_warp(seq: SSMSequence) -> bool:
-    if seq.ssm_dir is None or not seq.ssm_dir.exists():
+    ssm_dir = seq.ssm_dir
+    if ssm_dir is None:
+        inferred = seq.depthpro_dir.parent / "ssm"
+        ssm_dir = inferred if inferred.exists() else None
+    if ssm_dir is None or not ssm_dir.exists():
         return False
     frame_count = _count_rgb_frames(seq.rgb_dir)
     if frame_count <= 0:
         return False
     for idx in range(frame_count):
-        feat = seq.ssm_dir / f"{seq.prefix}_r_warp_{idx:06d}.npy"
-        raw = seq.ssm_dir / f"{seq.prefix}_r_warp_raw_{idx:06d}.npy"
+        feat = ssm_dir / f"{seq.prefix}_r_warp_{idx:06d}.npy"
+        raw = ssm_dir / f"{seq.prefix}_r_warp_raw_{idx:06d}.npy"
         if not feat.exists() and not raw.exists():
             return False
     return True

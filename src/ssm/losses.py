@@ -305,6 +305,7 @@ def loss_temp(
     poses: Optional[Tensor],
     K: Optional[Tensor],
     m_covis_prev: Optional[Tensor],
+    m_gt: Optional[Tensor],
     cfg: SSMLossConfig,
 ) -> Tensor:
     if rho_final.shape[1] < 2:
@@ -322,6 +323,8 @@ def loss_temp(
         w_temp = torch.ones_like(diff)
     else:
         w_temp = m_covis_prev
+    if m_gt is not None:
+        w_temp = w_temp * m_gt
     diff = diff[:, 1:]
     w_temp = w_temp[:, 1:]
     return _masked_mean(diff, w_temp)
@@ -522,7 +525,7 @@ def compute_supervised_losses(
     losses: Dict[str, Tensor] = {}
     losses["gt"] = loss_gt(rho_final, rho_gt, m_gt, cfg)
     if cfg.lambda_temp > 0:
-        losses["temp"] = loss_temp(rho_final, rho_gt, depth_gt, poses, K, m_covis_prev, cfg)
+        losses["temp"] = loss_temp(rho_final, rho_gt, depth_gt, poses, K, m_covis_prev, m_gt, cfg)
     else:
         losses["temp"] = rho_final.new_tensor(0.0)
     if cfg.lambda_flicker > 0:

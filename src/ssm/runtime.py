@@ -108,8 +108,10 @@ def refine_sequence_streaming(
 ) -> Tuple[Tensor, Optional[Sequence[Any]]]:
     if cfg.keyframe_interval <= 0:
         raise ValueError("keyframe_interval must be > 0 (fixed Stage-1 schedule).")
-    if cfg.state_decay_interval <= 0 or cfg.state_decay <= 0.0:
-        raise ValueError("state decay schedule is fixed and must be enabled (interval > 0, decay > 0).")
+    if cfg.state_decay_interval < 0:
+        raise ValueError("state_decay_interval must be >= 0.")
+    if cfg.state_decay < 0.0:
+        raise ValueError("state_decay must be >= 0.")
     was_training = model.training
     model.eval()
     rho_pro = inputs.rho_pro
@@ -161,7 +163,11 @@ def refine_sequence_streaming(
                     ssm_state = _init_streaming_state(
                         model, inputs, device=rho_pro.device, dtype=rho_pro.dtype
                     )
-                elif cfg.state_decay_interval > 0 and frame_idx % cfg.state_decay_interval == 0:
+                elif (
+                    cfg.state_decay_interval > 0
+                    and cfg.state_decay > 0.0
+                    and frame_idx % cfg.state_decay_interval == 0
+                ):
                     _decay_streaming_state(ssm_state, cfg.state_decay)
         return torch.cat(outputs, dim=1), ssm_state
     finally:
