@@ -55,9 +55,11 @@ _DEFAULTS = {
     "no_checkpoint_temporal": False,
     "low_res_factor": _MODEL_DEFAULTS.low_res_factor,
     "c_final_floor": _MODEL_DEFAULTS.c_final_floor,
+    "c_final_floor_max_clamp_fraction": 0.5,
     "confidence_subdir": "labels",
     "confidence_prefix": "mono",
     "confidence_calibration": None,
+    "calibrate_pred_eu": False,
     "covis_sharp_beta": 0.5,
     "prefer_precomputed_covis_sharp": False,
     "use_precomputed_ssm": False,
@@ -297,6 +299,7 @@ def _make_streaming_cfg(
         confidence_subdir=args.confidence_subdir,
         confidence_prefix=args.confidence_prefix,
         confidence_calibration=args.confidence_calibration,
+        calibrate_pred_eu=bool(args.calibrate_pred_eu),
         covis_sharp_beta=float(args.covis_sharp_beta),
         prefer_precomputed_covis_sharp=bool(args.prefer_precomputed_covis_sharp),
         use_precomputed_ssm=args.use_precomputed_ssm,
@@ -771,6 +774,33 @@ def _collect_cfinal_stats(
     }
 
 
+def _resolve_c_final_floor(
+    conf_depth: torch.Tensor,
+    conf_covis: torch.Tensor,
+    *,
+    requested_floor: float,
+    max_clamp_fraction: float,
+) -> Tuple[float, Dict[str, float]]:
+    floor = max(0.0, min(1.0, float(requested_floor)))
+    stats = _collect_cfinal_stats(conf_depth, conf_covis, floor=floor)
+    if floor <= 0.0:
+        return 0.0, stats
+
+    clamp_threshold = max(0.0, min(1.0, float(max_clamp_fraction)))
+    floor_frac = float(stats["c_final_floor_fraction"])
+    if floor_frac <= clamp_threshold:
+        return floor, stats
+
+    c_pre = torch.clamp(conf_depth * conf_covis, 0.0, 1.0)
+    flat_pre = c_pre.detach().reshape(-1).float()
+    relaxed_floor = _quantiles_linear_safe(flat_pre, (clamp_threshold,))[0]
+    if not np.isfinite(relaxed_floor):
+        relaxed_floor = 0.0
+    relaxed_floor = max(0.0, min(floor, float(relaxed_floor)))
+    relaxed_stats = _collect_cfinal_stats(conf_depth, conf_covis, floor=relaxed_floor)
+    return relaxed_floor, relaxed_stats
+
+
 def main() -> None:
     args = parse_args()
     _validate_checkpoint_metric(str(args.checkpoint_metric))
@@ -955,17 +985,21 @@ def main() -> None:
     loader = DataLoader(dataset, batch_size=batch_size, shuffle=False, num_workers=0)
 
     preview_sample = _add_batch_dim(datasets[0][0])
-    c_stats = _collect_cfinal_stats(
+    resolved_floor, c_stats = _resolve_c_final_floor(
         preview_sample["conf_depth"],
         preview_sample["conf_covis"],
-        floor=float(model_cfg.c_final_floor),
+        requested_floor=float(model_cfg.c_final_floor),
+        max_clamp_fraction=float(args.c_final_floor_max_clamp_fraction),
     )
-    print("Initial c_final stats: " + ", ".join(f"{k}={v:.4f}" for k, v in c_stats.items()))
-    if model_cfg.c_final_floor > 0.0 and c_stats["c_final_floor_fraction"] > 0.5:
+    if resolved_floor < float(model_cfg.c_final_floor):
         print(
-            "Warning: more than 50% of c_final is floor-clamped; "
-            "use SSM-domain confidence calibration to restore dynamic range."
+            "Warning: c_final floor is over-clamping in preview data; "
+            f"relaxing floor {float(model_cfg.c_final_floor):.4f} -> {resolved_floor:.4f} "
+            f"(max_clamp_fraction={float(args.c_final_floor_max_clamp_fraction):.2f})."
         )
+        model_cfg.c_final_floor = float(resolved_floor)
+        model.config.c_final_floor = float(resolved_floor)
+    print("Initial c_final stats: " + ", ".join(f"{k}={v:.4f}" for k, v in c_stats.items()))
 
     args.save_dir.mkdir(parents=True, exist_ok=True)
     if args.val_manifest is not None and not Path(args.val_manifest).exists():

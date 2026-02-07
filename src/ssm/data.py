@@ -45,6 +45,7 @@ class SSMClipDatasetConfig:
     confidence_subdir: str = "labels"
     confidence_prefix: str = "mono"
     confidence_calibration: Optional[Path] = None
+    calibrate_pred_eu: bool = False
     covis_sharp_beta: float = 0.5
     prefer_precomputed_covis_sharp: bool = False
     rho_diff_scale: float = 0.1
@@ -73,6 +74,7 @@ class SSMStreamingDatasetConfig:
     confidence_subdir: str = "labels"
     confidence_prefix: str = "mono"
     confidence_calibration: Optional[Path] = None
+    calibrate_pred_eu: bool = False
     covis_sharp_beta: float = 0.5
     prefer_precomputed_covis_sharp: bool = False
     rho_diff_scale: float = 0.1
@@ -120,6 +122,8 @@ def _to_tensor(arr: np.ndarray) -> torch.Tensor:
 class SSMClipDataset(Dataset):
     """Returns clips of consecutive frames with DepthPro + confidence inputs."""
 
+    _warned_pred_eu_skip_global = False
+
     def __init__(self, seq: SSMSequence, cfg: SSMClipDatasetConfig) -> None:
         self.seq = seq
         self.cfg = cfg
@@ -131,6 +135,7 @@ class SSMClipDataset(Dataset):
         self.conf_dir = seq.confidence_dir / cfg.confidence_subdir
         self.conf_calibration = self._load_conf_calibration(cfg.confidence_calibration)
         self.runtime_conf_calibration = self._resolve_runtime_conf_calibration()
+        self._is_pred_conf_subdir = str(cfg.confidence_subdir).strip().lower().startswith("pred")
         self.geometry_dir = seq.geometry_dir
         self.ssm_dir = self._resolve_ssm_dir(seq) if cfg.use_precomputed_ssm else None
         self.u_scale = self._load_u_scale()
@@ -320,23 +325,49 @@ class SSMClipDataset(Dataset):
         return payload
 
     def _resolve_runtime_conf_calibration(self) -> Optional[Dict[str, object]]:
-        """Prevent double calibration for precomputed prediction maps.
-
-        Confidence predictions stored in `confidence/pred` are already post-processed by
-        `scripts/confidence/precompute_confidence_predictions.py`, including E_u conversion
-        from log-space to linear-space. Re-applying calibration here would distort E_u and
-        collapse temporal loss weights.
-        """
-        if self.conf_calibration is None:
-            return None
-        subdir = str(self.cfg.confidence_subdir).strip().lower()
-        if subdir.startswith("pred"):
-            print(
-                "Warning: ignoring runtime confidence calibration for confidence_subdir='pred' "
-                "to avoid double calibration."
-            )
-            return None
         return self.conf_calibration
+
+    def _apply_runtime_conf_calibration(
+        self,
+        c_depth_t: torch.Tensor,
+        c_covis_t: torch.Tensor,
+        e_u_t: torch.Tensor,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        calib = self.runtime_conf_calibration
+        if calib is None:
+            return c_depth_t, c_covis_t, e_u_t
+
+        # `pred` maps are already post-processed by precompute; keep e_u unchanged by default.
+        if self._is_pred_conf_subdir and not bool(self.cfg.calibrate_pred_eu):
+            outputs = {
+                "c_depth": c_depth_t.unsqueeze(0).unsqueeze(0),
+                "c_covis": c_covis_t.unsqueeze(0).unsqueeze(0),
+            }
+            outputs = apply_calibration(outputs, calib)
+            if not SSMClipDataset._warned_pred_eu_skip_global:
+                print(
+                    "Warning: applying runtime calibration to c_depth/c_covis for "
+                    "confidence_subdir='pred' while keeping e_u unchanged. "
+                    "Set calibrate_pred_eu=true to recalibrate e_u as well."
+                )
+                SSMClipDataset._warned_pred_eu_skip_global = True
+            return (
+                outputs["c_depth"][0, 0].detach().to(dtype=torch.float32),
+                outputs["c_covis"][0, 0].detach().to(dtype=torch.float32),
+                e_u_t,
+            )
+
+        outputs = {
+            "c_depth": c_depth_t.unsqueeze(0).unsqueeze(0),
+            "c_covis": c_covis_t.unsqueeze(0).unsqueeze(0),
+            "e_u": e_u_t.unsqueeze(0).unsqueeze(0),
+        }
+        outputs = apply_calibration(outputs, calib)
+        return (
+            outputs["c_depth"][0, 0].detach().to(dtype=torch.float32),
+            outputs["c_covis"][0, 0].detach().to(dtype=torch.float32),
+            outputs["e_u"][0, 0].detach().to(dtype=torch.float32),
+        )
 
     def _load_conf_array(
         self,
@@ -367,16 +398,11 @@ class SSMClipDataset(Dataset):
         b_covis_t = _to_tensor(b_covis).float()
         e_u_t = _to_tensor(e_u).float()
 
-        if self.runtime_conf_calibration is not None:
-            outputs = {
-                "c_depth": c_depth_t.unsqueeze(0).unsqueeze(0),
-                "c_covis": c_covis_t.unsqueeze(0).unsqueeze(0),
-                "e_u": e_u_t.unsqueeze(0).unsqueeze(0),
-            }
-            outputs = apply_calibration(outputs, self.runtime_conf_calibration)
-            c_depth_t = outputs["c_depth"][0, 0].detach().to(dtype=torch.float32)
-            c_covis_t = outputs["c_covis"][0, 0].detach().to(dtype=torch.float32)
-            e_u_t = outputs["e_u"][0, 0].detach().to(dtype=torch.float32)
+        c_depth_t, c_covis_t, e_u_t = self._apply_runtime_conf_calibration(
+            c_depth_t,
+            c_covis_t,
+            e_u_t,
+        )
 
         if (
             self.cfg.prefer_precomputed_covis_sharp
@@ -748,6 +774,7 @@ class SSMStreamingDataset(SSMClipDataset):
             confidence_subdir=cfg.confidence_subdir,
             confidence_prefix=cfg.confidence_prefix,
             confidence_calibration=cfg.confidence_calibration,
+            calibrate_pred_eu=cfg.calibrate_pred_eu,
             covis_sharp_beta=cfg.covis_sharp_beta,
             prefer_precomputed_covis_sharp=cfg.prefer_precomputed_covis_sharp,
             rho_diff_scale=cfg.rho_diff_scale,

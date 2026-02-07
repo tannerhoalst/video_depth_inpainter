@@ -20,14 +20,16 @@ resume: false
 seed: 0
 confidence_subdir: pred
 confidence_prefix: mono
-# `pred` maps are already calibrated at precompute time; avoid double calibration in loader.
+# Runtime calibration on `pred` now safely recalibrates c_depth/c_covis only (e_u unchanged).
 confidence_calibration: null
+calibrate_pred_eu: false
 covis_sharp_beta: 0.2
 prefer_precomputed_covis_sharp: false
 # stride/low_res_factor: default 4 to match confidence low-res pack
 low_res_factor: 4
-# Higher confidence floor improves temporal coherence at modest MAE cost.
-c_final_floor: 0.3
+# Keep floor off by default to preserve confidence dynamic range.
+c_final_floor: 0.0
+c_final_floor_max_clamp_fraction: 0.5
 curriculum_enable: true
 curriculum_warmup_epochs: 4
 curriculum_temporal_epochs: 4

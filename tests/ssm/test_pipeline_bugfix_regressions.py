@@ -123,6 +123,21 @@ def test_train_restore_checkpoint_rejects_param_mismatch(tmp_path: Path) -> None
         )
 
 
+def test_train_relaxes_c_final_floor_when_floor_clamps_too_much() -> None:
+    conf_depth = torch.full((1, 2, 4, 4), 0.1)
+    conf_covis = torch.full((1, 2, 4, 4), 0.1)
+
+    resolved_floor, stats = _TRAIN_SCRIPT._resolve_c_final_floor(  # noqa: SLF001
+        conf_depth,
+        conf_covis,
+        requested_floor=0.3,
+        max_clamp_fraction=0.5,
+    )
+
+    assert resolved_floor < 0.3
+    assert stats["c_final_floor_fraction"] <= 0.5 + 1e-6
+
+
 def test_curves_out_requires_single_sequence_manifest(tmp_path: Path) -> None:
     manifest_path = tmp_path / "manifest.json"
     manifest_path.write_text(
