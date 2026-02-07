@@ -110,8 +110,8 @@ def refine_sequence_streaming(
         raise ValueError("keyframe_interval must be > 0 (fixed Stage-1 schedule).")
     if cfg.state_decay_interval < 0:
         raise ValueError("state_decay_interval must be >= 0.")
-    if cfg.state_decay < 0.0:
-        raise ValueError("state_decay must be >= 0.")
+    if not (0.0 <= cfg.state_decay <= 1.0):
+        raise ValueError("state_decay must be in [0, 1].")
     was_training = model.training
     model.eval()
     rho_pro = inputs.rho_pro

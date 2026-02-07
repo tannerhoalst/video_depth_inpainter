@@ -289,6 +289,20 @@ def _decay_streaming_state(state: Optional[Sequence[object]], decay: float) -> N
     _apply_state_decay(state, 1.0 - decay)
 
 
+def _validate_state_controls(
+    *,
+    state_decay: float,
+    state_decay_interval: int,
+    state_reset_interval: int,
+) -> None:
+    if not (0.0 <= float(state_decay) <= 1.0):
+        raise ValueError(f"state_decay must be in [0, 1], got {state_decay}.")
+    if int(state_decay_interval) < 0:
+        raise ValueError(f"state_decay_interval must be >= 0, got {state_decay_interval}.")
+    if int(state_reset_interval) < 0:
+        raise ValueError(f"state_reset_interval must be >= 0, got {state_reset_interval}.")
+
+
 def _next_boundary(start: int, end: int, interval: int) -> int:
     if interval <= 0:
         return end
@@ -1290,6 +1304,11 @@ def _evaluate_sequence(
 
 def main() -> None:
     args = parse_args()
+    _validate_state_controls(
+        state_decay=float(args.state_decay),
+        state_decay_interval=int(args.state_decay_interval),
+        state_reset_interval=int(args.state_reset_interval),
+    )
     if args.checkpoint is None:
         raise SystemExit("Provide --checkpoint (or set checkpoint in --config).")
     args.checkpoint = _resolve_checkpoint(args.checkpoint)

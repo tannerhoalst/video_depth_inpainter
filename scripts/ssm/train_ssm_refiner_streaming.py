@@ -11,7 +11,7 @@ import random
 import re
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple
 
 import numpy as np
 import torch
@@ -613,6 +613,48 @@ def _decay_streaming_state(state: Optional[Sequence[object]], decay: float) -> N
     _apply_state_decay(state, 1.0 - decay)
 
 
+def _validate_state_controls(
+    *,
+    state_decay: float,
+    state_decay_interval: int,
+    state_reset_interval: int,
+) -> None:
+    if not (0.0 <= float(state_decay) <= 1.0):
+        raise ValueError(f"state_decay must be in [0, 1], got {state_decay}.")
+    if int(state_decay_interval) < 0:
+        raise ValueError(f"state_decay_interval must be >= 0, got {state_decay_interval}.")
+    if int(state_reset_interval) < 0:
+        raise ValueError(f"state_reset_interval must be >= 0, got {state_reset_interval}.")
+
+
+def _next_boundary(start: int, end: int, interval: int) -> int:
+    if interval <= 0:
+        return end
+    next_idx = ((start // interval) + 1) * interval
+    return min(end, next_idx)
+
+
+def _iter_time_segments(
+    *,
+    start_idx: int,
+    time: int,
+    chunk_len: int,
+    state_decay_interval: int,
+    state_reset_interval: int,
+) -> Iterator[Tuple[int, int, int]]:
+    cursor = 0
+    base_chunk = max(1, int(chunk_len))
+    while cursor < time:
+        end = min(cursor + base_chunk, time)
+        global_start = start_idx + cursor
+        global_end = start_idx + end
+        global_end = _next_boundary(global_start, global_end, state_decay_interval)
+        global_end = _next_boundary(global_start, global_end, state_reset_interval)
+        end = global_end - start_idx
+        yield cursor, end, global_end
+        cursor = end
+
+
 def _evaluate_temporal_stability_mc(
     *,
     model: SSMRefiner,
@@ -623,9 +665,14 @@ def _evaluate_temporal_stability_mc(
 ) -> Optional[float]:
     if not sequences:
         return None
+    _validate_state_controls(
+        state_decay=float(args.state_decay),
+        state_decay_interval=int(args.state_decay_interval),
+        state_reset_interval=int(args.state_reset_interval),
+    )
     model.eval()
-    sum_mc = 0.0
-    denom_mc = 0.0
+    seq_scores: List[float] = []
+    seq_weights: List[float] = []
     runtime_cfg = SSMRuntimeConfig(
         keyframe_interval=int(args.keyframe_interval),
         keyframe_weight=float(args.keyframe_weight),
@@ -649,101 +696,120 @@ def _evaluate_temporal_stability_mc(
             prev_rho: Optional[torch.Tensor] = None
             prev_depth: Optional[torch.Tensor] = None
             prev_pose: Optional[torch.Tensor] = None
+            seq_num = 0.0
+            seq_den = 0.0
 
             for idx in range(len(dataset)):
                 batch = _add_batch_dim(dataset[idx])
                 batch = _move_batch_to_device(batch, device)
-                inputs = build_inputs_from_batch(batch)
-                out, state = model.forward_streaming(inputs, state)
-                state = _detach_state(state)
-
-                rho_pred = out.rho_final
-                if rho_pred.dim() == 5:
-                    rho_pred = rho_pred[:, :, 0]
                 start_idx = int(batch["index_start"].view(-1)[0].item())
-                end_idx = start_idx + int(rho_pred.shape[1])
+                time = int(batch["rho_pro"].shape[1])
+                chunk_len = runtime_cfg.streaming_chunk_len if runtime_cfg.streaming_chunk_len > 0 else time
+                for chunk_start, chunk_end, global_end in _iter_time_segments(
+                    start_idx=start_idx,
+                    time=time,
+                    chunk_len=chunk_len,
+                    state_decay_interval=int(runtime_cfg.state_decay_interval),
+                    state_reset_interval=int(runtime_cfg.state_reset_interval),
+                ):
+                    chunk = _slice_batch_time(batch, chunk_start, chunk_end)
+                    chunk_start_idx = start_idx + chunk_start
+                    chunk_end_idx = start_idx + chunk_end
+                    inputs = build_inputs_from_batch(chunk)
+                    out, state = model.forward_streaming(inputs, state)
+                    state = _detach_state(state)
 
-                if runtime_cfg.keyframe_interval > 0:
-                    rho_pro = batch["rho_pro"]
-                    if rho_pro.dim() == 5:
-                        rho_pro = rho_pro[:, :, 0]
-                    c_final = torch.clamp(batch["conf_depth"] * batch["conf_covis"], 0.0, 1.0)
-                    if model.config.c_final_floor > 0.0:
-                        c_floor = max(0.0, min(1.0, float(model.config.c_final_floor)))
-                        c_final = torch.clamp(c_final, min=c_floor, max=1.0)
-                    if c_final.dim() == 5:
-                        c_final = c_final[:, :, 0]
-                    first_k = (
-                        (start_idx + runtime_cfg.keyframe_interval - 1) // runtime_cfg.keyframe_interval
-                    ) * runtime_cfg.keyframe_interval
-                    for k in range(first_k, end_idx, runtime_cfg.keyframe_interval):
-                        rel = k - start_idx
-                        w = _keyframe_mix_weight(runtime_cfg, rho_pred[:, rel], c_final[:, rel])
-                        rho_pred[:, rel] = rho_pred[:, rel] * (1.0 - w) + rho_pro[:, rel] * w
+                    rho_pred = out.rho_final
+                    if rho_pred.dim() == 5:
+                        rho_pred = rho_pred[:, :, 0]
 
-                depth_gt = batch.get("depth_gt")
-                poses = batch.get("poses")
-                K = batch.get("K")
-                if depth_gt is None or poses is None or K is None:
-                    prev_rho = rho_pred[:, -1]
-                    prev_depth = None if depth_gt is None else depth_gt[:, -1]
-                    prev_pose = poses[:, -1] if poses is not None else None
-                    continue
-                if depth_gt.dim() == 5:
-                    depth_gt = depth_gt[:, :, 0]
-                if K.dim() == 2:
-                    K = K.unsqueeze(0).expand(rho_pred.shape[0], -1, -1)
+                    if runtime_cfg.keyframe_interval > 0:
+                        rho_pro = chunk["rho_pro"]
+                        if rho_pro.dim() == 5:
+                            rho_pro = rho_pro[:, :, 0]
+                        c_final = torch.clamp(chunk["conf_depth"] * chunk["conf_covis"], 0.0, 1.0)
+                        if model.config.c_final_floor > 0.0:
+                            c_floor = max(0.0, min(1.0, float(model.config.c_final_floor)))
+                            c_final = torch.clamp(c_final, min=c_floor, max=1.0)
+                        if c_final.dim() == 5:
+                            c_final = c_final[:, :, 0]
+                        first_k = (
+                            (chunk_start_idx + runtime_cfg.keyframe_interval - 1) // runtime_cfg.keyframe_interval
+                        ) * runtime_cfg.keyframe_interval
+                        for k in range(first_k, chunk_end_idx, runtime_cfg.keyframe_interval):
+                            rel = k - chunk_start_idx
+                            w = _keyframe_mix_weight(runtime_cfg, rho_pred[:, rel], c_final[:, rel])
+                            rho_pred[:, rel] = rho_pred[:, rel] * (1.0 - w) + rho_pro[:, rel] * w
 
-                mask = batch.get("m_gt")
-                if mask is not None and mask.dim() == 5:
-                    mask = mask[:, :, 0]
-                m_covis_prev = batch.get("m_covis_prev")
-                if m_covis_prev is not None and m_covis_prev.dim() == 5:
-                    m_covis_prev = m_covis_prev[:, :, 0]
+                    depth_gt = chunk.get("depth_gt")
+                    poses = chunk.get("poses")
+                    K = chunk.get("K")
+                    if depth_gt is None or poses is None or K is None:
+                        prev_rho = rho_pred[:, -1]
+                        prev_depth = None if depth_gt is None else depth_gt[:, -1]
+                        prev_pose = poses[:, -1] if poses is not None else None
+                    else:
+                        if depth_gt.dim() == 5:
+                            depth_gt = depth_gt[:, :, 0]
+                        if K.dim() == 2:
+                            K = K.unsqueeze(0).expand(rho_pred.shape[0], -1, -1)
 
-                if prev_rho is not None and prev_depth is not None and prev_pose is not None:
-                    mask0 = mask[:, 0] if mask is not None else None
-                    covis0 = m_covis_prev[:, 0] if m_covis_prev is not None else None
-                    num, den = _mc_metric_terms(
-                        prev_rho=prev_rho,
-                        curr_rho=rho_pred[:, 0],
-                        prev_depth=prev_depth,
-                        prev_pose=prev_pose,
-                        curr_pose=poses[:, 0],
-                        K=K,
-                        mask=mask0,
-                        covis=covis0,
-                    )
-                    sum_mc += num
-                    denom_mc += den
+                        mask = chunk.get("m_gt")
+                        if mask is not None and mask.dim() == 5:
+                            mask = mask[:, :, 0]
+                        m_covis_prev = chunk.get("m_covis_prev")
+                        if m_covis_prev is not None and m_covis_prev.dim() == 5:
+                            m_covis_prev = m_covis_prev[:, :, 0]
 
-                for t in range(1, rho_pred.shape[1]):
-                    mask_t = mask[:, t] if mask is not None else None
-                    covis_t = m_covis_prev[:, t] if m_covis_prev is not None else None
-                    num, den = _mc_metric_terms(
-                        prev_rho=rho_pred[:, t - 1],
-                        curr_rho=rho_pred[:, t],
-                        prev_depth=depth_gt[:, t - 1],
-                        prev_pose=poses[:, t - 1],
-                        curr_pose=poses[:, t],
-                        K=K,
-                        mask=mask_t,
-                        covis=covis_t,
-                    )
-                    sum_mc += num
-                    denom_mc += den
+                        if prev_rho is not None and prev_depth is not None and prev_pose is not None:
+                            mask0 = mask[:, 0] if mask is not None else None
+                            covis0 = m_covis_prev[:, 0] if m_covis_prev is not None else None
+                            num, den = _mc_metric_terms(
+                                prev_rho=prev_rho,
+                                curr_rho=rho_pred[:, 0],
+                                prev_depth=prev_depth,
+                                prev_pose=prev_pose,
+                                curr_pose=poses[:, 0],
+                                K=K,
+                                mask=mask0,
+                                covis=covis0,
+                            )
+                            seq_num += num
+                            seq_den += den
 
-                prev_rho = rho_pred[:, -1]
-                prev_depth = depth_gt[:, -1]
-                prev_pose = poses[:, -1]
-                if runtime_cfg.state_reset_interval > 0 and end_idx % runtime_cfg.state_reset_interval == 0:
-                    state = None
-                elif runtime_cfg.state_decay_interval > 0 and end_idx % runtime_cfg.state_decay_interval == 0:
-                    _decay_streaming_state(state, runtime_cfg.state_decay)
+                        for t in range(1, rho_pred.shape[1]):
+                            mask_t = mask[:, t] if mask is not None else None
+                            covis_t = m_covis_prev[:, t] if m_covis_prev is not None else None
+                            num, den = _mc_metric_terms(
+                                prev_rho=rho_pred[:, t - 1],
+                                curr_rho=rho_pred[:, t],
+                                prev_depth=depth_gt[:, t - 1],
+                                prev_pose=poses[:, t - 1],
+                                curr_pose=poses[:, t],
+                                K=K,
+                                mask=mask_t,
+                                covis=covis_t,
+                            )
+                            seq_num += num
+                            seq_den += den
 
-    if denom_mc <= 0.0:
+                        prev_rho = rho_pred[:, -1]
+                        prev_depth = depth_gt[:, -1]
+                        prev_pose = poses[:, -1]
+
+                    if runtime_cfg.state_reset_interval > 0 and global_end % runtime_cfg.state_reset_interval == 0:
+                        state = None
+                    elif runtime_cfg.state_decay_interval > 0 and global_end % runtime_cfg.state_decay_interval == 0:
+                        _decay_streaming_state(state, runtime_cfg.state_decay)
+
+            if seq_den > 0.0:
+                seq_scores.append(seq_num / seq_den)
+                seq_weights.append(float(dataset.n_frames))
+
+    if not seq_scores:
         return None
-    return sum_mc / denom_mc
+    weight_total = max(sum(seq_weights), 1e-8)
+    return sum(score * weight for score, weight in zip(seq_scores, seq_weights)) / weight_total
 
 
 def _collect_cfinal_stats(
@@ -770,6 +836,11 @@ def _collect_cfinal_stats(
 
 def main() -> None:
     args = parse_args()
+    _validate_state_controls(
+        state_decay=float(args.state_decay),
+        state_decay_interval=int(args.state_decay_interval),
+        state_reset_interval=int(args.state_reset_interval),
+    )
     random.seed(args.seed)
     np.random.seed(args.seed)
     torch.manual_seed(args.seed)
@@ -987,35 +1058,19 @@ def main() -> None:
         model.train()
         optimizer.zero_grad(set_to_none=True)
         state = _maybe_state_dropout(state, args.state_dropout_prob)
-        if not args.chunk_len or args.chunk_len <= 0:
-            batch = _move_batch_to_device(batch, device)
-            with autocast_ctx:
-                inputs = build_inputs_from_batch(batch)
-                out, state = model.forward_streaming(inputs, state)
-                losses = compute_losses_with_cfg(
-                    rho_final=out.rho_final,
-                    delta_rho_up=out.delta_rho_up,
-                    batch=batch,
-                    loss_cfg=loss_cfg,
-                )
-                total = losses["total"]
-            if scaler is not None and use_amp and amp_dtype == torch.float16:
-                scaler.scale(total).backward()
-                scaler.step(optimizer)
-                scaler.update()
-            else:
-                total.backward()
-                optimizer.step()
-            state = _detach_state(state)
-            return {k: v.detach() for k, v in losses.items()}, state
-
-        time = batch["rho_pro"].shape[1]
         batch = _move_batch_to_device(batch, device)
+        time = int(batch["rho_pro"].shape[1])
+        start_idx = int(batch["index_start"].view(-1)[0].item())
+        chunk_len = int(args.chunk_len) if args.chunk_len and args.chunk_len > 0 else time
         rho_chunks: List[torch.Tensor] = []
         delta_chunks: List[torch.Tensor] = []
-        for start in range(0, time, args.chunk_len):
-            end = min(time, start + args.chunk_len)
-            state = _maybe_state_dropout(state, args.state_dropout_prob)
+        for start, end, global_end in _iter_time_segments(
+            start_idx=start_idx,
+            time=time,
+            chunk_len=chunk_len,
+            state_decay_interval=int(args.state_decay_interval),
+            state_reset_interval=int(args.state_reset_interval),
+        ):
             chunk = _slice_batch_time(batch, start, end)
             with autocast_ctx:
                 inputs = build_inputs_from_batch(chunk)
@@ -1023,6 +1078,10 @@ def main() -> None:
                 rho_chunks.append(out.rho_final)
                 delta_chunks.append(out.delta_rho_up)
             state = _detach_state(state)
+            if int(args.state_reset_interval) > 0 and global_end % int(args.state_reset_interval) == 0:
+                state = None
+            elif int(args.state_decay_interval) > 0 and global_end % int(args.state_decay_interval) == 0:
+                _decay_streaming_state(state, float(args.state_decay))
 
         with autocast_ctx:
             losses = compute_losses_with_cfg(
@@ -1092,11 +1151,6 @@ def main() -> None:
             last_seq_id = seq_id
 
             losses, state = train_window(batch, state, epoch_loss_cfg)
-            end_idx = int(batch["index_start"].view(-1)[0].item()) + int(batch["rho_pro"].shape[1])
-            if int(args.state_reset_interval) > 0 and end_idx % int(args.state_reset_interval) == 0:
-                state = None
-            elif int(args.state_decay_interval) > 0 and end_idx % int(args.state_decay_interval) == 0:
-                _decay_streaming_state(state, float(args.state_decay))
             for k, v in losses.items():
                 running[k] = running.get(k, 0.0) + float(v.detach().cpu())
             if step % 5 == 0 or step == len(loader):

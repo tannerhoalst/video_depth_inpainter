@@ -778,12 +778,43 @@ class SSMStreamingDataset(SSMClipDataset):
             device=cfg.device,
         )
         super().__init__(seq, clip_cfg)
+        self._validate_streaming_precomputed_coverage()
         self.sequence_id = seq.name
         self.window_len = self.clip_len
         # Cover full sequences in streaming mode, including tail frames.
         self.starts = list(range(0, self.n_frames, self.window_len))
         if cfg.max_samples is not None:
             self.starts = self.starts[: cfg.max_samples]
+
+    def _validate_streaming_precomputed_coverage(self) -> None:
+        cfg = self.streaming_cfg
+        if not cfg.use_precomputed_ssm:
+            return
+        if self.ssm_dir is None:
+            raise FileNotFoundError(
+                "use_precomputed_ssm=True requires an existing SSM directory with precomputed features."
+            )
+        missing: List[str] = []
+        prefix = self.seq.prefix
+        for idx in range(self.n_frames):
+            if cfg.compute_f_flicker:
+                f_path = self.ssm_dir / f"{prefix}_f_flicker_{idx:06d}.npy"
+                if not f_path.exists():
+                    missing.append(str(f_path))
+            if cfg.compute_r_warp:
+                feat_path = self.ssm_dir / f"{prefix}_r_warp_{idx:06d}.npy"
+                raw_path = self.ssm_dir / f"{prefix}_r_warp_raw_{idx:06d}.npy"
+                if not feat_path.exists() and not raw_path.exists():
+                    missing.append(f"{feat_path} (or {raw_path})")
+            if len(missing) >= 8:
+                break
+        if missing:
+            details = "\n".join(missing)
+            raise FileNotFoundError(
+                "Streaming mode requires complete precomputed temporal SSM inputs "
+                "(missing paths shown below):\n"
+                f"{details}"
+            )
 
     def __getitem__(self, idx: int) -> Dict[str, torch.Tensor]:
         sample = super().__getitem__(idx)

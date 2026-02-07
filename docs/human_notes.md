@@ -58,3 +58,48 @@ would you say these ressults are successful? how do these results compare to rep
 
 
 
+
+
+
+
+Please do a deep bug audit of the SSM refiner pipeline in this repo, focused on implementation bugs (not
+  architecture ideas). I want concrete, reproducible findings with file/line references and fixes.
+
+  Scope:
+  - scripts/ssm/train_ssm_refiner_streaming.py
+  - scripts/ssm/eval_ssm_refiner.py
+  - src/ssm/data.py
+  - src/ssm/model.py
+  - src/ssm/losses.py
+  - src/ssm/metrics.py
+  - src/ssm/runtime.py
+  - src/ssm/geometry.py
+  - configs/ssm/train.yaml
+  - configs/ssm/eval.yaml
+  - ssm precompute/corpus paths used by the above
+
+  What to prioritize:
+  1) Train/eval mismatch bugs (feature construction, calibration, masking, runtime logic).
+  2) Silent numerical bugs (shape/layout mismatches, wrong units/scales, clamping/normalization mistakes, invalid
+  masking).
+  3) Temporal-loss integrity bugs (loss terms accidentally zeroed, wrong warp/mask usage, impossible gradients).
+  4) Streaming-state bugs (state carry/reset/decay behavior across windows/sequences).
+  5) Metric-selection bugs (checkpoint metric differs from offline eval behavior).
+  6) Data leakage or wrong-source usage (GT used where prediction-only expected, or vice versa).
+
+  Required output format:
+  - Findings first, ordered by severity.
+  - For each finding:
+    - Title
+    - Why it is a bug
+    - Exact evidence (file + line refs)
+    - Minimal reproduction/check command
+    - Concrete fix (prefer patch-ready diff snippet)
+    - Expected impact
+  - Then list “No issue found” checks you explicitly validated.
+  - Then list residual risks/unknowns.
+
+  Constraints:
+  - Do not modify files unless I explicitly ask after review.
+  - Be skeptical and verify with targeted commands/tests instead of speculation.
+  - If unsure, say so and provide the smallest experiment to disambiguate.
