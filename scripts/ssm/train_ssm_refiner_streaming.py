@@ -973,6 +973,13 @@ def main() -> None:
         warmup_epochs=int(args.curriculum_warmup_epochs),
         temporal_epochs=int(args.curriculum_temporal_epochs),
     )
+    probe_loss_cfg, _ = _loss_cfg_for_epoch(
+        base_loss_cfg,
+        epoch=max(0, int(args.epochs) - 1),
+        curriculum_enable=bool(args.curriculum_enable),
+        warmup_epochs=int(args.curriculum_warmup_epochs),
+        temporal_epochs=int(args.curriculum_temporal_epochs),
+    )
 
     window_len = None
     if resume_ckpt is not None:
@@ -983,7 +990,7 @@ def main() -> None:
             args,
             model=model,
             optimizer=optimizer,
-            loss_fn=lambda **kwargs: compute_losses_with_cfg(loss_cfg=warmup_loss_cfg, **kwargs),
+            loss_fn=lambda **kwargs: compute_losses_with_cfg(loss_cfg=probe_loss_cfg, **kwargs),
             device=device,
             use_amp=use_amp,
             amp_dtype=amp_dtype,

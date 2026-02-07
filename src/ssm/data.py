@@ -443,7 +443,10 @@ class SSMClipDataset(Dataset):
         path = m_dir / f"{self.seq.prefix}_m_gt_{idx:06d}.npy"
         if not path.exists():
             raise FileNotFoundError(f"Missing m_gt at {path}")
-        return _to_tensor(np.load(path).astype(np.float32))
+        arr = np.load(path).astype(np.float32)
+        if arr.ndim != 2 or arr.shape != shape:
+            raise ValueError(f"m_gt shape {arr.shape} does not match expected {shape}")
+        return _to_tensor(arr)
 
     def _load_m_covis_prev(self, idx: int, shape: Tuple[int, int]) -> torch.Tensor:
         if self.geometry_dir is None:
@@ -451,7 +454,10 @@ class SSMClipDataset(Dataset):
         mask_dir = self.geometry_dir / "masks"
         path = mask_dir / f"{self.seq.prefix}_m_covis_prev_{idx:06d}.npy"
         if path.exists():
-            return _to_tensor(np.load(path).astype(np.float32))
+            arr = np.load(path).astype(np.float32)
+            if arr.ndim != 2 or arr.shape != shape:
+                raise ValueError(f"m_covis_prev shape {arr.shape} does not match expected {shape}")
+            return _to_tensor(arr)
         raise FileNotFoundError(f"Missing m_covis_prev at {path}")
 
     def _load_m_prev(self, idx: int, shape: Tuple[int, int]) -> torch.Tensor:
@@ -462,8 +468,8 @@ class SSMClipDataset(Dataset):
         if not path.exists():
             raise FileNotFoundError(f"Missing M_prev map at {path}")
         arr = np.load(path).astype(np.float32)
-        if arr.ndim != 3 or arr.shape[-1] < 3:
-            raise ValueError(f"Expected M_prev shaped (H,W,3+) at {path}, got {arr.shape}")
+        if arr.ndim != 3 or arr.shape[-1] != 3:
+            raise ValueError(f"Expected M_prev shaped (H,W,3) at {path}, got {arr.shape}")
         if arr.shape[:2] != shape:
             raise ValueError(f"M_prev shape {arr.shape[:2]} does not match expected {shape}")
         return _to_tensor(arr)
