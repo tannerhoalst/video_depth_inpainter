@@ -198,6 +198,22 @@ def _safe_load_checkpoint(path: Path) -> Dict[str, Any]:
     return cast(Dict[str, Any], torch.load(path, **load_kwargs))
 
 
+def _model_config_from_checkpoint(
+    ckpt: Dict[str, Any],
+    *,
+    c_final_floor: float,
+) -> SSMRefinerConfig:
+    cfg_obj = ckpt.get("config")
+    if isinstance(cfg_obj, SSMRefinerConfig):
+        model_cfg = cfg_obj
+    elif isinstance(cfg_obj, dict):
+        model_cfg = SSMRefinerConfig(**cfg_obj)
+    else:
+        model_cfg = SSMRefinerConfig()
+    model_cfg.c_final_floor = float(c_final_floor)
+    return model_cfg
+
+
 def temporal_ema(rho: torch.Tensor, alpha: float) -> torch.Tensor:
     if rho.shape[1] == 0:
         return rho
@@ -1279,10 +1295,19 @@ def main() -> None:
         raise SystemExit("--curves-out is not supported for manifest-driven eval.")
 
     device = torch.device(args.device)
-    model_cfg = SSMRefinerConfig(c_final_floor=args.c_final_floor)
-    model = SSMRefiner(model_cfg).to(device)
     ckpt = _safe_load_checkpoint(args.checkpoint)
-    model.load_state_dict(ckpt["model"], strict=False)
+    model_cfg = _model_config_from_checkpoint(
+        ckpt,
+        c_final_floor=float(args.c_final_floor),
+    )
+    model = SSMRefiner(model_cfg).to(device)
+    load_result = model.load_state_dict(ckpt["model"], strict=False)
+    if load_result.missing_keys or load_result.unexpected_keys:
+        raise RuntimeError(
+            "Checkpoint/model parameter mismatch after config restore: "
+            f"missing={load_result.missing_keys[:8]}, "
+            f"unexpected={load_result.unexpected_keys[:8]}"
+        )
     model.eval()
 
     sequences: List[Tuple[SSMSequence, Optional[str]]] = []

@@ -8,9 +8,10 @@ keyframe_interval: 120
 keyframe_weight: 0.8
 state_decay: 0.05
 state_decay_interval: 256
-c_final_floor: 0.05
+c_final_floor: 0.3
 confidence_subdir: pred
-confidence_calibration: calibrations/confidence_ssm.json
+# `pred` maps are already calibrated at precompute time; avoid double calibration in loader.
+confidence_calibration: null
 covis_sharp_beta: 0.2
 prefer_precomputed_covis_sharp: false
 weight_by: frames

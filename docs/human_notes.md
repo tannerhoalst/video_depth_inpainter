@@ -10,6 +10,16 @@ ___________________________________________________________________________
 
 
 
+
+
+
+
+please read agents.md file for context. also please read any other docs refereced for context.
+
+then please read reports/ssm to see the evaluation of me trainng the ssm refiner model...
+
+scripts ran for training and eval:
+
 1. Recalibrate confidence for SSM domain:
 
 python scripts/confidence/calibrate_confidence_net.py \
@@ -39,21 +49,12 @@ PY
 python scripts/ssm/train_ssm_refiner_streaming.py \
   --config configs/ssm/train.yaml
 
-
-
-please read agents.md file for context. also please read any other docs refereced for context.
-
-then please read reports/ssm to see the evaluation of me trainng the ssm refiner model...
-
-scripts ran for training and eval:
-
-python scripts/ssm/train_ssm_refiner_streaming.py \
-  --config configs/ssm/train.yaml
-
 python scripts/ssm/eval_ssm_refiner.py \
   --config configs/ssm/eval.yaml
 
-would you say the results from this training evaluation are strong enough to move on to the next phase (training the ssm)? would you say these confidence net training results are
-successful? does it make the depth have less flicker? is the depth smoother temporally? does the depth prediction itself get better overall after the ssm? is it better than the identity? 
+would you say that the ssm can now refine video depth maps properly? would you say that is is now removing the flicker, and is more temporally coherent? are there any depth improvements?
 
-how do these results compare to reports/ssm_old ?
+would you say these ressults are successful? how do these results compare to reports/ssm_old ?
+
+
+

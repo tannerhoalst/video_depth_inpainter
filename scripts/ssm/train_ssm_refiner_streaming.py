@@ -22,6 +22,7 @@ from ssm import (
     SSMRefiner,
     SSMRefinerConfig,
     SSMLossConfig,
+    SSMRuntimeConfig,
     SSMSequence,
     SSMStreamingDataset,
     SSMStreamingDatasetConfig,
@@ -64,6 +65,12 @@ _DEFAULTS = {
     "corrupt_edge_std": 0.02,
     "corrupt_breathing_std": 0.02,
     "state_dropout_prob": 0.0,
+    "keyframe_interval": 120,
+    "keyframe_weight": 0.8,
+    "use_keyframe_weight_floor": False,
+    "state_decay": 0.05,
+    "state_decay_interval": 256,
+    "state_reset_interval": 0,
     "seed": 0,
     "lambda_temp": _LOSS_DEFAULTS.lambda_temp,
     "lambda_anchor": _LOSS_DEFAULTS.lambda_anchor,
@@ -89,6 +96,7 @@ _DEFAULTS = {
 
 _CKPT_RE = re.compile(r"^ssm_refiner_epoch_(\d{3})\.pt$")
 _IN_PROGRESS_RE = re.compile(r"^ssm_refiner_epoch_(\d{3})\.in_progress$")
+_QUANTILE_NUMEL_LIMIT = 1 << 24
 
 
 def parse_args() -> argparse.Namespace:
@@ -465,6 +473,39 @@ def _build_c_final(
     return c_pre, c_post
 
 
+def _quantiles_linear_safe(flat: torch.Tensor, quantiles: Sequence[float]) -> List[float]:
+    if flat.dim() != 1:
+        raise ValueError("Expected a 1D tensor for quantile computation.")
+    if flat.numel() == 0:
+        return [float("nan")] * len(quantiles)
+
+    qs = [float(q) for q in quantiles]
+    if any(q < 0.0 or q > 1.0 for q in qs):
+        raise ValueError(f"Quantiles must be in [0, 1], got {qs}.")
+
+    if flat.numel() <= _QUANTILE_NUMEL_LIMIT:
+        q_tensor = torch.tensor(qs, device=flat.device, dtype=flat.dtype)
+        q_vals = torch.quantile(flat, q_tensor)
+        return [float(v) for v in q_vals.detach().cpu().tolist()]
+
+    # torch.quantile fails above 2^24 elements; emulate linear interpolation with kthvalue.
+    n = flat.numel()
+    out: List[float] = []
+    for q in qs:
+        pos = q * float(n - 1)
+        lo = int(pos)
+        hi = int(np.ceil(pos))
+        lo_val = torch.kthvalue(flat, lo + 1).values
+        if hi == lo:
+            out.append(float(lo_val.item()))
+            continue
+        hi_val = torch.kthvalue(flat, hi + 1).values
+        weight = pos - float(lo)
+        interp = lo_val + (hi_val - lo_val) * weight
+        out.append(float(interp.item()))
+    return out
+
+
 def _clone_loss_cfg(cfg: SSMLossConfig) -> SSMLossConfig:
     return SSMLossConfig(**vars(cfg))
 
@@ -541,6 +582,37 @@ def _mc_metric_terms(
     return num, denom
 
 
+def _keyframe_mix_weight(
+    cfg: SSMRuntimeConfig,
+    rho_ref: torch.Tensor,
+    c_value: Optional[torch.Tensor],
+) -> torch.Tensor:
+    base = max(0.0, min(1.0, float(cfg.keyframe_weight)))
+    if c_value is None:
+        return torch.full_like(rho_ref, base)
+    w = c_value.clamp(0.0, 1.0) * base
+    if cfg.use_keyframe_weight_floor:
+        w = torch.clamp(w, min=base, max=1.0)
+    return w
+
+
+def _apply_state_decay(value: object, factor: float) -> None:
+    if isinstance(value, torch.Tensor):
+        value.mul_(factor)
+    elif isinstance(value, dict):
+        for item in value.values():
+            _apply_state_decay(item, factor)
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            _apply_state_decay(item, factor)
+
+
+def _decay_streaming_state(state: Optional[Sequence[object]], decay: float) -> None:
+    if state is None or decay <= 0.0:
+        return
+    _apply_state_decay(state, 1.0 - decay)
+
+
 def _evaluate_temporal_stability_mc(
     *,
     model: SSMRefiner,
@@ -554,6 +626,15 @@ def _evaluate_temporal_stability_mc(
     model.eval()
     sum_mc = 0.0
     denom_mc = 0.0
+    runtime_cfg = SSMRuntimeConfig(
+        keyframe_interval=int(args.keyframe_interval),
+        keyframe_weight=float(args.keyframe_weight),
+        use_keyframe_weight_floor=bool(args.use_keyframe_weight_floor),
+        state_decay=float(args.state_decay),
+        state_decay_interval=int(args.state_decay_interval),
+        state_reset_interval=int(args.state_reset_interval),
+        streaming_chunk_len=0,
+    )
 
     with torch.no_grad():
         for seq in sequences:
@@ -579,6 +660,26 @@ def _evaluate_temporal_stability_mc(
                 rho_pred = out.rho_final
                 if rho_pred.dim() == 5:
                     rho_pred = rho_pred[:, :, 0]
+                start_idx = int(batch["index_start"].view(-1)[0].item())
+                end_idx = start_idx + int(rho_pred.shape[1])
+
+                if runtime_cfg.keyframe_interval > 0:
+                    rho_pro = batch["rho_pro"]
+                    if rho_pro.dim() == 5:
+                        rho_pro = rho_pro[:, :, 0]
+                    c_final = torch.clamp(batch["conf_depth"] * batch["conf_covis"], 0.0, 1.0)
+                    if model.config.c_final_floor > 0.0:
+                        c_floor = max(0.0, min(1.0, float(model.config.c_final_floor)))
+                        c_final = torch.clamp(c_final, min=c_floor, max=1.0)
+                    if c_final.dim() == 5:
+                        c_final = c_final[:, :, 0]
+                    first_k = (
+                        (start_idx + runtime_cfg.keyframe_interval - 1) // runtime_cfg.keyframe_interval
+                    ) * runtime_cfg.keyframe_interval
+                    for k in range(first_k, end_idx, runtime_cfg.keyframe_interval):
+                        rel = k - start_idx
+                        w = _keyframe_mix_weight(runtime_cfg, rho_pred[:, rel], c_final[:, rel])
+                        rho_pred[:, rel] = rho_pred[:, rel] * (1.0 - w) + rho_pro[:, rel] * w
 
                 depth_gt = batch.get("depth_gt")
                 poses = batch.get("poses")
@@ -635,6 +736,10 @@ def _evaluate_temporal_stability_mc(
                 prev_rho = rho_pred[:, -1]
                 prev_depth = depth_gt[:, -1]
                 prev_pose = poses[:, -1]
+                if runtime_cfg.state_reset_interval > 0 and end_idx % runtime_cfg.state_reset_interval == 0:
+                    state = None
+                elif runtime_cfg.state_decay_interval > 0 and end_idx % runtime_cfg.state_decay_interval == 0:
+                    _decay_streaming_state(state, runtime_cfg.state_decay)
 
     if denom_mc <= 0.0:
         return None
@@ -649,9 +754,7 @@ def _collect_cfinal_stats(
 ) -> Dict[str, float]:
     c_pre, c_post = _build_c_final(conf_depth, conf_covis, floor=floor)
     flat_pre = c_pre.detach().reshape(-1).float()
-    q10 = float(torch.quantile(flat_pre, 0.10).item())
-    q50 = float(torch.quantile(flat_pre, 0.50).item())
-    q90 = float(torch.quantile(flat_pre, 0.90).item())
+    q10, q50, q90 = _quantiles_linear_safe(flat_pre, (0.10, 0.50, 0.90))
     floor_frac = 0.0
     if floor > 0.0:
         floor_frac = float((c_pre < float(floor)).float().mean().item())

@@ -171,6 +171,7 @@ class SSMClipDataset(Dataset):
         self.depthpro_dir = seq.depthpro_dir
         self.conf_dir = seq.confidence_dir / cfg.confidence_subdir
         self.conf_calibration = self._load_conf_calibration(cfg.confidence_calibration)
+        self.runtime_conf_calibration = self._resolve_runtime_conf_calibration()
         self.geometry_dir = seq.geometry_dir
         self.ssm_dir = self._resolve_ssm_dir(seq) if cfg.use_precomputed_ssm else None
         self.u_scale = self._load_u_scale()
@@ -345,6 +346,25 @@ class SSMClipDataset(Dataset):
             payload["eu_log_eps"] = 1e-3
         return payload
 
+    def _resolve_runtime_conf_calibration(self) -> Optional[Dict[str, object]]:
+        """Prevent double calibration for precomputed prediction maps.
+
+        Confidence predictions stored in `confidence/pred` are already post-processed by
+        `scripts/confidence/precompute_confidence_predictions.py`, including E_u conversion
+        from log-space to linear-space. Re-applying calibration here would distort E_u and
+        collapse temporal loss weights.
+        """
+        if self.conf_calibration is None:
+            return None
+        subdir = str(self.cfg.confidence_subdir).strip().lower()
+        if subdir.startswith("pred"):
+            print(
+                "Warning: ignoring runtime confidence calibration for confidence_subdir='pred' "
+                "to avoid double calibration."
+            )
+            return None
+        return self.conf_calibration
+
     def _load_conf_array(
         self,
         name: str,
@@ -374,7 +394,11 @@ class SSMClipDataset(Dataset):
         e_u = self._load_conf_array("e_u", idx, required=True)
 
         if c_covis is None:
-            if c_covis_sharp_pre is not None and b_covis is None and self.conf_calibration is None:
+            if (
+                c_covis_sharp_pre is not None
+                and b_covis is None
+                and self.runtime_conf_calibration is None
+            ):
                 c_covis = c_covis_sharp_pre
                 b_covis = np.zeros_like(c_covis, dtype=np.float32)
             else:
@@ -385,18 +409,22 @@ class SSMClipDataset(Dataset):
         if b_covis is None:
             b_covis = np.zeros_like(c_covis, dtype=np.float32)
 
-        if self.conf_calibration is not None:
+        if self.runtime_conf_calibration is not None:
             outputs = {
                 "c_depth": torch.from_numpy(c_depth).unsqueeze(0).unsqueeze(0),
                 "c_covis": torch.from_numpy(c_covis).unsqueeze(0).unsqueeze(0),
                 "e_u": torch.from_numpy(e_u).unsqueeze(0).unsqueeze(0),
             }
-            outputs = apply_calibration(outputs, self.conf_calibration)
+            outputs = apply_calibration(outputs, self.runtime_conf_calibration)
             c_depth = outputs["c_depth"][0, 0].detach().cpu().numpy().astype(np.float32)
             c_covis = outputs["c_covis"][0, 0].detach().cpu().numpy().astype(np.float32)
             e_u = outputs["e_u"][0, 0].detach().cpu().numpy().astype(np.float32)
 
-        if self.cfg.prefer_precomputed_covis_sharp and c_covis_sharp_pre is not None and self.conf_calibration is None:
+        if (
+            self.cfg.prefer_precomputed_covis_sharp
+            and c_covis_sharp_pre is not None
+            and self.runtime_conf_calibration is None
+        ):
             c_covis_sharp = c_covis_sharp_pre
         else:
             c_covis_sharp_t = compute_c_covis_sharp(
@@ -555,7 +583,7 @@ class SSMClipDataset(Dataset):
             r_warp_raw_low = None
         if r_warp_raw_low is None:
             r_warp_raw_low = self._downsample_r_warp(r_warp_raw_full, height_low, width_low)
-        if mode == "multiscale":
+        if mode == "multiscale" and needs_compute:
             r_warp_low_alt = self._compute_r_warp_low(ids, rho_seq, height_low, width_low)
             r_warp_raw_low = torch.maximum(r_warp_raw_low, r_warp_low_alt)
             r_warp_raw_full = self._resize_hw(r_warp_raw_low, (height, width))
@@ -715,6 +743,12 @@ class SSMStreamingDataset(SSMClipDataset):
     def __init__(self, seq: SSMSequence, cfg: SSMStreamingDatasetConfig) -> None:
         if cfg.stride != cfg.window_len:
             raise ValueError("SSMStreamingDataset requires stride == window_len for state carry.")
+        if not cfg.use_precomputed_ssm and (cfg.compute_f_flicker or cfg.compute_r_warp):
+            raise ValueError(
+                "SSMStreamingDataset requires precomputed temporal features when "
+                "compute_f_flicker/compute_r_warp are enabled. Online computation in "
+                "windowed streaming mode is boundary-inconsistent."
+            )
         self.streaming_cfg = cfg
         clip_cfg = SSMClipDatasetConfig(
             clip_len=cfg.window_len,

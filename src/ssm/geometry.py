@@ -125,14 +125,15 @@ def forward_warp(
     if z_flat.dtype != scatter_dtype:
         z_flat = z_flat.to(scatter_dtype)
 
-    idx = torch.where(valid_proj.reshape(bsz, -1), idx, torch.zeros_like(idx))
-    z_flat = torch.where(valid_proj.reshape(bsz, -1), z_flat, torch.full_like(z_flat, float("inf")))
-    value_flat = torch.where(valid_proj.reshape(bsz, -1), value_flat, torch.zeros_like(value_flat))
+    valid_flat = valid_proj.reshape(bsz, -1)
+    idx = torch.where(valid_flat, idx, torch.zeros_like(idx))
+    z_flat = torch.where(valid_flat, z_flat, torch.full_like(z_flat, float("inf")))
+    value_flat = torch.where(valid_flat, value_flat, torch.zeros_like(value_flat))
 
     min_z = torch.full((bsz, out_h * out_w), float("inf"), device=device, dtype=scatter_dtype)
     min_z = min_z.scatter_reduce(1, idx, z_flat, reduce="amin", include_self=True)
     z_min_at_idx = min_z.gather(1, idx)
-    keep = z_flat <= (z_min_at_idx + occlusion_tol)
+    keep = valid_flat & (z_flat <= (z_min_at_idx + occlusion_tol))
 
     value_kept = torch.where(keep, value_flat, torch.zeros_like(value_flat))
     out = torch.zeros((bsz, out_h * out_w), device=device, dtype=scatter_dtype)
