@@ -29,6 +29,7 @@ from ssm.metrics import (
     per_frame_temporal_stability,
 )
 from ssm.runtime import SSMRuntimeConfig, refine_sequence, refine_sequence_streaming
+from ssm.streaming_common import apply_state_decay, keyframe_mix_weight
 from ssm.training import build_inputs_from_batch
 
 
@@ -236,20 +237,6 @@ def _init_streaming_state(model: SSMRefiner, inputs) -> Sequence[torch.Tensor]:
     )
 
 
-def _keyframe_mix_weight(
-    cfg: SSMRuntimeConfig,
-    rho_ref: torch.Tensor,
-    c_value: Optional[torch.Tensor],
-) -> torch.Tensor:
-    base = max(0.0, min(1.0, float(cfg.keyframe_weight)))
-    if c_value is None:
-        return torch.full_like(rho_ref, base)
-    w = c_value.clamp(0.0, 1.0) * base
-    if cfg.use_keyframe_weight_floor:
-        w = torch.clamp(w, min=base, max=1.0)
-    return w
-
-
 def _run_streaming_manual(
     model: SSMRefiner,
     inputs,
@@ -281,27 +268,21 @@ def _run_streaming_manual(
                 for k in range(first_k, end_idx, cfg.keyframe_interval):
                     rel = k - frame_idx
                     c_value = c_final[:, k] if c_final is not None else None
-                    w = _keyframe_mix_weight(cfg, rho_chunk[:, rel], c_value)
+                    w = keyframe_mix_weight(
+                        keyframe_weight=cfg.keyframe_weight,
+                        use_keyframe_weight_floor=cfg.use_keyframe_weight_floor,
+                        rho_ref=rho_chunk[:, rel],
+                        c_value=c_value,
+                    )
                     rho_chunk[:, rel] = rho_chunk[:, rel] * (1.0 - w) + rho_pro[:, k] * w
             outputs.append(rho_chunk)
             frame_idx = end_idx
             if cfg.state_reset_interval > 0 and frame_idx % cfg.state_reset_interval == 0:
                 state = _init_streaming_state(model, inputs)
             elif cfg.state_decay_interval > 0 and frame_idx % cfg.state_decay_interval == 0:
-                _apply_state_decay(state, 1.0 - cfg.state_decay)
+                apply_state_decay(state, 1.0 - cfg.state_decay)
     model.train(prev_mode)
     return torch.cat(outputs, dim=1)
-
-
-def _apply_state_decay(value, factor: float) -> None:
-    if torch.is_tensor(value):
-        value.mul_(factor)
-    elif isinstance(value, dict):
-        for v in value.values():
-            _apply_state_decay(v, factor)
-    elif isinstance(value, (list, tuple)):
-        for v in value:
-            _apply_state_decay(v, factor)
 
 
 def _measure_throughput(

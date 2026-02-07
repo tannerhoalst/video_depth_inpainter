@@ -11,7 +11,7 @@ import random
 import re
 import time
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 import torch
@@ -32,6 +32,12 @@ from ssm.geometry import forward_warp, relative_transform
 from ssm.losses import compute_supervised_losses
 from ssm.training import build_inputs_from_batch, _detach_state
 from ssm.config_io import load_config
+from ssm.streaming_common import (
+    decay_streaming_state,
+    iter_time_segments,
+    keyframe_mix_weight,
+    validate_state_controls,
+)
 
 
 _MODEL_DEFAULTS = SSMRefinerConfig()
@@ -97,6 +103,7 @@ _DEFAULTS = {
 _CKPT_RE = re.compile(r"^ssm_refiner_epoch_(\d{3})\.pt$")
 _IN_PROGRESS_RE = re.compile(r"^ssm_refiner_epoch_(\d{3})\.in_progress$")
 _QUANTILE_NUMEL_LIMIT = 1 << 24
+_SUPPORTED_CHECKPOINT_METRICS = {"temporal_stability_mc"}
 
 
 def parse_args() -> argparse.Namespace:
@@ -588,82 +595,12 @@ def _mc_metric_terms(
     return num, denom
 
 
-def _keyframe_mix_weight(
-    cfg: SSMRuntimeConfig,
-    rho_ref: torch.Tensor,
-    c_value: Optional[torch.Tensor],
-) -> torch.Tensor:
-    base = max(0.0, min(1.0, float(cfg.keyframe_weight)))
-    if c_value is None:
-        return torch.full_like(rho_ref, base)
-    c = c_value.clamp(0.0, 1.0)
-    if cfg.use_keyframe_weight_floor:
-        w = base + (1.0 - base) * c
-    else:
-        w = base * c
-    return w
-
-
-def _apply_state_decay(value: object, factor: float) -> None:
-    if isinstance(value, torch.Tensor):
-        value.mul_(factor)
-    elif isinstance(value, dict):
-        for item in value.values():
-            _apply_state_decay(item, factor)
-    elif isinstance(value, (list, tuple)):
-        for item in value:
-            _apply_state_decay(item, factor)
-
-
-def _decay_streaming_state(state: Optional[Sequence[object]], decay: float) -> None:
-    if state is None or decay <= 0.0:
-        return
-    _apply_state_decay(state, 1.0 - decay)
-
-
-def _validate_state_controls(
-    *,
-    state_decay: float,
-    state_decay_interval: int,
-    state_reset_interval: int,
-    keyframe_interval: Optional[int] = None,
-) -> None:
-    if not (0.0 <= float(state_decay) <= 1.0):
-        raise ValueError(f"state_decay must be in [0, 1], got {state_decay}.")
-    if int(state_decay_interval) < 0:
-        raise ValueError(f"state_decay_interval must be >= 0, got {state_decay_interval}.")
-    if int(state_reset_interval) < 0:
-        raise ValueError(f"state_reset_interval must be >= 0, got {state_reset_interval}.")
-    if keyframe_interval is not None and int(keyframe_interval) < 0:
-        raise ValueError(f"keyframe_interval must be >= 0, got {keyframe_interval}.")
-
-
-def _next_boundary(start: int, end: int, interval: int) -> int:
-    if interval <= 0:
-        return end
-    next_idx = ((start // interval) + 1) * interval
-    return min(end, next_idx)
-
-
-def _iter_time_segments(
-    *,
-    start_idx: int,
-    time: int,
-    chunk_len: int,
-    state_decay_interval: int,
-    state_reset_interval: int,
-) -> Iterator[Tuple[int, int, int]]:
-    cursor = 0
-    base_chunk = max(1, int(chunk_len))
-    while cursor < time:
-        end = min(cursor + base_chunk, time)
-        global_start = start_idx + cursor
-        global_end = start_idx + end
-        global_end = _next_boundary(global_start, global_end, state_decay_interval)
-        global_end = _next_boundary(global_start, global_end, state_reset_interval)
-        end = global_end - start_idx
-        yield cursor, end, global_end
-        cursor = end
+def _validate_checkpoint_metric(name: str) -> None:
+    if name not in _SUPPORTED_CHECKPOINT_METRICS:
+        raise ValueError(
+            f"Unsupported checkpoint_metric='{name}'. "
+            f"Supported metrics: {sorted(_SUPPORTED_CHECKPOINT_METRICS)}"
+        )
 
 
 def _evaluate_temporal_stability_mc(
@@ -676,7 +613,7 @@ def _evaluate_temporal_stability_mc(
 ) -> Optional[float]:
     if not sequences:
         return None
-    _validate_state_controls(
+    validate_state_controls(
         state_decay=float(args.state_decay),
         state_decay_interval=int(args.state_decay_interval),
         state_reset_interval=int(args.state_reset_interval),
@@ -717,7 +654,7 @@ def _evaluate_temporal_stability_mc(
                 start_idx = int(batch["index_start"].view(-1)[0].item())
                 time = int(batch["rho_pro"].shape[1])
                 chunk_len = runtime_cfg.streaming_chunk_len if runtime_cfg.streaming_chunk_len > 0 else time
-                for chunk_start, chunk_end, global_end in _iter_time_segments(
+                for chunk_start, chunk_end, global_end in iter_time_segments(
                     start_idx=start_idx,
                     time=time,
                     chunk_len=chunk_len,
@@ -750,7 +687,12 @@ def _evaluate_temporal_stability_mc(
                         ) * runtime_cfg.keyframe_interval
                         for k in range(first_k, chunk_end_idx, runtime_cfg.keyframe_interval):
                             rel = k - chunk_start_idx
-                            w = _keyframe_mix_weight(runtime_cfg, rho_pred[:, rel], c_final[:, rel])
+                            w = keyframe_mix_weight(
+                                keyframe_weight=runtime_cfg.keyframe_weight,
+                                use_keyframe_weight_floor=runtime_cfg.use_keyframe_weight_floor,
+                                rho_ref=rho_pred[:, rel],
+                                c_value=c_final[:, rel],
+                            )
                             rho_pred[:, rel] = rho_pred[:, rel] * (1.0 - w) + rho_pro[:, rel] * w
 
                     depth_gt = chunk.get("depth_gt")
@@ -812,7 +754,7 @@ def _evaluate_temporal_stability_mc(
                     if runtime_cfg.state_reset_interval > 0 and global_end % runtime_cfg.state_reset_interval == 0:
                         state = None
                     elif runtime_cfg.state_decay_interval > 0 and global_end % runtime_cfg.state_decay_interval == 0:
-                        _decay_streaming_state(state, runtime_cfg.state_decay)
+                        decay_streaming_state(state, runtime_cfg.state_decay)
 
             if seq_den > 0.0:
                 seq_scores.append(seq_num / seq_den)
@@ -848,7 +790,8 @@ def _collect_cfinal_stats(
 
 def main() -> None:
     args = parse_args()
-    _validate_state_controls(
+    _validate_checkpoint_metric(str(args.checkpoint_metric))
+    validate_state_controls(
         state_decay=float(args.state_decay),
         state_decay_interval=int(args.state_decay_interval),
         state_reset_interval=int(args.state_reset_interval),
@@ -1074,6 +1017,12 @@ def main() -> None:
         print(f"Found in-progress marker without a checkpoint; removing {in_progress_path}.")
         in_progress_path.unlink(missing_ok=True)
 
+    train_runtime_cfg = SSMRuntimeConfig(
+        keyframe_interval=int(args.keyframe_interval),
+        keyframe_weight=float(args.keyframe_weight),
+        use_keyframe_weight_floor=bool(args.use_keyframe_weight_floor),
+    )
+
     def train_window_ssm_state(batch: Dict[str, torch.Tensor], state, loss_cfg: SSMLossConfig):
         model.train()
         optimizer.zero_grad(set_to_none=True)
@@ -1084,7 +1033,7 @@ def main() -> None:
         chunk_len = int(args.chunk_len) if args.chunk_len and args.chunk_len > 0 else time
         rho_chunks: List[torch.Tensor] = []
         delta_chunks: List[torch.Tensor] = []
-        for start, end, global_end in _iter_time_segments(
+        for start, end, global_end in iter_time_segments(
             start_idx=start_idx,
             time=time,
             chunk_len=chunk_len,
@@ -1095,13 +1044,39 @@ def main() -> None:
             with autocast_ctx:
                 inputs = build_inputs_from_batch(chunk)
                 out, state = model.forward_streaming(inputs, state)
-                rho_chunks.append(out.rho_final)
+                rho_chunk = out.rho_final
+                if train_runtime_cfg.keyframe_interval > 0:
+                    rho_pro = chunk["rho_pro"]
+                    if rho_pro.dim() == 5:
+                        rho_pro = rho_pro[:, :, 0]
+                    c_final = torch.clamp(chunk["conf_depth"] * chunk["conf_covis"], 0.0, 1.0)
+                    if model.config.c_final_floor > 0.0:
+                        c_floor = max(0.0, min(1.0, float(model.config.c_final_floor)))
+                        c_final = torch.clamp(c_final, min=c_floor, max=1.0)
+                    if c_final.dim() == 5:
+                        c_final = c_final[:, :, 0]
+                    chunk_start_idx = start_idx + start
+                    chunk_end_idx = start_idx + end
+                    first_k = (
+                        (chunk_start_idx + train_runtime_cfg.keyframe_interval - 1)
+                        // train_runtime_cfg.keyframe_interval
+                    ) * train_runtime_cfg.keyframe_interval
+                    for k in range(first_k, chunk_end_idx, train_runtime_cfg.keyframe_interval):
+                        rel = k - chunk_start_idx
+                        w = keyframe_mix_weight(
+                            keyframe_weight=train_runtime_cfg.keyframe_weight,
+                            use_keyframe_weight_floor=train_runtime_cfg.use_keyframe_weight_floor,
+                            rho_ref=rho_chunk[:, rel],
+                            c_value=c_final[:, rel],
+                        )
+                        rho_chunk[:, rel] = rho_chunk[:, rel] * (1.0 - w) + rho_pro[:, rel] * w
+                rho_chunks.append(rho_chunk)
                 delta_chunks.append(out.delta_rho_up)
             state = _detach_state(state)
             if int(args.state_reset_interval) > 0 and global_end % int(args.state_reset_interval) == 0:
                 state = None
             elif int(args.state_decay_interval) > 0 and global_end % int(args.state_decay_interval) == 0:
-                _decay_streaming_state(state, float(args.state_decay))
+                decay_streaming_state(state, float(args.state_decay))
 
         with autocast_ctx:
             losses = compute_losses_with_cfg(

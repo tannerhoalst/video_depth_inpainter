@@ -53,7 +53,7 @@ def test_missing_r_warp_raw_raises_in_strict_precomputed_mode(tmp_path: Path):
         use_precomputed_ssm=True,
     )
 
-    with pytest.raises(FileNotFoundError, match="complete precomputed r_warp and r_warp_raw coverage"):
+    with pytest.raises(FileNotFoundError, match="complete precomputed r_warp_raw coverage"):
         _ = SSMClipDataset(seq, cfg)[0]
 
 
@@ -243,3 +243,48 @@ def test_m_prev_requires_exact_three_channels(tmp_path: Path) -> None:
     )
     with pytest.raises(ValueError, match="Expected M_prev shaped \\(H,W,3\\)"):
         _ = SSMClipDataset(seq, cfg)[0]
+
+
+def test_missing_precomputed_r_warp_is_tolerated_when_raw_exists(tmp_path: Path) -> None:
+    (tmp_path / "image").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "depthpro" / "invdepth").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "confidence" / "labels").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "confidence" / "meta").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "ssm").mkdir(parents=True, exist_ok=True)
+
+    for idx in range(2):
+        Image.fromarray(np.zeros((4, 4, 3), dtype=np.uint8)).save(tmp_path / "image" / f"{idx:06d}.png")
+        np.save(
+            tmp_path / "depthpro" / "invdepth" / f"mono_invdepth_{idx:06d}.npy",
+            np.ones((4, 4), dtype=np.float32),
+        )
+        np.save(tmp_path / "confidence" / "labels" / f"mono_c_depth_{idx:06d}.npy", np.ones((4, 4), dtype=np.float32))
+        np.save(tmp_path / "confidence" / "labels" / f"mono_c_covis_{idx:06d}.npy", np.ones((4, 4), dtype=np.float32))
+        np.save(tmp_path / "confidence" / "labels" / f"mono_b_covis_{idx:06d}.npy", np.zeros((4, 4), dtype=np.float32))
+        np.save(tmp_path / "confidence" / "labels" / f"mono_e_u_{idx:06d}.npy", np.zeros((4, 4), dtype=np.float32))
+        np.save(tmp_path / "ssm" / f"mono_f_flicker_{idx:06d}.npy", np.zeros((4, 4), dtype=np.float32))
+        np.save(tmp_path / "ssm" / f"mono_r_warp_raw_{idx:06d}.npy", np.ones((4, 4), dtype=np.float32))
+        # Intentionally do not write mono_r_warp_{idx:06d}.npy.
+
+    np.save(tmp_path / "confidence" / "meta" / "mono_u_scale.npy", np.array([1.0], dtype=np.float32))
+
+    seq = SSMSequence(
+        name="seq0",
+        rgb_dir=tmp_path / "image",
+        depthpro_dir=tmp_path / "depthpro",
+        confidence_dir=tmp_path / "confidence",
+        ssm_dir=tmp_path / "ssm",
+        prefix="mono",
+    )
+    cfg = SSMClipDatasetConfig(
+        clip_len=2,
+        stride=1,
+        random_start=False,
+        include_depth_gt=False,
+        include_masks=False,
+        compute_f_flicker=True,
+        compute_r_warp=True,
+        use_precomputed_ssm=True,
+    )
+    sample = SSMClipDataset(seq, cfg)[0]
+    assert "r_warp_raw" in sample

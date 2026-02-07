@@ -36,6 +36,12 @@ from ssm.losses import _grad_mag, _luma_from_rgb
 from ssm.runtime import SSMRuntimeConfig, refine_sequence
 from ssm.training import build_inputs_from_batch
 from ssm.config_io import load_config
+from ssm.streaming_common import (
+    decay_streaming_state,
+    keyframe_mix_weight,
+    next_boundary,
+    validate_state_controls,
+)
 
 
 _DEFAULTS = {
@@ -235,63 +241,6 @@ def _init_streaming_state(model: SSMRefiner, inputs: SSMInputs) -> Sequence[obje
         device=rho_pro.device,
         dtype=rho_pro.dtype,
     )
-
-
-def _apply_state_decay(value: object, factor: float) -> None:
-    if isinstance(value, torch.Tensor):
-        value.mul_(factor)
-    elif isinstance(value, dict):
-        for item in value.values():
-            _apply_state_decay(item, factor)
-    elif isinstance(value, (list, tuple)):
-        for item in value:
-            _apply_state_decay(item, factor)
-
-
-def _decay_streaming_state(state: Optional[Sequence[object]], decay: float) -> None:
-    if decay <= 0.0 or state is None:
-        return
-    _apply_state_decay(state, 1.0 - decay)
-
-
-def _validate_state_controls(
-    *,
-    state_decay: float,
-    state_decay_interval: int,
-    state_reset_interval: int,
-    keyframe_interval: Optional[int] = None,
-) -> None:
-    if not (0.0 <= float(state_decay) <= 1.0):
-        raise ValueError(f"state_decay must be in [0, 1], got {state_decay}.")
-    if int(state_decay_interval) < 0:
-        raise ValueError(f"state_decay_interval must be >= 0, got {state_decay_interval}.")
-    if int(state_reset_interval) < 0:
-        raise ValueError(f"state_reset_interval must be >= 0, got {state_reset_interval}.")
-    if keyframe_interval is not None and int(keyframe_interval) < 0:
-        raise ValueError(f"keyframe_interval must be >= 0, got {keyframe_interval}.")
-
-
-def _next_boundary(start: int, end: int, interval: int) -> int:
-    if interval <= 0:
-        return end
-    next_idx = ((start // interval) + 1) * interval
-    return min(end, next_idx)
-
-
-def _keyframe_mix_weight(
-    cfg: SSMRuntimeConfig,
-    rho_ref: torch.Tensor,
-    c_value: Optional[torch.Tensor],
-) -> torch.Tensor:
-    base = max(0.0, min(1.0, float(cfg.keyframe_weight)))
-    if c_value is None:
-        return torch.full_like(rho_ref, base)
-    c = c_value.clamp(0.0, 1.0)
-    if cfg.use_keyframe_weight_floor:
-        w = base + (1.0 - base) * c
-    else:
-        w = base * c
-    return w
 
 
 def _masked_mean_per_frame(values: torch.Tensor, mask: Optional[torch.Tensor]) -> torch.Tensor:
@@ -805,7 +754,9 @@ def _maybe_path(value: Optional[str]) -> Optional[Path]:
     if not value:
         return None
     path = Path(value)
-    return path if path.exists() else None
+    if not path.exists():
+        raise FileNotFoundError(f"Manifest path does not exist: {path}")
+    return path
 
 
 def _sequence_from_entry(entry: Dict[str, Any]) -> SSMSequence:
@@ -914,8 +865,8 @@ def _evaluate_sequence_streaming(
             while frame_idx < dataset.n_frames:
                 start_idx = frame_idx
                 end_idx = min(frame_idx + chunk_len, dataset.n_frames)
-                end_idx = _next_boundary(frame_idx, end_idx, runtime_cfg.state_decay_interval)
-                end_idx = _next_boundary(frame_idx, end_idx, runtime_cfg.state_reset_interval)
+                end_idx = next_boundary(frame_idx, end_idx, runtime_cfg.state_decay_interval)
+                end_idx = next_boundary(frame_idx, end_idx, runtime_cfg.state_reset_interval)
 
                 batch = _load_chunk(dataset, start=frame_idx, end=end_idx)
                 batch = {k: (v.unsqueeze(0) if isinstance(v, torch.Tensor) else v) for k, v in batch.items()}
@@ -943,7 +894,12 @@ def _evaluate_sequence_streaming(
                     ) * runtime_cfg.keyframe_interval
                     for k in range(first_k, end_idx, runtime_cfg.keyframe_interval):
                         rel = k - frame_idx
-                        w = _keyframe_mix_weight(runtime_cfg, rho_chunk[:, rel], chunk_c_final[:, rel])
+                        w = keyframe_mix_weight(
+                            keyframe_weight=runtime_cfg.keyframe_weight,
+                            use_keyframe_weight_floor=runtime_cfg.use_keyframe_weight_floor,
+                            rho_ref=rho_chunk[:, rel],
+                            c_value=chunk_c_final[:, rel],
+                        )
                         rho_chunk[:, rel] = rho_chunk[:, rel] * (1.0 - w) + chunk_rho_pro[:, rel] * w
 
                 depth_gt = batch.get("depth_gt")
@@ -1014,7 +970,7 @@ def _evaluate_sequence_streaming(
                 if runtime_cfg.state_reset_interval > 0 and frame_idx % runtime_cfg.state_reset_interval == 0:
                     state = _init_streaming_state(model, inputs_gpu)
                 elif runtime_cfg.state_decay_interval > 0 and frame_idx % runtime_cfg.state_decay_interval == 0:
-                    _decay_streaming_state(state, runtime_cfg.state_decay)
+                    decay_streaming_state(state, runtime_cfg.state_decay)
 
     metrics_refined = refined_metrics.finalize()
     metrics_depthpro = depthpro_metrics.finalize()
@@ -1271,7 +1227,7 @@ def _evaluate_sequence(
 
 def main() -> None:
     args = parse_args()
-    _validate_state_controls(
+    validate_state_controls(
         state_decay=float(args.state_decay),
         state_decay_interval=int(args.state_decay_interval),
         state_reset_interval=int(args.state_reset_interval),

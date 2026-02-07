@@ -162,7 +162,7 @@ def test_eval_r_warp_policy_is_strict_for_incomplete_precompute_without_kposes(t
         with_k_poses=False,
         with_precomputed_ssm=True,
     )
-    missing_idx = seq.ssm_dir / "mono_r_warp_000001.npy"  # type: ignore[operator]
+    missing_idx = seq.ssm_dir / "mono_r_warp_raw_000001.npy"  # type: ignore[operator]
     missing_idx.unlink()
 
     compute_r_warp = _EVAL_SCRIPT._should_enable_r_warp(  # noqa: SLF001
@@ -181,7 +181,7 @@ def test_eval_r_warp_policy_is_strict_for_incomplete_precompute_without_kposes(t
         compute_f_flicker=False,
         use_precomputed_ssm=True,
     )
-    with pytest.raises(FileNotFoundError, match="complete precomputed r_warp and r_warp_raw coverage"):
+    with pytest.raises(FileNotFoundError, match="complete precomputed r_warp_raw coverage"):
         _ = SSMClipDataset(seq, cfg)[0]
 
 

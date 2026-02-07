@@ -540,14 +540,13 @@ class SSMClipDataset(Dataset):
             return zero, low, zero, low
         mode = str(self.cfg.r_warp_downsample).lower()
         if self.cfg.use_precomputed_ssm:
-            missing_feat = [ids[i] for i in range(len(ids)) if precomputed_feat[i] is None]
             missing_raw = [ids[i] for i in range(len(ids)) if precomputed_raw[i] is None]
-            if missing_feat or missing_raw:
-                missing = sorted(set(missing_feat + missing_raw))
+            if missing_raw:
+                missing = sorted(set(missing_raw))
                 preview = ", ".join(str(idx) for idx in missing[:8])
                 suffix = " ..." if len(missing) > 8 else ""
                 raise FileNotFoundError(
-                    "use_precomputed_ssm=True requires complete precomputed r_warp and r_warp_raw coverage; "
+                    "use_precomputed_ssm=True requires complete precomputed r_warp_raw coverage; "
                     f"missing frame indices: {preview}{suffix}"
                 )
             r_warp_raw_full = torch.stack([precomputed_raw[i] for i in range(len(ids))], dim=0)
@@ -777,12 +776,9 @@ class SSMStreamingDataset(SSMClipDataset):
                 if not f_path.exists():
                     missing.append(str(f_path))
             if cfg.compute_r_warp:
-                feat_path = self.ssm_dir / f"{prefix}_r_warp_{idx:06d}.npy"
                 raw_path = self.ssm_dir / f"{prefix}_r_warp_raw_{idx:06d}.npy"
                 if not raw_path.exists():
                     missing.append(str(raw_path))
-                if not feat_path.exists():
-                    missing.append(str(feat_path))
             if len(missing) >= 8:
                 break
         if missing:

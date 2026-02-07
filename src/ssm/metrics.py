@@ -117,10 +117,12 @@ def per_frame_motion_compensated_stability(
 
 
 def drift_metric(rho_pred: Tensor, mask: Optional[Tensor] = None) -> Tensor:
+    if rho_pred.shape[1] < 2:
+        return rho_pred.new_tensor(0.0)
     if mask is None:
         mask = torch.ones_like(rho_pred)
     means = (rho_pred * mask).sum(dim=(-1, -2)) / mask.sum(dim=(-1, -2)).clamp_min(1.0)
-    return means.var(dim=1).mean()
+    return means.var(dim=1, unbiased=False).mean()
 
 
 def edge_boiling(rho_pred: Tensor, rgb: Tensor, edge_tau: float = 0.05, edge_delta_tau: float = 0.02) -> Tensor:

@@ -8,7 +8,9 @@ import pytest
 import torch
 
 from ssm import SSMRefiner, SSMRefinerConfig
-from ssm.runtime import SSMRuntimeConfig, _keyframe_mix_weight
+from ssm.metrics import compute_metrics, drift_metric
+from ssm.runtime import SSMRuntimeConfig
+from ssm.streaming_common import keyframe_mix_weight
 
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -46,6 +48,11 @@ def test_eval_model_config_does_not_mutate_checkpoint_object() -> None:
     assert ckpt_cfg.c_final_floor == pytest.approx(0.7)
 
 
+def test_train_checkpoint_metric_validation_is_strict() -> None:
+    with pytest.raises(ValueError, match="Unsupported checkpoint_metric"):
+        _TRAIN_SCRIPT._validate_checkpoint_metric("mae_rho")  # noqa: SLF001
+
+
 def test_streaming_metrics_omits_mc_for_zero_denom() -> None:
     metrics = _EVAL_SCRIPT._StreamingMetrics(track_curves=False)  # noqa: SLF001
     bsz, time, height, width = 1, 2, 4, 4
@@ -70,8 +77,18 @@ def test_streaming_metrics_omits_mc_for_zero_denom() -> None:
 def test_runtime_keyframe_weight_floor_varies_with_confidence() -> None:
     cfg = SSMRuntimeConfig(keyframe_weight=0.8, use_keyframe_weight_floor=True)
     ref = torch.zeros(1, 2, 2)
-    w_lo = _keyframe_mix_weight(cfg, ref, torch.full_like(ref, 0.0))
-    w_hi = _keyframe_mix_weight(cfg, ref, torch.full_like(ref, 1.0))
+    w_lo = keyframe_mix_weight(
+        keyframe_weight=cfg.keyframe_weight,
+        use_keyframe_weight_floor=cfg.use_keyframe_weight_floor,
+        rho_ref=ref,
+        c_value=torch.full_like(ref, 0.0),
+    )
+    w_hi = keyframe_mix_weight(
+        keyframe_weight=cfg.keyframe_weight,
+        use_keyframe_weight_floor=cfg.use_keyframe_weight_floor,
+        rho_ref=ref,
+        c_value=torch.full_like(ref, 1.0),
+    )
     assert float(w_lo.mean()) == pytest.approx(0.8)
     assert float(w_hi.mean()) == pytest.approx(1.0)
     assert float(w_hi.mean()) > float(w_lo.mean())
@@ -143,3 +160,24 @@ def test_eval_resolve_checkpoint_does_not_fallback_to_parent_latest(tmp_path: Pa
 
     with pytest.raises(SystemExit, match="Checkpoint not found"):
         _EVAL_SCRIPT._resolve_checkpoint(missing)  # noqa: SLF001
+
+
+def test_eval_manifest_entry_raises_on_missing_explicit_path() -> None:
+    entry = {
+        "name": "seq0",
+        "rgb_dir": "/tmp/rgb",
+        "depthpro_dir": "/tmp/depthpro",
+        "K_path": "/definitely/missing/K.npy",
+    }
+    with pytest.raises(FileNotFoundError, match="Manifest path does not exist"):
+        _EVAL_SCRIPT._sequence_from_entry(entry)  # noqa: SLF001
+
+
+def test_drift_metric_short_sequence_returns_zero_not_nan() -> None:
+    rho = torch.ones(1, 1, 4, 4)
+    drift = drift_metric(rho)
+    assert float(drift) == pytest.approx(0.0)
+    assert not torch.isnan(drift)
+
+    metrics = compute_metrics(rho)
+    assert float(metrics["drift"]) == pytest.approx(0.0)
