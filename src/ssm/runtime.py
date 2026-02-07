@@ -29,9 +29,11 @@ def _keyframe_mix_weight(
     base = max(0.0, min(1.0, float(cfg.keyframe_weight)))
     if c_value is None:
         return torch.full_like(rho_ref, base)
-    w = c_value.clamp(0.0, 1.0) * base
+    c = c_value.clamp(0.0, 1.0)
     if cfg.use_keyframe_weight_floor:
-        w = torch.clamp(w, min=base, max=1.0)
+        w = base + (1.0 - base) * c
+    else:
+        w = base * c
     return w
 
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from dataclasses import replace
 import inspect
 import json
 import math
@@ -37,7 +38,6 @@ from ssm.training import build_inputs_from_batch
 from ssm.config_io import load_config
 
 
-_MODEL_DEFAULTS = SSMRefinerConfig()
 _DEFAULTS = {
     "manifest": None,
     "checkpoint": None,
@@ -62,7 +62,7 @@ _DEFAULTS = {
     "state_decay": 0.05,
     "state_decay_interval": 256,
     "state_reset_interval": 0,
-    "c_final_floor": _MODEL_DEFAULTS.c_final_floor,
+    "c_final_floor": None,
     "curves_out": None,
     "per_seq_out": None,
     "weight_by": "frames",
@@ -205,16 +205,17 @@ def _safe_load_checkpoint(path: Path) -> Dict[str, Any]:
 def _model_config_from_checkpoint(
     ckpt: Dict[str, Any],
     *,
-    c_final_floor: float,
+    c_final_floor: Optional[float],
 ) -> SSMRefinerConfig:
     cfg_obj = ckpt.get("config")
     if isinstance(cfg_obj, SSMRefinerConfig):
-        model_cfg = cfg_obj
+        model_cfg = replace(cfg_obj)
     elif isinstance(cfg_obj, dict):
         model_cfg = SSMRefinerConfig(**cfg_obj)
     else:
         model_cfg = SSMRefinerConfig()
-    model_cfg.c_final_floor = float(c_final_floor)
+    if c_final_floor is not None:
+        model_cfg.c_final_floor = float(c_final_floor)
     return model_cfg
 
 
@@ -318,9 +319,11 @@ def _keyframe_mix_weight(
     base = max(0.0, min(1.0, float(cfg.keyframe_weight)))
     if c_value is None:
         return torch.full_like(rho_ref, base)
-    w = c_value.clamp(0.0, 1.0) * base
+    c = c_value.clamp(0.0, 1.0)
     if cfg.use_keyframe_weight_floor:
-        w = torch.clamp(w, min=base, max=1.0)
+        w = base + (1.0 - base) * c
+    else:
+        w = base * c
     return w
 
 
@@ -767,8 +770,8 @@ class _StreamingMetrics:
         if self.has_rho_gt:
             metrics["mae_rho"] = self.mae_sum / max(self.mae_denom, 1.0)
         metrics["temporal_stability"] = self.temp_sum / max(self.temp_denom, 1.0)
-        if self.has_motion:
-            metrics["temporal_stability_mc"] = self.mc_sum / max(self.mc_denom, 1.0)
+        if self.has_motion and self.mc_denom > 0.0:
+            metrics["temporal_stability_mc"] = self.mc_sum / self.mc_denom
         if self.drift_sum is None or self.drift_sum_sq is None or self.drift_count < 2:
             metrics["drift"] = 0.0
         else:
@@ -1315,13 +1318,15 @@ def main() -> None:
     if args.manifest is None:
         raise SystemExit("Provide --manifest (or set manifest in --config).")
     if args.curves_out:
-        raise SystemExit("--curves-out is not supported for manifest-driven eval.")
+        preview = _load_manifest(args.manifest)
+        if len(preview) != 1:
+            raise SystemExit("--curves-out requires a manifest with exactly one sequence.")
 
     device = torch.device(args.device)
     ckpt = _safe_load_checkpoint(args.checkpoint)
     model_cfg = _model_config_from_checkpoint(
         ckpt,
-        c_final_floor=float(args.c_final_floor),
+        c_final_floor=(None if args.c_final_floor is None else float(args.c_final_floor)),
     )
     model = SSMRefiner(model_cfg).to(device)
     load_result = model.load_state_dict(ckpt["model"], strict=False)
@@ -1415,7 +1420,7 @@ def main() -> None:
             "streaming_chunk_len": args.streaming_chunk_len,
         },
         "model": {
-            "c_final_floor": float(args.c_final_floor),
+            "c_final_floor": float(model_cfg.c_final_floor),
         },
         "baselines": {
             "ema_alpha": args.ema_alpha,

@@ -1,0 +1,135 @@
+import importlib.util
+import subprocess
+import sys
+from pathlib import Path
+from types import ModuleType
+
+import pytest
+import torch
+
+from ssm import SSMRefiner, SSMRefinerConfig
+from ssm.runtime import SSMRuntimeConfig, _keyframe_mix_weight
+
+
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+
+
+def _load_script_module(rel_path: str, module_name: str) -> ModuleType:
+    path = _REPO_ROOT / rel_path
+    spec = importlib.util.spec_from_file_location(module_name, path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"Unable to import module from {path}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+_EVAL_SCRIPT = _load_script_module("scripts/ssm/eval_ssm_refiner.py", "eval_ssm_refiner_bugfix_script")
+_TRAIN_SCRIPT = _load_script_module("scripts/ssm/train_ssm_refiner_streaming.py", "train_ssm_refiner_bugfix_script")
+
+
+def test_eval_model_config_keeps_checkpoint_floor_when_no_override() -> None:
+    ckpt_cfg = SSMRefinerConfig(c_final_floor=0.7)
+    restored = _EVAL_SCRIPT._model_config_from_checkpoint(  # noqa: SLF001
+        {"config": ckpt_cfg},
+        c_final_floor=None,
+    )
+    assert restored.c_final_floor == pytest.approx(0.7)
+
+
+def test_eval_model_config_does_not_mutate_checkpoint_object() -> None:
+    ckpt_cfg = SSMRefinerConfig(c_final_floor=0.7)
+    _ = _EVAL_SCRIPT._model_config_from_checkpoint(  # noqa: SLF001
+        {"config": ckpt_cfg},
+        c_final_floor=0.3,
+    )
+    assert ckpt_cfg.c_final_floor == pytest.approx(0.7)
+
+
+def test_streaming_metrics_omits_mc_for_zero_denom() -> None:
+    metrics = _EVAL_SCRIPT._StreamingMetrics(track_curves=False)  # noqa: SLF001
+    bsz, time, height, width = 1, 2, 4, 4
+    rho = torch.ones(bsz, time, height, width)
+    depth = torch.ones_like(rho)
+    poses = torch.eye(4).view(1, 1, 4, 4).repeat(bsz, time, 1, 1)
+    K = torch.eye(3).view(1, 3, 3)
+    mask = torch.zeros_like(rho)
+    covis = torch.zeros_like(rho)
+    metrics.update(
+        rho,
+        poses=poses,
+        K=K,
+        depth_ref=depth,
+        mask=mask,
+        m_covis_prev=covis,
+    )
+    finalized = metrics.finalize()
+    assert "temporal_stability_mc" not in finalized
+
+
+def test_runtime_keyframe_weight_floor_varies_with_confidence() -> None:
+    cfg = SSMRuntimeConfig(keyframe_weight=0.8, use_keyframe_weight_floor=True)
+    ref = torch.zeros(1, 2, 2)
+    w_lo = _keyframe_mix_weight(cfg, ref, torch.full_like(ref, 0.0))
+    w_hi = _keyframe_mix_weight(cfg, ref, torch.full_like(ref, 1.0))
+    assert float(w_lo.mean()) == pytest.approx(0.8)
+    assert float(w_hi.mean()) == pytest.approx(1.0)
+    assert float(w_hi.mean()) > float(w_lo.mean())
+
+
+def test_train_restore_checkpoint_rejects_param_mismatch(tmp_path: Path) -> None:
+    model = SSMRefiner(
+        SSMRefinerConfig(
+            spatial_channels=8,
+            spatial_layers=1,
+            temporal_embed_dim=8,
+            temporal_depth=1,
+            patch_size=2,
+            ssm_cfg={"d_state": 4, "d_conv": 2, "expand": 1},
+            guided_upsample_mode="bilinear",
+        )
+    )
+    optimizer = torch.optim.AdamW(model.parameters(), lr=1e-4)
+    bad_state = dict(model.state_dict())
+    bad_state.pop(next(iter(bad_state.keys())))
+    ckpt_path = tmp_path / "bad.pt"
+    torch.save({"model": bad_state, "optimizer": optimizer.state_dict(), "epoch": 1}, ckpt_path)
+    with pytest.raises(RuntimeError, match="Checkpoint/model mismatch during resume"):
+        _TRAIN_SCRIPT._restore_checkpoint(  # noqa: SLF001
+            ckpt_path,
+            model=model,
+            optimizer=optimizer,
+            scaler=None,
+        )
+
+
+def test_curves_out_requires_single_sequence_manifest(tmp_path: Path) -> None:
+    manifest_path = tmp_path / "manifest.json"
+    manifest_path.write_text(
+        (
+            '{"sequences": ['
+            '{"name": "a", "rgb_dir": "/tmp/a", "depthpro_dir": "/tmp/a/depthpro"},'
+            '{"name": "b", "rgb_dir": "/tmp/b", "depthpro_dir": "/tmp/b/depthpro"}'
+            "]}"
+        )
+    )
+    ckpt_path = tmp_path / "dummy.pt"
+    ckpt_path.write_bytes(b"0")
+    cfg_path = tmp_path / "eval.yaml"
+    cfg_path.write_text(
+        "\n".join(
+            [
+                f"manifest: {manifest_path}",
+                f"checkpoint: {ckpt_path}",
+                f"curves_out: {tmp_path / 'curves.npz'}",
+            ]
+        )
+    )
+    proc = subprocess.run(
+        [sys.executable, "scripts/ssm/eval_ssm_refiner.py", "--config", str(cfg_path)],
+        capture_output=True,
+        text=True,
+        cwd=str(_REPO_ROOT),
+    )
+    assert proc.returncode != 0
+    assert "--curves-out requires a manifest with exactly one sequence." in proc.stderr

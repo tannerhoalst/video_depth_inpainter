@@ -195,7 +195,13 @@ def _restore_checkpoint(
     scaler: Optional[torch.amp.GradScaler],
 ) -> dict:
     ckpt = _safe_load_checkpoint(path)
-    model.load_state_dict(ckpt["model"], strict=False)
+    load_result = model.load_state_dict(ckpt["model"], strict=False)
+    if load_result.missing_keys or load_result.unexpected_keys:
+        raise RuntimeError(
+            "Checkpoint/model mismatch during resume: "
+            f"missing={load_result.missing_keys[:8]}, "
+            f"unexpected={load_result.unexpected_keys[:8]}"
+        )
     if "optimizer" in ckpt:
         optimizer.load_state_dict(ckpt["optimizer"])
     if scaler is not None and "scaler" in ckpt:
@@ -590,9 +596,11 @@ def _keyframe_mix_weight(
     base = max(0.0, min(1.0, float(cfg.keyframe_weight)))
     if c_value is None:
         return torch.full_like(rho_ref, base)
-    w = c_value.clamp(0.0, 1.0) * base
+    c = c_value.clamp(0.0, 1.0)
     if cfg.use_keyframe_weight_floor:
-        w = torch.clamp(w, min=base, max=1.0)
+        w = base + (1.0 - base) * c
+    else:
+        w = base * c
     return w
 
 
