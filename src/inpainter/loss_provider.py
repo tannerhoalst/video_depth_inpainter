@@ -1,12 +1,10 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Optional
 
 import torch
-from torch import nn
-
 from depth_pro import create_model_and_transforms
+from torch import nn
 
 
 @dataclass

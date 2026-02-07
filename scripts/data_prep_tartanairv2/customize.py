@@ -63,12 +63,16 @@ def _build_model_params(args: argparse.Namespace) -> List[Dict[str, object]]:
         if isinstance(payload, dict) and "models" in payload:
             payload = payload["models"]
         if not isinstance(payload, list):
-            raise ValueError("model JSON must be a list of camera model dicts or {\"models\": [...]}." )
+            raise ValueError(
+                'model JSON must be a list of camera model dicts or {"models": [...]}.'
+            )
         return payload
 
     model_name = args.model
     if model_name not in {"pinhole", "doublesphere"}:
-        raise ValueError("Only pinhole or doublesphere are supported via CLI. Use --model-json for others.")
+        raise ValueError(
+            "Only pinhole or doublesphere are supported via CLI. Use --model-json for others."
+        )
 
     width = int(args.width)
     height = int(args.height)
@@ -115,14 +119,25 @@ def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Customize TartanAir v2 camera models.")
     p.add_argument("--root", type=Path, required=True, help="TartanAir v2 root directory.")
     p.add_argument("--env", type=str, default="", help="Comma-separated env names.")
-    p.add_argument("--difficulty", type=str, default="", help="Comma-separated difficulties: easy,hard.")
-    p.add_argument("--trajectory-id", type=str, default="", help="Comma-separated trajectory IDs (e.g., P000,P001).")
-    p.add_argument("--modality", type=str, default="image,depth", help="Comma-separated modalities.")
+    p.add_argument(
+        "--difficulty", type=str, default="", help="Comma-separated difficulties: easy,hard."
+    )
+    p.add_argument(
+        "--trajectory-id",
+        type=str,
+        default="",
+        help="Comma-separated trajectory IDs (e.g., P000,P001).",
+    )
+    p.add_argument(
+        "--modality", type=str, default="image,depth", help="Comma-separated modalities."
+    )
     p.add_argument("--num-workers", type=int, default=4)
     p.add_argument("--device", type=str, default="cpu")
 
     p.add_argument("--model-json", type=Path, help="JSON list of camera model dicts.")
-    p.add_argument("--model", type=str, default="pinhole", help="Camera model name (pinhole or doublesphere).")
+    p.add_argument(
+        "--model", type=str, default="pinhole", help="Camera model name (pinhole or doublesphere)."
+    )
     p.add_argument("--raw-side", type=str, default="left", choices=["left", "right"])
     p.add_argument("--width", type=int, default=640)
     p.add_argument("--height", type=int, default=640)
@@ -130,7 +145,9 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--fy", type=float, help="Focal length fy (pixels).")
     p.add_argument("--cx", type=float, help="Principal point cx (pixels).")
     p.add_argument("--cy", type=float, help="Principal point cy (pixels).")
-    p.add_argument("--fov-x-deg", type=float, default=90.0, help="Fallback horizontal FOV (degrees).")
+    p.add_argument(
+        "--fov-x-deg", type=float, default=90.0, help="Fallback horizontal FOV (degrees)."
+    )
     p.add_argument("--alpha", type=float, help="DoubleSphere alpha.")
     p.add_argument("--xi", type=float, help="DoubleSphere xi.")
     p.add_argument("--fov-degree", type=float, help="DoubleSphere fov_degree.")

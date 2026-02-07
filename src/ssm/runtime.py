@@ -1,7 +1,7 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
 import math
+from dataclasses import dataclass
 from typing import Any, Optional, Sequence, Tuple
 
 import torch
@@ -103,9 +103,7 @@ def refine_sequence_streaming(
 
     time = rho_pro.shape[1]
     if ssm_state is None:
-        ssm_state = _init_streaming_state(
-            model, inputs, device=rho_pro.device, dtype=rho_pro.dtype
-        )
+        ssm_state = _init_streaming_state(model, inputs, device=rho_pro.device, dtype=rho_pro.dtype)
 
     try:
         outputs = []

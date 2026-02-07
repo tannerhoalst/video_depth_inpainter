@@ -18,20 +18,18 @@ from typing import Dict, List, Optional, Tuple
 
 import torch
 import torch.nn.functional as F
-from torch.utils.data import DataLoader
-from tqdm import tqdm
-
-from confidence.dataset_confidence import ConfidenceDataset, ConfidenceDatasetConfig
+from confidence.config_io import load_config
 from confidence.data.multi_sampler import (
     MultiDatasetSequenceBatchSampler,
     MultiSequenceConfidenceDataset,
     SequenceMeta,
 )
+from confidence.dataset_confidence import ConfidenceDataset, ConfidenceDatasetConfig
 from confidence.network.confidence_net import ConfidenceNet, ConfidenceNetConfig
 from confidence.utils.appearance_augment import AppearanceAugmentConfig, ConfidenceAppearanceAugment
 from confidence.utils.u_scale import parse_u_scale_spec, resolve_u_scale
-from confidence.config_io import load_config
-
+from torch.utils.data import DataLoader
+from tqdm import tqdm
 
 # ----------------- losses ----------------- #
 
@@ -44,7 +42,9 @@ def masked_l1(pred: torch.Tensor, target: torch.Tensor, mask: torch.Tensor) -> t
     return (mask * (pred - target).abs()).sum() / denom
 
 
-def masked_bce(pred: torch.Tensor, target: torch.Tensor, mask: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
+def masked_bce(
+    pred: torch.Tensor, target: torch.Tensor, mask: torch.Tensor, eps: float = 1e-6
+) -> torch.Tensor:
     mask = mask.float()
     if mask.dim() == 3:
         mask = mask.unsqueeze(1)
@@ -89,7 +89,9 @@ def weighted_covis_bce(
     return (mask * weight * loss).sum() / denom
 
 
-def masked_huber(pred: torch.Tensor, target: torch.Tensor, mask: torch.Tensor, delta: float = 1.0) -> torch.Tensor:
+def masked_huber(
+    pred: torch.Tensor, target: torch.Tensor, mask: torch.Tensor, delta: float = 1.0
+) -> torch.Tensor:
     mask = mask.float()
     if mask.dim() == 3:
         mask = mask.unsqueeze(1)
@@ -102,7 +104,9 @@ def masked_huber(pred: torch.Tensor, target: torch.Tensor, mask: torch.Tensor, d
     return (mask * loss).sum() / denom
 
 
-def edge_aware_smoothness(pred: torch.Tensor, guide_g: torch.Tensor, alpha: float = 10.0) -> torch.Tensor:
+def edge_aware_smoothness(
+    pred: torch.Tensor, guide_g: torch.Tensor, alpha: float = 10.0
+) -> torch.Tensor:
     """pred: Bx1xHxW, guide_g: Bx1xHxW gradient magnitude of Y."""
     gx = pred[..., :, :, 1:] - pred[..., :, :, :-1]
     gy = pred[..., :, 1:, :] - pred[..., :, :-1, :]
@@ -123,7 +127,9 @@ def spatial_grad_norm(pred: torch.Tensor) -> torch.Tensor:
     return grad.mean()
 
 
-def prior_reg(pred: torch.Tensor, target_val: float, mask: torch.Tensor, weight_map: torch.Tensor) -> torch.Tensor:
+def prior_reg(
+    pred: torch.Tensor, target_val: float, mask: torch.Tensor, weight_map: torch.Tensor
+) -> torch.Tensor:
     mask = mask.float()
     if mask.dim() == 3:
         mask = mask.unsqueeze(1)
@@ -158,7 +164,9 @@ def forward_loss(
 
     # luminance gradient for edge-aware smoothness (center frame)
     center_rgb = batch["rgb_seq"][:, 1]  # Bx3xHxW
-    guide_Y = 0.299 * center_rgb[:, 0] + 0.587 * center_rgb[:, 1] + 0.114 * center_rgb[:, 2]  # BxHxW
+    guide_Y = (
+        0.299 * center_rgb[:, 0] + 0.587 * center_rgb[:, 1] + 0.114 * center_rgb[:, 2]
+    )  # BxHxW
     guide_gx = guide_Y[..., :, 1:] - guide_Y[..., :, :-1]
     guide_gy = guide_Y[..., 1:, :] - guide_Y[..., :-1, :]
     guide_gx = F.pad(guide_gx, (0, 1, 0, 0))
@@ -193,10 +201,9 @@ def forward_loss(
     target_eu = torch.log(labels_eu + args.eu_log_eps)
     loss_eu = masked_huber(pred_eu, target_eu, m_gt, delta=1.0)
 
-    loss_smooth = (
-        edge_aware_smoothness(out["c_depth"], guide_g, alpha=args.alpha_smooth)
-        + edge_aware_smoothness(out["c_covis"], guide_g, alpha=args.alpha_smooth)
-    )
+    loss_smooth = edge_aware_smoothness(
+        out["c_depth"], guide_g, alpha=args.alpha_smooth
+    ) + edge_aware_smoothness(out["c_covis"], guide_g, alpha=args.alpha_smooth)
 
     loss_prior = prior_reg(out["c_depth"], args.p0_depth, m_gt, torch.ones_like(m_gt))
 
@@ -234,7 +241,9 @@ def parse_args() -> argparse.Namespace:
 
     p = argparse.ArgumentParser(description="Train ConfidenceNet.")
     p.add_argument("--config", type=Path, help="Optional YAML/JSON config.")
-    p.add_argument("--manifest", type=Path, help="JSON manifest for multi-sequence/multi-dataset training.")
+    p.add_argument(
+        "--manifest", type=Path, help="JSON manifest for multi-sequence/multi-dataset training."
+    )
     p.add_argument("--rgb-dir", type=Path)
     p.add_argument("--depthpro-dir", type=Path)
     p.add_argument("--labels-dir", type=Path)
@@ -247,13 +256,21 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--cx", type=float)
     p.add_argument("--cy", type=float)
     p.add_argument("--baseline", type=float)
-    p.add_argument("--sigma-rho", type=Path, help="Optional explicit sigma_rho path; otherwise meta lookup.")
-    p.add_argument("--u-scale-path", type=Path, help="Optional u_scale path (overrides labels/meta).")
-    p.add_argument("--u-scale", type=float, help="Optional fixed u_scale value (overrides labels/meta).")
+    p.add_argument(
+        "--sigma-rho", type=Path, help="Optional explicit sigma_rho path; otherwise meta lookup."
+    )
+    p.add_argument(
+        "--u-scale-path", type=Path, help="Optional u_scale path (overrides labels/meta)."
+    )
+    p.add_argument(
+        "--u-scale", type=float, help="Optional fixed u_scale value (overrides labels/meta)."
+    )
     p.add_argument("--rho-scale", type=float, default=2.0)
     p.add_argument("--lowres-factor", type=float, default=1.0)
     p.add_argument("--batch-size", type=int, default=4)
-    p.add_argument("--batches-per-epoch", type=int, help="When using --manifest, number of batches per epoch.")
+    p.add_argument(
+        "--batches-per-epoch", type=int, help="When using --manifest, number of batches per epoch."
+    )
     p.add_argument(
         "--dataset-weights",
         type=str,
@@ -402,16 +419,24 @@ def create_multi_dataset_and_sampler(
         )
         if cfg.intrinsics_path is None and cfg.intrinsics is None:
             raise ValueError(
-                f"Sequence {dataset_key}/{sequence_key} must provide 'intrinsics_npy' or 'intrinsics' (fx,fy,cx,cy)."
+                f"Sequence {dataset_key}/{sequence_key} must provide "
+                "'intrinsics_npy' or 'intrinsics' (fx,fy,cx,cy)."
             )
-        wrapped.append((ConfidenceDataset(cfg), SequenceMeta(dataset_key=dataset_key, sequence_key=sequence_key)))
+        wrapped.append(
+            (
+                ConfidenceDataset(cfg),
+                SequenceMeta(dataset_key=dataset_key, sequence_key=sequence_key),
+            )
+        )
 
     multi_ds = MultiSequenceConfidenceDataset(wrapped)
 
     weights = MultiDatasetSequenceBatchSampler.parse_dataset_weights(args.dataset_weights)
     total_len = len(multi_ds)
     default_batches = max(1, total_len // max(1, int(args.batch_size)))
-    num_batches = int(args.batches_per_epoch) if args.batches_per_epoch is not None else default_batches
+    num_batches = (
+        int(args.batches_per_epoch) if args.batches_per_epoch is not None else default_batches
+    )
 
     sampler = MultiDatasetSequenceBatchSampler(
         dataset=multi_ds,
@@ -481,7 +506,9 @@ def main() -> None:
         epoch_desc = f"Epoch {epoch + 1}/{args.epochs}"
         progress = tqdm(loader, desc=epoch_desc, unit="batch", dynamic_ncols=True)
         for batch_idx, batch in enumerate(progress):
-            batch = {k: (v.to(device) if isinstance(v, torch.Tensor) else v) for k, v in batch.items()}
+            batch = {
+                k: (v.to(device) if isinstance(v, torch.Tensor) else v) for k, v in batch.items()
+            }
 
             with torch.amp.autocast(device_type=amp_device, enabled=amp_enabled, dtype=amp_dtype):
                 losses = forward_loss(batch, model, args, prior_weight=prior_weight)

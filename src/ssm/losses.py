@@ -209,7 +209,9 @@ def _sample_prev_map(value_prev: Tensor, m_prev: Tensor) -> Tuple[Tensor, Tensor
 
     value_prev = value_prev.reshape(bsz * time, 1, height, width)
     grid = grid.reshape(bsz * time, height, width, 2)
-    warped = F.grid_sample(value_prev, grid, mode="bilinear", padding_mode="zeros", align_corners=True)
+    warped = F.grid_sample(
+        value_prev, grid, mode="bilinear", padding_mode="zeros", align_corners=True
+    )
     warped = warped.reshape(bsz, time, height, width)
     return warped, vflag
 
@@ -348,7 +350,7 @@ def loss_drift(
         mu_t = _trimmed_mean_batch(rho_final[:, t], m_trust[:, t], cfg.drift_trim)
         mu.append(mu_t)
     mu = torch.stack(mu, dim=1)
-    delta = mu[:, cfg.drift_delta :] - mu[:, :-cfg.drift_delta]
+    delta = mu[:, cfg.drift_delta :] - mu[:, : -cfg.drift_delta]
     return (delta * delta).mean()
 
 
@@ -390,6 +392,7 @@ def loss_edge_align(
         g_y = _grad_mag(_luma_from_rgb(rgb))
         m_flat = (g_y < cfg.flat_tau).float()
     return _masked_mean(g_delta, m_flat)
+
 
 def loss_edge_static(
     rho_final: Tensor,
@@ -548,7 +551,9 @@ def compute_supervised_losses(
             raise ValueError("L_edge_static requires M_prev.")
         if r_warp_raw_low is None:
             raise ValueError("L_edge_static requires r_warp_raw_low.")
-        losses["edge_static"] = loss_edge_static(rho_final, rgb, m_prev, b_covis, r_warp_raw_low, cfg)
+        losses["edge_static"] = loss_edge_static(
+            rho_final, rgb, m_prev, b_covis, r_warp_raw_low, cfg
+        )
     else:
         losses["edge_static"] = rho_final.new_tensor(0.0)
     if cfg.lambda_static > 0:

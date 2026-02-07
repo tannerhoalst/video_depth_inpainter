@@ -125,7 +125,9 @@ def drift_metric(rho_pred: Tensor, mask: Optional[Tensor] = None) -> Tensor:
     return means.var(dim=1, unbiased=False).mean()
 
 
-def edge_boiling(rho_pred: Tensor, rgb: Tensor, edge_tau: float = 0.05, edge_delta_tau: float = 0.02) -> Tensor:
+def edge_boiling(
+    rho_pred: Tensor, rgb: Tensor, edge_tau: float = 0.05, edge_delta_tau: float = 0.02
+) -> Tensor:
     if rho_pred.shape[1] < 2:
         return rho_pred.new_tensor(0.0)
     g_y = _grad_mag(_luma_from_rgb(rgb))
@@ -212,7 +214,10 @@ def warp_artifact_metrics(
     rho_pred: Tensor, poses: Tensor, K: Tensor, occlusion_tol: float = 0.01, min_depth: float = 1e-4
 ) -> Dict[str, Tensor]:
     if rho_pred.shape[1] < 2:
-        return {"warp_hole_ratio": rho_pred.new_tensor(0.0), "disocclusion_ratio": rho_pred.new_tensor(0.0)}
+        return {
+            "warp_hole_ratio": rho_pred.new_tensor(0.0),
+            "disocclusion_ratio": rho_pred.new_tensor(0.0),
+        }
     depth = torch.zeros_like(rho_pred)
     valid = rho_pred > 0
     depth[valid] = 1.0 / (rho_pred[valid] + 1e-8)

@@ -8,14 +8,14 @@
 """
 
 import argparse
+import shutil
+import subprocess
 from pathlib import Path
 from typing import List, Optional, Sequence
 
 import matplotlib.cm as cm
 import numpy as np
 import torch
-import subprocess
-import shutil
 from PIL import Image
 from tqdm import tqdm
 
@@ -38,13 +38,17 @@ def parse_args() -> argparse.Namespace:
     defaults = load_config(pre_args.config)
 
     parser = argparse.ArgumentParser(
-        description="Run DepthPro either on a video (VPF) or on a directory of RGB frames (dataset mode).",
+        description=(
+            "Run DepthPro either on a video (VPF) or on a directory of RGB frames (dataset mode)."
+        ),
     )
     parser.add_argument("--config", type=Path, help="Optional YAML/JSON config.")
 
     input_group = parser.add_mutually_exclusive_group(required=False)
     input_group.add_argument("--video", type=Path, help="Input video path (VPF pipeline).")
-    input_group.add_argument("--rgb-dir", type=Path, help="Directory containing RGB frames (dataset mode).")
+    input_group.add_argument(
+        "--rgb-dir", type=Path, help="Directory containing RGB frames (dataset mode)."
+    )
     input_group.add_argument(
         "--roots",
         type=Path,
@@ -52,17 +56,27 @@ def parse_args() -> argparse.Namespace:
         help="Prepared dataset root(s) containing per-sequence folders (prepared dataset mode).",
     )
 
-    parser.add_argument("--out-dir", type=Path, help="Directory for outputs (video or dataset mode).")
+    parser.add_argument(
+        "--out-dir", type=Path, help="Directory for outputs (video or dataset mode)."
+    )
     parser.add_argument(
         "--format",
         choices=["npy", "mp4"],
         default="mp4",
         help="Output format: per-frame .npy depth maps or a colorized .mp4 (video mode only).",
     )
-    parser.add_argument("--prefix", default="mono", help="Filename prefix for saved maps (dataset mode).")
-    parser.add_argument("--save-invdepth", action="store_true", help="Also save inverse depth .npy (dataset mode).")
-    parser.add_argument("--gt-dir", type=Path, help="GT depth directory matching rgb-dir (dataset mode, optional).")
-    parser.add_argument("--gt-scale", type=float, default=1.0, help="Multiply loaded GT depth by this scale.")
+    parser.add_argument(
+        "--prefix", default="mono", help="Filename prefix for saved maps (dataset mode)."
+    )
+    parser.add_argument(
+        "--save-invdepth", action="store_true", help="Also save inverse depth .npy (dataset mode)."
+    )
+    parser.add_argument(
+        "--gt-dir", type=Path, help="GT depth directory matching rgb-dir (dataset mode, optional)."
+    )
+    parser.add_argument(
+        "--gt-scale", type=float, default=1.0, help="Multiply loaded GT depth by this scale."
+    )
     parser.add_argument("--gpu-id", type=int, default=0, help="CUDA GPU id to use.")
     parser.add_argument("--bitrate", default="10M", help="Target bitrate for encoded mp4.")
     parser.add_argument("--gop", default="30", help="GOP size (frames).")
@@ -82,7 +96,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--compile",
         action="store_true",
-        help="Enable torch.compile for the depth model (CUDA only). First iteration will recompile.",
+        help=(
+            "Enable torch.compile for the depth model (CUDA only). First iteration will recompile."
+        ),
     )
     if defaults:
         valid = {action.dest for action in parser._actions}
@@ -139,14 +155,13 @@ def create_lut(device: torch.device) -> torch.Tensor:
 
 
 def depth_to_colormap_cuda(depth: torch.Tensor, lut: torch.Tensor) -> torch.Tensor:
-    """
-    Convert depth (meters) to a uint8 RGB colormap image on CUDA.
+    """Convert depth (meters) to a uint8 RGB colormap image on CUDA.
     Standard Normalization: Close = Index 0 (Dark), Far = Index 255 (Bright).
     """
     if depth.dim() == 2:
         depth = depth.unsqueeze(0)
     finite = torch.isfinite(depth)
-    
+
     if not finite.any():
         H, W = depth.shape[-2], depth.shape[-1]
         return torch.zeros((3, H, W), device=depth.device, dtype=torch.uint8)
@@ -155,17 +170,17 @@ def depth_to_colormap_cuda(depth: torch.Tensor, lut: torch.Tensor) -> torch.Tens
     # Robust normalization
     vmin = torch.quantile(d, 0.02)
     vmax = torch.quantile(d, 0.98)
-    
+
     if vmax <= vmin:
         vmin = torch.min(d)
         vmax = torch.max(d)
-        
+
     # Scale: 0.0 (Close) to 1.0 (Far)
     scale_raw = (depth - vmin) / (vmax - vmin + 1e-8)
     scale = torch.clamp(scale_raw, 0, 1)
-    
-    scale[~finite] = 0.0 
-    
+
+    scale[~finite] = 0.0
+
     idx = (scale * 255).to(torch.long).squeeze(0)
     rgb = lut[idx]  # HxWx3
     return rgb.permute(2, 0, 1).contiguous()  # CHW uint8
@@ -190,7 +205,9 @@ def tensor_from_decoded_frame(frame) -> torch.Tensor:
     raise ValueError(f"Cannot interpret decoded frame shape: {t.shape}")
 
 
-def encode_frame(encoder: nvc.PyNvEncoder, frame_chw_uint8: torch.Tensor, pic_flags: int = 0) -> bytes:
+def encode_frame(
+    encoder: nvc.PyNvEncoder, frame_chw_uint8: torch.Tensor, pic_flags: int = 0
+) -> bytes:
     """Encode a CHW uint8 tensor living on CUDA."""
     return encoder.Encode(frame_chw_uint8, pic_flags)
 
@@ -221,7 +238,9 @@ def process_dataset_dir(
     if not rgb_dir.exists():
         raise FileNotFoundError(f"rgb-dir not found: {rgb_dir}")
 
-    rgb_paths = sorted([p for p in rgb_dir.iterdir() if p.suffix.lower() in {".png", ".jpg", ".jpeg"}])
+    rgb_paths = sorted(
+        [p for p in rgb_dir.iterdir() if p.suffix.lower() in {".png", ".jpg", ".jpeg"}]
+    )
     if not rgb_paths:
         raise ValueError(f"No RGB frames found in {rgb_dir}")
     if progress is not None:
@@ -246,7 +265,14 @@ def process_dataset_dir(
     for idx, rgb_path in enumerate(rgb_paths):
         frame_uint8 = load_rgb_image(rgb_path, device=device)
         inp = preprocess_frame(frame_uint8, precision=torch.float32)
-        with torch.no_grad(), torch.autocast(device_type=device.type, dtype=autocast_dtype, enabled=(autocast_dtype != torch.float32)):
+        with (
+            torch.no_grad(),
+            torch.autocast(
+                device_type=device.type,
+                dtype=autocast_dtype,
+                enabled=(autocast_dtype != torch.float32),
+            ),
+        ):
             pred = model.infer(inp, f_px=320.0)
         depth = pred["depth"].squeeze(0).detach().cpu().numpy()
 
@@ -274,7 +300,7 @@ def process_dataset_dir(
         if progress is not None:
             progress.update(1)
         elif (idx + 1) % 50 == 0:
-            print(f"Processed {idx+1}/{len(rgb_paths)} frames", end="\r")
+            print(f"Processed {idx + 1}/{len(rgb_paths)} frames", end="\r")
 
     if progress is None:
         print(f"Finished dataset mode: {len(rgb_paths)} frames → {depth_dir}")
@@ -304,7 +330,15 @@ def remux_raw_to_mp4(raw_path: Path, mp4_path: Path, codec: str) -> bool:
         return False
     input_fmt = "hevc" if codec.lower() == "hevc" else "h264"
     cmd = [
-        ffmpeg_bin, "-y", "-f", input_fmt, "-i", str(raw_path), "-c", "copy", str(mp4_path),
+        ffmpeg_bin,
+        "-y",
+        "-f",
+        input_fmt,
+        "-i",
+        str(raw_path),
+        "-c",
+        "copy",
+        str(mp4_path),
     ]
     try:
         res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
@@ -366,21 +400,24 @@ def main() -> None:
         seq_dirs = collect_sequence_dirs(args.roots)
         if not seq_dirs:
             raise SystemExit("No sequences found under --roots.")
-        with tqdm(
-            total=len(seq_dirs),
-            desc="Scenes",
-            unit="scene",
-            position=0,
-            dynamic_ncols=True,
-            leave=True,
-        ) as macro_bar, tqdm(
-            total=0,
-            desc="Frames",
-            unit="frame",
-            position=1,
-            dynamic_ncols=True,
-            leave=False,
-        ) as micro_bar:
+        with (
+            tqdm(
+                total=len(seq_dirs),
+                desc="Scenes",
+                unit="scene",
+                position=0,
+                dynamic_ncols=True,
+                leave=True,
+            ) as macro_bar,
+            tqdm(
+                total=0,
+                desc="Frames",
+                unit="frame",
+                position=1,
+                dynamic_ncols=True,
+                leave=False,
+            ) as micro_bar,
+        ):
             for seq_dir in seq_dirs:
                 rgb_dir = seq_dir / "image"
                 out_dir = seq_dir / "depthpro"
@@ -406,21 +443,24 @@ def main() -> None:
     if args.rgb_dir is not None:
         if args.out_dir is None:
             raise ValueError("--out-dir is required with --rgb-dir.")
-        with tqdm(
-            total=1,
-            desc="Scenes",
-            unit="scene",
-            position=0,
-            dynamic_ncols=True,
-            leave=True,
-        ) as macro_bar, tqdm(
-            total=0,
-            desc="Frames",
-            unit="frame",
-            position=1,
-            dynamic_ncols=True,
-            leave=False,
-        ) as micro_bar:
+        with (
+            tqdm(
+                total=1,
+                desc="Scenes",
+                unit="scene",
+                position=0,
+                dynamic_ncols=True,
+                leave=True,
+            ) as macro_bar,
+            tqdm(
+                total=0,
+                desc="Frames",
+                unit="frame",
+                position=1,
+                dynamic_ncols=True,
+                leave=False,
+            ) as micro_bar,
+        ):
             process_dataset_dir(
                 args.rgb_dir,
                 args.out_dir,
@@ -469,7 +509,10 @@ def main() -> None:
         width, height = meta.width, meta.height
         fps = meta.average_fps if meta.average_fps > 0 else None
         total_frames = meta.num_frames if meta.num_frames > 0 else None
-        print(f"Video info: {width}x{height} @ {fps or 'unknown'} fps, total frames: {total_frames or 'unknown'}")
+        print(
+            f"Video info: {width}x{height} @ {fps or 'unknown'} fps, "
+            f"total frames: {total_frames or 'unknown'}"
+        )
 
         lut = create_lut(device)
 
@@ -525,7 +568,14 @@ def main() -> None:
             frame_uint8 = tensor_from_decoded_frame(frames[0]).to(device, non_blocking=True)
             inp = preprocess_frame(frame_uint8, precision=torch.float32)
 
-            with torch.no_grad(), torch.autocast(device_type=device.type, dtype=autocast_dtype, enabled=(autocast_dtype != torch.float32)):
+            with (
+                torch.no_grad(),
+                torch.autocast(
+                    device_type=device.type,
+                    dtype=autocast_dtype,
+                    enabled=(autocast_dtype != torch.float32),
+                ),
+            ):
                 pred = model.infer(inp, f_px=None)
             depth = pred["depth"]
 
@@ -560,7 +610,11 @@ def main() -> None:
                 if total_frames:
                     ratio = min(max(frame_idx / total_frames, 0.0), 1.0)
                     bar = "#" * int(ratio * 30) + "-" * (30 - int(ratio * 30))
-                    print(f"\r[{bar}] {ratio*100:5.1f}% ({frame_idx}/{total_frames})", end="", flush=True)
+                    print(
+                        f"\r[{bar}] {ratio * 100:5.1f}% ({frame_idx}/{total_frames})",
+                        end="",
+                        flush=True,
+                    )
                 else:
                     print(f"\r{frame_idx} frames", end="", flush=True)
     finally:
@@ -580,7 +634,7 @@ def main() -> None:
     if total_frames:
         ratio = min(max(frame_idx / total_frames, 0.0), 1.0)
         bar = "#" * int(ratio * 30) + "-" * (30 - int(ratio * 30))
-        print(f"\r[{bar}] {ratio*100:5.1f}% ({frame_idx}/{total_frames})")
+        print(f"\r[{bar}] {ratio * 100:5.1f}% ({frame_idx}/{total_frames})")
     else:
         print(f"\rProcessed {frame_idx} frames")
 
@@ -593,6 +647,7 @@ def main() -> None:
             print(f"Remux to MP4 failed; raw stream left at: {raw_path}")
     elif args.format == "npy":
         print(f"Wrote per-frame depth .npy maps to: {npy_dir}")
+
 
 if __name__ == "__main__":
     main()

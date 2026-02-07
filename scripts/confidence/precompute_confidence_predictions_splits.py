@@ -8,9 +8,8 @@ import sys
 from pathlib import Path
 from typing import Iterable, List
 
-from tqdm import tqdm
-
 from confidence.config_io import load_config
+from tqdm import tqdm
 
 _DEFAULT_OUT_SUBDIR = "pred"
 _DEFAULT_CKPT = Path("checkpoints/confidence/confnet_epoch019.pt")
@@ -23,6 +22,7 @@ _DEFAULT_BATCH_SIZE = 1
 _DEFAULT_MAX_FRAMES = 0
 _DEFAULT_EU_LOG_EPS = 1e-3
 _DEFAULT_COVIS_SHARP_BETA = 0.5
+
 
 def _apply_config_defaults(parser: argparse.ArgumentParser, defaults: dict) -> None:
     if not defaults:

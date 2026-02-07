@@ -19,7 +19,6 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-
 # ------------------ building blocks ------------------ #
 
 
@@ -48,7 +47,9 @@ def _make_norm(norm: str, num_channels: int) -> nn.Module:
 class ConvBlock(nn.Module):
     """Conv-Norm-Act with configurable kernel and dilation."""
 
-    def __init__(self, in_ch: int, out_ch: int, k: int = 3, d: int = 1, norm: str = "gn", act: str = "relu"):
+    def __init__(
+        self, in_ch: int, out_ch: int, k: int = 3, d: int = 1, norm: str = "gn", act: str = "relu"
+    ):
         super().__init__()
         pad = d * (k // 2)
         self.conv = nn.Conv2d(in_ch, out_ch, k, padding=pad, dilation=d, bias=False)
@@ -102,7 +103,7 @@ class ConfidenceNet(nn.Module):
         enc_blocks = []
         for lvl in range(1, config.num_levels):
             c_in = C * (2 ** (lvl - 1))
-            c_out = C * (2 ** lvl)
+            c_out = C * (2**lvl)
             enc_blocks.append(
                 nn.Sequential(
                     nn.Conv2d(c_in, c_out, kernel_size=3, stride=2, padding=1, bias=False),
@@ -123,7 +124,7 @@ class ConfidenceNet(nn.Module):
         # Decoder
         dec_blocks = []
         for lvl in reversed(range(1, config.num_levels)):
-            c_in = C * (2 ** lvl)
+            c_in = C * (2**lvl)
             c_skip = C * (2 ** (lvl - 1))
             dec_blocks.append(
                 ConvBlock(

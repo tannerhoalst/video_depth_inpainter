@@ -15,30 +15,29 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 import torch
-from torch.utils.data import ConcatDataset, DataLoader
-from tqdm import tqdm
-
-from ssm import (
-    SSMRefiner,
-    SSMRefinerConfig,
-    SSMLossConfig,
-    SSMRuntimeConfig,
-    SSMSequence,
-    SSMStreamingDataset,
-    SSMStreamingDatasetConfig,
-)
+from ssm.config_io import load_config
 from ssm.corruption import SSMCorruptionConfig
 from ssm.geometry import forward_warp, relative_transform
 from ssm.losses import compute_supervised_losses
-from ssm.training import build_inputs_from_batch, _detach_state
-from ssm.config_io import load_config
 from ssm.streaming_common import (
     decay_streaming_state,
     iter_time_segments,
     keyframe_mix_weight,
     validate_state_controls,
 )
+from ssm.training import _detach_state, build_inputs_from_batch
+from torch.utils.data import ConcatDataset, DataLoader
+from tqdm import tqdm
 
+from ssm import (
+    SSMLossConfig,
+    SSMRefiner,
+    SSMRefinerConfig,
+    SSMRuntimeConfig,
+    SSMSequence,
+    SSMStreamingDataset,
+    SSMStreamingDatasetConfig,
+)
 
 _MODEL_DEFAULTS = SSMRefinerConfig()
 _LOSS_DEFAULTS = SSMLossConfig()
@@ -232,15 +231,23 @@ def _build_sequences_from_manifest(path: Path) -> List[SSMSequence]:
                 name=entry["name"],
                 rgb_dir=Path(entry["rgb_dir"]),
                 depthpro_dir=Path(entry["depthpro_dir"]),
-                confidence_dir=Path(entry.get("confidence_dir", Path(entry["depthpro_dir"]).parent / "confidence")),
+                confidence_dir=Path(
+                    entry.get("confidence_dir", Path(entry["depthpro_dir"]).parent / "confidence")
+                ),
                 dataset=entry.get("dataset"),
                 camera_forward_neg_z=entry.get("camera_forward_neg_z"),
                 depth_is_euclidean=entry.get("depth_is_euclidean"),
                 ssm_dir=Path(entry["ssm_dir"]) if entry.get("ssm_dir") else None,
-                geometry_dir=Path(entry.get("geometry_dir", Path(entry["depthpro_dir"]).parent / "geometry")),
-                depth_gt_dir=Path(entry.get("depth_gt_dir", Path(entry["depthpro_dir"]).parent / "depth")),
+                geometry_dir=Path(
+                    entry.get("geometry_dir", Path(entry["depthpro_dir"]).parent / "geometry")
+                ),
+                depth_gt_dir=Path(
+                    entry.get("depth_gt_dir", Path(entry["depthpro_dir"]).parent / "depth")
+                ),
                 K_path=Path(entry.get("K_path", Path(entry["depthpro_dir"]).parent / "K.npy")),
-                poses_path=Path(entry.get("poses_path", Path(entry["depthpro_dir"]).parent / "poses.npy")),
+                poses_path=Path(
+                    entry.get("poses_path", Path(entry["depthpro_dir"]).parent / "poses.npy")
+                ),
                 prefix=entry.get("prefix", "mono"),
             )
         )
@@ -253,7 +260,9 @@ def _build_sequences(args: argparse.Namespace) -> List[SSMSequence]:
     return _build_sequences_from_manifest(args.manifest)
 
 
-def _slice_batch_time(batch: Dict[str, torch.Tensor], start: int, end: int) -> Dict[str, torch.Tensor]:
+def _slice_batch_time(
+    batch: Dict[str, torch.Tensor], start: int, end: int
+) -> Dict[str, torch.Tensor]:
     time = batch["rho_pro"].shape[1]
     out: Dict[str, torch.Tensor] = {}
     for key, value in batch.items():
@@ -653,7 +662,9 @@ def _evaluate_temporal_stability_mc(
                 batch = _move_batch_to_device(batch, device)
                 start_idx = int(batch["index_start"].view(-1)[0].item())
                 time = int(batch["rho_pro"].shape[1])
-                chunk_len = runtime_cfg.streaming_chunk_len if runtime_cfg.streaming_chunk_len > 0 else time
+                chunk_len = (
+                    runtime_cfg.streaming_chunk_len if runtime_cfg.streaming_chunk_len > 0 else time
+                )
                 for chunk_start, chunk_end, global_end in iter_time_segments(
                     start_idx=start_idx,
                     time=time,
@@ -683,7 +694,8 @@ def _evaluate_temporal_stability_mc(
                         if c_final.dim() == 5:
                             c_final = c_final[:, :, 0]
                         first_k = (
-                            (chunk_start_idx + runtime_cfg.keyframe_interval - 1) // runtime_cfg.keyframe_interval
+                            (chunk_start_idx + runtime_cfg.keyframe_interval - 1)
+                            // runtime_cfg.keyframe_interval
                         ) * runtime_cfg.keyframe_interval
                         for k in range(first_k, chunk_end_idx, runtime_cfg.keyframe_interval):
                             rel = k - chunk_start_idx
@@ -715,7 +727,11 @@ def _evaluate_temporal_stability_mc(
                         if m_covis_prev is not None and m_covis_prev.dim() == 5:
                             m_covis_prev = m_covis_prev[:, :, 0]
 
-                        if prev_rho is not None and prev_depth is not None and prev_pose is not None:
+                        if (
+                            prev_rho is not None
+                            and prev_depth is not None
+                            and prev_pose is not None
+                        ):
                             mask0 = mask[:, 0] if mask is not None else None
                             covis0 = m_covis_prev[:, 0] if m_covis_prev is not None else None
                             num, den = _mc_metric_terms(
@@ -751,9 +767,15 @@ def _evaluate_temporal_stability_mc(
                         prev_depth = depth_gt[:, -1]
                         prev_pose = poses[:, -1]
 
-                    if runtime_cfg.state_reset_interval > 0 and global_end % runtime_cfg.state_reset_interval == 0:
+                    if (
+                        runtime_cfg.state_reset_interval > 0
+                        and global_end % runtime_cfg.state_reset_interval == 0
+                    ):
                         state = None
-                    elif runtime_cfg.state_decay_interval > 0 and global_end % runtime_cfg.state_decay_interval == 0:
+                    elif (
+                        runtime_cfg.state_decay_interval > 0
+                        and global_end % runtime_cfg.state_decay_interval == 0
+                    ):
                         decay_streaming_state(state, runtime_cfg.state_decay)
 
             if seq_den > 0.0:
@@ -835,9 +857,7 @@ def main() -> None:
     amp_dtype = torch.bfloat16 if args.amp_dtype == "bf16" else torch.float16
     scaler = torch.amp.GradScaler("cuda", enabled=use_amp and amp_dtype == torch.float16)
     autocast_ctx = (
-        torch.autocast(device_type="cuda", dtype=amp_dtype)
-        if use_amp
-        else contextlib.nullcontext()
+        torch.autocast(device_type="cuda", dtype=amp_dtype) if use_amp else contextlib.nullcontext()
     )
     resume_epoch = 0
     start_epoch = 0
@@ -979,10 +999,7 @@ def main() -> None:
         preview_sample["conf_covis"],
         floor=float(model_cfg.c_final_floor),
     )
-    print(
-        "Initial c_final stats: "
-        + ", ".join(f"{k}={v:.4f}" for k, v in c_stats.items())
-    )
+    print("Initial c_final stats: " + ", ".join(f"{k}={v:.4f}" for k, v in c_stats.items()))
     if model_cfg.c_final_floor > 0.0 and c_stats["c_final_floor_fraction"] > 0.5:
         print(
             "Warning: more than 50% of c_final is floor-clamped; "
@@ -991,7 +1008,10 @@ def main() -> None:
 
     args.save_dir.mkdir(parents=True, exist_ok=True)
     if args.val_manifest is not None and not Path(args.val_manifest).exists():
-        print(f"Validation manifest not found: {args.val_manifest}; best-checkpoint selection disabled.")
+        print(
+            f"Validation manifest not found: {args.val_manifest}; "
+            "best-checkpoint selection disabled."
+        )
 
     if args.resume and resume_epoch > 0:
         if in_progress is not None:
@@ -1008,9 +1028,7 @@ def main() -> None:
         else:
             start_epoch = resume_epoch
         if start_epoch >= args.epochs:
-            print(
-                f"Checkpoint epoch {resume_epoch} >= total epochs {args.epochs}; nothing to do."
-            )
+            print(f"Checkpoint epoch {resume_epoch} >= total epochs {args.epochs}; nothing to do.")
             return
     elif args.resume and in_progress is not None:
         _, in_progress_path = in_progress
@@ -1073,9 +1091,15 @@ def main() -> None:
                 rho_chunks.append(rho_chunk)
                 delta_chunks.append(out.delta_rho_up)
             state = _detach_state(state)
-            if int(args.state_reset_interval) > 0 and global_end % int(args.state_reset_interval) == 0:
+            if (
+                int(args.state_reset_interval) > 0
+                and global_end % int(args.state_reset_interval) == 0
+            ):
                 state = None
-            elif int(args.state_decay_interval) > 0 and global_end % int(args.state_decay_interval) == 0:
+            elif (
+                int(args.state_decay_interval) > 0
+                and global_end % int(args.state_decay_interval) == 0
+            ):
                 decay_streaming_state(state, float(args.state_decay))
 
         with autocast_ctx:
@@ -1136,7 +1160,7 @@ def main() -> None:
         loader_iter = tqdm(
             loader,
             total=len(loader),
-            desc=f"Epoch {epoch+1}/{args.epochs} [{stage_name}]",
+            desc=f"Epoch {epoch + 1}/{args.epochs} [{stage_name}]",
         )
         for step, batch in enumerate(loader_iter, start=1):
             seq_id = _extract_sequence_id(batch.get("sequence_id"))
@@ -1154,10 +1178,14 @@ def main() -> None:
                 loader_iter.set_postfix({k: f"{v:.4f}" for k, v in summary.items()})
         denom = max(1, len(loader))
         summary = {k: v / denom for k, v in running.items()}
-        print(f"Epoch {epoch+1}/{args.epochs} ({stage_name}): {summary}")
+        print(f"Epoch {epoch + 1}/{args.epochs} ({stage_name}): {summary}")
 
         val_metrics: Dict[str, float] = {}
-        should_eval = bool(val_sequences) and int(args.eval_every) > 0 and ((epoch + 1) % int(args.eval_every) == 0)
+        should_eval = (
+            bool(val_sequences)
+            and int(args.eval_every) > 0
+            and ((epoch + 1) % int(args.eval_every) == 0)
+        )
         if should_eval:
             metric_mc = _evaluate_temporal_stability_mc(
                 model=model,
@@ -1168,9 +1196,7 @@ def main() -> None:
             )
             if metric_mc is not None:
                 val_metrics["temporal_stability_mc"] = float(metric_mc)
-                print(
-                    f"Validation epoch {epoch+1}: temporal_stability_mc={metric_mc:.6f}"
-                )
+                print(f"Validation epoch {epoch + 1}: temporal_stability_mc={metric_mc:.6f}")
 
         ckpt = {
             "model": model.state_dict(),
@@ -1190,7 +1216,7 @@ def main() -> None:
                 "python": random.getstate(),
             },
         }
-        epoch_ckpt_path = args.save_dir / f"ssm_refiner_epoch_{epoch+1:03d}.pt"
+        epoch_ckpt_path = args.save_dir / f"ssm_refiner_epoch_{epoch + 1:03d}.pt"
         torch.save(ckpt, epoch_ckpt_path)
 
         metric_val = val_metrics.get(best_metric_name)

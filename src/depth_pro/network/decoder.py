@@ -78,7 +78,7 @@ class MultiresConvDecoder(nn.Module):
 
         if num_levels != num_encoders:
             raise ValueError(
-                f"Got encoder output levels={num_levels}, expected levels={num_encoders+1}."
+                f"Got encoder output levels={num_levels}, expected levels={num_encoders + 1}."
             )
 
         # Project features of different encoder dims to the same decoder dim.

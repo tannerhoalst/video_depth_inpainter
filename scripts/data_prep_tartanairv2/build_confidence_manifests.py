@@ -12,13 +12,19 @@ from typing import Any, Dict, List, Optional
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Build a TartanAir v2 manifest for ConfidenceNet.")
     p.add_argument("--out-dir", type=Path, required=True)
-    p.add_argument("--tartanair-root", type=Path, required=True, help="Prepared TartanAir v2 sequences root.")
+    p.add_argument(
+        "--tartanair-root", type=Path, required=True, help="Prepared TartanAir v2 sequences root."
+    )
     p.add_argument("--pattern", type=str, default="*", help="Glob for prepared sequences.")
     p.add_argument("--baseline-default", type=float, default=0.065)
     p.add_argument("--include-incomplete", action="store_true")
-    p.add_argument("--split-json", type=Path, help="Optional split JSON with {\"splits\": {...}}.")
-    p.add_argument("--split-dir", type=Path, help="Optional dir containing train.txt/val.txt/test.txt.")
-    p.add_argument("--out-prefix", type=str, default="tartanairv2", help="Output manifest name prefix.")
+    p.add_argument("--split-json", type=Path, help='Optional split JSON with {"splits": {...}}.')
+    p.add_argument(
+        "--split-dir", type=Path, help="Optional dir containing train.txt/val.txt/test.txt."
+    )
+    p.add_argument(
+        "--out-prefix", type=str, default="tartanairv2", help="Output manifest name prefix."
+    )
     return p.parse_args()
 
 

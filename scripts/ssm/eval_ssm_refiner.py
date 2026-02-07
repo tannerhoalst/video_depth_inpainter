@@ -3,17 +3,35 @@
 from __future__ import annotations
 
 import argparse
-from dataclasses import replace
 import inspect
 import json
 import math
 import pathlib
 import re
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple, cast
 
 import numpy as np
 import torch
+from ssm.config_io import load_config
+from ssm.geometry import forward_warp, relative_transform
+from ssm.losses import _grad_mag, _luma_from_rgb
+from ssm.metrics import (
+    compute_metrics,
+    per_frame_edge_boiling,
+    per_frame_mae_rho,
+    per_frame_motion_compensated_stability,
+    per_frame_temporal_stability,
+)
+from ssm.runtime import SSMRuntimeConfig, refine_sequence
+from ssm.streaming_common import (
+    decay_streaming_state,
+    keyframe_mix_weight,
+    next_boundary,
+    validate_state_controls,
+)
+from ssm.training import build_inputs_from_batch
 from tqdm import tqdm
 
 from ssm import (
@@ -24,25 +42,6 @@ from ssm import (
     SSMRefinerConfig,
     SSMSequence,
 )
-from ssm.metrics import (
-    compute_metrics,
-    per_frame_edge_boiling,
-    per_frame_mae_rho,
-    per_frame_motion_compensated_stability,
-    per_frame_temporal_stability,
-)
-from ssm.geometry import forward_warp, relative_transform
-from ssm.losses import _grad_mag, _luma_from_rgb
-from ssm.runtime import SSMRuntimeConfig, refine_sequence
-from ssm.training import build_inputs_from_batch
-from ssm.config_io import load_config
-from ssm.streaming_common import (
-    decay_streaming_state,
-    keyframe_mix_weight,
-    next_boundary,
-    validate_state_controls,
-)
-
 
 _DEFAULTS = {
     "manifest": None,
@@ -839,11 +838,15 @@ def _evaluate_sequence_streaming(
         streaming_chunk_len=args.streaming_chunk_len,
     )
 
-    chunk_len = runtime_cfg.streaming_chunk_len if runtime_cfg.streaming_chunk_len > 0 else dataset.n_frames
+    chunk_len = (
+        runtime_cfg.streaming_chunk_len if runtime_cfg.streaming_chunk_len > 0 else dataset.n_frames
+    )
     track_curves = args.curves_out is not None
     refined_metrics = _StreamingMetrics(track_curves=track_curves)
     depthpro_metrics = _StreamingMetrics(track_curves=track_curves)
-    ema_metrics = _StreamingMetrics(track_curves=track_curves) if 0.0 < args.ema_alpha < 1.0 else None
+    ema_metrics = (
+        _StreamingMetrics(track_curves=track_curves) if 0.0 < args.ema_alpha < 1.0 else None
+    )
     ema_prev = None
 
     prev_pose = None
@@ -869,7 +872,10 @@ def _evaluate_sequence_streaming(
                 end_idx = next_boundary(frame_idx, end_idx, runtime_cfg.state_reset_interval)
 
                 batch = _load_chunk(dataset, start=frame_idx, end=end_idx)
-                batch = {k: (v.unsqueeze(0) if isinstance(v, torch.Tensor) else v) for k, v in batch.items()}
+                batch = {
+                    k: (v.unsqueeze(0) if isinstance(v, torch.Tensor) else v)
+                    for k, v in batch.items()
+                }
                 inputs = build_inputs_from_batch(batch)
                 inputs_gpu = _move_inputs_to_device(inputs, device)
                 if state is None:
@@ -890,7 +896,8 @@ def _evaluate_sequence_streaming(
                     if chunk_c_final.dim() == 5:
                         chunk_c_final = chunk_c_final[:, :, 0]
                     first_k = (
-                        (frame_idx + runtime_cfg.keyframe_interval - 1) // runtime_cfg.keyframe_interval
+                        (frame_idx + runtime_cfg.keyframe_interval - 1)
+                        // runtime_cfg.keyframe_interval
                     ) * runtime_cfg.keyframe_interval
                     for k in range(first_k, end_idx, runtime_cfg.keyframe_interval):
                         rel = k - frame_idx
@@ -900,7 +907,9 @@ def _evaluate_sequence_streaming(
                             rho_ref=rho_chunk[:, rel],
                             c_value=chunk_c_final[:, rel],
                         )
-                        rho_chunk[:, rel] = rho_chunk[:, rel] * (1.0 - w) + chunk_rho_pro[:, rel] * w
+                        rho_chunk[:, rel] = (
+                            rho_chunk[:, rel] * (1.0 - w) + chunk_rho_pro[:, rel] * w
+                        )
 
                 depth_gt = batch.get("depth_gt")
                 rho_gt = None
@@ -967,9 +976,15 @@ def _evaluate_sequence_streaming(
 
                 frame_idx = end_idx
                 micro_pbar.update(frame_idx - start_idx)
-                if runtime_cfg.state_reset_interval > 0 and frame_idx % runtime_cfg.state_reset_interval == 0:
+                if (
+                    runtime_cfg.state_reset_interval > 0
+                    and frame_idx % runtime_cfg.state_reset_interval == 0
+                ):
                     state = _init_streaming_state(model, inputs_gpu)
-                elif runtime_cfg.state_decay_interval > 0 and frame_idx % runtime_cfg.state_decay_interval == 0:
+                elif (
+                    runtime_cfg.state_decay_interval > 0
+                    and frame_idx % runtime_cfg.state_decay_interval == 0
+                ):
                     decay_streaming_state(state, runtime_cfg.state_decay)
 
     metrics_refined = refined_metrics.finalize()
@@ -1000,7 +1015,8 @@ def _evaluate_sequence_streaming(
         if ema_metrics is not None:
             curves.update(ema_metrics.finalize_curves("ema"))
         curves_out: Dict[str, np.ndarray] = {
-            k: (v.detach().cpu().numpy() if torch.is_tensor(v) else np.asarray(v)) for k, v in curves.items()
+            k: (v.detach().cpu().numpy() if torch.is_tensor(v) else np.asarray(v))
+            for k, v in curves.items()
         }
         args.curves_out.parent.mkdir(parents=True, exist_ok=True)
         np.savez(args.curves_out, **cast(Dict[str, Any], curves_out))
@@ -1087,7 +1103,9 @@ def _evaluate_sequence(
         micro_pbar.update(1)
         if not batch:
             raise RuntimeError(f"Empty clip for sequence {seq.name}")
-        batch = {k: (v.unsqueeze(0) if isinstance(v, torch.Tensor) else v) for k, v in batch.items()}
+        batch = {
+            k: (v.unsqueeze(0) if isinstance(v, torch.Tensor) else v) for k, v in batch.items()
+        }
         runtime_cfg = SSMRuntimeConfig(
             keyframe_interval=args.keyframe_interval,
             keyframe_weight=args.keyframe_weight,
@@ -1171,7 +1189,9 @@ def _evaluate_sequence(
         micro_pbar.update(1)
 
         if args.curves_out:
-            curves: Dict[str, np.ndarray | torch.Tensor] = {"frame_index": np.arange(rho_final.shape[1])}
+            curves: Dict[str, np.ndarray | torch.Tensor] = {
+                "frame_index": np.arange(rho_final.shape[1])
+            }
             curves.update(
                 _collect_curves(
                     "refined",
@@ -1213,7 +1233,8 @@ def _evaluate_sequence(
                     )
                 )
             curves_out: Dict[str, np.ndarray] = {
-                k: (v.detach().cpu().numpy() if torch.is_tensor(v) else np.asarray(v)) for k, v in curves.items()
+                k: (v.detach().cpu().numpy() if torch.is_tensor(v) else np.asarray(v))
+                for k, v in curves.items()
             }
             args.curves_out.parent.mkdir(parents=True, exist_ok=True)
             np.savez(args.curves_out, **cast(Dict[str, Any], curves_out))
@@ -1290,7 +1311,6 @@ def main() -> None:
 
     summary: Dict[str, Dict[str, float]] = {}
     if per_seq:
-        weight_sum = sum(weights)
         keys = set()
         for item in per_seq:
             keys.update(item["metrics"].keys())
@@ -1326,7 +1346,9 @@ def main() -> None:
         "manifest": str(args.manifest) if args.manifest else None,
         "use_precomputed_ssm": bool(args.use_precomputed_ssm),
         "confidence_subdir": str(args.confidence_subdir),
-        "confidence_calibration": str(args.confidence_calibration) if args.confidence_calibration else None,
+        "confidence_calibration": str(args.confidence_calibration)
+        if args.confidence_calibration
+        else None,
         "covis_sharp_beta": float(args.covis_sharp_beta),
         "prefer_precomputed_covis_sharp": bool(args.prefer_precomputed_covis_sharp),
         "streaming": bool(args.streaming),
@@ -1353,7 +1375,9 @@ def main() -> None:
     else:
         payload["sequence"] = per_seq[0]["sequence"] if per_seq else None
         payload["metrics"] = per_seq[0]["metrics"] if per_seq else None
-        payload["improvement_over_depthpro"] = per_seq[0].get("improvement_over_depthpro") if per_seq else None
+        payload["improvement_over_depthpro"] = (
+            per_seq[0].get("improvement_over_depthpro") if per_seq else None
+        )
 
     out_path.write_text(json.dumps(payload, indent=2, sort_keys=True))
     print(f"Wrote metrics to {out_path}")

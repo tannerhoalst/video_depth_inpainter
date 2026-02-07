@@ -10,8 +10,8 @@ import threading
 from pathlib import Path
 from typing import Iterable, Optional, Tuple
 
-import numpy as np
 import imageio.v2 as imageio
+import numpy as np
 import PyNvVideoCodec as nvc
 import torch
 import torch.nn.functional as F
@@ -87,7 +87,8 @@ class NvVideoReader:
                     tensor = torch.as_tensor(frame)
                 except RuntimeError as exc:
                     raise RuntimeError(
-                        "Failed to wrap decoded GPU frame. Ensure CUDA is initialized before decoder creation."
+                        "Failed to wrap decoded GPU frame. "
+                        "Ensure CUDA is initialized before decoder creation."
                     ) from exc
                 if tensor.ndim == 3 and tensor.shape[0] != 3 and tensor.shape[-1] == 3:
                     tensor = tensor.permute(2, 0, 1).contiguous()
@@ -184,7 +185,9 @@ class AsyncVideoWriter:
 
     def _run_writer(self):
         try:
-            save_video(self._frame_iterator(), str(self._output_path), fps=self._fps, **self._save_kwargs)
+            save_video(
+                self._frame_iterator(), str(self._output_path), fps=self._fps, **self._save_kwargs
+            )
         except BaseException as exc:  # pragma: no cover - surfaces in main thread on close
             self._exception = exc
 
@@ -219,9 +222,7 @@ class AsyncVideoWriter:
 
 def open_video(path: Path, *, device: torch.device) -> Tuple[NvVideoReader, float, int, int, int]:
     use_device_memory = device.type == "cuda"
-    output_color_type = (
-        nvc.OutputColorType.RGBP if use_device_memory else nvc.OutputColorType.RGB
-    )
+    output_color_type = nvc.OutputColorType.RGBP if use_device_memory else nvc.OutputColorType.RGB
     vr = NvVideoReader(
         path,
         device=device,
@@ -298,7 +299,6 @@ def _resize_depth_to_frame(
     mode: str,
 ) -> torch.Tensor:
     """Resize a depth tensor to match RGB resolution if needed."""
-
     if depth_chunk.shape[-2:] == (frame_height, frame_width):
         return depth_chunk
 
@@ -325,7 +325,7 @@ def _get_gpu_budget_bytes(device: torch.device, max_gpu_mem_gb: Optional[float])
         return None
     budget = int(free_bytes * 0.85)
     if max_gpu_mem_gb is not None:
-        limit_bytes = int(max_gpu_mem_gb * (1024 ** 3))
+        limit_bytes = int(max_gpu_mem_gb * (1024**3))
         budget = min(budget, limit_bytes)
     return max(budget, 0)
 
@@ -411,7 +411,6 @@ def warp_sequence(
     depth_resize_mode: str = "bilinear",
 ) -> None:
     """Warp RGB and depth sequences; return numpy arrays."""
-
     warper_rgb = ForwardWarp(use_confidence=True, use_depth=True).to(device)
     warper_depth = ForwardWarp(use_confidence=False, use_depth=True).to(device)
 
@@ -429,7 +428,7 @@ def warp_sequence(
         budget_bytes = _get_gpu_budget_bytes(device, max_gpu_mem_gb)
         if budget_bytes is None:
             return max(1, min(initial_chunk, remaining))
-        reserve = max(budget_bytes // 10, 512 * (1024 ** 2))
+        reserve = max(budget_bytes // 10, 512 * (1024**2))
         effective = max(budget_bytes - reserve, 1)
         per_frame = max(bytes_per_frame_est, 1.0)
         est = int(effective // per_frame)
@@ -501,11 +500,7 @@ def warp_sequence(
                 )
                 conf_np = warped_conf_chunk.contiguous().cpu().numpy().astype(np.float16)
                 depth_np_out = (
-                    warped_depth_chunk.squeeze(1)
-                    .contiguous()
-                    .cpu()
-                    .numpy()
-                    .astype(np.float16)
+                    warped_depth_chunk.squeeze(1).contiguous().cpu().numpy().astype(np.float16)
                 )
                 flow_np = flow_chunk.contiguous().cpu().numpy().astype(np.float16)
 
@@ -580,8 +575,12 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Warp a video using metric depth maps.")
     parser.add_argument("--right-video", type=Path, help="Right-eye MP4 (source).")
     parser.add_argument("--left-video", type=Path, help="Left-eye MP4 (source).")
-    parser.add_argument("--depth-npz", required=True, type=Path, help="NPZ (depths) or NPY depth array.")
-    parser.add_argument("--output-dir", required=True, type=Path, help="Directory to store outputs.")
+    parser.add_argument(
+        "--depth-npz", required=True, type=Path, help="NPZ (depths) or NPY depth array."
+    )
+    parser.add_argument(
+        "--output-dir", required=True, type=Path, help="Directory to store outputs."
+    )
     parser.add_argument("--baseline", type=float, required=True, help="Stereo baseline in meters.")
     parser.add_argument(
         "--focal-length",
@@ -616,7 +615,9 @@ def main() -> None:
     output_dir = args.output_dir
     output_dir.mkdir(parents=True, exist_ok=True)
 
-    device = torch.device(args.device if args.device == "cpu" or torch.cuda.is_available() else "cpu")
+    device = torch.device(
+        args.device if args.device == "cpu" or torch.cuda.is_available() else "cpu"
+    )
 
     if bool(args.right_video) == bool(args.left_video):
         raise ValueError("Specify exactly one of --right-video or --left-video.")
@@ -652,19 +653,23 @@ def main() -> None:
         device=device,
         max_gpu_mem_gb=args.max_gpu_mem_gb,
     )
-    est_chunk_mem = _bytes_per_frame(height, width) * initial_chunk / (1024 ** 2)
+    est_chunk_mem = _bytes_per_frame(height, width) * initial_chunk / (1024**2)
     if requested_chunk is not None:
         print(
-            f"Warping {total_frames} frames with fixed {initial_chunk}-frame chunks (~{est_chunk_mem:.1f} MB) on {device}."
+            f"Warping {total_frames} frames with fixed {initial_chunk}-frame "
+            f"chunks (~{est_chunk_mem:.1f} MB) on {device}."
         )
     else:
         print(
-            "Warping {} frames with adaptive chunking (initial {} frames, ~{:.1f} MB) on {}.".format(
-                total_frames, initial_chunk, est_chunk_mem, device
-            )
+            f"Warping {total_frames} frames with adaptive chunking (initial "
+            f"{initial_chunk} frames, ~{est_chunk_mem:.1f} MB) on {device}."
         )
 
-    focal_length = width if str(args.focal_length).lower() in {"auto", "unknown", "width"} else float(args.focal_length)
+    focal_length = (
+        width
+        if str(args.focal_length).lower() in {"auto", "unknown", "width"}
+        else float(args.focal_length)
+    )
 
     cache_dir = output_dir / ".warp_cache"
     cache_dir.mkdir(parents=True, exist_ok=True)
@@ -725,10 +730,18 @@ def main() -> None:
         store.flush()
     del rgb_store, conf_store, depth_store, flow_store
 
-    rgb_mem = np.memmap(rgb_store_path, dtype=np.float16, mode="r", shape=(total_frames, height, width, 3))
-    conf_mem = np.memmap(conf_store_path, dtype=np.float16, mode="r", shape=(total_frames, height, width))
-    depth_mem = np.memmap(depth_store_path, dtype=np.float16, mode="r", shape=(total_frames, height, width))
-    flow_mem = np.memmap(flow_store_path, dtype=np.float16, mode="r", shape=(total_frames, height, width, 2))
+    rgb_mem = np.memmap(
+        rgb_store_path, dtype=np.float16, mode="r", shape=(total_frames, height, width, 3)
+    )
+    conf_mem = np.memmap(
+        conf_store_path, dtype=np.float16, mode="r", shape=(total_frames, height, width)
+    )
+    depth_mem = np.memmap(
+        depth_store_path, dtype=np.float16, mode="r", shape=(total_frames, height, width)
+    )
+    flow_mem = np.memmap(
+        flow_store_path, dtype=np.float16, mode="r", shape=(total_frames, height, width, 2)
+    )
 
     np.savez_compressed(
         npz_path,

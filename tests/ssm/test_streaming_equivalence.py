@@ -2,10 +2,9 @@ import importlib
 
 import pytest
 import torch
-
-from ssm import SSMInputs, SSMRefiner, SSMRefinerConfig
 from ssm.runtime import SSMRuntimeConfig, refine_sequence_streaming
 
+from ssm import SSMInputs, SSMRefiner, SSMRefinerConfig
 
 try:
     importlib.import_module("models.videomamba.videomamba")
@@ -15,7 +14,9 @@ if not torch.cuda.is_available():
     pytest.skip("CUDA is required for VideoMamba streaming tests.", allow_module_level=True)
 
 
-def _build_inputs(batch: int, time: int, height: int, width: int, device: torch.device) -> SSMInputs:
+def _build_inputs(
+    batch: int, time: int, height: int, width: int, device: torch.device
+) -> SSMInputs:
     torch.manual_seed(0)
     rho_pro = torch.rand(batch, time, height, width, device=device)
     conf_depth = torch.rand(batch, time, height, width, device=device)

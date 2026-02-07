@@ -4,11 +4,10 @@
 
 from __future__ import annotations
 
+import logging
+from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import Mapping, Optional, Tuple, Union
-
-from contextlib import nullcontext
-import logging
 
 import torch
 from torch import nn
@@ -26,6 +25,7 @@ from .network.fov import FOVNetwork
 from .network.vit_factory import VIT_CONFIG_DICT, ViTPreset, create_vit
 
 LOGGER = logging.getLogger(__name__)
+
 
 @dataclass
 class DepthProConfig:
@@ -50,9 +50,7 @@ DEFAULT_MONODEPTH_CONFIG_DICT = DepthProConfig(
 )
 
 
-def create_backbone_model(
-    preset: ViTPreset
-) -> Tuple[nn.Module, ViTPreset]:
+def create_backbone_model(preset: ViTPreset) -> Tuple[nn.Module, ViTPreset]:
     """Create and load a backbone model given a config.
 
     Args:
@@ -111,12 +109,8 @@ def create_model_and_transforms(
 
     _configure_sdp_backends(enable_flash_attention)
 
-    patch_encoder, patch_encoder_config = create_backbone_model(
-        preset=config.patch_encoder_preset
-    )
-    image_encoder, _ = create_backbone_model(
-        preset=config.image_encoder_preset
-    )
+    patch_encoder, patch_encoder_config = create_backbone_model(preset=config.patch_encoder_preset)
+    image_encoder, _ = create_backbone_model(preset=config.image_encoder_preset)
 
     fov_encoder = None
     if config.use_fov_head and config.fov_encoder_preset is not None:
@@ -167,22 +161,16 @@ def create_model_and_transforms(
             ToTensor(),
             Lambda(lambda x: x.to(device)),
             Normalize([0.5, 0.5, 0.5], [0.5, 0.5, 0.5]),
-            ConvertImageDtype(
-                autocast_dtype if autocast_dtype is not None else precision
-            ),
+            ConvertImageDtype(autocast_dtype if autocast_dtype is not None else precision),
         ]
     )
 
     if config.checkpoint_uri is not None:
         state_dict = torch.load(config.checkpoint_uri, map_location="cpu")
-        missing_keys, unexpected_keys = model.load_state_dict(
-            state_dict=state_dict, strict=True
-        )
+        missing_keys, unexpected_keys = model.load_state_dict(state_dict=state_dict, strict=True)
 
         if len(unexpected_keys) != 0:
-            raise KeyError(
-                f"Found unexpected keys when loading monodepth: {unexpected_keys}"
-            )
+            raise KeyError(f"Found unexpected keys when loading monodepth: {unexpected_keys}")
 
         # fc_norm is only for the classification head,
         # which we would not use. We only use the encoding.
@@ -222,12 +210,10 @@ class DepthPro(nn.Module):
 
         self.encoder = encoder
         self.decoder = decoder
-    
+
         dim_decoder = decoder.dim_decoder
         self.head = nn.Sequential(
-            nn.Conv2d(
-                dim_decoder, dim_decoder // 2, kernel_size=3, stride=1, padding=1
-            ),
+            nn.Conv2d(dim_decoder, dim_decoder // 2, kernel_size=3, stride=1, padding=1),
             nn.ConvTranspose2d(
                 in_channels=dim_decoder // 2,
                 out_channels=dim_decoder // 2,
@@ -303,7 +289,7 @@ class DepthPro(nn.Module):
         ----
             x (torch.Tensor): Input image
             f_px (torch.Tensor): Optional focal length in pixels corresponding to `x`.
-            interpolation_mode (str): Interpolation function for downsampling/upsampling. 
+            interpolation_mode (str): Interpolation function for downsampling/upsampling.
 
         Returns:
         -------

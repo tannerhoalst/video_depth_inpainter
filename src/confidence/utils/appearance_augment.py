@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 import math
+from dataclasses import dataclass
 from typing import List, Sequence, Tuple
 
 import torch
@@ -39,7 +39,9 @@ class ConfidenceAppearanceAugment:
     def _rand_uniform(low: float, high: float) -> float:
         return float(low + (high - low) * torch.rand(1).item())
 
-    def _gaussian_kernel(self, sigma: float, device: torch.device, dtype: torch.dtype) -> torch.Tensor:
+    def _gaussian_kernel(
+        self, sigma: float, device: torch.device, dtype: torch.dtype
+    ) -> torch.Tensor:
         radius = max(1, int(math.ceil(2.0 * sigma)))
         size = 2 * radius + 1
         coords = torch.arange(size, device=device, dtype=dtype) - radius
@@ -71,7 +73,7 @@ class ConfidenceAppearanceAugment:
 
     def _exposure(self, x: torch.Tensor, gain: float, gamma: float) -> torch.Tensor:
         x = torch.clamp(x * gain, 0.0, 1.0)
-        return torch.clamp(x ** gamma, 0.0, 1.0)
+        return torch.clamp(x**gamma, 0.0, 1.0)
 
     def _noise(self, x: torch.Tensor, noise_std: float) -> torch.Tensor:
         noise = torch.randn_like(x) * float(noise_std)
@@ -87,7 +89,9 @@ class ConfidenceAppearanceAugment:
             for rgb in rgb_seq:
                 x = rgb
                 if torch.rand(1).item() < self.cfg.p_exposure:
-                    gain = 1.0 + self._rand_uniform(-self.cfg.exposure_range, self.cfg.exposure_range)
+                    gain = 1.0 + self._rand_uniform(
+                        -self.cfg.exposure_range, self.cfg.exposure_range
+                    )
                     gamma = 1.0 + self._rand_uniform(-self.cfg.gamma_range, self.cfg.gamma_range)
                     x = self._exposure(x, gain, gamma)
                 if torch.rand(1).item() < self.cfg.p_blur:
@@ -123,8 +127,12 @@ class ConfidenceAppearanceAugment:
         for rgb in rgb_seq:
             x = rgb
             if do_exposure:
-                gain = gain_base + self._rand_uniform(-self.cfg.exposure_flicker_jitter, self.cfg.exposure_flicker_jitter)
-                gamma = gamma_base + self._rand_uniform(-self.cfg.gamma_flicker_jitter, self.cfg.gamma_flicker_jitter)
+                gain = gain_base + self._rand_uniform(
+                    -self.cfg.exposure_flicker_jitter, self.cfg.exposure_flicker_jitter
+                )
+                gamma = gamma_base + self._rand_uniform(
+                    -self.cfg.gamma_flicker_jitter, self.cfg.gamma_flicker_jitter
+                )
                 x = self._exposure(x, gain, gamma)
             if do_blur:
                 x = self._blur(x, blur_sigma)

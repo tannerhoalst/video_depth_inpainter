@@ -88,7 +88,9 @@ def fit_isotonic(
     return xs.astype(np.float32), ys.astype(np.float32)
 
 
-def apply_isotonic_probs(p: torch.Tensor, knots: Iterable[float], values: Iterable[float]) -> torch.Tensor:
+def apply_isotonic_probs(
+    p: torch.Tensor, knots: Iterable[float], values: Iterable[float]
+) -> torch.Tensor:
     x = torch.tensor(list(knots), device=p.device, dtype=p.dtype)
     y = torch.tensor(list(values), device=p.device, dtype=p.dtype)
     if x.numel() == 0 or y.numel() == 0:

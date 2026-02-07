@@ -9,7 +9,6 @@ import torch
 from PIL import Image
 from torch.nn import functional as F
 from torch.utils.data import Dataset
-
 from warping.warp import ForwardWarp
 
 
@@ -191,7 +190,9 @@ class RealStereoClipDataset(Dataset):
         return sample
 
     def _load_depth(self, seq_dir: Path, idx: int) -> torch.Tensor:
-        subdir = self.cfg.depth_subdir if self.cfg.depth_source == "ssm" else self.cfg.depthpro_subdir
+        subdir = (
+            self.cfg.depth_subdir if self.cfg.depth_source == "ssm" else self.cfg.depthpro_subdir
+        )
         fname = f"{self.cfg.confidence_prefix}_depth_{idx:06d}.npy"
         path = seq_dir / subdir / fname
         if not path.exists():
@@ -293,7 +294,9 @@ def _normalize_depth(depth: torch.Tensor, cfg: WarpConfig) -> torch.Tensor:
     return (depth - d_min) / (d_max - d_min)
 
 
-def _normalize_eu(eu: torch.Tensor, cfg: WarpConfig, u_scale: Optional[torch.Tensor]) -> torch.Tensor:
+def _normalize_eu(
+    eu: torch.Tensor, cfg: WarpConfig, u_scale: Optional[torch.Tensor]
+) -> torch.Tensor:
     if not cfg.normalize_eu:
         return eu
     scale = None

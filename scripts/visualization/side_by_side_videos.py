@@ -14,7 +14,9 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--video-1", type=Path, required=True, help="First input video path.")
     parser.add_argument("--video-2", type=Path, required=True, help="Second input video path.")
-    parser.add_argument("--out-dir", type=Path, required=True, help="Directory for the output video.")
+    parser.add_argument(
+        "--out-dir", type=Path, required=True, help="Directory for the output video."
+    )
     parser.add_argument(
         "--out-name",
         type=str,
@@ -71,10 +73,7 @@ def build_filter(target_height: Optional[int]) -> str:
             f"[1:v]scale=-2:{target_height}[v1];"
             "[v0][v1]hstack=inputs=2:shortest=1[v]"
         )
-    return (
-        "[0:v][1:v]scale2ref=w=iw:h=ih[v0][v1];"
-        "[v0][v1]hstack=inputs=2:shortest=1[v]"
-    )
+    return "[0:v][1:v]scale2ref=w=iw:h=ih[v0][v1];[v0][v1]hstack=inputs=2:shortest=1[v]"
 
 
 def main() -> None:
@@ -98,9 +97,7 @@ def main() -> None:
 
     out_path = args.out_dir / out_name
     if out_path.exists() and not args.overwrite:
-        raise FileExistsError(
-            f"Output exists: {out_path} (use --overwrite to replace)."
-        )
+        raise FileExistsError(f"Output exists: {out_path} (use --overwrite to replace).")
 
     target_height = args.target_height
     if target_height is None and ffprobe_bin is not None:

@@ -108,12 +108,18 @@ def parse_args() -> argparse.Namespace:
     pre_args, _ = pre.parse_known_args()
     defaults = load_config(pre_args.config)
 
-    p = argparse.ArgumentParser(description="Build SSM manifests from prepared TartanAir v2 sequences.")
+    p = argparse.ArgumentParser(
+        description="Build SSM manifests from prepared TartanAir v2 sequences."
+    )
     p.add_argument("--config", type=Path, help="Optional YAML/JSON config.")
-    p.add_argument("--out", type=Path, help="Output manifest path (use {split} when using --splits).")
+    p.add_argument(
+        "--out", type=Path, help="Output manifest path (use {split} when using --splits)."
+    )
     p.add_argument("--tartanair-root", type=Path, help="Prepared TartanAir v2 sequences root.")
     p.add_argument("--tartanair-split-json", type=Path, help="Split JSON for TartanAir v2.")
-    p.add_argument("--splits", type=str, default="train,val,test", help="Comma-separated split names.")
+    p.add_argument(
+        "--splits", type=str, default="train,val,test", help="Comma-separated split names."
+    )
     p.add_argument("--seed", type=int, default=0, help="Shuffle seed for deterministic ordering.")
     _apply_config_defaults(p, defaults)
     return p.parse_args()
@@ -131,7 +137,9 @@ def main() -> None:
     if args.tartanair_root is None:
         raise SystemExit("Provide --tartanair-root (or set tartanair_root in --config).")
     if args.tartanair_split_json is None:
-        raise SystemExit("Provide --tartanair-split-json (or set tartanair_split_json in --config).")
+        raise SystemExit(
+            "Provide --tartanair-split-json (or set tartanair_split_json in --config)."
+        )
     if args.out is not None and not isinstance(args.out, Path):
         args.out = Path(args.out)
     if args.tartanair_root is not None and not isinstance(args.tartanair_root, Path):
@@ -162,7 +170,9 @@ def main() -> None:
             else:
                 missing.append(name)
         if missing:
-            print(f"[warn] {len(missing)} sequences missing from prepared root for split '{split}'.")
+            print(
+                f"[warn] {len(missing)} sequences missing from prepared root for split '{split}'."
+            )
 
         _shuffle_in_place(seqs, args.seed, split)
         out_path = Path(out_template.replace("{split}", split))

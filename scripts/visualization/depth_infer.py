@@ -3,13 +3,12 @@
 import argparse
 from pathlib import Path
 
+import depth_pro
+import matplotlib.cm as cm
 import numpy as np
 import torch
-from PIL import Image
-import matplotlib.cm as cm
-
-import depth_pro
 from confidence.config_io import load_config
+from PIL import Image
 
 
 def parse_args() -> argparse.Namespace:
@@ -21,9 +20,13 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Run DepthPro inference on one image.")
     parser.add_argument("--config", type=Path, help="Optional YAML/JSON config.")
     parser.add_argument("image", type=Path, help="Path to an RGB image.")
-    parser.add_argument("--out", type=Path, default=None,
-                        help="Output file (.npy for raw depth, or .png/.jpg to save a visualization). "
-                        "Defaults to <image>.depth.npy")
+    parser.add_argument(
+        "--out",
+        type=Path,
+        default=None,
+        help="Output file (.npy for raw depth, or .png/.jpg to save a visualization). "
+        "Defaults to <image>.depth.npy",
+    )
     parser.add_argument(
         "--device",
         default="auto",
@@ -107,7 +110,10 @@ def main() -> None:
     else:
         raise ValueError(f"Unsupported output extension {out_path.suffix}; use .npy, .png, or .jpg")
 
-    print(f"Saved {msg} to {out_path} with shape {depth.shape}, range [{np.nanmin(depth):.3f}, {np.nanmax(depth):.3f}] m.")
+    print(
+        f"Saved {msg} to {out_path} with shape {depth.shape}, "
+        f"range [{np.nanmin(depth):.3f}, {np.nanmax(depth):.3f}] m."
+    )
     print(f"Estimated focal length (px): {prediction['focallength_px']}")
 
 

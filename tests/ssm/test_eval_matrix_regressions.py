@@ -15,7 +15,6 @@ from ssm import (
     SSMStreamingDatasetConfig,
 )
 
-
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
@@ -30,8 +29,12 @@ def _load_script_module(rel_path: str, module_name: str) -> ModuleType:
 
 
 _EVAL_SCRIPT = _load_script_module("scripts/ssm/eval_ssm_refiner.py", "eval_ssm_refiner_script")
-_BUILD_MANIFESTS = _load_script_module("scripts/ssm/build_ssm_manifests.py", "build_ssm_manifests_script")
-_BUILD_JOINT = _load_script_module("scripts/ssm/build_joint_ssm_manifest.py", "build_joint_ssm_manifest_script")
+_BUILD_MANIFESTS = _load_script_module(
+    "scripts/ssm/build_ssm_manifests.py", "build_ssm_manifests_script"
+)
+_BUILD_JOINT = _load_script_module(
+    "scripts/ssm/build_joint_ssm_manifest.py", "build_joint_ssm_manifest_script"
+)
 
 
 def _write_minimal_sequence(
@@ -56,16 +59,33 @@ def _write_minimal_sequence(
         Image.fromarray(np.zeros((4, 4, 3), dtype=np.uint8)).save(root / "image" / f"{idx:06d}.png")
         invdepth = np.full((4, 4), 1.0 + 0.01 * idx, dtype=np.float32)
         np.save(root / "depthpro" / "invdepth" / f"mono_invdepth_{idx:06d}.npy", invdepth)
-        np.save(root / "confidence" / "labels" / f"mono_c_depth_{idx:06d}.npy", np.ones((4, 4), dtype=np.float32))
-        np.save(root / "confidence" / "labels" / f"mono_c_covis_{idx:06d}.npy", np.ones((4, 4), dtype=np.float32))
-        np.save(root / "confidence" / "labels" / f"mono_b_covis_{idx:06d}.npy", np.zeros((4, 4), dtype=np.float32))
-        np.save(root / "confidence" / "labels" / f"mono_e_u_{idx:06d}.npy", np.zeros((4, 4), dtype=np.float32))
+        np.save(
+            root / "confidence" / "labels" / f"mono_c_depth_{idx:06d}.npy",
+            np.ones((4, 4), dtype=np.float32),
+        )
+        np.save(
+            root / "confidence" / "labels" / f"mono_c_covis_{idx:06d}.npy",
+            np.ones((4, 4), dtype=np.float32),
+        )
+        np.save(
+            root / "confidence" / "labels" / f"mono_b_covis_{idx:06d}.npy",
+            np.zeros((4, 4), dtype=np.float32),
+        )
+        np.save(
+            root / "confidence" / "labels" / f"mono_e_u_{idx:06d}.npy",
+            np.zeros((4, 4), dtype=np.float32),
+        )
 
         if with_precomputed_ssm:
             np.save(root / "ssm" / f"mono_r_warp_{idx:06d}.npy", np.zeros((4, 4), dtype=np.float32))
-            np.save(root / "ssm" / f"mono_r_warp_raw_{idx:06d}.npy", np.zeros((4, 4), dtype=np.float32))
+            np.save(
+                root / "ssm" / f"mono_r_warp_raw_{idx:06d}.npy", np.zeros((4, 4), dtype=np.float32)
+            )
         if with_geometry:
-            np.save(root / "geometry" / "masks" / f"mono_m_covis_prev_{idx:06d}.npy", np.ones((4, 4), dtype=np.float32))
+            np.save(
+                root / "geometry" / "masks" / f"mono_m_covis_prev_{idx:06d}.npy",
+                np.ones((4, 4), dtype=np.float32),
+            )
             m_prev = np.zeros((4, 4, 3), dtype=np.float32)
             m_prev[..., 2] = 1.0
             np.save(root / "geometry" / "maps" / f"mono_M_prev_{idx:06d}.npy", m_prev)
@@ -100,7 +120,9 @@ def _write_minimal_sequence(
 @pytest.mark.parametrize("streaming_mode", [False, True], ids=["clip", "streaming"])
 @pytest.mark.parametrize("with_geometry", [False, True], ids=["no_geom", "geom"])
 @pytest.mark.parametrize("with_k_poses", [False, True], ids=["no_kposes", "kposes"])
-@pytest.mark.parametrize("use_precomputed_ssm", [False, True], ids=["no_precomputed", "precomputed"])
+@pytest.mark.parametrize(
+    "use_precomputed_ssm", [False, True], ids=["no_precomputed", "precomputed"]
+)
 def test_eval_r_warp_policy_matrix_loads_samples(
     tmp_path: Path,
     streaming_mode: bool,
@@ -155,7 +177,9 @@ def test_eval_r_warp_policy_matrix_loads_samples(
     assert "r_warp_raw" in sample
 
 
-def test_eval_r_warp_policy_is_strict_for_incomplete_precompute_without_kposes(tmp_path: Path) -> None:
+def test_eval_r_warp_policy_is_strict_for_incomplete_precompute_without_kposes(
+    tmp_path: Path,
+) -> None:
     seq = _write_minimal_sequence(
         tmp_path,
         with_geometry=False,

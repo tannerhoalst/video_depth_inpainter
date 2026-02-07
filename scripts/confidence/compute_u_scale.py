@@ -5,13 +5,12 @@ from __future__ import annotations
 import argparse
 import json
 from pathlib import Path
-from typing import Iterable, List, Optional, Sequence, Tuple
+from typing import List, Optional, Sequence, Tuple
 
 import numpy as np
-from tqdm import tqdm
-
 import precompute_dataset_confidence_labels as labels
 from confidence.config_io import load_config
+from tqdm import tqdm
 
 
 def parse_args() -> argparse.Namespace:
@@ -66,7 +65,9 @@ def _load_split_names(path: Path, split: str) -> List[str]:
     return names
 
 
-def _iter_sequence_dirs(roots: Sequence[Path], split_json: Optional[Path], split: str) -> List[Path]:
+def _iter_sequence_dirs(
+    roots: Sequence[Path], split_json: Optional[Path], split: str
+) -> List[Path]:
     if split_json is None:
         seqs: List[Path] = []
         for root in roots:
@@ -96,7 +97,9 @@ def _gt_path_for_frame(rgb_path: Path, gt_dir: Path, prefix: str, idx: int) -> P
     raise FileNotFoundError(f"Missing GT depth for frame {idx}: looked for {gt_path}")
 
 
-def _sample_values(values: np.ndarray, sample_count: Optional[int], rng: np.random.Generator) -> np.ndarray:
+def _sample_values(
+    values: np.ndarray, sample_count: Optional[int], rng: np.random.Generator
+) -> np.ndarray:
     if sample_count is None or values.size <= sample_count:
         return values.reshape(-1)
     flat = values.reshape(-1)

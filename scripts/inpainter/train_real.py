@@ -7,22 +7,19 @@ import argparse
 import json
 from contextlib import nullcontext
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Dict, List
 
 import numpy as np
 import torch
-from torch.utils.data import ConcatDataset, DataLoader
-from tqdm import tqdm
-
 from inpainter import (
     DepthProLossConfig,
     DepthProLossProvider,
     MaskedLPIPS,
     RealStereoClipDataset,
     RealStereoDatasetConfig,
+    StereoSequence,
     SVDInpaintConfig,
     SVDInpaintWrapper,
-    StereoSequence,
     VideoMambaAdapterConfig,
     VideoMambaEncoder,
     WarpConfig,
@@ -30,6 +27,8 @@ from inpainter import (
     build_warped_inputs,
     masked_l1_loss,
 )
+from torch.utils.data import ConcatDataset, DataLoader
+from tqdm import tqdm
 
 
 def parse_args() -> argparse.Namespace:
@@ -90,7 +89,9 @@ def _build_sequences(args: argparse.Namespace) -> List[StereoSequence]:
                     left_dir=Path(entry["left_dir"]),
                     right_dir=Path(entry["right_dir"]),
                     baseline_m=float(entry.get("baseline_m", args.baseline_m)),
-                    intrinsics_path=Path(entry["intrinsics_path"]) if entry.get("intrinsics_path") else None,
+                    intrinsics_path=Path(entry["intrinsics_path"])
+                    if entry.get("intrinsics_path")
+                    else None,
                     focal_length_px=entry.get("focal_length_px"),
                     prefix=str(entry.get("prefix", args.prefix)),
                 )
@@ -178,7 +179,9 @@ def main() -> None:
     lpips_loss = MaskedLPIPS().to(device) if args.lambda_lpips > 0 else None
     depth_loss = None
     if args.phase == "2" and args.lambda_distill > 0:
-        depth_loss = DepthProLossProvider(DepthProLossConfig(chunk_size=args.depth_chunk)).to(device)
+        depth_loss = DepthProLossProvider(DepthProLossConfig(chunk_size=args.depth_chunk)).to(
+            device
+        )
 
     params = [p for p in adapter.parameters() if p.requires_grad]
     if args.phase == "2":
@@ -196,7 +199,7 @@ def main() -> None:
     args.save_dir.mkdir(parents=True, exist_ok=True)
     for epoch in range(args.epochs):
         running: Dict[str, float] = {}
-        loader_iter = tqdm(loader, desc=f"Epoch {epoch+1}/{args.epochs}")
+        loader_iter = tqdm(loader, desc=f"Epoch {epoch + 1}/{args.epochs}")
         for step, batch in enumerate(loader_iter, start=1):
             optimizer.zero_grad(set_to_none=True)
             rng = np.random.default_rng(args.seed + step if args.seed is not None else None)
@@ -256,7 +259,7 @@ def main() -> None:
             "epoch": epoch + 1,
             "args": vars(args),
         }
-        torch.save(ckpt, args.save_dir / f"inpainter_epoch_{epoch+1:03d}.pt")
+        torch.save(ckpt, args.save_dir / f"inpainter_epoch_{epoch + 1:03d}.pt")
 
 
 if __name__ == "__main__":

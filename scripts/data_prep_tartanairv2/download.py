@@ -4,24 +4,24 @@
 from __future__ import annotations
 
 import argparse
-import zipfile
 import queue
 import threading
+import zipfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, List, Set
 
 try:
     import requests
-    from tqdm import tqdm
     from huggingface_hub import HfApi, hf_hub_url
+    from tqdm import tqdm
 except ImportError:
     raise SystemExit("Error: Please install huggingface_hub (pip install huggingface_hub)")
 
 from confidence.config_io import load_config
 
 # --- V2 Repository ID ---
-REPO_ID = "theairlabcmu/tartanair2" 
+REPO_ID = "theairlabcmu/tartanair2"
 REPO_TYPE = "dataset"
 CHUNK_SIZE = 4 * 1024 * 1024
 
@@ -30,6 +30,7 @@ CHUNK_SIZE = 4 * 1024 * 1024
 class DownloadTask:
     path_in_repo: str
     size: int
+
 
 def _apply_config_defaults(parser: argparse.ArgumentParser, defaults: Dict[str, object]) -> None:
     if not defaults:
@@ -70,13 +71,24 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--root", type=Path, help="Root directory to save data.")
     p.add_argument("--env", type=str, help="Comma-separated environments (e.g. Office,Downtown).")
     p.add_argument("--difficulty", type=str, default="easy", help="Comma-separated: easy, hard.")
-    p.add_argument("--modalities", type=str, default="image,depth", help="Comma-separated: image, depth, flow, etc.")
-    p.add_argument("--cameras", type=str, default="lcam_front", help="Comma-separated: lcam_front, lcam_right, etc.")
+    p.add_argument(
+        "--modalities",
+        type=str,
+        default="image,depth",
+        help="Comma-separated: image, depth, flow, etc.",
+    )
+    p.add_argument(
+        "--cameras",
+        type=str,
+        default="lcam_front",
+        help="Comma-separated: lcam_front, lcam_right, etc.",
+    )
     p.add_argument("--num-workers", type=int, default=4, help="Number of parallel downloads.")
     p.add_argument("--keep-zips", action="store_true", help="Keep zip files after extraction.")
     # No legacy flags: keep CLI strict.
     _apply_config_defaults(p, defaults)
     return p.parse_args()
+
 
 def get_target_filenames(modalities: List[str], cameras: List[str]) -> Set[str]:
     """Generates the zip filenames we are looking for (e.g., 'image_lcam_front')."""
@@ -86,28 +98,29 @@ def get_target_filenames(modalities: List[str], cameras: List[str]) -> Set[str]:
             targets.add(f"{mod}_{cam}")
     return targets
 
-def filter_files_for_env(all_files: Dict[str, int], env: str, difficulty: str, targets: Set[str]) -> List[DownloadTask]:
-    """
-    Filters the full file list for a specific Env and Difficulty.
-    """
+
+def filter_files_for_env(
+    all_files: Dict[str, int], env: str, difficulty: str, targets: Set[str]
+) -> List[DownloadTask]:
+    """Filters the full file list for a specific Env and Difficulty."""
     found_paths: List[DownloadTask] = []
     diff_lower = difficulty.lower()
-    
+
     for path, size in all_files.items():
         if not path.endswith(".zip"):
             continue
-            
+
         parts = path.split("/")
-        
+
         # V2 Structure often: Env/Data_difficulty/modality_camera.zip
         if len(parts) < 3:
             continue
-            
+
         # Check Environment (Case sensitive usually)
         if parts[0] != env:
             continue
-            
-        folder_name = parts[1].lower() # e.g., "data_easy", "easy"
+
+        folder_name = parts[1].lower()  # e.g., "data_easy", "easy"
         filename = parts[-1]
         name_no_ext = filename.replace(".zip", "")
 
@@ -120,6 +133,7 @@ def filter_files_for_env(all_files: Dict[str, int], env: str, difficulty: str, t
             found_paths.append(DownloadTask(path_in_repo=path, size=int(size or 0)))
 
     return found_paths
+
 
 def _list_repo_files_with_sizes() -> Dict[str, int]:
     api = HfApi()
@@ -200,6 +214,7 @@ def _worker_loop(
         task_queue.task_done()
     session.close()
 
+
 def main():
     args = parse_args()
     if args.root is None:
@@ -212,7 +227,7 @@ def main():
     diffs = _split_csv(args.difficulty)
     mods = _split_csv(args.modalities)
     cams = _split_csv(args.cameras)
-    
+
     targets = get_target_filenames(mods, cams)
     download_tasks = []
 
@@ -278,6 +293,7 @@ def main():
             thread.join()
         for bar in worker_bars:
             bar.close()
+
 
 if __name__ == "__main__":
     main()

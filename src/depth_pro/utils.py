@@ -31,11 +31,7 @@ def extract_exif(img_pil: Image) -> Dict[str, Any]:
     exif_dict = {ExifTags.TAGS[k]: v for k, v in img_exif.items() if k in ExifTags.TAGS}
 
     tiff_tags = img_pil.getexif()
-    tiff_dict = {
-        TiffTags.TAGS_V2[k].name: v
-        for k, v in tiff_tags.items()
-        if k in TiffTags.TAGS_V2
-    }
+    tiff_dict = {TiffTags.TAGS_V2[k].name: v for k, v in tiff_tags.items() if k in TiffTags.TAGS_V2}
     return {**exif_dict, **tiff_dict}
 
 
@@ -99,9 +95,7 @@ def load_rgb(
     # Extract the focal length from exif data.
     f_35mm = img_exif.get(
         "FocalLengthIn35mmFilm",
-        img_exif.get(
-            "FocalLenIn35mmFilm", img_exif.get("FocalLengthIn35mmFormat", None)
-        ),
+        img_exif.get("FocalLenIn35mmFilm", img_exif.get("FocalLengthIn35mmFormat", None)),
     )
     if f_35mm is not None and f_35mm > 0:
         LOGGER.debug(f"\tfocal length @ 35mm film: {f_35mm}mm")

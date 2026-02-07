@@ -1,7 +1,8 @@
 """PyTorch dataset for ConfidenceNet training on precomputed DepthPro outputs.
 
-Loads triples (t-1, t, t+1) of RGB + DepthPro inverse depth (and gradients), covisibility masks,
-and confidence supervision labels produced by `scripts/confidence/precompute_dataset_confidence_labels.py`.
+Loads triples (t-1, t, t+1) of RGB + DepthPro inverse depth (and gradients),
+covisibility masks, and confidence supervision labels produced by
+`scripts/confidence/precompute_dataset_confidence_labels.py`.
 
 Outputs per sample include:
 - feature stack (10ch) for frame t
@@ -25,7 +26,6 @@ from torch.utils.data import Dataset
 from confidence.utils.conf_features import (
     build_confidence_feature_stack,
 )
-
 
 # ---------------------- utilities ---------------------- #
 
@@ -108,7 +108,9 @@ class ConfidenceDataset(Dataset):
         # central labels/masks
         labels = self._load_labels(t)
         m_gt = self._load_mask(self.cfg.mgt_dir, t, default_shape=inv_seq[1].shape[-2:])
-        m_covis_prev = self._load_mask(self.cfg.mcovis_dir, t, name="m_covis_prev", default_shape=inv_seq[1].shape[-2:])
+        m_covis_prev = self._load_mask(
+            self.cfg.mcovis_dir, t, name="m_covis_prev", default_shape=inv_seq[1].shape[-2:]
+        )
 
         feats = build_confidence_feature_stack(
             inv_prev=inv_seq[0],
@@ -149,7 +151,10 @@ class ConfidenceDataset(Dataset):
             sample = self.cfg.transform(sample)
 
         if self.device:
-            sample = {k: (v.to(self.device) if isinstance(v, torch.Tensor) else v) for k, v in sample.items()}
+            sample = {
+                k: (v.to(self.device) if isinstance(v, torch.Tensor) else v)
+                for k, v in sample.items()
+            }
 
         return sample
 
@@ -258,5 +263,6 @@ class ConfidenceDataset(Dataset):
             arr = np.load(meta_path)
             return float(arr.reshape(-1)[0])
         raise FileNotFoundError("u_scale not found; provide u_scale_path or u_scale_value.")
+
 
 __all__ = ["ConfidenceDataset", "ConfidenceDatasetConfig"]

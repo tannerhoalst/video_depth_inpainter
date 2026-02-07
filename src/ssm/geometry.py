@@ -60,6 +60,7 @@ def forward_warp(
     Returns:
       value_warp: (B,1,H,W) warped value (zeros where invalid)
       valid_mask: (B,1,H,W) mask of pixels receiving a projected value
+
     """
     value_prev = _ensure_4d(value_prev)
     depth_prev = _ensure_4d(depth_prev)
@@ -112,7 +113,9 @@ def forward_warp(
     u_proj = fx * x + cx
     v_proj = fy * y + cy
 
-    in_bounds_float = (u_proj >= 0.0) & (u_proj <= (out_w - 1)) & (v_proj >= 0.0) & (v_proj <= (out_h - 1))
+    in_bounds_float = (
+        (u_proj >= 0.0) & (u_proj <= (out_w - 1)) & (v_proj >= 0.0) & (v_proj <= (out_h - 1))
+    )
     u_int = u_proj.round().long()
     v_int = v_proj.round().long()
     in_bounds_int = (u_int >= 0) & (u_int < out_w) & (v_int >= 0) & (v_int < out_h)

@@ -15,11 +15,9 @@ from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 import numpy as np
+from confidence.config_io import load_config
 from PIL import Image
 from tqdm import tqdm
-
-from confidence.config_io import load_config
-
 
 _INDEX_RE = re.compile(r"(\d+)")
 
@@ -168,8 +166,8 @@ def _pose_from_line(line: str) -> np.ndarray:
 
 
 def _load_poses(path: Path) -> np.ndarray:
-    lines = [l for l in path.read_text().splitlines() if l.strip()]
-    poses = np.stack([_pose_from_line(l) for l in lines], axis=0)
+    lines = [line for line in path.read_text().splitlines() if line.strip()]
+    poses = np.stack([_pose_from_line(line) for line in lines], axis=0)
     if poses.ndim != 3 or poses.shape[1:] != (4, 4):
         raise ValueError(f"Pose file {path} produced shape {poses.shape}")
     return poses.astype(np.float32)
@@ -358,7 +356,9 @@ def _prepare_sequence(
         _link_or_copy(img_path, out_img, image_mode)
 
         if depth_mode == "link":
-            raise ValueError("depth_mode=link is unsupported for TartanAir v2 (depth requires conversion).")
+            raise ValueError(
+                "depth_mode=link is unsupported for TartanAir v2 (depth requires conversion)."
+            )
 
         depth = _load_depth(depth_path)
         if ray_norm is None or ray_norm.shape != depth.shape:
@@ -435,22 +435,43 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--tartanair-root", type=Path, help="Root containing env/Data_* folders.")
     p.add_argument("--out-root", type=Path, help="Output root for prepared sequences.")
     p.add_argument("--env", type=str, default="", help="Comma-separated env names (empty = all).")
-    p.add_argument("--difficulty", type=str, default="", help="Comma-separated difficulties: easy,hard (empty = all).")
-    p.add_argument("--trajectory-id", type=str, default="", help="Comma-separated trajectory IDs (empty = all).")
+    p.add_argument(
+        "--difficulty",
+        type=str,
+        default="",
+        help="Comma-separated difficulties: easy,hard (empty = all).",
+    )
+    p.add_argument(
+        "--trajectory-id",
+        type=str,
+        default="",
+        help="Comma-separated trajectory IDs (empty = all).",
+    )
     p.add_argument("--camera-name", type=str, default="lcam_front")
     p.add_argument("--stride", type=int, default=1)
     p.add_argument("--max-frames", type=int)
     p.add_argument("--image-mode", choices=["link", "copy"], default="link")
-    p.add_argument("--depth-mode", choices=["npy"], default="npy", help="Depth is converted to planar and saved as .npy.")
+    p.add_argument(
+        "--depth-mode",
+        choices=["npy"],
+        default="npy",
+        help="Depth is converted to planar and saved as .npy.",
+    )
     p.add_argument("--workers", type=int, default=1, help="Parallel workers over sequences.")
 
-    p.add_argument("--intrinsics-json", type=Path, help="Optional camera_model_params JSON override.")
+    p.add_argument(
+        "--intrinsics-json", type=Path, help="Optional camera_model_params JSON override."
+    )
     p.add_argument("--fx", type=float, help="Focal length fx (pixels).")
     p.add_argument("--fy", type=float, help="Focal length fy (pixels).")
     p.add_argument("--cx", type=float, help="Principal point cx (pixels).")
     p.add_argument("--cy", type=float, help="Principal point cy (pixels).")
-    p.add_argument("--fov-x-deg", type=float, default=90.0, help="Fallback horizontal FOV (degrees).")
-    p.add_argument("--baseline", type=float, default=0.065, help="Baseline (meters) to store in baseline.txt.")
+    p.add_argument(
+        "--fov-x-deg", type=float, default=90.0, help="Fallback horizontal FOV (degrees)."
+    )
+    p.add_argument(
+        "--baseline", type=float, default=0.065, help="Baseline (meters) to store in baseline.txt."
+    )
     _apply_config_defaults(p, defaults)
     return p.parse_args()
 
@@ -480,7 +501,9 @@ def main() -> None:
         env_dir = tartanair_root / env
         if not env_dir.exists():
             raise FileNotFoundError(f"Missing environment: {env_dir}")
-        available_diffs = [p.name for p in env_dir.iterdir() if p.is_dir() and p.name.startswith("Data_")]
+        available_diffs = [
+            p.name for p in env_dir.iterdir() if p.is_dir() and p.name.startswith("Data_")
+        ]
         if diffs:
             available_diffs = [d for d in available_diffs if d in diffs]
         for diff in available_diffs:
@@ -555,7 +578,15 @@ def main() -> None:
                 for idx in range(worker_count):
                     thread = threading.Thread(
                         target=_worker_loop,
-                        args=(task_queue, args, macro_bar, worker_bars[idx], errors, lock, stop_event),
+                        args=(
+                            task_queue,
+                            args,
+                            macro_bar,
+                            worker_bars[idx],
+                            errors,
+                            lock,
+                            stop_event,
+                        ),
                         daemon=True,
                     )
                     thread.start()

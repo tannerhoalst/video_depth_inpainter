@@ -6,12 +6,11 @@ from types import ModuleType
 
 import pytest
 import torch
-
-from ssm import SSMRefiner, SSMRefinerConfig
 from ssm.metrics import compute_metrics, drift_metric
 from ssm.runtime import SSMRuntimeConfig
 from ssm.streaming_common import keyframe_mix_weight
 
+from ssm import SSMRefiner, SSMRefinerConfig
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -26,8 +25,12 @@ def _load_script_module(rel_path: str, module_name: str) -> ModuleType:
     return module
 
 
-_EVAL_SCRIPT = _load_script_module("scripts/ssm/eval_ssm_refiner.py", "eval_ssm_refiner_bugfix_script")
-_TRAIN_SCRIPT = _load_script_module("scripts/ssm/train_ssm_refiner_streaming.py", "train_ssm_refiner_bugfix_script")
+_EVAL_SCRIPT = _load_script_module(
+    "scripts/ssm/eval_ssm_refiner.py", "eval_ssm_refiner_bugfix_script"
+)
+_TRAIN_SCRIPT = _load_script_module(
+    "scripts/ssm/train_ssm_refiner_streaming.py", "train_ssm_refiner_bugfix_script"
+)
 
 
 def test_eval_model_config_keeps_checkpoint_floor_when_no_override() -> None:

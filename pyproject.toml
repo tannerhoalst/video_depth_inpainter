@@ -38,6 +38,12 @@ dependencies = [
     # Data
     "huggingface-hub>=1.4.1"
 ]
+
+[project.optional-dependencies]
+dev = [
+    "ruff>=0.15.0",
+]
+
 [project.scripts]
 depth-pro-run = "depth_pro.cli:run_main"
 
@@ -93,8 +99,7 @@ filterwarnings = [
 
 [tool.ruff]
 line-length = 100
-lint.select = ["E", "F", "D", "I"]
-lint.ignore = ["D100", "D105"]
+lint.select = ["E", "F", "I"]
 extend-exclude = [
     "*external*",
     "third_party",

@@ -13,22 +13,22 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import IO, Optional, Protocol, Sequence, cast
 
+import depth_pro
 import matplotlib.cm as cm
 import numpy as np
-import torch
-from torch.utils import dlpack as torch_dlpack
-
 import pycuda.driver as cuda
 import PyNvVideoCodec as nvc
-
-import depth_pro
+import torch
+from confidence.config_io import load_config
 from confidence.network.confidence_net import ConfidenceNet, ConfidenceNetConfig
 from confidence.utils.conf_calibration import apply_calibration
 from confidence.utils.conf_features import build_confidence_feature_stack, grad_mag
 from confidence.utils.runtime_gating import compute_c_covis_sharp
 from confidence.utils.u_scale import resolve_u_scale_value
-from confidence.config_io import load_config
+from torch.utils import dlpack as torch_dlpack
+
 from ssm import SSMInputs, SSMRefiner, SSMRefinerConfig
+
 
 class _StreamMetadata(Protocol):
     width: int
@@ -233,7 +233,9 @@ def tensor_from_decoded_frame(frame) -> torch.Tensor:
     raise ValueError(f"Cannot interpret decoded frame shape: {t.shape}")
 
 
-def encode_frame(encoder: _EncoderProtocol, frame_chw_uint8: torch.Tensor, pic_flags: int = 0) -> bytes:
+def encode_frame(
+    encoder: _EncoderProtocol, frame_chw_uint8: torch.Tensor, pic_flags: int = 0
+) -> bytes:
     return encoder.Encode(frame_chw_uint8, pic_flags)
 
 
@@ -294,7 +296,9 @@ def _safe_load_checkpoint(path: Path, safe_types: list[type]) -> dict:
     return torch.load(path, **load_kwargs)
 
 
-def _load_confidence_model(device: torch.device, ckpt_path: Path) -> tuple[ConfidenceNet, ConfidenceNetConfig]:
+def _load_confidence_model(
+    device: torch.device, ckpt_path: Path
+) -> tuple[ConfidenceNet, ConfidenceNetConfig]:
     ckpt = _safe_load_checkpoint(
         ckpt_path,
         [ConfidenceNetConfig, pathlib.PosixPath, pathlib.WindowsPath],
@@ -354,7 +358,9 @@ def _make_frame_data(model, frame_rgb: torch.Tensor) -> FrameData:
     inv = _compute_invdepth(depth)
     g_inv = grad_mag(inv)
     return FrameData(
-        rgb_uint8=frame_rgb if not frame_rgb.dtype.is_floating_point else (frame_rgb * 255.0).clamp(0, 255).to(torch.uint8),
+        rgb_uint8=frame_rgb
+        if not frame_rgb.dtype.is_floating_point
+        else (frame_rgb * 255.0).clamp(0, 255).to(torch.uint8),
         rgb_float=rgb_float,
         depth=depth,
         invdepth=inv,
@@ -497,7 +503,8 @@ def main() -> None:
         total_frames = meta.num_frames if meta.num_frames > 0 else None
         if out_width != width or out_height != height:
             print(
-                f"Video info: {width}x{height} @ {fps or 'unknown'} fps (resized to {out_width}x{out_height})"
+                f"Video info: {width}x{height} @ {fps or 'unknown'} fps "
+                f"(resized to {out_width}x{out_height})"
             )
         else:
             print(f"Video info: {width}x{height} @ {fps or 'unknown'} fps")
@@ -530,7 +537,9 @@ def main() -> None:
             max(1, int(math.ceil(out_width / float(ssm_cfg.low_res_factor)))),
         )
 
-        calib_path = args.conf_calibration if args.conf_calibration and str(args.conf_calibration) else None
+        calib_path = (
+            args.conf_calibration if args.conf_calibration and str(args.conf_calibration) else None
+        )
         calib = _load_calibration(calib_path, args.eu_log_eps)
 
         if args.format == "mp4":
@@ -710,7 +719,11 @@ def main() -> None:
                 if total_frames:
                     ratio = min(max(processed / total_frames, 0.0), 1.0)
                     bar = "#" * int(ratio * 30) + "-" * (30 - int(ratio * 30))
-                    print(f"\r[{bar}] {ratio*100:5.1f}% ({processed}/{total_frames})", end="", flush=True)
+                    print(
+                        f"\r[{bar}] {ratio * 100:5.1f}% ({processed}/{total_frames})",
+                        end="",
+                        flush=True,
+                    )
                 else:
                     print(f"\r{processed} frames", end="", flush=True)
 

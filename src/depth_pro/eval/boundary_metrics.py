@@ -66,9 +66,7 @@ def nms_vertical(ratio: np.ndarray, threshold: float) -> np.ndarray:
     return np.transpose(nms_horizontal(np.transpose(ratio), threshold))
 
 
-def fgbg_depth(
-    d: np.ndarray, t: float
-) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+def fgbg_depth(d: np.ndarray, t: float) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Find foreground-background relations between neighboring pixels.
 
     Args:
@@ -221,9 +219,7 @@ def boundary_f1(
     return 2 * (r * p) / (r + p)
 
 
-def get_thresholds_and_weights(
-    t_min: float, t_max: float, N: int
-) -> Tuple[np.ndarray, np.ndarray]:
+def get_thresholds_and_weights(t_min: float, t_max: float, N: int) -> Tuple[np.ndarray, np.ndarray]:
     """Generate thresholds and weights for the given range.
 
     Args:
@@ -322,9 +318,7 @@ def SI_boundary_Recall(
 
     recall_scores = np.array(
         [
-            edge_recall_matting(
-                invert_depth(predicted_depth), thresholded_target, t=float(t)
-            )
+            edge_recall_matting(invert_depth(predicted_depth), thresholded_target, t=float(t))
             for t in thresholds
         ]
     )

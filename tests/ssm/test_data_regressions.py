@@ -2,8 +2,8 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-from PIL import Image
 import torch
+from PIL import Image
 from torch.nn import functional as F
 
 from ssm import SSMClipDataset, SSMClipDatasetConfig, SSMSequence
@@ -22,10 +22,21 @@ def _write_minimal_frame_tree(root: Path) -> None:
         root / "depthpro" / "invdepth" / "mono_invdepth_000000.npy",
         np.ones((4, 4), dtype=np.float32),
     )
-    np.save(root / "confidence" / "labels" / "mono_c_depth_000000.npy", np.ones((4, 4), dtype=np.float32))
-    np.save(root / "confidence" / "labels" / "mono_c_covis_000000.npy", np.ones((4, 4), dtype=np.float32))
-    np.save(root / "confidence" / "labels" / "mono_b_covis_000000.npy", np.zeros((4, 4), dtype=np.float32))
-    np.save(root / "confidence" / "labels" / "mono_e_u_000000.npy", np.zeros((4, 4), dtype=np.float32))
+    np.save(
+        root / "confidence" / "labels" / "mono_c_depth_000000.npy",
+        np.ones((4, 4), dtype=np.float32),
+    )
+    np.save(
+        root / "confidence" / "labels" / "mono_c_covis_000000.npy",
+        np.ones((4, 4), dtype=np.float32),
+    )
+    np.save(
+        root / "confidence" / "labels" / "mono_b_covis_000000.npy",
+        np.zeros((4, 4), dtype=np.float32),
+    )
+    np.save(
+        root / "confidence" / "labels" / "mono_e_u_000000.npy", np.zeros((4, 4), dtype=np.float32)
+    )
     np.save(root / "confidence" / "meta" / "mono_u_scale.npy", np.array([1.0], dtype=np.float32))
 
     # Intentionally incomplete precompute layout: r_warp exists but r_warp_raw is missing.
@@ -64,7 +75,9 @@ def test_non_precomputed_r_warp_feature_low_matches_raw_gate(tmp_path: Path) -> 
     (tmp_path / "confidence" / "meta").mkdir(parents=True, exist_ok=True)
 
     for idx in range(3):
-        Image.fromarray(np.zeros((8, 8, 3), dtype=np.uint8)).save(tmp_path / "image" / f"{idx:06d}.png")
+        Image.fromarray(np.zeros((8, 8, 3), dtype=np.uint8)).save(
+            tmp_path / "image" / f"{idx:06d}.png"
+        )
         np.save(
             tmp_path / "depthpro" / "invdepth" / f"mono_invdepth_{idx:06d}.npy",
             np.full((8, 8), 1.0 + 0.01 * idx, dtype=np.float32),
@@ -84,7 +97,9 @@ def test_non_precomputed_r_warp_feature_low_matches_raw_gate(tmp_path: Path) -> 
             np.zeros((8, 8), dtype=np.float32),
         )
 
-    np.save(tmp_path / "confidence" / "meta" / "mono_u_scale.npy", np.array([1.0], dtype=np.float32))
+    np.save(
+        tmp_path / "confidence" / "meta" / "mono_u_scale.npy", np.array([1.0], dtype=np.float32)
+    )
     np.save(
         tmp_path / "K.npy",
         np.array([[4.0, 0.0, 3.5], [0.0, 4.0, 3.5], [0.0, 0.0, 1.0]], dtype=np.float32),
@@ -117,7 +132,9 @@ def test_non_precomputed_r_warp_feature_low_matches_raw_gate(tmp_path: Path) -> 
 
     conf_covis = sample["conf_covis"]
     low_size = sample["r_warp_raw_low"].shape[-2:]
-    covis_low = F.interpolate(conf_covis.unsqueeze(1), size=low_size, mode="bilinear", align_corners=False).squeeze(1)
+    covis_low = F.interpolate(
+        conf_covis.unsqueeze(1), size=low_size, mode="bilinear", align_corners=False
+    ).squeeze(1)
     covis_prev_low = torch.zeros_like(covis_low)
     covis_prev_low[1:] = covis_low[:-1]
     expected = sample["r_warp_raw_low"] * covis_prev_low
@@ -133,14 +150,33 @@ def test_m_gt_shape_mismatch_raises(tmp_path: Path) -> None:
     (tmp_path / "depth").mkdir(parents=True, exist_ok=True)
 
     Image.fromarray(np.zeros((4, 4, 3), dtype=np.uint8)).save(tmp_path / "image" / "000000.png")
-    np.save(tmp_path / "depthpro" / "invdepth" / "mono_invdepth_000000.npy", np.ones((4, 4), dtype=np.float32))
-    np.save(tmp_path / "depthpro" / "m_gt" / "mono_m_gt_000000.npy", np.ones((4, 1), dtype=np.float32))
+    np.save(
+        tmp_path / "depthpro" / "invdepth" / "mono_invdepth_000000.npy",
+        np.ones((4, 4), dtype=np.float32),
+    )
+    np.save(
+        tmp_path / "depthpro" / "m_gt" / "mono_m_gt_000000.npy", np.ones((4, 1), dtype=np.float32)
+    )
     np.save(tmp_path / "depth" / "000000.npy", np.ones((4, 4), dtype=np.float32))
-    np.save(tmp_path / "confidence" / "labels" / "mono_c_depth_000000.npy", np.ones((4, 4), dtype=np.float32))
-    np.save(tmp_path / "confidence" / "labels" / "mono_c_covis_000000.npy", np.ones((4, 4), dtype=np.float32))
-    np.save(tmp_path / "confidence" / "labels" / "mono_b_covis_000000.npy", np.zeros((4, 4), dtype=np.float32))
-    np.save(tmp_path / "confidence" / "labels" / "mono_e_u_000000.npy", np.zeros((4, 4), dtype=np.float32))
-    np.save(tmp_path / "confidence" / "meta" / "mono_u_scale.npy", np.array([1.0], dtype=np.float32))
+    np.save(
+        tmp_path / "confidence" / "labels" / "mono_c_depth_000000.npy",
+        np.ones((4, 4), dtype=np.float32),
+    )
+    np.save(
+        tmp_path / "confidence" / "labels" / "mono_c_covis_000000.npy",
+        np.ones((4, 4), dtype=np.float32),
+    )
+    np.save(
+        tmp_path / "confidence" / "labels" / "mono_b_covis_000000.npy",
+        np.zeros((4, 4), dtype=np.float32),
+    )
+    np.save(
+        tmp_path / "confidence" / "labels" / "mono_e_u_000000.npy",
+        np.zeros((4, 4), dtype=np.float32),
+    )
+    np.save(
+        tmp_path / "confidence" / "meta" / "mono_u_scale.npy", np.array([1.0], dtype=np.float32)
+    )
 
     seq = SSMSequence(
         name="seq0",
@@ -172,12 +208,29 @@ def test_m_covis_prev_shape_mismatch_raises(tmp_path: Path) -> None:
     (tmp_path / "geometry" / "masks").mkdir(parents=True, exist_ok=True)
 
     Image.fromarray(np.zeros((4, 4, 3), dtype=np.uint8)).save(tmp_path / "image" / "000000.png")
-    np.save(tmp_path / "depthpro" / "invdepth" / "mono_invdepth_000000.npy", np.ones((4, 4), dtype=np.float32))
-    np.save(tmp_path / "confidence" / "labels" / "mono_c_depth_000000.npy", np.ones((4, 4), dtype=np.float32))
-    np.save(tmp_path / "confidence" / "labels" / "mono_c_covis_000000.npy", np.ones((4, 4), dtype=np.float32))
-    np.save(tmp_path / "confidence" / "labels" / "mono_b_covis_000000.npy", np.zeros((4, 4), dtype=np.float32))
-    np.save(tmp_path / "confidence" / "labels" / "mono_e_u_000000.npy", np.zeros((4, 4), dtype=np.float32))
-    np.save(tmp_path / "confidence" / "meta" / "mono_u_scale.npy", np.array([1.0], dtype=np.float32))
+    np.save(
+        tmp_path / "depthpro" / "invdepth" / "mono_invdepth_000000.npy",
+        np.ones((4, 4), dtype=np.float32),
+    )
+    np.save(
+        tmp_path / "confidence" / "labels" / "mono_c_depth_000000.npy",
+        np.ones((4, 4), dtype=np.float32),
+    )
+    np.save(
+        tmp_path / "confidence" / "labels" / "mono_c_covis_000000.npy",
+        np.ones((4, 4), dtype=np.float32),
+    )
+    np.save(
+        tmp_path / "confidence" / "labels" / "mono_b_covis_000000.npy",
+        np.zeros((4, 4), dtype=np.float32),
+    )
+    np.save(
+        tmp_path / "confidence" / "labels" / "mono_e_u_000000.npy",
+        np.zeros((4, 4), dtype=np.float32),
+    )
+    np.save(
+        tmp_path / "confidence" / "meta" / "mono_u_scale.npy", np.array([1.0], dtype=np.float32)
+    )
     np.save(
         tmp_path / "geometry" / "masks" / "mono_m_covis_prev_000000.npy",
         np.ones((4, 1), dtype=np.float32),
@@ -214,14 +267,37 @@ def test_m_prev_requires_exact_three_channels(tmp_path: Path) -> None:
     (tmp_path / "geometry" / "maps").mkdir(parents=True, exist_ok=True)
 
     Image.fromarray(np.zeros((4, 4, 3), dtype=np.uint8)).save(tmp_path / "image" / "000000.png")
-    np.save(tmp_path / "depthpro" / "invdepth" / "mono_invdepth_000000.npy", np.ones((4, 4), dtype=np.float32))
-    np.save(tmp_path / "confidence" / "labels" / "mono_c_depth_000000.npy", np.ones((4, 4), dtype=np.float32))
-    np.save(tmp_path / "confidence" / "labels" / "mono_c_covis_000000.npy", np.ones((4, 4), dtype=np.float32))
-    np.save(tmp_path / "confidence" / "labels" / "mono_b_covis_000000.npy", np.zeros((4, 4), dtype=np.float32))
-    np.save(tmp_path / "confidence" / "labels" / "mono_e_u_000000.npy", np.zeros((4, 4), dtype=np.float32))
-    np.save(tmp_path / "confidence" / "meta" / "mono_u_scale.npy", np.array([1.0], dtype=np.float32))
-    np.save(tmp_path / "geometry" / "masks" / "mono_m_covis_prev_000000.npy", np.ones((4, 4), dtype=np.float32))
-    np.save(tmp_path / "geometry" / "maps" / "mono_M_prev_000000.npy", np.zeros((4, 4, 4), dtype=np.float32))
+    np.save(
+        tmp_path / "depthpro" / "invdepth" / "mono_invdepth_000000.npy",
+        np.ones((4, 4), dtype=np.float32),
+    )
+    np.save(
+        tmp_path / "confidence" / "labels" / "mono_c_depth_000000.npy",
+        np.ones((4, 4), dtype=np.float32),
+    )
+    np.save(
+        tmp_path / "confidence" / "labels" / "mono_c_covis_000000.npy",
+        np.ones((4, 4), dtype=np.float32),
+    )
+    np.save(
+        tmp_path / "confidence" / "labels" / "mono_b_covis_000000.npy",
+        np.zeros((4, 4), dtype=np.float32),
+    )
+    np.save(
+        tmp_path / "confidence" / "labels" / "mono_e_u_000000.npy",
+        np.zeros((4, 4), dtype=np.float32),
+    )
+    np.save(
+        tmp_path / "confidence" / "meta" / "mono_u_scale.npy", np.array([1.0], dtype=np.float32)
+    )
+    np.save(
+        tmp_path / "geometry" / "masks" / "mono_m_covis_prev_000000.npy",
+        np.ones((4, 4), dtype=np.float32),
+    )
+    np.save(
+        tmp_path / "geometry" / "maps" / "mono_M_prev_000000.npy",
+        np.zeros((4, 4, 4), dtype=np.float32),
+    )
 
     seq = SSMSequence(
         name="seq0",
@@ -253,20 +329,40 @@ def test_missing_precomputed_r_warp_is_tolerated_when_raw_exists(tmp_path: Path)
     (tmp_path / "ssm").mkdir(parents=True, exist_ok=True)
 
     for idx in range(2):
-        Image.fromarray(np.zeros((4, 4, 3), dtype=np.uint8)).save(tmp_path / "image" / f"{idx:06d}.png")
+        Image.fromarray(np.zeros((4, 4, 3), dtype=np.uint8)).save(
+            tmp_path / "image" / f"{idx:06d}.png"
+        )
         np.save(
             tmp_path / "depthpro" / "invdepth" / f"mono_invdepth_{idx:06d}.npy",
             np.ones((4, 4), dtype=np.float32),
         )
-        np.save(tmp_path / "confidence" / "labels" / f"mono_c_depth_{idx:06d}.npy", np.ones((4, 4), dtype=np.float32))
-        np.save(tmp_path / "confidence" / "labels" / f"mono_c_covis_{idx:06d}.npy", np.ones((4, 4), dtype=np.float32))
-        np.save(tmp_path / "confidence" / "labels" / f"mono_b_covis_{idx:06d}.npy", np.zeros((4, 4), dtype=np.float32))
-        np.save(tmp_path / "confidence" / "labels" / f"mono_e_u_{idx:06d}.npy", np.zeros((4, 4), dtype=np.float32))
-        np.save(tmp_path / "ssm" / f"mono_f_flicker_{idx:06d}.npy", np.zeros((4, 4), dtype=np.float32))
-        np.save(tmp_path / "ssm" / f"mono_r_warp_raw_{idx:06d}.npy", np.ones((4, 4), dtype=np.float32))
+        np.save(
+            tmp_path / "confidence" / "labels" / f"mono_c_depth_{idx:06d}.npy",
+            np.ones((4, 4), dtype=np.float32),
+        )
+        np.save(
+            tmp_path / "confidence" / "labels" / f"mono_c_covis_{idx:06d}.npy",
+            np.ones((4, 4), dtype=np.float32),
+        )
+        np.save(
+            tmp_path / "confidence" / "labels" / f"mono_b_covis_{idx:06d}.npy",
+            np.zeros((4, 4), dtype=np.float32),
+        )
+        np.save(
+            tmp_path / "confidence" / "labels" / f"mono_e_u_{idx:06d}.npy",
+            np.zeros((4, 4), dtype=np.float32),
+        )
+        np.save(
+            tmp_path / "ssm" / f"mono_f_flicker_{idx:06d}.npy", np.zeros((4, 4), dtype=np.float32)
+        )
+        np.save(
+            tmp_path / "ssm" / f"mono_r_warp_raw_{idx:06d}.npy", np.ones((4, 4), dtype=np.float32)
+        )
         # Intentionally do not write mono_r_warp_{idx:06d}.npy.
 
-    np.save(tmp_path / "confidence" / "meta" / "mono_u_scale.npy", np.array([1.0], dtype=np.float32))
+    np.save(
+        tmp_path / "confidence" / "meta" / "mono_u_scale.npy", np.array([1.0], dtype=np.float32)
+    )
 
     seq = SSMSequence(
         name="seq0",
@@ -288,3 +384,55 @@ def test_missing_precomputed_r_warp_is_tolerated_when_raw_exists(tmp_path: Path)
     )
     sample = SSMClipDataset(seq, cfg)[0]
     assert "r_warp_raw" in sample
+
+
+def test_precomputed_f_flicker_shape_mismatch_raises(tmp_path: Path) -> None:
+    _write_minimal_frame_tree(tmp_path)
+    np.save(tmp_path / "ssm" / "mono_f_flicker_000000.npy", np.ones((4, 1), dtype=np.float32))
+
+    seq = SSMSequence(
+        name="seq0",
+        rgb_dir=tmp_path / "image",
+        depthpro_dir=tmp_path / "depthpro",
+        confidence_dir=tmp_path / "confidence",
+        ssm_dir=tmp_path / "ssm",
+        prefix="mono",
+    )
+    cfg = SSMClipDatasetConfig(
+        clip_len=1,
+        stride=1,
+        random_start=False,
+        include_depth_gt=False,
+        include_masks=False,
+        compute_f_flicker=True,
+        compute_r_warp=False,
+        use_precomputed_ssm=True,
+    )
+    with pytest.raises(ValueError, match="Shape mismatch for precomputed f_flicker maps"):
+        _ = SSMClipDataset(seq, cfg)[0]
+
+
+def test_precomputed_r_warp_raw_shape_mismatch_raises(tmp_path: Path) -> None:
+    _write_minimal_frame_tree(tmp_path)
+    np.save(tmp_path / "ssm" / "mono_r_warp_raw_000000.npy", np.ones((4, 1), dtype=np.float32))
+
+    seq = SSMSequence(
+        name="seq0",
+        rgb_dir=tmp_path / "image",
+        depthpro_dir=tmp_path / "depthpro",
+        confidence_dir=tmp_path / "confidence",
+        ssm_dir=tmp_path / "ssm",
+        prefix="mono",
+    )
+    cfg = SSMClipDatasetConfig(
+        clip_len=1,
+        stride=1,
+        random_start=False,
+        include_depth_gt=False,
+        include_masks=False,
+        compute_f_flicker=False,
+        compute_r_warp=True,
+        use_precomputed_ssm=True,
+    )
+    with pytest.raises(ValueError, match="Shape mismatch for precomputed r_warp_raw maps"):
+        _ = SSMClipDataset(seq, cfg)[0]

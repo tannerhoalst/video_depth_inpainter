@@ -4,7 +4,6 @@
 Copyright (C) 2024 Apple Inc. All Rights Reserved.
 """
 
-
 import argparse
 import logging
 from pathlib import Path
@@ -76,7 +75,8 @@ def run(args):
             LOGGER.info(f"Estimated focal length: {focallength_px}")
 
         inverse_depth = 1 / depth
-        # Visualize inverse depth instead of depth, clipped to [0.1m;250m] range for better visualization.
+        # Visualize inverse depth instead of depth, clipped to [0.1m;250m]
+        # range for better visualization.
         max_invdepth_vizu = min(inverse_depth.max(), 1 / 0.1)
         min_invdepth_vizu = max(1 / 250, inverse_depth.min())
         inverse_depth_normalized = (inverse_depth - min_invdepth_vizu) / (
@@ -86,9 +86,7 @@ def run(args):
         # Save Depth as npz file.
         if args.output_path is not None:
             output_file = (
-                args.output_path
-                / image_path.relative_to(relative_path).parent
-                / image_path.stem
+                args.output_path / image_path.relative_to(relative_path).parent / image_path.stem
             )
             LOGGER.info(f"Saving depth map to: {str(output_file)}")
             output_file.parent.mkdir(parents=True, exist_ok=True)
@@ -96,14 +94,10 @@ def run(args):
 
             # Save as color-mapped "turbo" jpg image.
             cmap = plt.get_cmap("turbo")
-            color_depth = (cmap(inverse_depth_normalized)[..., :3] * 255).astype(
-                np.uint8
-            )
+            color_depth = (cmap(inverse_depth_normalized)[..., :3] * 255).astype(np.uint8)
             color_map_output_file = str(output_file) + ".jpg"
             LOGGER.info(f"Saving color-mapped depth to: : {color_map_output_file}")
-            PIL.Image.fromarray(color_depth).save(
-                color_map_output_file, format="JPEG", quality=90
-            )
+            PIL.Image.fromarray(color_depth).save(color_map_output_file, format="JPEG", quality=90)
 
         # Display the image and estimated depth map.
         if not args.skip_display:
@@ -123,9 +117,9 @@ def main():
         description="Inference scripts of DepthPro with PyTorch models."
     )
     parser.add_argument(
-        "-i", 
-        "--image-path", 
-        type=Path, 
+        "-i",
+        "--image-path",
+        type=Path,
         default="./data/example.jpg",
         help="Path to input image.",
     )
@@ -140,13 +134,8 @@ def main():
         action="store_true",
         help="Skip matplotlib display.",
     )
-    parser.add_argument(
-        "-v", 
-        "--verbose", 
-        action="store_true", 
-        help="Show verbose output."
-    )
-    
+    parser.add_argument("-v", "--verbose", action="store_true", help="Show verbose output.")
+
     run(parser.parse_args())
 
 

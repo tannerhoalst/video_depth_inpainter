@@ -13,14 +13,6 @@ from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 import torch
-
-from ssm import (
-    SSMClipDataset,
-    SSMClipDatasetConfig,
-    SSMRefiner,
-    SSMRefinerConfig,
-    SSMSequence,
-)
 from ssm.metrics import (
     compute_metrics,
     per_frame_edge_boiling,
@@ -31,6 +23,14 @@ from ssm.metrics import (
 from ssm.runtime import SSMRuntimeConfig, refine_sequence, refine_sequence_streaming
 from ssm.streaming_common import apply_state_decay, keyframe_mix_weight
 from ssm.training import build_inputs_from_batch
+
+from ssm import (
+    SSMClipDataset,
+    SSMClipDatasetConfig,
+    SSMRefiner,
+    SSMRefinerConfig,
+    SSMSequence,
+)
 
 
 def _safe_load_checkpoint(path: Path) -> dict:
@@ -129,7 +129,9 @@ def _load_sequences(args: argparse.Namespace) -> List[SSMSequence]:
                     rgb_dir=Path(entry["rgb_dir"]),
                     depthpro_dir=Path(entry["depthpro_dir"]),
                     confidence_dir=Path(
-                        entry.get("confidence_dir", Path(entry["depthpro_dir"]).parent / "confidence")
+                        entry.get(
+                            "confidence_dir", Path(entry["depthpro_dir"]).parent / "confidence"
+                        )
                     ),
                     dataset=entry.get("dataset"),
                     camera_forward_neg_z=entry.get("camera_forward_neg_z"),
@@ -138,9 +140,13 @@ def _load_sequences(args: argparse.Namespace) -> List[SSMSequence]:
                     geometry_dir=Path(
                         entry.get("geometry_dir", Path(entry["depthpro_dir"]).parent / "geometry")
                     ),
-                    depth_gt_dir=Path(entry.get("depth_gt_dir", Path(entry["depthpro_dir"]).parent / "depth")),
+                    depth_gt_dir=Path(
+                        entry.get("depth_gt_dir", Path(entry["depthpro_dir"]).parent / "depth")
+                    ),
                     K_path=Path(entry.get("K_path", Path(entry["depthpro_dir"]).parent / "K.npy")),
-                    poses_path=Path(entry.get("poses_path", Path(entry["depthpro_dir"]).parent / "poses.npy")),
+                    poses_path=Path(
+                        entry.get("poses_path", Path(entry["depthpro_dir"]).parent / "poses.npy")
+                    ),
                     prefix=entry.get("prefix", "mono"),
                 )
             )
@@ -233,7 +239,10 @@ def _low_res_shape(model: SSMRefiner, inputs) -> Tuple[int, int]:
 def _init_streaming_state(model: SSMRefiner, inputs) -> Sequence[torch.Tensor]:
     low_res_shape = _low_res_shape(model, inputs)
     return model.init_ssm_state(
-        inputs.rho_pro.shape[0], low_res_shape, device=inputs.rho_pro.device, dtype=inputs.rho_pro.dtype
+        inputs.rho_pro.shape[0],
+        low_res_shape,
+        device=inputs.rho_pro.device,
+        dtype=inputs.rho_pro.dtype,
     )
 
 
@@ -264,7 +273,9 @@ def _run_streaming_manual(
             out, state = model.forward_streaming(chunk_inputs, state)
             rho_chunk = out.rho_final
             if cfg.keyframe_interval > 0:
-                first_k = ((frame_idx + cfg.keyframe_interval - 1) // cfg.keyframe_interval) * cfg.keyframe_interval
+                first_k = (
+                    (frame_idx + cfg.keyframe_interval - 1) // cfg.keyframe_interval
+                ) * cfg.keyframe_interval
                 for k in range(first_k, end_idx, cfg.keyframe_interval):
                     rel = k - frame_idx
                     c_value = c_final[:, k] if c_final is not None else None
@@ -315,7 +326,7 @@ def _maybe_plot_series(
         import matplotlib
 
         matplotlib.use("Agg")
-        import matplotlib.pyplot as plt  # noqa: WPS433
+        import matplotlib.pyplot as plt
     except Exception:
         return
     plot_dir.mkdir(parents=True, exist_ok=True)
@@ -394,7 +405,9 @@ def main() -> None:
                         "chunk_len": chunk_len,
                         "mean_abs": float(diff.mean().item()) if diff.numel() else 0.0,
                         "max_abs": float(diff.max().item()) if diff.numel() else 0.0,
-                        "p99_abs": float(torch.quantile(diff, 0.99).item()) if diff.numel() else 0.0,
+                        "p99_abs": float(torch.quantile(diff, 0.99).item())
+                        if diff.numel()
+                        else 0.0,
                     }
                 )
         results["determinism"] = determinism
@@ -410,6 +423,7 @@ def main() -> None:
                 keyframe_weight=args.keyframe_weight,
                 use_keyframe_weight_floor=args.use_keyframe_weight_floor,
             )
+
             def run_full():
                 with torch.no_grad():
                     refine_sequence(model, inputs, runtime_cfg)
@@ -431,6 +445,7 @@ def main() -> None:
             )
             for chunk_len in chunk_list:
                 runtime_cfg.streaming_chunk_len = chunk_len
+
                 def run_streaming():
                     with torch.no_grad():
                         refine_sequence_streaming(model, inputs, runtime_cfg)
@@ -508,7 +523,9 @@ def main() -> None:
             inputs = build_inputs_from_batch(batch)
             c_final = batch["conf_depth"] * batch["conf_covis"]
             with torch.no_grad():
-                rho_stream, _ = refine_sequence_streaming(model, inputs, runtime_cfg, c_final=c_final)
+                rho_stream, _ = refine_sequence_streaming(
+                    model, inputs, runtime_cfg, c_final=c_final
+                )
             rho_pro = batch["rho_pro"]
             if rho_pro.dim() == 5:
                 rho_pro = rho_pro[:, :, 0]
@@ -620,9 +637,13 @@ def main() -> None:
 
             boundaries = []
             if args.state_reset_interval > 0:
-                boundaries.extend(range(args.state_reset_interval, diff.shape[0], args.state_reset_interval))
+                boundaries.extend(
+                    range(args.state_reset_interval, diff.shape[0], args.state_reset_interval)
+                )
             if args.state_decay_interval > 0:
-                boundaries.extend(range(args.state_decay_interval, diff.shape[0], args.state_decay_interval))
+                boundaries.extend(
+                    range(args.state_decay_interval, diff.shape[0], args.state_decay_interval)
+                )
             boundaries = sorted(set(boundaries))
 
             windows = {}

@@ -9,12 +9,11 @@ import argparse
 from pathlib import Path
 from typing import List, Tuple
 
+import precompute_dataset_confidence_labels as labels_precompute
+import precompute_dataset_geometry as geometry_precompute
 from confidence.config_io import load_config
 from confidence.utils.u_scale import resolve_u_scale_value
 from tqdm import tqdm
-import precompute_dataset_confidence_labels as labels_precompute
-import precompute_dataset_geometry as geometry_precompute
-
 
 _DEFAULTS = {
     "roots": [],
@@ -39,7 +38,9 @@ _DEFAULTS = {
 
 
 def parse_args() -> argparse.Namespace:
-    p = argparse.ArgumentParser(description="Precompute geometry + labels for all sequences under a root.")
+    p = argparse.ArgumentParser(
+        description="Precompute geometry + labels for all sequences under a root."
+    )
     p.add_argument("--config", type=Path, required=True, help="YAML/JSON config with corpus roots.")
     args = p.parse_args()
     cfg_raw = load_config(args.config)
@@ -106,7 +107,14 @@ def main() -> None:
     if not seq_dirs:
         raise SystemExit("No sequence dirs found under roots.")
 
-    macro = tqdm(total=len(seq_dirs), desc="Sequences", unit="seq", position=0, leave=True, dynamic_ncols=True)
+    macro = tqdm(
+        total=len(seq_dirs),
+        desc="Sequences",
+        unit="seq",
+        position=0,
+        leave=True,
+        dynamic_ncols=True,
+    )
     micro = tqdm(total=0, desc="Frames", unit="frame", position=1, leave=False, dynamic_ncols=True)
     try:
         for d in seq_dirs:
@@ -148,7 +156,9 @@ def main() -> None:
                     progress_desc=f"{d.name}: geometry",
                 )
 
-                baseline = labels_precompute.load_baseline(d / "baseline.txt", args.baseline_default)
+                baseline = labels_precompute.load_baseline(
+                    d / "baseline.txt", args.baseline_default
+                )
                 labels_precompute.precompute_labels(
                     rgb_dir=d / "image",
                     depth_pro_dir=depthpro_dir,

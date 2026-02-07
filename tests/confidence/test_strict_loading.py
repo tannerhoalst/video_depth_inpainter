@@ -1,16 +1,14 @@
 from __future__ import annotations
 
 import importlib.util
-from pathlib import Path
 import sys
+from pathlib import Path
 from types import ModuleType
 
 import numpy as np
 import pytest
-from PIL import Image
-
 from confidence.dataset_confidence import ConfidenceDataset, ConfidenceDatasetConfig
-
+from PIL import Image
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -50,7 +48,10 @@ def _base_cfg(tmp_path: Path) -> ConfidenceDatasetConfig:
     (depthpro_dir / "invdepth").mkdir(parents=True, exist_ok=True)
     labels_dir.mkdir(parents=True, exist_ok=True)
     for idx in range(3):
-        np.save(depthpro_dir / "invdepth" / f"mono_invdepth_{idx:06d}.npy", np.ones((4, 4), dtype=np.float32))
+        np.save(
+            depthpro_dir / "invdepth" / f"mono_invdepth_{idx:06d}.npy",
+            np.ones((4, 4), dtype=np.float32),
+        )
     return ConfidenceDatasetConfig(
         rgb_dir=rgb_dir,
         depthpro_dir=depthpro_dir,
@@ -73,7 +74,9 @@ def test_confidence_dataset_invdepth_dir_is_strict_when_explicit(tmp_path: Path)
         _ = ds._load_invdepth(1)  # noqa: SLF001
 
 
-def test_confidence_dataset_sigma_rho_path_missing_raises_even_with_delta_u_tol(tmp_path: Path) -> None:
+def test_confidence_dataset_sigma_rho_path_missing_raises_even_with_delta_u_tol(
+    tmp_path: Path,
+) -> None:
     cfg = _base_cfg(tmp_path)
     cfg.sigma_rho_path = tmp_path / "missing_sigma_rho.npy"
     with pytest.raises(FileNotFoundError, match="sigma_rho_path not found"):
@@ -106,7 +109,9 @@ def test_precompute_predictions_calibration_path_is_strict(tmp_path: Path) -> No
         _PRECOMPUTE_PRED._load_calibration(tmp_path / "missing_calibration.json", 1e-3)  # noqa: SLF001
 
 
-def test_run_confidence_sweep_link_is_symlink_only(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_run_confidence_sweep_link_is_symlink_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     src = tmp_path / "src.txt"
     dst = tmp_path / "dst.txt"
     src.write_text("x")

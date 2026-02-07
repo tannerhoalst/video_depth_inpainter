@@ -4,10 +4,8 @@ from dataclasses import dataclass, field
 from typing import Optional, Sequence, Tuple
 
 import torch
-from torch import nn
-from torch.nn import functional as F
-
 from ssm.model import Patchify, SpatialEncoder, TemporalMambaCore
+from torch import nn
 
 
 @dataclass

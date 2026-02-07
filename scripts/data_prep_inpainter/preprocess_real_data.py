@@ -12,6 +12,7 @@ from typing import Dict, List
 
 import numpy as np
 import torch
+from ssm.training import build_inputs_from_batch
 from torch.utils.data import DataLoader
 from tqdm import tqdm
 
@@ -22,7 +23,6 @@ from ssm import (
     SSMStreamingDataset,
     SSMStreamingDatasetConfig,
 )
-from ssm.training import build_inputs_from_batch
 
 
 def parse_args() -> argparse.Namespace:
@@ -69,7 +69,12 @@ def _run_depthpro(seq_dir: Path, args: argparse.Namespace) -> None:
     depthpro_dir = seq_dir / "depthpro"
     cmd = [
         sys.executable,
-        str(Path(__file__).resolve().parents[2] / "scripts" / "confidence" / "precompute_dataset_depthpro.py"),
+        str(
+            Path(__file__).resolve().parents[2]
+            / "scripts"
+            / "confidence"
+            / "precompute_dataset_depthpro.py"
+        ),
         "--rgb-dir",
         str(seq_dir / "image"),
         "--out-dir",

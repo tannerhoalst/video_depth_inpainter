@@ -73,10 +73,7 @@ def resize_patch_embed(model: nn.Module, new_patch_size=(16, 16)) -> nn.Module:
     if hasattr(model, "patch_embed"):
         old_patch_size = model.patch_embed.patch_size
 
-        if (
-            new_patch_size[0] != old_patch_size[0]
-            or new_patch_size[1] != old_patch_size[1]
-        ):
+        if new_patch_size[0] != old_patch_size[0] or new_patch_size[1] != old_patch_size[1]:
             patch_embed_proj = model.patch_embed.proj.weight
             patch_embed_proj_bias = model.patch_embed.proj.bias
             use_bias = True if patch_embed_proj_bias is not None else False
@@ -108,16 +105,8 @@ def resize_patch_embed(model: nn.Module, new_patch_size=(16, 16)) -> nn.Module:
             model.patch_size = new_patch_size
             model.patch_embed.patch_size = new_patch_size
             model.patch_embed.img_size = (
-                int(
-                    model.patch_embed.img_size[0]
-                    * new_patch_size[0]
-                    / old_patch_size[0]
-                ),
-                int(
-                    model.patch_embed.img_size[1]
-                    * new_patch_size[1]
-                    / old_patch_size[1]
-                ),
+                int(model.patch_embed.img_size[0] * new_patch_size[0] / old_patch_size[0]),
+                int(model.patch_embed.img_size[1] * new_patch_size[1] / old_patch_size[1]),
             )
 
     return model

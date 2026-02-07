@@ -1,19 +1,17 @@
 """Streamed video depth estimation with DepthPro using NVIDIA VPF (all-GPU path)."""
 
 import argparse
+import shutil
+import subprocess
 from pathlib import Path
 from typing import Optional
 
+import depth_pro
 import matplotlib.cm as cm
 import numpy as np
-import torch
-import subprocess
-import shutil
-
 import pycuda.driver as cuda
 import PyNvVideoCodec as nvc
-
-import depth_pro
+import torch
 from confidence.config_io import load_config
 
 
@@ -23,7 +21,9 @@ def parse_args() -> argparse.Namespace:
     pre_args, _ = pre.parse_known_args()
     defaults = load_config(pre_args.config)
 
-    parser = argparse.ArgumentParser(description="Run DepthPro on every frame of a video (all-GPU VPF pipeline).")
+    parser = argparse.ArgumentParser(
+        description="Run DepthPro on every frame of a video (all-GPU VPF pipeline)."
+    )
     parser.add_argument("--config", type=Path, help="Optional YAML/JSON config.")
     parser.add_argument("--video", type=Path, required=True, help="Input video path.")
     parser.add_argument("--out-dir", type=Path, required=True, help="Directory for outputs.")
@@ -52,7 +52,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--compile",
         action="store_true",
-        help="Enable torch.compile for the depth model (CUDA only). First iteration will recompile.",
+        help=(
+            "Enable torch.compile for the depth model (CUDA only). First iteration will recompile."
+        ),
     )
     if defaults:
         parser.set_defaults(**defaults)
@@ -66,14 +68,13 @@ def create_lut(device: torch.device) -> torch.Tensor:
 
 
 def depth_to_colormap_cuda(depth: torch.Tensor, lut: torch.Tensor) -> torch.Tensor:
-    """
-    Convert depth (meters) to a uint8 RGB colormap image on CUDA.
+    """Convert depth (meters) to a uint8 RGB colormap image on CUDA.
     Standard Normalization: Close = Index 0 (Dark), Far = Index 255 (Bright).
     """
     if depth.dim() == 2:
         depth = depth.unsqueeze(0)
     finite = torch.isfinite(depth)
-    
+
     if not finite.any():
         H, W = depth.shape[-2], depth.shape[-1]
         return torch.zeros((3, H, W), device=depth.device, dtype=torch.uint8)
@@ -82,17 +83,17 @@ def depth_to_colormap_cuda(depth: torch.Tensor, lut: torch.Tensor) -> torch.Tens
     # Robust normalization
     vmin = torch.quantile(d, 0.02)
     vmax = torch.quantile(d, 0.98)
-    
+
     if vmax <= vmin:
         vmin = torch.min(d)
         vmax = torch.max(d)
-        
+
     # Scale: 0.0 (Close) to 1.0 (Far)
     scale_raw = (depth - vmin) / (vmax - vmin + 1e-8)
     scale = torch.clamp(scale_raw, 0, 1)
-    
-    scale[~finite] = 0.0 
-    
+
+    scale[~finite] = 0.0
+
     idx = (scale * 255).to(torch.long).squeeze(0)
     rgb = lut[idx]  # HxWx3
     return rgb.permute(2, 0, 1).contiguous()  # CHW uint8
@@ -117,7 +118,9 @@ def tensor_from_decoded_frame(frame) -> torch.Tensor:
     raise ValueError(f"Cannot interpret decoded frame shape: {t.shape}")
 
 
-def encode_frame(encoder: nvc.PyNvEncoder, frame_chw_uint8: torch.Tensor, pic_flags: int = 0) -> bytes:
+def encode_frame(
+    encoder: nvc.PyNvEncoder, frame_chw_uint8: torch.Tensor, pic_flags: int = 0
+) -> bytes:
     """Encode a CHW uint8 tensor living on CUDA."""
     return encoder.Encode(frame_chw_uint8, pic_flags)
 
@@ -135,7 +138,15 @@ def remux_raw_to_mp4(raw_path: Path, mp4_path: Path, codec: str) -> bool:
         return False
     input_fmt = "hevc" if codec.lower() == "hevc" else "h264"
     cmd = [
-        ffmpeg_bin, "-y", "-f", input_fmt, "-i", str(raw_path), "-c", "copy", str(mp4_path),
+        ffmpeg_bin,
+        "-y",
+        "-f",
+        input_fmt,
+        "-i",
+        str(raw_path),
+        "-c",
+        "copy",
+        str(mp4_path),
     ]
     try:
         res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
@@ -179,7 +190,10 @@ def main() -> None:
         width, height = meta.width, meta.height
         fps = meta.average_fps if meta.average_fps > 0 else None
         total_frames = meta.num_frames if meta.num_frames > 0 else None
-        print(f"Video info: {width}x{height} @ {fps or 'unknown'} fps, total frames: {total_frames or 'unknown'}")
+        print(
+            f"Video info: {width}x{height} @ {fps or 'unknown'} fps, "
+            f"total frames: {total_frames or 'unknown'}"
+        )
 
         lut = create_lut(device)
 
@@ -222,14 +236,14 @@ def main() -> None:
             }
             if args.surface_count > 0:
                 enc_params["surfaces"] = str(args.surface_count)
-            
+
             enc_params = {k: v for k, v in enc_params.items() if v is not None}
-            
+
             # Use "ARGB" format.
             encoder = nvc.PyNvEncoder(
                 width,
                 height,
-                "ARGB", 
+                "ARGB",
                 int(cuda_ctx.handle),
                 int(cuda_stream.handle),
                 False,
@@ -263,26 +277,26 @@ def main() -> None:
             else:
                 vis_chw = depth_to_colormap_cuda(depth, lut)
                 vis_hwc = vis_chw.permute(1, 2, 0).contiguous()
-                
+
                 # FIXED CHANNEL ORDER: B, G, R, A
                 # "ARGB" format on Little Endian usually expects B-G-R-A memory layout.
                 # Your previous R-G-B-A input produced a "rainbow" effect typical of BGR swap.
-                
+
                 alpha = torch.full(
                     (vis_hwc.shape[0], vis_hwc.shape[1], 1),
                     255,
                     dtype=torch.uint8,
                     device=vis_hwc.device,
                 )
-                
+
                 bgra = torch.cat(
                     [
-                        vis_hwc[..., 2:3], # B
-                        vis_hwc[..., 1:2], # G
-                        vis_hwc[..., 0:1], # R
-                        alpha              # A
+                        vis_hwc[..., 2:3],  # B
+                        vis_hwc[..., 1:2],  # G
+                        vis_hwc[..., 0:1],  # R
+                        alpha,  # A
                     ],
-                    dim=2
+                    dim=2,
                 )
                 packet = encode_frame(encoder, bgra)
                 if packet:
@@ -293,7 +307,11 @@ def main() -> None:
                 if total_frames:
                     ratio = min(max(frame_idx / total_frames, 0.0), 1.0)
                     bar = "#" * int(ratio * 30) + "-" * (30 - int(ratio * 30))
-                    print(f"\r[{bar}] {ratio*100:5.1f}% ({frame_idx}/{total_frames})", end="", flush=True)
+                    print(
+                        f"\r[{bar}] {ratio * 100:5.1f}% ({frame_idx}/{total_frames})",
+                        end="",
+                        flush=True,
+                    )
                 else:
                     print(f"\r{frame_idx} frames", end="", flush=True)
     finally:
@@ -313,7 +331,7 @@ def main() -> None:
     if total_frames:
         ratio = min(max(frame_idx / total_frames, 0.0), 1.0)
         bar = "#" * int(ratio * 30) + "-" * (30 - int(ratio * 30))
-        print(f"\r[{bar}] {ratio*100:5.1f}% ({frame_idx}/{total_frames})")
+        print(f"\r[{bar}] {ratio * 100:5.1f}% ({frame_idx}/{total_frames})")
     else:
         print(f"\rProcessed {frame_idx} frames")
 
@@ -326,6 +344,7 @@ def main() -> None:
             print(f"Remux to MP4 failed; raw stream left at: {raw_path}")
     elif args.format == "npy":
         print(f"Wrote per-frame depth .npy maps to: {npy_dir}")
+
 
 if __name__ == "__main__":
     main()

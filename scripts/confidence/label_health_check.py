@@ -6,7 +6,7 @@ import argparse
 import csv
 import json
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List
 
 import numpy as np
 from tqdm import tqdm
@@ -51,7 +51,7 @@ def _plot_histogram(edges: np.ndarray, counts: np.ndarray, out_path: Path, title
     import matplotlib
 
     matplotlib.use("Agg")
-    import matplotlib.pyplot as plt  # noqa: WPS433
+    import matplotlib.pyplot as plt
 
     centers = 0.5 * (edges[:-1] + edges[1:])
     fig = plt.figure(figsize=(4.5, 3.2))
@@ -89,7 +89,7 @@ class ScalarReservoir:
             take = min(n, self.capacity - self.size)
             if take > 0:
                 end = self.size + take
-                self.values[self.size:end] = values[:take]
+                self.values[self.size : end] = values[:take]
                 self.size = end
                 self.seen += take
                 start = take
@@ -152,14 +152,25 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--seq-dir", type=Path, help="Single prepared sequence dir.")
     p.add_argument("--prefix", type=str, default=None, help="Optional label prefix override.")
     p.add_argument("--bins", type=int, default=200, help="Histogram bins for c_depth labels.")
-    p.add_argument("--eu-percentiles", type=str, default="50,95,99", help="Comma-separated percentiles for E_u labels.")
-    p.add_argument("--eu-samples", type=int, default=500_000, help="Reservoir size for E_u percentiles.")
-    p.add_argument("--eu-bins", type=int, default=100, help="Histogram bins for E_u labels (plots only).")
+    p.add_argument(
+        "--eu-percentiles",
+        type=str,
+        default="50,95,99",
+        help="Comma-separated percentiles for E_u labels.",
+    )
+    p.add_argument(
+        "--eu-samples", type=int, default=500_000, help="Reservoir size for E_u percentiles."
+    )
+    p.add_argument(
+        "--eu-bins", type=int, default=100, help="Histogram bins for E_u labels (plots only)."
+    )
     p.add_argument("--out", type=Path, help="Write JSON summary to this path.")
     p.add_argument("--per-seq-csv", type=Path, help="Optional per-sequence CSV output.")
     p.add_argument("--plot-dir", type=Path, help="Write histogram plots here.")
     p.add_argument("--seed", type=int, default=0, help="Random seed for reservoir sampling.")
-    p.add_argument("--max-frames", type=int, default=0, help="Optional limit on frames per sequence.")
+    p.add_argument(
+        "--max-frames", type=int, default=0, help="Optional limit on frames per sequence."
+    )
     return p.parse_args()
 
 
@@ -187,7 +198,9 @@ def main() -> None:
     )
     for entry in seq_iter:
         name = entry.get("name") or Path(entry["rgb_dir"]).parent.name
-        labels_dir = Path(entry.get("labels_dir") or (Path(entry["rgb_dir"]).parent / "confidence" / "labels"))
+        labels_dir = Path(
+            entry.get("labels_dir") or (Path(entry["rgb_dir"]).parent / "confidence" / "labels")
+        )
         if not labels_dir.exists():
             raise SystemExit(f"Missing labels_dir: {labels_dir}")
         prefix = args.prefix or entry.get("prefix") or _infer_prefix(labels_dir)
@@ -220,7 +233,11 @@ def main() -> None:
             e_u = np.load(e_u_path).astype(np.float32)
             if mgt_dir:
                 mgt_path = mgt_dir / f"{prefix}_m_gt_{idx}.npy"
-                m_gt = np.load(mgt_path).astype(np.float32) if mgt_path.exists() else np.ones_like(c_depth, dtype=np.float32)
+                m_gt = (
+                    np.load(mgt_path).astype(np.float32)
+                    if mgt_path.exists()
+                    else np.ones_like(c_depth, dtype=np.float32)
+                )
             else:
                 m_gt = np.ones_like(c_depth, dtype=np.float32)
             mask = m_gt > 0.5
@@ -246,7 +263,9 @@ def main() -> None:
         if percentiles and seq_reservoir is not None and seq_reservoir.size > 0:
             vals = seq_reservoir.values[: seq_reservoir.size]
             seq_stats["e_u"] = {
-                "percentiles": {f"p{int(p)}": float(np.quantile(vals, p / 100.0)) for p in percentiles},
+                "percentiles": {
+                    f"p{int(p)}": float(np.quantile(vals, p / 100.0)) for p in percentiles
+                },
                 "samples": int(seq_reservoir.size),
             }
         seq_stats["pixels"] = total_pixels
@@ -285,14 +304,18 @@ def main() -> None:
     if args.per_seq_csv:
         args.per_seq_csv.parent.mkdir(parents=True, exist_ok=True)
         with args.per_seq_csv.open("w", newline="") as fh:
-            writer = csv.DictWriter(fh, fieldnames=["sequence", "pixels", "c_depth_p50", "c_depth_p95"])
+            writer = csv.DictWriter(
+                fh, fieldnames=["sequence", "pixels", "c_depth_p50", "c_depth_p95"]
+            )
             writer.writeheader()
             writer.writerows(per_seq_rows)
 
     if args.plot_dir:
         args.plot_dir.mkdir(parents=True, exist_ok=True)
         if hist_counts is not None and hist_edges is not None and hist_counts.sum() > 0:
-            _plot_histogram(hist_edges, hist_counts, args.plot_dir / "hist_label_c_depth.png", "c_depth label")
+            _plot_histogram(
+                hist_edges, hist_counts, args.plot_dir / "hist_label_c_depth.png", "c_depth label"
+            )
         if eu_reservoir is not None and eu_reservoir.size > 0 and args.eu_bins > 0:
             vals = eu_reservoir.values[: eu_reservoir.size]
             bins = int(args.eu_bins)

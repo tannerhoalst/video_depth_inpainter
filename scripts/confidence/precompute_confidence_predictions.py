@@ -3,22 +3,21 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import pathlib
 from dataclasses import dataclass
-import contextlib
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence
 
 import numpy as np
 import torch
-from PIL import Image
-from tqdm import tqdm
-
 from confidence.network.confidence_net import ConfidenceNet, ConfidenceNetConfig
 from confidence.utils.conf_calibration import apply_calibration
 from confidence.utils.conf_features import build_confidence_feature_stack
 from confidence.utils.runtime_gating import compute_c_covis_sharp
+from PIL import Image
+from tqdm import tqdm
 
 
 @dataclass(frozen=True)
@@ -144,7 +143,9 @@ def _iter_sequences(args: argparse.Namespace) -> List[SequenceSpec]:
     ]
 
 
-def _load_frame(rgb_paths: Sequence[Path], idx: int, depthpro_dir: Path, prefix: str, device: torch.device) -> FrameData:
+def _load_frame(
+    rgb_paths: Sequence[Path], idx: int, depthpro_dir: Path, prefix: str, device: torch.device
+) -> FrameData:
     rgb = _load_rgb(rgb_paths[idx]).to(device)
     invdepth = _load_invdepth(depthpro_dir, prefix, idx).to(device)
     g_invdepth = _load_g_invdepth(depthpro_dir, prefix, idx).to(device)
@@ -325,7 +326,9 @@ def main() -> None:
         raise SystemExit("float16 autocast is only supported on CUDA devices.")
 
     if hasattr(torch.serialization, "safe_globals"):
-        with torch.serialization.safe_globals([ConfidenceNetConfig, pathlib.PosixPath, pathlib.WindowsPath]):
+        with torch.serialization.safe_globals(
+            [ConfidenceNetConfig, pathlib.PosixPath, pathlib.WindowsPath]
+        ):
             ckpt = torch.load(args.ckpt, map_location="cpu", weights_only=False)
     else:
         ckpt = torch.load(args.ckpt, map_location="cpu")

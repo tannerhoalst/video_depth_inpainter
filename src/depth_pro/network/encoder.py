@@ -130,12 +130,8 @@ class DepthProEncoder(nn.Module):
         )
 
         # Obtain intermediate outputs of the blocks.
-        self.patch_encoder.blocks[self.hook_block_ids[0]].register_forward_hook(
-            self._hook0
-        )
-        self.patch_encoder.blocks[self.hook_block_ids[1]].register_forward_hook(
-            self._hook1
-        )
+        self.patch_encoder.blocks[self.hook_block_ids[0]].register_forward_hook(self._hook0)
+        self.patch_encoder.blocks[self.hook_block_ids[1]].register_forward_hook(self._hook1)
 
     def _hook0(self, model, input, output):
         self.backbone_highres_hook0 = output
@@ -148,22 +144,16 @@ class DepthProEncoder(nn.Module):
         """Return the full image size of the SPN network."""
         return self.patch_encoder.patch_embed.img_size[0] * 4
 
-    def _create_pyramid(
-        self, x: torch.Tensor
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    def _create_pyramid(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Create a 3-level image pyramid."""
         # Original resolution: 1536 by default.
         x0 = x
 
         # Middle resolution: 768 by default.
-        x1 = F.interpolate(
-            x, size=None, scale_factor=0.5, mode="bilinear", align_corners=False
-        )
+        x1 = F.interpolate(x, size=None, scale_factor=0.5, mode="bilinear", align_corners=False)
 
         # Low resolution: 384 by default, corresponding to the backbone resolution.
-        x2 = F.interpolate(
-            x, size=None, scale_factor=0.25, mode="bilinear", align_corners=False
-        )
+        x2 = F.interpolate(x, size=None, scale_factor=0.25, mode="bilinear", align_corners=False)
 
         return x0, x1, x2
 
@@ -216,9 +206,7 @@ class DepthProEncoder(nn.Module):
         output = torch.cat(output_list, dim=-2)
         return output
 
-    def reshape_feature(
-        self, embeddings: torch.Tensor, width, height, cls_token_offset=1
-    ):
+    def reshape_feature(self, embeddings: torch.Tensor, width, height, cls_token_offset=1):
         """Discard class token and reshape 1D feature map to a 2D grid."""
         b, hw, c = embeddings.shape
 
@@ -306,9 +294,7 @@ class DepthProEncoder(nn.Module):
 
         # Apply the image encoder model.
         x_global_features = self.image_encoder(x2_patches)
-        x_global_features = self.reshape_feature(
-            x_global_features, self.out_size, self.out_size
-        )
+        x_global_features = self.reshape_feature(x_global_features, self.out_size, self.out_size)
 
         # Upsample feature maps.
         x_latent0_features = self.upsample_latent0(x_latent0_features)
@@ -319,9 +305,7 @@ class DepthProEncoder(nn.Module):
         x2_features = self.upsample2(x2_features)
 
         x_global_features = self.upsample_lowres(x_global_features)
-        x_global_features = self.fuse_lowres(
-            torch.cat((x2_features, x_global_features), dim=1)
-        )
+        x_global_features = self.fuse_lowres(torch.cat((x2_features, x_global_features), dim=1))
 
         return [
             x_latent0_features,

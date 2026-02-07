@@ -11,9 +11,13 @@ from tqdm import tqdm
 
 
 def parse_args() -> argparse.Namespace:
-    p = argparse.ArgumentParser(description="Precompute M_prev maps using GT depth + poses + intrinsics.")
+    p = argparse.ArgumentParser(
+        description="Precompute M_prev maps using GT depth + poses + intrinsics."
+    )
     targets = p.add_mutually_exclusive_group(required=True)
-    targets.add_argument("--depth-dir", type=Path, help="Directory with per-frame GT depth files (npy/npz/png).")
+    targets.add_argument(
+        "--depth-dir", type=Path, help="Directory with per-frame GT depth files (npy/npz/png)."
+    )
     targets.add_argument(
         "--root",
         "--roots",
@@ -23,18 +27,36 @@ def parse_args() -> argparse.Namespace:
         help="Prepared dataset root(s) containing per-sequence folders.",
     )
     poses = p.add_mutually_exclusive_group(required=False)
-    poses.add_argument("--poses-npz", type=Path, help="NPZ/NPY with shape (N,4,4) camera-to-world (T_wc).")
-    poses.add_argument("--poses-txt", type=Path, help="TXT with one 12/16-number pose per line (row-major 3x4 or 4x4).")
-    poses.add_argument("--poses-dir", type=Path, help="Directory of per-frame pose files (npy/npz/txt, 3x4 or 4x4).")
-    p.add_argument("--intrinsics-npy", type=Path, help="NPY/NPZ containing 3x3 K. If not set, use fx/fy/cx/cy args.")
+    poses.add_argument(
+        "--poses-npz", type=Path, help="NPZ/NPY with shape (N,4,4) camera-to-world (T_wc)."
+    )
+    poses.add_argument(
+        "--poses-txt",
+        type=Path,
+        help="TXT with one 12/16-number pose per line (row-major 3x4 or 4x4).",
+    )
+    poses.add_argument(
+        "--poses-dir",
+        type=Path,
+        help="Directory of per-frame pose files (npy/npz/txt, 3x4 or 4x4).",
+    )
+    p.add_argument(
+        "--intrinsics-npy",
+        type=Path,
+        help="NPY/NPZ containing 3x3 K. If not set, use fx/fy/cx/cy args.",
+    )
     p.add_argument("--fx", type=float, help="Focal length fx (pixels).")
     p.add_argument("--fy", type=float, help="Focal length fy (pixels).")
     p.add_argument("--cx", type=float, help="Principal point cx (pixels).")
     p.add_argument("--cy", type=float, help="Principal point cy (pixels).")
     p.add_argument("--out-dir", type=Path, help="Root output directory (maps/ and masks/ inside).")
     p.add_argument("--prefix", default="mono", help="Filename prefix, e.g., mono.")
-    p.add_argument("--occlusion-tol", type=float, default=0.0, help="Meters. Allowance for occlusion test.")
-    p.add_argument("--min-depth", type=float, default=1e-4, help="Clamp invalid/non-positive depth.")
+    p.add_argument(
+        "--occlusion-tol", type=float, default=0.0, help="Meters. Allowance for occlusion test."
+    )
+    p.add_argument(
+        "--min-depth", type=float, default=1e-4, help="Clamp invalid/non-positive depth."
+    )
     return p.parse_args()
 
 
@@ -84,7 +106,7 @@ def load_poses(args: argparse.Namespace, n: int) -> Optional[np.ndarray]:
         poses = poses.astype(np.float32)
     elif args.poses_txt:
         lines = Path(args.poses_txt).read_text().strip().splitlines()
-        poses_list = [pose_from_line(l) for l in lines if l.strip()]
+        poses_list = [pose_from_line(line) for line in lines if line.strip()]
         poses = np.stack(poses_list, axis=0)
     elif args.poses_dir:
         files = sorted(args.poses_dir.iterdir())
@@ -147,7 +169,7 @@ def load_poses_file(path: Path) -> np.ndarray:
             poses = poses[list(poses.files)[0]]
     else:
         lines = path.read_text().strip().splitlines()
-        poses_list = [pose_from_line(l) for l in lines if l.strip()]
+        poses_list = [pose_from_line(line) for line in lines if line.strip()]
         poses = np.stack(poses_list, axis=0)
 
     poses = poses.astype(np.float32)
@@ -179,7 +201,9 @@ def _pixel_grid(height: int, width: int) -> np.ndarray:
     return np.stack([u, v, ones], axis=0).reshape(3, -1)
 
 
-def _bilinear_sample(depth: np.ndarray, u: np.ndarray, v: np.ndarray, min_depth: float) -> Tuple[np.ndarray, np.ndarray]:
+def _bilinear_sample(
+    depth: np.ndarray, u: np.ndarray, v: np.ndarray, min_depth: float
+) -> Tuple[np.ndarray, np.ndarray]:
     """Sample depth at subpixel coords (u, v). Returns sampled depth and valid mask."""
     H, W = depth.shape
     u0 = np.floor(u).astype(np.int32)
@@ -324,7 +348,9 @@ def precompute_geometry(
             H0, W0 = depth0.shape
             M0 = np.zeros((H0, W0, 3), dtype=np.float32)
             np.save(out_maps / f"{prefix}_M_prev_000000.npy", M0)
-            np.save(out_masks / f"{prefix}_m_covis_prev_000000.npy", np.zeros((H0, W0), dtype=np.uint8))
+            np.save(
+                out_masks / f"{prefix}_m_covis_prev_000000.npy", np.zeros((H0, W0), dtype=np.uint8)
+            )
 
         for i in frame_iter:
             depth_curr = load_depth(depth_files[i]).astype(np.float32)
@@ -389,7 +415,10 @@ def main() -> None:
         args.cy,
     ]
     if any(v is not None for v in disallowed):
-        raise SystemExit("When using --root/--roots, poses/intrinsics are loaded per sequence (K.npy, poses.npy).")
+        raise SystemExit(
+            "When using --root/--roots, poses/intrinsics are loaded "
+            "per sequence (K.npy, poses.npy)."
+        )
 
     failures: List[Tuple[str, str]] = []
     total_sequences = 0
@@ -402,9 +431,18 @@ def main() -> None:
             print(f"[error] No sequence dirs under {root}")
             continue
 
-        seq_iter = tqdm(seq_dirs, desc=str(root), unit="seq", position=0, leave=True, dynamic_ncols=True)
+        seq_iter = tqdm(
+            seq_dirs, desc=str(root), unit="seq", position=0, leave=True, dynamic_ncols=True
+        )
         for seq_dir in seq_iter:
-            seq_progress = tqdm(total=0, desc=seq_dir.name, unit="frame", position=1, leave=False, dynamic_ncols=True)
+            seq_progress = tqdm(
+                total=0,
+                desc=seq_dir.name,
+                unit="frame",
+                position=1,
+                leave=False,
+                dynamic_ncols=True,
+            )
             try:
                 depth_dir = seq_dir / "depth"
                 if not depth_dir.exists():
@@ -430,7 +468,9 @@ def main() -> None:
                 K = load_intrinsics_file(intr_path)
                 poses = load_poses_file(poses_path)
                 if poses.shape[0] < len(depth_files):
-                    raise ValueError(f"Poses count {poses.shape[0]} < depth frames {len(depth_files)}")
+                    raise ValueError(
+                        f"Poses count {poses.shape[0]} < depth frames {len(depth_files)}"
+                    )
 
                 precompute_geometry(
                     depth_dir=depth_dir,

@@ -18,7 +18,9 @@ def parse_args() -> argparse.Namespace:
     pre_args, _ = pre.parse_known_args()
     defaults = load_config(pre_args.config)
 
-    p = argparse.ArgumentParser(description="Build train/val/test splits for TartanAir v2 prepared sequences.")
+    p = argparse.ArgumentParser(
+        description="Build train/val/test splits for TartanAir v2 prepared sequences."
+    )
     p.add_argument("--config", type=Path, help="Optional YAML/JSON config.")
     p.add_argument("--root", type=Path, help="Prepared TartanAir v2 sequences root.")
     p.add_argument("--pattern", type=str, default="*", help="Glob for sequence folders.")
@@ -79,14 +81,17 @@ def main() -> None:
     rng.shuffle(keys)
 
     n_total = len(keys)
-    val_count = args.val_count if args.val_count is not None else int(round(n_total * args.val_fraction))
-    test_count = args.test_count if args.test_count is not None else int(round(n_total * args.test_fraction))
+    val_count = (
+        args.val_count if args.val_count is not None else int(round(n_total * args.val_fraction))
+    )
+    test_count = (
+        args.test_count if args.test_count is not None else int(round(n_total * args.test_fraction))
+    )
     if val_count + test_count >= n_total:
         raise SystemExit("val_count + test_count must be less than total groups.")
 
     val_keys = set(keys[:val_count])
     test_keys = set(keys[val_count : val_count + test_count])
-    train_keys = set(keys[val_count + test_count :])
 
     splits = {"train": [], "val": [], "test": []}
     for key, seqs in groups.items():

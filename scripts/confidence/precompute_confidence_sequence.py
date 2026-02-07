@@ -24,11 +24,10 @@ from pathlib import Path
 from typing import List, Optional, Tuple
 
 import numpy as np
-from tqdm import tqdm
-
 import precompute_dataset_confidence_labels as label_precompute
 import precompute_dataset_depthpro as depthpro_precompute
 import precompute_dataset_geometry as geometry_precompute
+from tqdm import tqdm
 
 
 def parse_args() -> argparse.Namespace:
@@ -57,14 +56,20 @@ def parse_args() -> argparse.Namespace:
         help="Autocast precision for DepthPro inference.",
     )
     p.add_argument("--compile", action="store_true", help="Enable torch.compile for DepthPro.")
-    p.add_argument("--no-save-invdepth", action="store_true", help="Disable invdepth saving in DepthPro step.")
+    p.add_argument(
+        "--no-save-invdepth", action="store_true", help="Disable invdepth saving in DepthPro step."
+    )
     p.add_argument(
         "--skip-depthpro",
         action="store_true",
         help="Skip DepthPro precompute (requires existing depthpro outputs).",
     )
-    p.add_argument("--occlusion-tol", type=float, default=0.01, help="Occlusion tolerance for geometry masks.")
-    p.add_argument("--min-depth", type=float, default=1e-4, help="Min depth clamp for geometry masks.")
+    p.add_argument(
+        "--occlusion-tol", type=float, default=0.01, help="Occlusion tolerance for geometry masks."
+    )
+    p.add_argument(
+        "--min-depth", type=float, default=1e-4, help="Min depth clamp for geometry masks."
+    )
     p.add_argument("--eps", type=float, default=1e-8, help="Epsilon for label computation.")
     p.add_argument("--covis-band-px", type=float, default=-1.0)
     p.add_argument("--covis-smooth-eps", type=float, default=0.02)
@@ -107,8 +112,8 @@ class DepthProContext:
     def ensure(self) -> Tuple[object, object, object]:
         if self.model is not None:
             return self.model, self.autocast_dtype, self.device
-        import torch
         import depth_pro
+        import torch
 
         if not torch.cuda.is_available():
             raise RuntimeError("CUDA device required for DepthPro inference.")
@@ -183,7 +188,14 @@ def precompute_sequence(
 
     owns_progress = False
     if progress is None:
-        progress = tqdm(total=0, desc=str(seq_dir.name), unit="frame", position=0, leave=True, dynamic_ncols=True)
+        progress = tqdm(
+            total=0,
+            desc=str(seq_dir.name),
+            unit="frame",
+            position=0,
+            leave=True,
+            dynamic_ncols=True,
+        )
         owns_progress = True
 
     try:
@@ -237,7 +249,9 @@ def precompute_sequence(
         )
 
         if not mcovis_dir.exists():
-            raise SystemExit(f"Missing covisibility masks in {mcovis_dir} (run geometry precompute first).")
+            raise SystemExit(
+                f"Missing covisibility masks in {mcovis_dir} (run geometry precompute first)."
+            )
         if K is None:
             K = np.load(intrinsics).astype(np.float32)
         label_precompute.precompute_labels(

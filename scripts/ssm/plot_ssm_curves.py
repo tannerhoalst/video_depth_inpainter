@@ -16,7 +16,7 @@ def _require_matplotlib():
         import matplotlib
 
         matplotlib.use("Agg")
-        import matplotlib.pyplot as plt  # noqa: WPS433
+        import matplotlib.pyplot as plt
     except Exception as exc:  # pragma: no cover - optional plotting
         raise SystemExit("matplotlib is required for --plot-dir.") from exc
     return plt

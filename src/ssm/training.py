@@ -1,7 +1,7 @@
 from __future__ import annotations
 
-from typing import Any, Dict, Optional, Sequence, Tuple
 import contextlib
+from typing import Any, Dict, Optional, Sequence, Tuple
 
 import torch
 from torch import Tensor
@@ -100,9 +100,7 @@ def train_step(
     if amp_dtype is None:
         amp_dtype = torch.float16
     autocast_ctx = (
-        torch.autocast(device_type="cuda", dtype=amp_dtype)
-        if use_amp
-        else contextlib.nullcontext()
+        torch.autocast(device_type="cuda", dtype=amp_dtype) if use_amp else contextlib.nullcontext()
     )
     use_scaler = scaler is not None and use_amp and amp_dtype == torch.float16
 

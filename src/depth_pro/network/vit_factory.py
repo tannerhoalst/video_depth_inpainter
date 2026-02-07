@@ -23,9 +23,7 @@ from .vit import (
 LOGGER = logging.getLogger(__name__)
 
 
-ViTPreset = Literal[
-    "dinov2l16_384",
-]
+ViTPreset = Literal["dinov2l16_384",]
 
 
 @dataclass
@@ -111,9 +109,7 @@ def create_vit(
 
     if checkpoint_uri is not None:
         state_dict = torch.load(checkpoint_uri, map_location="cpu")
-        missing_keys, unexpected_keys = model.load_state_dict(
-            state_dict=state_dict, strict=False
-        )
+        missing_keys, unexpected_keys = model.load_state_dict(state_dict=state_dict, strict=False)
 
         if len(unexpected_keys) != 0:
             raise KeyError(f"Found unexpected keys when loading vit: {unexpected_keys}")

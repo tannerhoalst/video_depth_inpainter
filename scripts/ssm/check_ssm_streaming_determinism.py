@@ -9,10 +9,10 @@ import pathlib
 from pathlib import Path
 
 import torch
-
-from ssm import SSMClipDataset, SSMClipDatasetConfig, SSMRefiner, SSMRefinerConfig, SSMSequence
 from ssm.runtime import SSMRuntimeConfig, refine_sequence_streaming
 from ssm.training import build_inputs_from_batch
+
+from ssm import SSMClipDataset, SSMClipDatasetConfig, SSMRefiner, SSMRefinerConfig, SSMSequence
 
 
 def parse_args() -> argparse.Namespace:
@@ -21,7 +21,9 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--checkpoint", type=Path, required=True)
     p.add_argument("--device", type=str, default="cuda" if torch.cuda.is_available() else "cpu")
     p.add_argument("--confidence-subdir", default="labels")
-    p.add_argument("--use-precomputed-ssm", action="store_true", help="Load r_warp/f_flicker from seq/ssm.")
+    p.add_argument(
+        "--use-precomputed-ssm", action="store_true", help="Load r_warp/f_flicker from seq/ssm."
+    )
     p.add_argument(
         "--r-warp-downsample",
         choices=["bilinear", "max_pool", "percentile", "multiscale"],

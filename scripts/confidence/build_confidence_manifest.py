@@ -20,14 +20,24 @@ def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Build a TartanAir v2 ConfidenceNet manifest.")
     p.add_argument("--config", type=Path, help="Optional YAML/JSON config.")
     p.add_argument("--out-dir", type=Path)
-    p.add_argument("--out-prefix", type=str, default="tartanairv2", help="Output manifest name prefix.")
+    p.add_argument(
+        "--out-prefix", type=str, default="tartanairv2", help="Output manifest name prefix."
+    )
     p.add_argument("--include-incomplete", action="store_true")
 
     p.add_argument("--tartanair-root", type=Path, help="Prepared TartanAir v2 sequences root.")
-    p.add_argument("--tartanair-pattern", type=str, default="*", help="Glob for TartanAir v2 sequences.")
+    p.add_argument(
+        "--tartanair-pattern", type=str, default="*", help="Glob for TartanAir v2 sequences."
+    )
     p.add_argument("--baseline-tartanair-default", type=float, default=0.065)
-    p.add_argument("--tartanair-split-json", type=Path, help="Optional split JSON with {\"splits\": {...}}.")
-    p.add_argument("--tartanair-split-dir", type=Path, help="Optional dir containing train.txt/val.txt/test.txt.")
+    p.add_argument(
+        "--tartanair-split-json", type=Path, help='Optional split JSON with {"splits": {...}}.'
+    )
+    p.add_argument(
+        "--tartanair-split-dir",
+        type=Path,
+        help="Optional dir containing train.txt/val.txt/test.txt.",
+    )
     p.add_argument(
         "--tartanair-split-default",
         type=str,
@@ -108,7 +118,10 @@ def _collect_split(
             else:
                 missing.append(s)
         if missing:
-            print(f"[warn] tartanairv2 {split_name}: missing {len(missing)} sequences in prepared root.")
+            print(
+                f"[warn] tartanairv2 {split_name}: "
+                f"missing {len(missing)} sequences in prepared root."
+            )
         return seqs
 
     if split_default != "none" and split_name == split_default:
@@ -131,7 +144,9 @@ def main() -> None:
 
     seq_dirs = [p for p in sorted(args.tartanair_root.glob(args.tartanair_pattern)) if p.is_dir()]
     if not seq_dirs:
-        raise SystemExit(f"No sequences found under {args.tartanair_root} matching {args.tartanair_pattern}")
+        raise SystemExit(
+            f"No sequences found under {args.tartanair_root} matching {args.tartanair_pattern}"
+        )
 
     sequences: List[Dict[str, Any]] = []
     for d in seq_dirs:

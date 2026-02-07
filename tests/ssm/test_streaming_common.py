@@ -1,6 +1,5 @@
 import pytest
 import torch
-
 from ssm.streaming_common import (
     decay_streaming_state,
     iter_time_segments,

@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Tuple
 
 import torch
 from torch import nn
@@ -54,8 +53,12 @@ class GuidedFilterUpsampler(nn.Module):
         a = cov_Ip / (var_I + self.cfg.eps)
         b = mean_p - a * mean_I
 
-        a_up = F.interpolate(a, size=(height_full, width_full), mode="bilinear", align_corners=False)
-        b_up = F.interpolate(b, size=(height_full, width_full), mode="bilinear", align_corners=False)
+        a_up = F.interpolate(
+            a, size=(height_full, width_full), mode="bilinear", align_corners=False
+        )
+        b_up = F.interpolate(
+            b, size=(height_full, width_full), mode="bilinear", align_corners=False
+        )
 
         guide_full = guide_full.reshape(bsz * time, 1, height_full, width_full)
         out = a_up * guide_full + b_up

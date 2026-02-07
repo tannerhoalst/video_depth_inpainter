@@ -55,7 +55,8 @@ def load_conf(conf_dir: Path, prefix: str, name: str, idx: int) -> np.ndarray:
     if not path.exists():
         if name == "c_covis_sharp":
             raise FileNotFoundError(
-                f"Missing confidence map {name} at {path}. Generate c_covis_sharp outputs to avoid raw c_covis."
+                f"Missing confidence map {name} at {path}. "
+                "Generate c_covis_sharp outputs to avoid raw c_covis."
             )
         raise FileNotFoundError(f"Missing confidence map {name} at {path}")
     return np.load(path).astype(np.float32)
@@ -117,7 +118,9 @@ def forward_warp_rho(
     v_proj = K[1, 1] * y + K[1, 2]
 
     valid_proj = np.isfinite(u_proj) & np.isfinite(v_proj)
-    in_bounds_float = valid_proj & (u_proj >= 0.0) & (u_proj <= (W - 1)) & (v_proj >= 0.0) & (v_proj <= (H - 1))
+    in_bounds_float = (
+        valid_proj & (u_proj >= 0.0) & (u_proj <= (W - 1)) & (v_proj >= 0.0) & (v_proj <= (H - 1))
+    )
     u_int = np.full(u_proj.shape, -1, dtype=np.int32)
     v_int = np.full(v_proj.shape, -1, dtype=np.int32)
     if np.any(in_bounds_float):
@@ -207,7 +210,9 @@ def precompute_sequence(seq_dir: Path, cfg: PrecomputeSSMInputsConfig) -> Path:
             r_warp = np.abs(rho - rho_warp)
             r_warp = np.where(warp_mask > 0, r_warp, 0.0)
             if cfg.save_r_warp_raw:
-                np.save(out_dir / f"{cfg.prefix}_r_warp_raw_{idx:06d}.npy", r_warp.astype(np.float32))
+                np.save(
+                    out_dir / f"{cfg.prefix}_r_warp_raw_{idx:06d}.npy", r_warp.astype(np.float32)
+                )
             c_covis_prev = load_conf(conf_dir, cfg.prefix, "c_covis_sharp", idx - 1)
             r_warp = r_warp * c_covis_prev
             np.save(out_dir / f"{cfg.prefix}_r_warp_{idx:06d}.npy", r_warp.astype(np.float32))

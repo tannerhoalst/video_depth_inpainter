@@ -19,16 +19,15 @@ Root mode expects the prepared layout:
 """
 
 import argparse
-from pathlib import Path
 import json
+from pathlib import Path
 from typing import List, Optional, Tuple
 
 import numpy as np
+from confidence.utils.u_scale import resolve_u_scale_value
 from PIL import Image
 from scipy import ndimage as ndi
 from tqdm import tqdm
-
-from confidence.utils.u_scale import resolve_u_scale_value
 
 
 def parse_args() -> argparse.Namespace:
@@ -49,7 +48,9 @@ def parse_args() -> argparse.Namespace:
         default=0.065,
         help="Fallback baseline B in meters when baseline.txt is missing.",
     )
-    p.add_argument("--delta-u-tol", type=float, default=1.5, help="Pixel reprojection tolerance δu_tol.")
+    p.add_argument(
+        "--delta-u-tol", type=float, default=1.5, help="Pixel reprojection tolerance δu_tol."
+    )
     p.add_argument(
         "--lowres-factor",
         type=float,
@@ -60,14 +61,19 @@ def parse_args() -> argparse.Namespace:
         "--strictness-scale",
         type=float,
         default=1.0,
-        help="Scales delta-u-tol and covis-band-px for ablations (e.g., 0.75 stricter, 1.25 looser).",
+        help=(
+            "Scales delta-u-tol and covis-band-px for ablations (e.g., 0.75 stricter, 1.25 looser)."
+        ),
     )
     p.add_argument("--eps", type=float, default=1e-8, help="Epsilon to avoid divide by zero.")
     p.add_argument(
         "--covis-band-px",
         type=float,
         default=-1.0,
-        help="Boundary band width (pixels) for soft covis labels; <0 uses 2*lowres-factor, 0 disables.",
+        help=(
+            "Boundary band width (pixels) for soft covis labels; "
+            "<0 uses 2*lowres-factor, 0 disables."
+        ),
     )
     p.add_argument(
         "--covis-smooth-eps",
@@ -173,7 +179,7 @@ class ScalarReservoir:
             take = min(n, self.capacity - self.size)
             if take > 0:
                 end = self.size + take
-                self.values[self.size:end] = values[:take]
+                self.values[self.size : end] = values[:take]
                 self.size = end
                 self.seen += take
                 start = take
@@ -199,6 +205,7 @@ class ScalarReservoir:
 
 
 # -------- Label computation --------
+
 
 def _resolve_gt_depth_path(gt_depth_dir: Path, rgb_path: Path, idx: int, prefix: str) -> Path:
     candidates = [
@@ -327,7 +334,9 @@ def estimate_eu_clip_from_manifest(
             dynamic_ncols=True,
         )
         for idx, rgb_path in frame_iter:
-            depth_pro, depth_gt = _load_depth_pair(depthpro_dir, gt_depth_dir, rgb_path, idx, entry_prefix)
+            depth_pro, depth_gt = _load_depth_pair(
+                depthpro_dir, gt_depth_dir, rgb_path, idx, entry_prefix
+            )
             m_gt = _load_m_gt(mgt_dir, entry_prefix, idx, depth_gt)
             E_rho = _compute_erho(depth_pro, depth_gt, m_gt, eps)
             E_u = (fx_val * baseline) * E_rho
@@ -524,26 +533,32 @@ def precompute_labels(
             sampler = ScalarReservoir(eu_clip_max_samples, rng)
             for idx in range(n):
                 rgb_path = rgb_paths[idx]
-                depth_pro, depth_gt = _load_depth_pair(depth_pro_dir, gt_depth_dir, rgb_path, idx, prefix)
+                depth_pro, depth_gt = _load_depth_pair(
+                    depth_pro_dir, gt_depth_dir, rgb_path, idx, prefix
+                )
                 m_gt = _load_m_gt(mgt_dir, prefix, idx, depth_gt)
                 E_rho = _compute_erho(depth_pro, depth_gt, m_gt, eps)
                 E_u = (fx_val * B) * E_rho
                 sampler.update(E_u[m_gt > 0.5])
             if sampler.size > 0:
                 eu_clip_value = float(np.quantile(sampler.values[: sampler.size], pct / 100.0))
-                np.save(meta_dir / f"{prefix}_eu_clip.npy", np.array([eu_clip_value], dtype=np.float32))
+                np.save(
+                    meta_dir / f"{prefix}_eu_clip.npy", np.array([eu_clip_value], dtype=np.float32)
+                )
 
     try:
         for idx in frame_iter:
             rgb_path = rgb_paths[idx]
-            depth_pro, depth_gt = _load_depth_pair(depth_pro_dir, gt_depth_dir, rgb_path, idx, prefix)
+            depth_pro, depth_gt = _load_depth_pair(
+                depth_pro_dir, gt_depth_dir, rgb_path, idx, prefix
+            )
 
             # m_gt mask (valid gt)
             m_gt = _load_m_gt(mgt_dir, prefix, idx, depth_gt)
 
             E_rho = _compute_erho(depth_pro, depth_gt, m_gt, eps)
 
-            c_depth = np.exp(- (E_rho ** 2) / (2 * (sigma_rho ** 2) + eps)).astype(np.float32)
+            c_depth = np.exp(-(E_rho**2) / (2 * (sigma_rho**2) + eps)).astype(np.float32)
             c_depth *= m_gt
 
             E_u = (fx_val * B) * E_rho
@@ -597,7 +612,9 @@ def main() -> None:
     args = parse_args()
     u_scale_value = resolve_u_scale_value(args.u_scale, args.u_scale_path)
     if u_scale_value is None:
-        raise SystemExit("u_scale is required; compute it once and pass --u-scale or --u-scale-path.")
+        raise SystemExit(
+            "u_scale is required; compute it once and pass --u-scale or --u-scale-path."
+        )
     failures: List[Tuple[str, str]] = []
     total_sequences = 0
     roots = [Path(r) for r in args.roots]
@@ -609,9 +626,18 @@ def main() -> None:
             print(f"[error] No sequence dirs under {root}")
             continue
 
-        seq_iter = tqdm(seq_dirs, desc=str(root), unit="seq", position=0, leave=True, dynamic_ncols=True)
+        seq_iter = tqdm(
+            seq_dirs, desc=str(root), unit="seq", position=0, leave=True, dynamic_ncols=True
+        )
         for seq_dir in seq_iter:
-            seq_progress = tqdm(total=0, desc=seq_dir.name, unit="frame", position=1, leave=False, dynamic_ncols=True)
+            seq_progress = tqdm(
+                total=0,
+                desc=seq_dir.name,
+                unit="frame",
+                position=1,
+                leave=False,
+                dynamic_ncols=True,
+            )
             try:
                 rgb_dir = seq_dir / "image"
                 gt_depth_dir = seq_dir / "depth"

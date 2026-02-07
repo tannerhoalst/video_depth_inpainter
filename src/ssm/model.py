@@ -1,17 +1,22 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
 import math
+from dataclasses import dataclass
 from typing import Any, Optional, Sequence, Tuple
 
 import torch
+from timm.layers import DropPath
 from torch import nn
 from torch.nn import functional as F
 from torch.utils import checkpoint as ckpt
-from timm.layers import DropPath
 
 from .config import SSMRefinerConfig
-from .guided_upsample import BilinearUpsampler, ConvexUpsampler, GuidedFilterConfig, GuidedFilterUpsampler
+from .guided_upsample import (
+    BilinearUpsampler,
+    ConvexUpsampler,
+    GuidedFilterConfig,
+    GuidedFilterUpsampler,
+)
 
 try:
     from models.videomamba.videomamba import RMSNorm, create_block, layer_norm_fn, rms_norm_fn
@@ -170,9 +175,7 @@ class TemporalMambaCore(nn.Module):
     ) -> None:
         super().__init__()
         if create_block is None:
-            raise ImportError(
-                "VideoMamba is required for TemporalMambaCore."
-            ) from _IMPORT_ERROR
+            raise ImportError("VideoMamba is required for TemporalMambaCore.") from _IMPORT_ERROR
         if fused_add_norm and (layer_norm_fn is None or rms_norm_fn is None or RMSNorm is None):
             raise ImportError("Fused add-norm requested but RMSNorm kernels are unavailable.")
         self.fused_add_norm = fused_add_norm
@@ -199,9 +202,7 @@ class TemporalMambaCore(nn.Module):
         self.norm = norm_cls(embed_dim, eps=1e-5)
         self.drop_path = DropPath(drop_path_rate) if drop_path_rate > 0 else nn.Identity()
 
-    def _get_layer_state(
-        self, ssm_state: Optional[Sequence[Any]], layer_idx: int
-    ) -> Optional[Any]:
+    def _get_layer_state(self, ssm_state: Optional[Sequence[Any]], layer_idx: int) -> Optional[Any]:
         if ssm_state is None:
             return None
         if isinstance(ssm_state, dict):
@@ -213,11 +214,15 @@ class TemporalMambaCore(nn.Module):
         return layer_state
 
     @staticmethod
-    def _move_state(value: Any, device: Optional[torch.device], dtype: Optional[torch.dtype]) -> Any:
+    def _move_state(
+        value: Any, device: Optional[torch.device], dtype: Optional[torch.dtype]
+    ) -> Any:
         if torch.is_tensor(value):
             return value.to(device=device or value.device, dtype=dtype or value.dtype)
         if isinstance(value, dict):
-            return {key: TemporalMambaCore._move_state(val, device, dtype) for key, val in value.items()}
+            return {
+                key: TemporalMambaCore._move_state(val, device, dtype) for key, val in value.items()
+            }
         if isinstance(value, list):
             return [TemporalMambaCore._move_state(val, device, dtype) for val in value]
         if isinstance(value, tuple):
@@ -233,9 +238,7 @@ class TemporalMambaCore(nn.Module):
         states = []
         for layer in self.layers:
             if hasattr(layer, "mixer") and hasattr(layer.mixer, "allocate_state"):
-                layer_state = layer.mixer.allocate_state(
-                    batch_size, dtype=dtype, device=device
-                )
+                layer_state = layer.mixer.allocate_state(batch_size, dtype=dtype, device=device)
             else:
                 _, layer_state = layer.allocate_inference_cache(
                     batch_size, max_seqlen=1, dtype=dtype
@@ -480,7 +483,9 @@ class SSMRefiner(nn.Module):
             tokens = self._checkpoint(lambda x: self.temporal_core(x, ssm_state=None)[0], tokens)
             state = None
         else:
-            tokens, state = self.temporal_core(tokens, ssm_state=state, inference_params=inference_params)
+            tokens, state = self.temporal_core(
+                tokens, ssm_state=state, inference_params=inference_params
+            )
         tokens = tokens.reshape(bsz, num_tokens, time, embed_dim).permute(0, 2, 1, 3)
         features = self.patchify.unpatchify(tokens, meta)
 

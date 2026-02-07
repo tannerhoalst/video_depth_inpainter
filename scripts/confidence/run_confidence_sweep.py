@@ -16,7 +16,7 @@ import random
 import subprocess
 import sys
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Sequence, Tuple
+from typing import Any, Dict, List, Sequence, Tuple
 
 from confidence.config_io import load_config
 
@@ -81,9 +81,15 @@ def _parse_args() -> argparse.Namespace:
     p.add_argument("--device", type=str, default=None, help="Optional device override.")
     p.add_argument("--skip-precompute", action="store_true", help="Skip precompute step.")
     p.add_argument("--force", action="store_true", help="Rerun even if metrics already exist.")
-    p.add_argument("--max-ece", type=float, default=None, help="Max allowed ece_c_depth for deployment.")
-    p.add_argument("--max-brier", type=float, default=None, help="Max allowed brier_c_depth for deployment.")
-    p.add_argument("--max-ause", type=float, default=None, help="Max allowed ause_E_u for deployment.")
+    p.add_argument(
+        "--max-ece", type=float, default=None, help="Max allowed ece_c_depth for deployment."
+    )
+    p.add_argument(
+        "--max-brier", type=float, default=None, help="Max allowed brier_c_depth for deployment."
+    )
+    p.add_argument(
+        "--max-ause", type=float, default=None, help="Max allowed ause_E_u for deployment."
+    )
     p.add_argument(
         "--primary-metric",
         type=str,
@@ -321,7 +327,9 @@ def _metric_tuple(row: Dict[str, Any]) -> Tuple[float, float, float]:
 def _is_dominated(a: Dict[str, Any], b: Dict[str, Any]) -> bool:
     a_vals = _metric_tuple(a)
     b_vals = _metric_tuple(b)
-    if all(bv <= av for bv, av in zip(b_vals, a_vals)) and any(bv < av for bv, av in zip(b_vals, a_vals)):
+    if all(bv <= av for bv, av in zip(b_vals, a_vals)) and any(
+        bv < av for bv, av in zip(b_vals, a_vals)
+    ):
         return True
     return False
 

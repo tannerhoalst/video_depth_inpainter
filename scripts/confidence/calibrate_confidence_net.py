@@ -9,16 +9,20 @@ from typing import List, Tuple
 
 import numpy as np
 import torch
-from torch.utils.data import DataLoader
-from tqdm import tqdm
-
-from confidence.dataset_confidence import ConfidenceDataset, ConfidenceDatasetConfig
+from confidence.config_io import load_config
 from confidence.data.collate import safe_collate
 from confidence.data.multi_sampler import MultiSequenceConfidenceDataset, SequenceMeta
+from confidence.dataset_confidence import ConfidenceDataset, ConfidenceDatasetConfig
 from confidence.network.confidence_net import ConfidenceNet, ConfidenceNetConfig
-from confidence.utils.conf_calibration import fit_isotonic, fit_linear_scale, fit_temperature, logits_from_probs
+from confidence.utils.conf_calibration import (
+    fit_isotonic,
+    fit_linear_scale,
+    fit_temperature,
+    logits_from_probs,
+)
 from confidence.utils.u_scale import parse_u_scale_spec, resolve_u_scale
-from confidence.config_io import load_config
+from torch.utils.data import DataLoader
+from tqdm import tqdm
 
 
 def parse_args() -> argparse.Namespace:
@@ -31,8 +35,12 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--config", type=Path, help="Optional YAML/JSON config.")
     p.add_argument("--ckpt", type=Path)
     p.add_argument("--manifest", type=Path, help="Manifest for multi-sequence calibration.")
-    p.add_argument("--u-scale-path", type=Path, help="Optional u_scale path (overrides labels/meta).")
-    p.add_argument("--u-scale", type=float, help="Optional fixed u_scale value (overrides labels/meta).")
+    p.add_argument(
+        "--u-scale-path", type=Path, help="Optional u_scale path (overrides labels/meta)."
+    )
+    p.add_argument(
+        "--u-scale", type=float, help="Optional fixed u_scale value (overrides labels/meta)."
+    )
     p.add_argument("--rho-scale", type=float, default=2.0)
     p.add_argument("--lowres-factor", type=float, default=1.0)
     p.add_argument("--batch-size", type=int, default=2)
@@ -64,11 +72,16 @@ def parse_args() -> argparse.Namespace:
         default="temperature",
         help="Calibration strategy for c_depth head.",
     )
-    p.add_argument("--isotonic-max-points", type=int, default=200, help="Max points for isotonic knot list.")
+    p.add_argument(
+        "--isotonic-max-points", type=int, default=200, help="Max points for isotonic knot list."
+    )
     p.add_argument(
         "--max-pixels",
         type=int,
-        help="Optional reservoir size for approximate calibration (omit or 0 to stream full dataset).",
+        help=(
+            "Optional reservoir size for approximate calibration "
+            "(omit or 0 to stream full dataset)."
+        ),
     )
     p.add_argument("--log-interval", type=int, default=50, help="Log progress every N batches.")
     p.add_argument("--out", type=Path, help="Output JSON calibration file.")
@@ -117,7 +130,12 @@ def _create_multi_dataset(args: argparse.Namespace) -> MultiSequenceConfidenceDa
             include_rgb_seq=True,
             include_inv_seq=True,
         )
-        wrapped.append((ConfidenceDataset(cfg), SequenceMeta(dataset_key=dataset_key, sequence_key=sequence_key)))
+        wrapped.append(
+            (
+                ConfidenceDataset(cfg),
+                SequenceMeta(dataset_key=dataset_key, sequence_key=sequence_key),
+            )
+        )
     return MultiSequenceConfidenceDataset(wrapped)
 
 
@@ -170,12 +188,12 @@ class CalibReservoir:
             take = min(n, self.capacity - self.size)
             if take > 0:
                 end = self.size + take
-                self.c_depth[self.size:end] = c_depth[:take]
-                self.t_c_depth[self.size:end] = t_c_depth[:take]
-                self.c_covis[self.size:end] = c_covis[:take]
-                self.t_c_covis[self.size:end] = t_c_covis[:take]
-                self.e_u[self.size:end] = e_u[:take]
-                self.t_e_u[self.size:end] = t_e_u[:take]
+                self.c_depth[self.size : end] = c_depth[:take]
+                self.t_c_depth[self.size : end] = t_c_depth[:take]
+                self.c_covis[self.size : end] = c_covis[:take]
+                self.t_c_covis[self.size : end] = t_c_covis[:take]
+                self.e_u[self.size : end] = e_u[:take]
+                self.t_e_u[self.size : end] = t_e_u[:take]
                 self.size = end
                 self.seen += take
                 start = take
@@ -206,7 +224,9 @@ class CalibReservoir:
         self.seen += remaining
 
 
-def _fit_linear_streaming(sum_x: float, sum_y: float, sum_xx: float, sum_xy: float, count: int) -> Tuple[float, float]:
+def _fit_linear_streaming(
+    sum_x: float, sum_y: float, sum_xx: float, sum_xy: float, count: int
+) -> Tuple[float, float]:
     if count <= 0:
         return 1.0, 0.0
     denom = count * sum_xx - sum_x * sum_x
@@ -285,11 +305,18 @@ def main() -> None:
         total_batches = None
     if use_reservoir:
         with torch.inference_mode():
-            progress = tqdm(loader, total=total_batches, desc="Calibration", unit="batch", dynamic_ncols=True)
+            progress = tqdm(
+                loader, total=total_batches, desc="Calibration", unit="batch", dynamic_ncols=True
+            )
             for batch_idx, batch in enumerate(progress, start=1):
-                batch = {k: (v.to(device) if isinstance(v, torch.Tensor) else v) for k, v in batch.items()}
+                batch = {
+                    k: (v.to(device) if isinstance(v, torch.Tensor) else v)
+                    for k, v in batch.items()
+                }
                 feats = batch["features"]
-                with torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=args.precision != "fp32"):
+                with torch.autocast(
+                    device_type=device.type, dtype=amp_dtype, enabled=args.precision != "fp32"
+                ):
                     outputs = model(feats)
 
                 c_depth = outputs["c_depth"].squeeze(1)
@@ -297,13 +324,25 @@ def main() -> None:
                 e_u = outputs["e_u"].squeeze(1)
 
                 m_gt = batch["m_gt"].squeeze(1) if batch["m_gt"].dim() == 4 else batch["m_gt"]
-                mask = (m_gt > 0.5)
+                mask = m_gt > 0.5
                 if not mask.any().item():
                     continue
 
-                labels_c_depth = batch["labels_c_depth"].squeeze(1) if batch["labels_c_depth"].dim() == 4 else batch["labels_c_depth"]
-                labels_c_covis = batch["labels_c_covis"].squeeze(1) if batch["labels_c_covis"].dim() == 4 else batch["labels_c_covis"]
-                labels_eu = batch["labels_e_u"].squeeze(1) if batch["labels_e_u"].dim() == 4 else batch["labels_e_u"]
+                labels_c_depth = (
+                    batch["labels_c_depth"].squeeze(1)
+                    if batch["labels_c_depth"].dim() == 4
+                    else batch["labels_c_depth"]
+                )
+                labels_c_covis = (
+                    batch["labels_c_covis"].squeeze(1)
+                    if batch["labels_c_covis"].dim() == 4
+                    else batch["labels_c_covis"]
+                )
+                labels_eu = (
+                    batch["labels_e_u"].squeeze(1)
+                    if batch["labels_e_u"].dim() == 4
+                    else batch["labels_e_u"]
+                )
 
                 c_depth_np = c_depth.float()[mask].detach().cpu().numpy()
                 c_covis_np = c_covis.float()[mask].detach().cpu().numpy()
@@ -330,7 +369,9 @@ def main() -> None:
         iso_depth = None
         if args.depth_calibration == "temperature":
             t_depth = fit_temperature(
-                logits_from_probs(torch.from_numpy(reservoir.c_depth[: reservoir.size]).to(device_cal)),
+                logits_from_probs(
+                    torch.from_numpy(reservoir.c_depth[: reservoir.size]).to(device_cal)
+                ),
                 torch.from_numpy(reservoir.t_c_depth[: reservoir.size]).to(device_cal),
             )
         else:
@@ -344,7 +385,9 @@ def main() -> None:
         iso_covis = None
         if args.covis_calibration == "temperature":
             t_covis = fit_temperature(
-                logits_from_probs(torch.from_numpy(reservoir.c_covis[: reservoir.size]).to(device_cal)),
+                logits_from_probs(
+                    torch.from_numpy(reservoir.c_covis[: reservoir.size]).to(device_cal)
+                ),
                 torch.from_numpy(reservoir.t_c_covis[: reservoir.size]).to(device_cal),
             )
         else:
@@ -389,11 +432,18 @@ def main() -> None:
 
             with torch.inference_mode():
                 desc = f"Calibration iter {iter_idx + 1}/{temp_max_iter}"
-                progress = tqdm(loader, total=total_batches, desc=desc, unit="batch", dynamic_ncols=True)
+                progress = tqdm(
+                    loader, total=total_batches, desc=desc, unit="batch", dynamic_ncols=True
+                )
                 for batch_idx, batch in enumerate(progress, start=1):
-                    batch = {k: (v.to(device) if isinstance(v, torch.Tensor) else v) for k, v in batch.items()}
+                    batch = {
+                        k: (v.to(device) if isinstance(v, torch.Tensor) else v)
+                        for k, v in batch.items()
+                    }
                     feats = batch["features"]
-                    with torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=args.precision != "fp32"):
+                    with torch.autocast(
+                        device_type=device.type, dtype=amp_dtype, enabled=args.precision != "fp32"
+                    ):
                         outputs = model(feats)
 
                     c_depth = outputs["c_depth"].squeeze(1)
@@ -401,12 +451,24 @@ def main() -> None:
                     e_u = outputs["e_u"].squeeze(1)
 
                     m_gt = batch["m_gt"].squeeze(1) if batch["m_gt"].dim() == 4 else batch["m_gt"]
-                    mask = (m_gt > 0.5)
+                    mask = m_gt > 0.5
                     if not mask.any().item():
                         continue
-                    labels_c_depth = batch["labels_c_depth"].squeeze(1) if batch["labels_c_depth"].dim() == 4 else batch["labels_c_depth"]
-                    labels_c_covis = batch["labels_c_covis"].squeeze(1) if batch["labels_c_covis"].dim() == 4 else batch["labels_c_covis"]
-                    labels_eu = batch["labels_e_u"].squeeze(1) if batch["labels_e_u"].dim() == 4 else batch["labels_e_u"]
+                    labels_c_depth = (
+                        batch["labels_c_depth"].squeeze(1)
+                        if batch["labels_c_depth"].dim() == 4
+                        else batch["labels_c_depth"]
+                    )
+                    labels_c_covis = (
+                        batch["labels_c_covis"].squeeze(1)
+                        if batch["labels_c_covis"].dim() == 4
+                        else batch["labels_c_covis"]
+                    )
+                    labels_eu = (
+                        batch["labels_e_u"].squeeze(1)
+                        if batch["labels_e_u"].dim() == 4
+                        else batch["labels_e_u"]
+                    )
 
                     c_depth_f = c_depth.float()
                     c_covis_f = c_covis.float()
@@ -423,16 +485,34 @@ def main() -> None:
                     p_depth = torch.sigmoid(z_depth)
                     diff_depth = (p_depth - labels_c_depth_f) * mask_f
                     grad_depth += float(torch.sum(-logits_depth * diff_depth).item()) / t_depth2
-                    hess_depth += float(torch.sum((logits_depth * logits_depth) * p_depth * (1.0 - p_depth) * mask_f).item()) / t_depth4
-                    hess_depth += float(torch.sum(2.0 * logits_depth * diff_depth).item()) / t_depth3
+                    hess_depth += (
+                        float(
+                            torch.sum(
+                                (logits_depth * logits_depth) * p_depth * (1.0 - p_depth) * mask_f
+                            ).item()
+                        )
+                        / t_depth4
+                    )
+                    hess_depth += (
+                        float(torch.sum(2.0 * logits_depth * diff_depth).item()) / t_depth3
+                    )
 
                     logits_covis = logits_from_probs(c_covis_f)
                     z_covis = logits_covis / t_covis
                     p_covis = torch.sigmoid(z_covis)
                     diff_covis = (p_covis - labels_c_covis_f) * mask_f
                     grad_covis += float(torch.sum(-logits_covis * diff_covis).item()) / t_covis2
-                    hess_covis += float(torch.sum((logits_covis * logits_covis) * p_covis * (1.0 - p_covis) * mask_f).item()) / t_covis4
-                    hess_covis += float(torch.sum(2.0 * logits_covis * diff_covis).item()) / t_covis3
+                    hess_covis += (
+                        float(
+                            torch.sum(
+                                (logits_covis * logits_covis) * p_covis * (1.0 - p_covis) * mask_f
+                            ).item()
+                        )
+                        / t_covis4
+                    )
+                    hess_covis += (
+                        float(torch.sum(2.0 * logits_covis * diff_covis).item()) / t_covis3
+                    )
 
                     if iter_idx == 0:
                         eu_sel = e_u_f[mask].double()
@@ -461,7 +541,9 @@ def main() -> None:
             if delta_depth < temp_tol and delta_covis < temp_tol:
                 break
 
-        eu_scale, eu_bias = _fit_linear_streaming(eu_sum_x, eu_sum_y, eu_sum_xx, eu_sum_xy, eu_count)
+        eu_scale, eu_bias = _fit_linear_streaming(
+            eu_sum_x, eu_sum_y, eu_sum_xx, eu_sum_xy, eu_count
+        )
         iso_covis = None
         iso_depth = None
 

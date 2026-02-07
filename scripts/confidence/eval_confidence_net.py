@@ -12,18 +12,17 @@ from typing import Any, Dict, List, Optional, Tuple, TypedDict, cast
 
 import numpy as np
 import torch
-from torch.utils.data import DataLoader
-from tqdm import tqdm
-
-from confidence.dataset_confidence import ConfidenceDataset, ConfidenceDatasetConfig
+from confidence.config_io import load_config
 from confidence.data.collate import safe_collate
 from confidence.data.multi_sampler import MultiSequenceConfidenceDataset, SequenceMeta
+from confidence.dataset_confidence import ConfidenceDataset, ConfidenceDatasetConfig
 from confidence.network.confidence_net import ConfidenceNet, ConfidenceNetConfig
 from confidence.utils.conf_calibration import apply_calibration
 from confidence.utils.conf_metrics import ause, sparsification_curve
 from confidence.utils.runtime_gating import compute_c_covis_sharp
 from confidence.utils.u_scale import parse_u_scale_spec, resolve_u_scale
-from confidence.config_io import load_config
+from torch.utils.data import DataLoader
+from tqdm import tqdm
 
 
 def parse_args() -> argparse.Namespace:
@@ -36,8 +35,12 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--config", type=Path, help="Optional YAML/JSON config.")
     p.add_argument("--ckpt", type=Path, help="Checkpoint to evaluate.")
     p.add_argument("--manifest", type=Path, help="Manifest for multi-sequence evaluation.")
-    p.add_argument("--u-scale-path", type=Path, help="Optional u_scale path (overrides labels/meta).")
-    p.add_argument("--u-scale", type=float, help="Optional fixed u_scale value (overrides labels/meta).")
+    p.add_argument(
+        "--u-scale-path", type=Path, help="Optional u_scale path (overrides labels/meta)."
+    )
+    p.add_argument(
+        "--u-scale", type=float, help="Optional fixed u_scale value (overrides labels/meta)."
+    )
     p.add_argument("--rho-scale", type=float, default=2.0)
     p.add_argument("--lowres-factor", type=float, default=1.0)
     p.add_argument("--batch-size", type=int, default=2)
@@ -77,7 +80,12 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--plot-dir", type=Path, help="Write reliability and sparsification plots here.")
     p.add_argument("--plot-bins", type=int, default=15)
     p.add_argument("--hist-bins", type=int, default=50, help="Histogram bins for c_final.")
-    p.add_argument("--label-hist-bins", type=int, default=0, help="Histogram bins for c_depth labels (0 disables).")
+    p.add_argument(
+        "--label-hist-bins",
+        type=int,
+        default=0,
+        help="Histogram bins for c_depth labels (0 disables).",
+    )
     p.add_argument(
         "--label-eu-percentiles",
         type=str,
@@ -185,21 +193,30 @@ def _create_multi_dataset(args: argparse.Namespace) -> MultiSequenceConfidenceDa
             include_rgb_seq=True,
             include_inv_seq=True,
         )
-        wrapped.append((ConfidenceDataset(cfg), SequenceMeta(dataset_key=dataset_key, sequence_key=sequence_key)))
+        wrapped.append(
+            (
+                ConfidenceDataset(cfg),
+                SequenceMeta(dataset_key=dataset_key, sequence_key=sequence_key),
+            )
+        )
     return MultiSequenceConfidenceDataset(wrapped)
 
 
 def _require_matplotlib():
     try:
         import matplotlib
+
         matplotlib.use("Agg")
-        import matplotlib.pyplot as plt  # noqa: WPS433
+        import matplotlib.pyplot as plt
+
         return plt
     except Exception as exc:  # noqa: BLE001
         raise SystemExit("matplotlib is required for --plot-dir") from exc
 
 
-def _plot_reliability(stats: List[Dict[str, float]], out_path: Path, title: str, num_bins: int) -> None:
+def _plot_reliability(
+    stats: List[Dict[str, float]], out_path: Path, title: str, num_bins: int
+) -> None:
     plt = _require_matplotlib()
     bins = np.linspace(0.0, 1.0, num_bins + 1)
     centers = 0.5 * (bins[:-1] + bins[1:])
@@ -374,6 +391,7 @@ class BoundaryStats:
             "f1": float(f1),
         }
 
+
 class ReservoirSampler:
     def __init__(self, capacity: int, rng: np.random.Generator) -> None:
         self.capacity = max(0, int(capacity))
@@ -416,10 +434,10 @@ class ReservoirSampler:
             take = min(n, self.capacity - self.size)
             if take > 0:
                 end = self.size + take
-                self.erho[self.size:end] = erho[:take]
-                self.unc_depth[self.size:end] = unc_depth[:take]
-                self.tgts_eu[self.size:end] = tgts_eu[:take]
-                self.preds_eu[self.size:end] = preds_eu[:take]
+                self.erho[self.size : end] = erho[:take]
+                self.unc_depth[self.size : end] = unc_depth[:take]
+                self.tgts_eu[self.size : end] = tgts_eu[:take]
+                self.preds_eu[self.size : end] = preds_eu[:take]
                 self.size = end
                 self.seen += take
                 start = take
@@ -472,7 +490,7 @@ class ScalarReservoir:
             take = min(n, self.capacity - self.size)
             if take > 0:
                 end = self.size + take
-                self.values[self.size:end] = values[:take]
+                self.values[self.size : end] = values[:take]
                 self.size = end
                 self.seen += take
                 start = take
@@ -686,11 +704,17 @@ def main() -> None:
     covis_warp_count = 0
 
     with torch.inference_mode():
-        progress = tqdm(loader, total=total_batches, desc="Evaluation", unit="batch", dynamic_ncols=True)
+        progress = tqdm(
+            loader, total=total_batches, desc="Evaluation", unit="batch", dynamic_ncols=True
+        )
         for batch_idx, batch in enumerate(progress):
-            batch = {k: (v.to(device) if isinstance(v, torch.Tensor) else v) for k, v in batch.items()}
+            batch = {
+                k: (v.to(device) if isinstance(v, torch.Tensor) else v) for k, v in batch.items()
+            }
             feats = batch["features"]
-            with torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=args.precision != "fp32"):
+            with torch.autocast(
+                device_type=device.type, dtype=amp_dtype, enabled=args.precision != "fp32"
+            ):
                 outputs = model(feats)
             outputs = apply_calibration(outputs, calib)
 
@@ -704,10 +728,26 @@ def main() -> None:
             m_gt = batch["m_gt"].squeeze(1) if batch["m_gt"].dim() == 4 else batch["m_gt"]
             mask = (m_gt > 0.5).detach().cpu().numpy()
 
-            labels_c_depth = batch["labels_c_depth"].squeeze(1) if batch["labels_c_depth"].dim() == 4 else batch["labels_c_depth"]
-            labels_c_covis = batch["labels_c_covis"].squeeze(1) if batch["labels_c_covis"].dim() == 4 else batch["labels_c_covis"]
-            labels_b_covis = batch["labels_b_covis"].squeeze(1) if batch["labels_b_covis"].dim() == 4 else batch["labels_b_covis"]
-            labels_eu = batch["labels_e_u"].squeeze(1) if batch["labels_e_u"].dim() == 4 else batch["labels_e_u"]
+            labels_c_depth = (
+                batch["labels_c_depth"].squeeze(1)
+                if batch["labels_c_depth"].dim() == 4
+                else batch["labels_c_depth"]
+            )
+            labels_c_covis = (
+                batch["labels_c_covis"].squeeze(1)
+                if batch["labels_c_covis"].dim() == 4
+                else batch["labels_c_covis"]
+            )
+            labels_b_covis = (
+                batch["labels_b_covis"].squeeze(1)
+                if batch["labels_b_covis"].dim() == 4
+                else batch["labels_b_covis"]
+            )
+            labels_eu = (
+                batch["labels_e_u"].squeeze(1)
+                if batch["labels_e_u"].dim() == 4
+                else batch["labels_e_u"]
+            )
 
             c_depth_np = c_depth.detach().cpu().numpy()
             c_covis_np = c_covis.detach().cpu().numpy()
@@ -753,14 +793,24 @@ def main() -> None:
                     warp_mask = (c_final_sel >= args.c_final_threshold) & mask_sel
                     per["warp_count"] = int(per["warp_count"]) + int(warp_mask.sum())
                     if warp_mask.any():
-                        per["eu_warp_sum"] = float(per["eu_warp_sum"]) + float(e_u_sel[warp_mask].sum())
+                        per["eu_warp_sum"] = float(per["eu_warp_sum"]) + float(
+                            e_u_sel[warp_mask].sum()
+                        )
                         per["eu_warp_count"] = int(per["eu_warp_count"]) + int(warp_mask.sum())
-                        per["covis_warp_sum"] = float(per["covis_warp_sum"]) + float(covis_sel[warp_mask].sum())
-                        per["covis_warp_count"] = int(per["covis_warp_count"]) + int(warp_mask.sum())
+                        per["covis_warp_sum"] = float(per["covis_warp_sum"]) + float(
+                            covis_sel[warp_mask].sum()
+                        )
+                        per["covis_warp_count"] = int(per["covis_warp_count"]) + int(
+                            warp_mask.sum()
+                        )
                     nowarp_mask = mask_sel & (~warp_mask)
                     if nowarp_mask.any():
-                        per["eu_nowarp_sum"] = float(per["eu_nowarp_sum"]) + float(e_u_sel[nowarp_mask].sum())
-                        per["eu_nowarp_count"] = int(per["eu_nowarp_count"]) + int(nowarp_mask.sum())
+                        per["eu_nowarp_sum"] = float(per["eu_nowarp_sum"]) + float(
+                            e_u_sel[nowarp_mask].sum()
+                        )
+                        per["eu_nowarp_count"] = int(per["eu_nowarp_count"]) + int(
+                            nowarp_mask.sum()
+                        )
                     per["boundary"].update(b_covis_sel, labels_b_covis_np[sel], mask_sel)
 
                     if per["reservoir"].capacity > 0:
@@ -900,8 +950,10 @@ def main() -> None:
                     dataset_entry["vr_proxy"] = {
                         "c_final_threshold": float(args.c_final_threshold),
                         "warp_fraction": float(per["warp_count"]) / float(total),
-                        "mean_eu_warp": float(per["eu_warp_sum"]) / float(max(1, per["eu_warp_count"])),
-                        "mean_eu_nowarp": float(per["eu_nowarp_sum"]) / float(max(1, per["eu_nowarp_count"])),
+                        "mean_eu_warp": float(per["eu_warp_sum"])
+                        / float(max(1, per["eu_warp_count"])),
+                        "mean_eu_nowarp": float(per["eu_nowarp_sum"])
+                        / float(max(1, per["eu_nowarp_count"])),
                         "mean_covis_in_warp": float(per["covis_warp_sum"])
                         / float(max(1, per["covis_warp_count"])),
                     }
@@ -954,14 +1006,22 @@ def main() -> None:
                     {
                         "c_final_threshold": float(thr),
                         "warp_fraction": float(sweep_warp_count[i]) / float(total_count),
-                        "mean_eu_warp": float(sweep_eu_warp_sum[i] / max(1, sweep_eu_warp_count[i])),
-                        "mean_eu_nowarp": float(sweep_eu_nowarp_sum[i] / max(1, sweep_eu_nowarp_count[i])),
-                        "mean_covis_in_warp": float(sweep_covis_sum[i] / max(1, sweep_covis_count[i])),
+                        "mean_eu_warp": float(
+                            sweep_eu_warp_sum[i] / max(1, sweep_eu_warp_count[i])
+                        ),
+                        "mean_eu_nowarp": float(
+                            sweep_eu_nowarp_sum[i] / max(1, sweep_eu_nowarp_count[i])
+                        ),
+                        "mean_covis_in_warp": float(
+                            sweep_covis_sum[i] / max(1, sweep_covis_count[i])
+                        ),
                     }
                 )
             metrics["vr_proxy_sweep"] = sweep_metrics
             if args.c_final_target_warp is not None:
-                diffs = [abs(m["warp_fraction"] - float(args.c_final_target_warp)) for m in sweep_metrics]
+                diffs = [
+                    abs(m["warp_fraction"] - float(args.c_final_target_warp)) for m in sweep_metrics
+                ]
                 best_idx = int(np.argmin(np.array(diffs)))
                 metrics["vr_proxy_target"] = {
                     "target_warp_fraction": float(args.c_final_target_warp),
@@ -969,7 +1029,11 @@ def main() -> None:
                     "warp_fraction": sweep_metrics[best_idx]["warp_fraction"],
                 }
 
-    if label_hist_counts is not None and label_hist_edges is not None and label_hist_counts.sum() > 0:
+    if (
+        label_hist_counts is not None
+        and label_hist_edges is not None
+        and label_hist_counts.sum() > 0
+    ):
         c_depth_median = _hist_quantile(label_hist_edges, label_hist_counts, 0.5)
         c_depth_p95 = _hist_quantile(label_hist_edges, label_hist_counts, 0.95)
         metrics["label_stats"] = {
@@ -1000,16 +1064,20 @@ def main() -> None:
         warp_fraction = float(metrics["vr_proxy"]["warp_fraction"])
         if warp_fraction < float(args.min_warp_fraction):
             raise SystemExit(
-                f"Warp fraction {warp_fraction:.6f} < min_warp_fraction={args.min_warp_fraction:.6f}."
+                "Warp fraction "
+                f"{warp_fraction:.6f} < min_warp_fraction={args.min_warp_fraction:.6f}."
             )
     if args.min_cdepth_median is not None:
-        label_stats = metrics.get("label_stats", {}).get("c_depth") if metrics.get("label_stats") else None
+        label_stats = (
+            metrics.get("label_stats", {}).get("c_depth") if metrics.get("label_stats") else None
+        )
         if not label_stats or "p50" not in label_stats:
             raise SystemExit("c_depth label median not available; enable --label-hist-bins.")
         c_depth_median = float(label_stats["p50"])
         if c_depth_median < float(args.min_cdepth_median):
             raise SystemExit(
-                f"c_depth median {c_depth_median:.6f} < min_cdepth_median={args.min_cdepth_median:.6f}."
+                "c_depth median "
+                f"{c_depth_median:.6f} < min_cdepth_median={args.min_cdepth_median:.6f}."
             )
 
     if (
@@ -1037,13 +1105,21 @@ def main() -> None:
 
         if args.plot_dir:
             plot_dir = args.plot_dir
-            _plot_sparsification(fracs_erho, curve_erho, oracle_erho, plot_dir / "sparsification_erho.png", "E_rho")
-            _plot_sparsification(fracs_eu, curve_eu, oracle_eu, plot_dir / "sparsification_eu.png", "E_u")
+            _plot_sparsification(
+                fracs_erho, curve_erho, oracle_erho, plot_dir / "sparsification_erho.png", "E_rho"
+            )
+            _plot_sparsification(
+                fracs_eu, curve_eu, oracle_eu, plot_dir / "sparsification_eu.png", "E_u"
+            )
 
     if args.plot_dir and ece_stats:
         plot_dir = args.plot_dir
-        _plot_reliability(ece_stats["c_depth"], plot_dir / "reliability_c_depth.png", "c_depth", args.plot_bins)
-        _plot_reliability(ece_stats["c_covis"], plot_dir / "reliability_c_covis.png", "c_covis", args.plot_bins)
+        _plot_reliability(
+            ece_stats["c_depth"], plot_dir / "reliability_c_depth.png", "c_depth", args.plot_bins
+        )
+        _plot_reliability(
+            ece_stats["c_covis"], plot_dir / "reliability_c_covis.png", "c_covis", args.plot_bins
+        )
     if args.plot_dir and per_dataset_stats:
         base = args.plot_dir / "datasets"
         for key, stats in per_dataset_stats.items():
@@ -1064,13 +1140,33 @@ def main() -> None:
                     args.plot_bins,
                 )
 
-    if args.plot_dir and hist_edges is not None and hist_counts is not None and hist_counts.sum() > 0:
+    if (
+        args.plot_dir
+        and hist_edges is not None
+        and hist_counts is not None
+        and hist_counts.sum() > 0
+    ):
         plot_dir = args.plot_dir
         _plot_histogram(hist_edges, hist_counts, plot_dir / "hist_c_final.png", "c_final")
-    if args.plot_dir and label_hist_edges is not None and label_hist_counts is not None and label_hist_counts.sum() > 0:
+    if (
+        args.plot_dir
+        and label_hist_edges is not None
+        and label_hist_counts is not None
+        and label_hist_counts.sum() > 0
+    ):
         plot_dir = args.plot_dir
-        _plot_histogram(label_hist_edges, label_hist_counts, plot_dir / "hist_label_c_depth.png", "label c_depth")
-    if args.plot_dir and args.label_eu_hist_bins > 0 and label_eu_samples_np is not None and label_eu_samples_np.size > 0:
+        _plot_histogram(
+            label_hist_edges,
+            label_hist_counts,
+            plot_dir / "hist_label_c_depth.png",
+            "label c_depth",
+        )
+    if (
+        args.plot_dir
+        and args.label_eu_hist_bins > 0
+        and label_eu_samples_np is not None
+        and label_eu_samples_np.size > 0
+    ):
         plot_dir = args.plot_dir
         bins = int(args.label_eu_hist_bins)
         lo = float(np.min(label_eu_samples_np))
@@ -1097,7 +1193,9 @@ def main() -> None:
     if per_seq_csv and metrics.get("per_sequence"):
         per_seq_csv.parent.mkdir(parents=True, exist_ok=True)
         rows = []
-        per_sequence_metrics_out = cast(Dict[str, PerSequenceMetricEntry], metrics.get("per_sequence", {}))
+        per_sequence_metrics_out = cast(
+            Dict[str, PerSequenceMetricEntry], metrics.get("per_sequence", {})
+        )
         for sequence_key in sorted(per_sequence_metrics_out.keys()):
             seq_entry = per_sequence_metrics_out[sequence_key]
             ece_entry = seq_entry["ece"]

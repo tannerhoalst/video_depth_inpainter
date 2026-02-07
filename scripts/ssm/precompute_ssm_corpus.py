@@ -5,11 +5,10 @@ from __future__ import annotations
 
 import argparse
 from pathlib import Path
-from tqdm import tqdm
 
 from ssm.config_io import load_config
 from ssm.precompute_inputs import PrecomputeSSMInputsConfig, precompute_sequence
-
+from tqdm import tqdm
 
 _DEFAULTS = {
     "root": "",
@@ -28,7 +27,9 @@ _DEFAULTS = {
 
 def _parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Precompute SSM inputs for multiple sequences.")
-    p.add_argument("--config", type=Path, required=True, help="YAML/JSON config with root and options.")
+    p.add_argument(
+        "--config", type=Path, required=True, help="YAML/JSON config with root and options."
+    )
     args = p.parse_args()
     cfg = dict(_DEFAULTS)
     cfg.update(load_config(args.config))

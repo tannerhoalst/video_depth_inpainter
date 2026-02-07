@@ -7,7 +7,7 @@ Goal: avoid overfitting a single large scene by sampling uniformly over sequence
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Dict, Iterable, Iterator, List, Optional, Sequence, Tuple
+from typing import Dict, Iterator, List, Optional, Sequence, Tuple
 
 import torch
 from torch.utils.data import Dataset, Sampler
@@ -89,7 +89,9 @@ class MultiSequenceConfidenceDataset(Dataset):
         sample = self._datasets[seq_id][local_index]
         if isinstance(sample, dict):
             sample = dict(sample)
-            sample["dataset_id"] = torch.tensor(self._dataset_id_by_sequence[seq_id], dtype=torch.int32)
+            sample["dataset_id"] = torch.tensor(
+                self._dataset_id_by_sequence[seq_id], dtype=torch.int32
+            )
             sample["sequence_id"] = torch.tensor(seq_id, dtype=torch.int32)
         return sample
 
@@ -178,7 +180,9 @@ class MultiDatasetSequenceBatchSampler(Sampler[List[int]]):
         g.manual_seed(self.seed + self._epoch)
 
         for _ in range(self.num_batches):
-            did = int(torch.multinomial(self._dataset_probs, 1, replacement=True, generator=g).item())
+            did = int(
+                torch.multinomial(self._dataset_probs, 1, replacement=True, generator=g).item()
+            )
             seq_ids = self._dataset_to_sequences[did]
             seq_choice = int(torch.randint(0, len(seq_ids), (1,), generator=g).item())
             seq_id = int(seq_ids[seq_choice])

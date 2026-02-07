@@ -12,12 +12,20 @@ from typing import Any, Dict, List, Optional
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Build a Hypersim manifest for SSM refiner training.")
     p.add_argument("--out-dir", type=Path, required=True)
-    p.add_argument("--hypersim-root", type=Path, required=True, help="Prepared Hypersim sequences root.")
+    p.add_argument(
+        "--hypersim-root", type=Path, required=True, help="Prepared Hypersim sequences root."
+    )
     p.add_argument("--hypersim-pattern", type=str, default="*", help="Glob for hypersim sequences.")
     p.add_argument("--include-incomplete", action="store_true")
-    p.add_argument("--split-json", type=Path, help="Optional split JSON from improved_hypersim_download.py.")
-    p.add_argument("--split-dir", type=Path, help="Optional dir containing train.txt/val.txt/test.txt.")
-    p.add_argument("--out-prefix", type=str, default="hypersim_ssm", help="Output manifest name prefix.")
+    p.add_argument(
+        "--split-json", type=Path, help="Optional split JSON from improved_hypersim_download.py."
+    )
+    p.add_argument(
+        "--split-dir", type=Path, help="Optional dir containing train.txt/val.txt/test.txt."
+    )
+    p.add_argument(
+        "--out-prefix", type=str, default="hypersim_ssm", help="Output manifest name prefix."
+    )
     return p.parse_args()
 
 
@@ -80,7 +88,9 @@ def main() -> None:
     args = parse_args()
     seq_dirs = [p for p in sorted(args.hypersim_root.glob(args.hypersim_pattern)) if p.is_dir()]
     if not seq_dirs:
-        raise SystemExit(f"No sequences found under {args.hypersim_root} matching {args.hypersim_pattern}")
+        raise SystemExit(
+            f"No sequences found under {args.hypersim_root} matching {args.hypersim_pattern}"
+        )
 
     sequences: List[Dict[str, Any]] = []
     for d in seq_dirs:
@@ -118,7 +128,10 @@ def main() -> None:
                 elif s in by_base:
                     seqs.extend(by_base[s])
                     if len(by_base[s]) > 1:
-                        print(f"[warn] {split_name}: scene {s} matches multiple cameras; including all.")
+                        print(
+                            f"[warn] {split_name}: scene {s} matches multiple cameras; "
+                            "including all."
+                        )
                 else:
                     missing.append(s)
             if missing:

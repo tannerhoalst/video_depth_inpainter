@@ -65,7 +65,9 @@ def build_splits(
         K_path = base / "K.npy"
         poses_path = base / "poses.npy"
         if not rgb_dir.exists() or not depth_dir.exists():
-            raise FileNotFoundError(f"Missing rgb/depth dir for sequence {seq_name}: {rgb_dir} {depth_dir}")
+            raise FileNotFoundError(
+                f"Missing rgb/depth dir for sequence {seq_name}: {rgb_dir} {depth_dir}"
+            )
         if not K_path.exists():
             raise FileNotFoundError(f"Missing K.npy for sequence {seq_name}: {K_path}")
         baseline = float(baseline_default)
@@ -94,7 +96,8 @@ class TartanAirFrameDataset(Dataset):
 
         if len(self.rgb_paths) != len(self.depth_paths):
             raise ValueError(
-                f"RGB/depth count mismatch for {seq.name}: {len(self.rgb_paths)} vs {len(self.depth_paths)}"
+                f"RGB/depth count mismatch for {seq.name}: "
+                f"{len(self.rgb_paths)} vs {len(self.depth_paths)}"
             )
 
         self.K = np.load(seq.K_path).astype(np.float32)
@@ -128,7 +131,9 @@ class TartanAirFrameDataset(Dataset):
         sample: Dict[str, torch.Tensor] = {
             "rgb": torch.from_numpy(rgb).float().permute(2, 0, 1) / 255.0,
             "depth_gt": torch.from_numpy(depth).float(),
-            "m_gt": (torch.isfinite(torch.from_numpy(depth)) & (torch.from_numpy(depth) > 0)).float(),
+            "m_gt": (
+                torch.isfinite(torch.from_numpy(depth)) & (torch.from_numpy(depth) > 0)
+            ).float(),
             "K": torch.from_numpy(self.K.copy()),
             "baseline": torch.tensor(float(self.seq.baseline), dtype=torch.float32),
             "index": torch.tensor(idx, dtype=torch.int32),

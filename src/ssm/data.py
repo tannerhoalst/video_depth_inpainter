@@ -1,19 +1,18 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
 import json
 import math
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 import torch
+from confidence.utils.conf_calibration import apply_calibration
+from confidence.utils.runtime_gating import compute_c_covis_sharp
 from PIL import Image
 from torch.nn import functional as F
 from torch.utils.data import Dataset
-
-from confidence.utils.conf_calibration import apply_calibration
-from confidence.utils.runtime_gating import compute_c_covis_sharp
 
 from .corruption import SSMCorruptionConfig, apply_corruption
 from .geometry import compute_r_warp, relative_transform, scale_intrinsics
@@ -179,22 +178,37 @@ class SSMClipDataset(Dataset):
         self.K = None
         if seq.K_path and seq.K_path.exists():
             self.K = np.load(seq.K_path).astype(np.float32)
-        self.poses = _load_pose_array(seq.poses_path) if (seq.poses_path and seq.poses_path.exists()) else None
+        self.poses = (
+            _load_pose_array(seq.poses_path)
+            if (seq.poses_path and seq.poses_path.exists())
+            else None
+        )
 
         dataset_name = (seq.dataset or "").lower()
         if dataset_name and dataset_name not in {"tartanair", "tartanairv2"}:
             raise ValueError(f"SSM sequences must be TartanAir-only; got dataset='{seq.dataset}'.")
-        self.camera_forward_neg_z = bool(seq.camera_forward_neg_z) if seq.camera_forward_neg_z is not None else False
-        self.depth_is_euclidean = bool(seq.depth_is_euclidean) if seq.depth_is_euclidean is not None else False
+        self.camera_forward_neg_z = (
+            bool(seq.camera_forward_neg_z) if seq.camera_forward_neg_z is not None else False
+        )
+        self.depth_is_euclidean = (
+            bool(seq.depth_is_euclidean) if seq.depth_is_euclidean is not None else False
+        )
 
         if self.camera_forward_neg_z and self.poses is not None:
             self.poses = _apply_camera_convention(self.poses)
+
+        self._K_torch = torch.from_numpy(self.K.copy()).float() if self.K is not None else None
+        self._poses_torch = (
+            torch.from_numpy(self.poses.copy()).float() if self.poses is not None else None
+        )
 
         self._ray_norm = None
         self._K_inv = None
         if self.depth_is_euclidean:
             if self.K is None:
-                raise ValueError("depth_is_euclidean requires intrinsics (K.npy) for planar conversion.")
+                raise ValueError(
+                    "depth_is_euclidean requires intrinsics (K.npy) for planar conversion."
+                )
             self._K_inv = np.linalg.inv(self.K).astype(np.float32)
 
         if not cfg.random_start:
@@ -210,7 +224,9 @@ class SSMClipDataset(Dataset):
 
     def __getitem__(self, idx: int) -> Dict[str, torch.Tensor]:
         if self.cfg.device is not None and torch.utils.data.get_worker_info() is not None:
-            raise ValueError("SSMClipDataset cfg.device must be None when using DataLoader workers.")
+            raise ValueError(
+                "SSMClipDataset cfg.device must be None when using DataLoader workers."
+            )
         if self.cfg.random_start:
             max_start = max(0, self.n_frames - self.clip_len)
             start = int(torch.randint(0, max_start + 1, (1,)).item())
@@ -507,6 +523,7 @@ class SSMClipDataset(Dataset):
     ) -> torch.Tensor:
         if not self.cfg.compute_f_flicker:
             return torch.zeros_like(rho_seq)
+        self._validate_precomputed_shape("f_flicker", ids, precomputed, rho_seq.shape[-2:])
         needs_compute = any(v is None for v in precomputed)
         if self.cfg.use_precomputed_ssm and needs_compute:
             missing = [ids[i] for i, v in enumerate(precomputed) if v is None]
@@ -518,12 +535,33 @@ class SSMClipDataset(Dataset):
             )
         computed = self._compute_f_flicker(rho_seq, c_covis) if needs_compute else None
         out = []
-        for i, frame_idx in enumerate(ids):
-            if precomputed and precomputed[i] is not None:
+        for i in range(len(ids)):
+            if precomputed[i] is not None:
                 out.append(precomputed[i])
             else:
                 out.append(computed[i])
         return torch.stack(out, dim=0)
+
+    @staticmethod
+    def _validate_precomputed_shape(
+        name: str,
+        ids: List[int],
+        values: List[Optional[torch.Tensor]],
+        expected_hw: Tuple[int, int],
+    ) -> None:
+        mismatches: List[str] = []
+        expected = tuple(expected_hw)
+        for i, value in enumerate(values):
+            if value is None:
+                continue
+            got = tuple(int(dim) for dim in value.shape)
+            if value.ndim != 2 or got != expected:
+                mismatches.append(f"{name}[frame={ids[i]}]: got {got}, expected {expected}")
+            if len(mismatches) >= 4:
+                break
+        if mismatches:
+            details = "; ".join(mismatches)
+            raise ValueError(f"Shape mismatch for precomputed {name} maps: {details}")
 
     def _resolve_r_warp(
         self,
@@ -538,6 +576,7 @@ class SSMClipDataset(Dataset):
             low = torch.zeros((rho_seq.shape[0], height_low, width_low), dtype=rho_seq.dtype)
             zero = torch.zeros_like(rho_seq)
             return zero, low, zero, low
+        self._validate_precomputed_shape("r_warp_raw", ids, precomputed_raw, rho_seq.shape[-2:])
         mode = str(self.cfg.r_warp_downsample).lower()
         if self.cfg.use_precomputed_ssm:
             missing_raw = [ids[i] for i in range(len(ids)) if precomputed_raw[i] is None]
@@ -598,18 +637,24 @@ class SSMClipDataset(Dataset):
     ) -> torch.Tensor:
         r_warp = torch.zeros_like(rho_seq)
 
-        K = torch.from_numpy(self.K.copy()).float()
-        poses = torch.from_numpy(self.poses[ids]).float()
+        if self._K_torch is None or self._poses_torch is None:
+            raise FileNotFoundError("r_warp requires K.npy and poses.npy.")
+        K = self._K_torch
+        poses = self._poses_torch[ids]
         for t in range(1, len(ids)):
             T_prev_to_curr = relative_transform(poses[t - 1], poses[t])
-            r_warp[t] = compute_r_warp(
-                rho_seq[t - 1].unsqueeze(0),
-                rho_seq[t].unsqueeze(0),
-                T_prev_to_curr,
-                K,
-                occlusion_tol=self.cfg.occlusion_tol,
-                min_depth=self.cfg.min_depth,
-            ).squeeze(0).squeeze(0)
+            r_warp[t] = (
+                compute_r_warp(
+                    rho_seq[t - 1].unsqueeze(0),
+                    rho_seq[t].unsqueeze(0),
+                    T_prev_to_curr,
+                    K,
+                    occlusion_tol=self.cfg.occlusion_tol,
+                    min_depth=self.cfg.min_depth,
+                )
+                .squeeze(0)
+                .squeeze(0)
+            )
         return r_warp
 
     def _compute_r_warp_low(
@@ -623,25 +668,33 @@ class SSMClipDataset(Dataset):
         height, width = rho_seq.shape[-2], rho_seq.shape[-1]
         rho_low = self._resize_hw(rho_seq, (height_low, width_low))
 
-        K = torch.from_numpy(self.K.copy()).float()
+        if self._K_torch is None or self._poses_torch is None:
+            raise FileNotFoundError("r_warp requires K.npy and poses.npy.")
+        K = self._K_torch
         if (height_low, width_low) != (height, width):
             scale_y = height_low / float(height)
             scale_x = width_low / float(width)
             K = scale_intrinsics(K, scale_y=scale_y, scale_x=scale_x, align_corners=False)
-        poses = torch.from_numpy(self.poses[ids]).float()
+        poses = self._poses_torch[ids]
         for t in range(1, len(ids)):
             T_prev_to_curr = relative_transform(poses[t - 1], poses[t])
-            r_warp[t] = compute_r_warp(
-                rho_low[t - 1].unsqueeze(0),
-                rho_low[t].unsqueeze(0),
-                T_prev_to_curr,
-                K,
-                occlusion_tol=self.cfg.occlusion_tol,
-                min_depth=self.cfg.min_depth,
-            ).squeeze(0).squeeze(0)
+            r_warp[t] = (
+                compute_r_warp(
+                    rho_low[t - 1].unsqueeze(0),
+                    rho_low[t].unsqueeze(0),
+                    T_prev_to_curr,
+                    K,
+                    occlusion_tol=self.cfg.occlusion_tol,
+                    min_depth=self.cfg.min_depth,
+                )
+                .squeeze(0)
+                .squeeze(0)
+            )
         return r_warp
 
-    def _downsample_r_warp(self, r_warp_full: torch.Tensor, height_low: int, width_low: int) -> torch.Tensor:
+    def _downsample_r_warp(
+        self, r_warp_full: torch.Tensor, height_low: int, width_low: int
+    ) -> torch.Tensor:
         mode = str(self.cfg.r_warp_downsample).lower()
         if mode == "bilinear":
             return self._resize_hw(r_warp_full, (height_low, width_low))
@@ -684,14 +737,18 @@ class SSMClipDataset(Dataset):
         out_w = int(math.ceil(width / float(factor)))
         pooled = pooled.view(x4d.shape[0], out_h, out_w)
         if (out_h, out_w) != size:
-            pooled = F.interpolate(pooled.unsqueeze(1), size=size, mode="bilinear", align_corners=False).squeeze(1)
+            pooled = F.interpolate(
+                pooled.unsqueeze(1), size=size, mode="bilinear", align_corners=False
+            ).squeeze(1)
         return pooled
 
     def _lowres_size(self, height: int, width: int) -> Tuple[int, int]:
         factor = self.cfg.r_warp_lowres_factor
         if factor is None or factor <= 1:
             return height, width
-        return max(1, int(math.ceil(height / float(factor)))), max(1, int(math.ceil(width / float(factor))))
+        return max(1, int(math.ceil(height / float(factor)))), max(
+            1, int(math.ceil(width / float(factor)))
+        )
 
     @staticmethod
     def _resize_hw(x: torch.Tensor, size: Tuple[int, int]) -> torch.Tensor:
@@ -766,7 +823,8 @@ class SSMStreamingDataset(SSMClipDataset):
             return
         if self.ssm_dir is None:
             raise FileNotFoundError(
-                "use_precomputed_ssm=True requires an existing SSM directory with precomputed features."
+                "use_precomputed_ssm=True requires an existing SSM directory "
+                "with precomputed features."
             )
         missing: List[str] = []
         prefix = self.seq.prefix
