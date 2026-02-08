@@ -136,6 +136,31 @@ def _load_sequences(args: argparse.Namespace) -> List[SSMSequence]:
     return sequences
 
 
+def _require_existing_path(seq: SSMSequence, field: str) -> None:
+    value = getattr(seq, field)
+    if value is None:
+        raise SystemExit(f"Sequence '{seq.name}' is missing required field '{field}'.")
+    path = Path(value)
+    if not path.exists():
+        raise SystemExit(f"Sequence '{seq.name}' has non-existent '{field}': {path}")
+
+
+def _validate_sequence_contract(
+    seq: SSMSequence,
+    *,
+    use_precomputed_ssm: bool,
+    require_quality_targets: bool,
+) -> None:
+    if use_precomputed_ssm:
+        _require_existing_path(seq, "ssm_dir")
+    else:
+        _require_existing_path(seq, "K_path")
+        _require_existing_path(seq, "poses_path")
+    if require_quality_targets:
+        _require_existing_path(seq, "depth_gt_dir")
+        _require_existing_path(seq, "geometry_dir")
+
+
 def _load_batch(
     seq: SSMSequence,
     cfg: SSMClipDatasetConfig,
@@ -414,6 +439,12 @@ def main() -> None:
     results: Dict[str, object] = {"checkpoint": str(args.checkpoint), "device": str(device)}
 
     needs_quality_targets = not args.skip_quality
+    for seq in sequences:
+        _validate_sequence_contract(
+            seq,
+            use_precomputed_ssm=bool(args.use_precomputed_ssm),
+            require_quality_targets=needs_quality_targets,
+        )
     dataset_cfg = SSMClipDatasetConfig(
         clip_len=1_000_000,
         stride=1,
@@ -423,7 +454,7 @@ def main() -> None:
         use_precomputed_ssm=args.use_precomputed_ssm,
         include_depth_gt=needs_quality_targets,
         include_masks=needs_quality_targets,
-        compute_r_warp=needs_quality_targets,
+        compute_r_warp=True,
         r_warp_lowres_factor=model_cfg.low_res_factor,
         r_warp_downsample=args.r_warp_downsample,
         r_warp_pool_percentile=args.r_warp_percentile,

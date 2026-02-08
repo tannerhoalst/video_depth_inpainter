@@ -203,6 +203,147 @@ def test_build_inputs_requires_conf_covis_sharp() -> None:
         _ = build_inputs_from_batch(batch)
 
 
+def test_model_pack_inputs_requires_r_warp_features() -> None:
+    model = SSMRefiner(
+        SSMRefinerConfig(
+            spatial_channels=8,
+            spatial_layers=1,
+            temporal_embed_dim=8,
+            temporal_depth=1,
+            patch_size=2,
+            ssm_cfg={"d_state": 4, "d_conv": 2, "expand": 1},
+            guided_upsample_mode="bilinear",
+        )
+    )
+    zeros = torch.zeros((1, 2, 4, 4), dtype=torch.float32)
+    inputs = SSMInputs(
+        rho_pro=zeros,
+        conf_depth=zeros,
+        conf_covis_sharp=zeros,
+        err_u=zeros,
+        f_flicker=zeros,
+        rgb=torch.zeros((1, 2, 3, 4, 4), dtype=torch.float32),
+        u_scale=torch.tensor(1.0, dtype=torch.float32),
+    )
+    with pytest.raises(ValueError, match="requires r_warp features"):
+        _ = model._pack_inputs(inputs)  # noqa: SLF001
+
+
+def test_determinism_loader_requires_geometry_when_not_precomputed(tmp_path: Path) -> None:
+    with pytest.raises(FileNotFoundError, match="requires K.npy and poses.npy"):
+        _DETERMINISM_SCRIPT._load_batch(  # noqa: SLF001
+            seq_dir=tmp_path,
+            confidence_subdir="pred",
+            use_precomputed_ssm=False,
+            r_warp_downsample="bilinear",
+            r_warp_percentile=0.9,
+            r_warp_multiscale_pool="max_pool",
+            device=torch.device("cpu"),
+            low_res_factor=4,
+        )
+
+
+def test_determinism_loader_requires_precomputed_ssm_dir(tmp_path: Path) -> None:
+    with pytest.raises(FileNotFoundError, match="requires seq/ssm"):
+        _DETERMINISM_SCRIPT._load_batch(  # noqa: SLF001
+            seq_dir=tmp_path,
+            confidence_subdir="pred",
+            use_precomputed_ssm=True,
+            r_warp_downsample="bilinear",
+            r_warp_percentile=0.9,
+            r_warp_multiscale_pool="max_pool",
+            device=torch.device("cpu"),
+            low_res_factor=4,
+        )
+
+
+def test_determinism_loader_enforces_temporal_feature_config(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    np.save(tmp_path / "K.npy", np.eye(3, dtype=np.float32))
+    np.save(tmp_path / "poses.npy", np.repeat(np.eye(4, dtype=np.float32)[None], 2, axis=0))
+    captured: dict[str, object] = {}
+
+    class _DummyDataset:
+        def __init__(self, _seq, cfg) -> None:
+            captured["cfg"] = cfg
+
+        def __getitem__(self, _idx: int) -> dict[str, torch.Tensor]:
+            zeros = torch.zeros((2, 4, 4), dtype=torch.float32)
+            return {
+                "rho_pro": zeros,
+                "conf_depth": zeros,
+                "conf_covis_sharp": zeros,
+                "err_u": zeros,
+                "f_flicker": zeros,
+                "r_warp_feat": zeros,
+                "r_warp_feat_low": zeros,
+                "r_warp_raw": zeros,
+                "r_warp_raw_low": zeros,
+                "u_scale": torch.tensor(1.0, dtype=torch.float32),
+            }
+
+    monkeypatch.setattr(_DETERMINISM_SCRIPT, "SSMClipDataset", _DummyDataset)
+    _ = _DETERMINISM_SCRIPT._load_batch(  # noqa: SLF001
+        seq_dir=tmp_path,
+        confidence_subdir="pred",
+        use_precomputed_ssm=False,
+        r_warp_downsample="bilinear",
+        r_warp_percentile=0.9,
+        r_warp_multiscale_pool="max_pool",
+        device=torch.device("cpu"),
+        low_res_factor=4,
+    )
+    cfg = captured["cfg"]
+    assert getattr(cfg, "compute_r_warp") is True
+    assert getattr(cfg, "compute_f_flicker") is True
+
+
+def test_benchmark_sequence_contract_requires_r_warp_sources() -> None:
+    seq = SSMSequence(
+        name="seq0",
+        rgb_dir=Path("/tmp/rgb"),
+        depthpro_dir=Path("/tmp/depthpro"),
+        confidence_dir=Path("/tmp/conf"),
+        prefix="mono",
+    )
+    with pytest.raises(SystemExit, match="missing required field 'K_path'"):
+        _BENCHMARK_SCRIPT._validate_sequence_contract(  # noqa: SLF001
+            seq,
+            use_precomputed_ssm=False,
+            require_quality_targets=False,
+        )
+    with pytest.raises(SystemExit, match="missing required field 'ssm_dir'"):
+        _BENCHMARK_SCRIPT._validate_sequence_contract(  # noqa: SLF001
+            seq,
+            use_precomputed_ssm=True,
+            require_quality_targets=False,
+        )
+
+
+def test_benchmark_sequence_contract_requires_quality_artifacts(tmp_path: Path) -> None:
+    k_path = tmp_path / "K.npy"
+    poses_path = tmp_path / "poses.npy"
+    np.save(k_path, np.eye(3, dtype=np.float32))
+    np.save(poses_path, np.repeat(np.eye(4, dtype=np.float32)[None], 1, axis=0))
+    seq = SSMSequence(
+        name="seq0",
+        rgb_dir=tmp_path / "image",
+        depthpro_dir=tmp_path / "depthpro",
+        confidence_dir=tmp_path / "confidence",
+        K_path=k_path,
+        poses_path=poses_path,
+        prefix="mono",
+    )
+    with pytest.raises(SystemExit, match="missing required field 'depth_gt_dir'"):
+        _BENCHMARK_SCRIPT._validate_sequence_contract(  # noqa: SLF001
+            seq,
+            use_precomputed_ssm=False,
+            require_quality_targets=True,
+        )
+
+
 def test_train_chunk_rollout_matches_full_grad_when_detach_disabled() -> None:
     class _TinyStateModel(torch.nn.Module):
         def __init__(self) -> None:

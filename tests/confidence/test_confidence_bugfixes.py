@@ -438,6 +438,39 @@ def test_covis_targets_do_not_inject_positive_mass_when_mask_is_all_zero() -> No
     assert float(b_covis.max()) == pytest.approx(0.0)
 
 
+def test_precompute_labels_requires_frame0_covisibility_artifact(tmp_path: Path) -> None:
+    module = _load_script_module(
+        "scripts/confidence/precompute_dataset_confidence_labels.py",
+        "precompute_dataset_confidence_labels_script_for_frame0_covis_contract",
+    )
+    rgb_dir = tmp_path / "image"
+    depth_pro_dir = tmp_path / "depthpro"
+    gt_depth_dir = tmp_path / "depth"
+    mcovis_dir = tmp_path / "geometry" / "masks"
+    out_dir = tmp_path / "confidence"
+    rgb_dir.mkdir(parents=True, exist_ok=True)
+    depth_pro_dir.mkdir(parents=True, exist_ok=True)
+    gt_depth_dir.mkdir(parents=True, exist_ok=True)
+    mcovis_dir.mkdir(parents=True, exist_ok=True)
+
+    Image.fromarray(np.zeros((4, 4, 3), dtype=np.uint8)).save(rgb_dir / "000000.png")
+    np.save(depth_pro_dir / "mono_depth_000000.npy", np.ones((4, 4), dtype=np.float32))
+    np.save(gt_depth_dir / "000000.npy", np.ones((4, 4), dtype=np.float32))
+
+    with pytest.raises(FileNotFoundError, match="Missing covisibility input"):
+        module.precompute_labels(
+            rgb_dir=rgb_dir,
+            depth_pro_dir=depth_pro_dir,
+            gt_depth_dir=gt_depth_dir,
+            mcovis_dir=mcovis_dir,
+            out_dir=out_dir,
+            baseline=0.065,
+            prefix="mono",
+            K=np.eye(3, dtype=np.float32),
+            u_scale=1.0,
+        )
+
+
 def test_geometry_root_mode_accepts_sequence_root(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

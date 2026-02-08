@@ -23,6 +23,7 @@ def _build_inputs(
     conf_covis_sharp = torch.rand(batch, time, height, width, device=device)
     err_u = torch.rand(batch, time, height, width, device=device)
     f_flicker = torch.rand(batch, time, height, width, device=device)
+    r_warp = torch.rand(batch, time, height, width, device=device)
     rgb = torch.rand(batch, time, 3, height, width, device=device)
     return SSMInputs(
         rho_pro=rho_pro,
@@ -30,6 +31,7 @@ def _build_inputs(
         conf_covis_sharp=conf_covis_sharp,
         err_u=err_u,
         f_flicker=f_flicker,
+        r_warp_feat=r_warp,
         rgb=rgb,
         u_scale=torch.tensor(1.0, device=device),
     )

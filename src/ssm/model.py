@@ -605,7 +605,10 @@ class SSMRefiner(nn.Module):
             if (r_warp_low.shape[-2], r_warp_low.shape[-1]) != (height_low, width_low):
                 r_warp_low = self._resize_tensor(r_warp_low, (height_low, width_low))
         elif inputs.r_warp_feat is None:
-            r_warp_low = torch.zeros_like(rho_low)
+            raise ValueError(
+                "SSM input contract requires r_warp features; expected "
+                "r_warp_feat_low or r_warp_feat."
+            )
         else:
             r_warp_low = self._resize_tensor(
                 self._ensure_5d(inputs.r_warp_feat, name="r_warp_feat"), (height_low, width_low)

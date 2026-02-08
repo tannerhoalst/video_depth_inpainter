@@ -78,18 +78,30 @@ def _load_batch(
 ):
     depth_gt_dir = seq_dir / "depth"
     geometry_dir = seq_dir / "geometry"
+    ssm_dir = seq_dir / "ssm"
+    K_path = seq_dir / "K.npy"
+    poses_path = seq_dir / "poses.npy"
     seq = SSMSequence(
         name=seq_dir.name,
         rgb_dir=seq_dir / "image",
         depthpro_dir=seq_dir / "depthpro",
         confidence_dir=seq_dir / "confidence",
-        ssm_dir=seq_dir / "ssm",
+        ssm_dir=ssm_dir if ssm_dir.exists() else None,
         geometry_dir=geometry_dir if geometry_dir.exists() else None,
         depth_gt_dir=depth_gt_dir if depth_gt_dir.exists() else None,
-        K_path=seq_dir / "K.npy",
-        poses_path=seq_dir / "poses.npy",
+        K_path=K_path if K_path.exists() else None,
+        poses_path=poses_path if poses_path.exists() else None,
         prefix="mono",
     )
+    if use_precomputed_ssm:
+        if seq.ssm_dir is None:
+            raise FileNotFoundError(
+                "Determinism check with --use-precomputed-ssm requires seq/ssm to exist."
+            )
+    elif seq.K_path is None or seq.poses_path is None:
+        raise FileNotFoundError(
+            "Determinism check requires K.npy and poses.npy when --use-precomputed-ssm is false."
+        )
     cfg = SSMClipDatasetConfig(
         clip_len=1_000_000,
         stride=1,
@@ -98,8 +110,8 @@ def _load_batch(
         use_precomputed_ssm=use_precomputed_ssm,
         include_depth_gt=False,
         include_masks=False,
-        compute_r_warp=False,
-        compute_f_flicker=False,
+        compute_r_warp=True,
+        compute_f_flicker=True,
         r_warp_lowres_factor=low_res_factor,
         r_warp_downsample=r_warp_downsample,
         r_warp_pool_percentile=r_warp_percentile,

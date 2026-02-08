@@ -573,6 +573,7 @@ def precompute_labels(
                 E_u = np.minimum(E_u, eu_clip_value)
 
             m_prev = None
+            mprev_path: Optional[Path] = None
             if mprev_dir is not None:
                 mprev_path = mprev_dir / f"{prefix}_M_prev_{idx:06d}.npy"
                 if mprev_path.exists():
@@ -584,10 +585,18 @@ def precompute_labels(
                 mc_path = mcovis_dir / f"{prefix}_m_covis_prev_{idx:06d}.npy"
                 if mc_path.exists():
                     covis_base = np.load(mc_path).astype(np.float32)
-                elif idx == 0:
-                    covis_base = np.zeros_like(depth_gt, dtype=np.float32)
                 else:
-                    raise FileNotFoundError(f"Missing covisibility input: {mc_path}")
+                    map_hint = (
+                        str(mprev_path)
+                        if mprev_path is not None
+                        else str(mcovis_dir.parent / "maps" / f"{prefix}_M_prev_{idx:06d}.npy")
+                    )
+                    raise FileNotFoundError(
+                        "Missing covisibility input. Expected one of: "
+                        f"{map_hint} or {mc_path}. "
+                        "Run geometry precompute to materialize M_prev/m_covis_prev for all frames, "
+                        "including frame 0."
+                    )
 
             c_covis, b_covis, d_covis = compute_covis_targets(
                 covis_base,
