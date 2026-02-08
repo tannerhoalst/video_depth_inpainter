@@ -21,8 +21,9 @@ from ssm.losses import compute_supervised_losses, loss_edge_static, loss_flicker
 from ssm.manifest import load_manifest_entries, load_train_sequences
 from ssm.streaming_common import (
     apply_keyframe_anchoring,
+    compute_scene_cut_boundaries,
     decay_streaming_state,
-    iter_time_segments,
+    next_boundary,
     validate_state_controls,
 )
 from ssm.training import (
@@ -642,14 +643,42 @@ def _evaluate_temporal_stability_mc(
                 chunk_len = (
                     runtime_cfg.streaming_chunk_len if runtime_cfg.streaming_chunk_len > 0 else time
                 )
-                for chunk_start, chunk_end, global_end in iter_time_segments(
+                scene_cut_boundaries = _scene_cut_boundaries_for_batch(
+                    batch,
                     start_idx=start_idx,
-                    time=time,
-                    chunk_len=chunk_len,
-                    state_decay_interval=int(runtime_cfg.state_decay_interval),
-                    state_reset_interval=int(runtime_cfg.state_reset_interval),
-                    keyframe_interval=int(runtime_cfg.keyframe_interval),
-                ):
+                    rho_threshold=float(runtime_cfg.scene_cut_rho_threshold),
+                    luma_threshold=float(runtime_cfg.scene_cut_luma_threshold),
+                )
+                scene_cut_ptr = 0
+                chunk_start = 0
+                while chunk_start < time:
+                    global_start = start_idx + chunk_start
+                    global_end = min(start_idx + time, global_start + chunk_len)
+                    global_end = next_boundary(
+                        global_start,
+                        global_end,
+                        int(runtime_cfg.state_decay_interval),
+                    )
+                    global_end = next_boundary(
+                        global_start,
+                        global_end,
+                        int(runtime_cfg.state_reset_interval),
+                    )
+                    global_end = next_boundary(
+                        global_start,
+                        global_end,
+                        int(runtime_cfg.keyframe_interval),
+                    )
+                    while (
+                        scene_cut_ptr < len(scene_cut_boundaries)
+                        and scene_cut_boundaries[scene_cut_ptr] <= global_start
+                    ):
+                        scene_cut_ptr += 1
+                    if scene_cut_ptr < len(scene_cut_boundaries):
+                        cut_boundary = int(scene_cut_boundaries[scene_cut_ptr])
+                        if cut_boundary < global_end:
+                            global_end = cut_boundary
+                    chunk_end = global_end - start_idx
                     chunk = _slice_batch_time(batch, chunk_start, chunk_end)
                     chunk_start_idx = start_idx + chunk_start
                     inputs = build_inputs_from_batch(chunk)
@@ -688,85 +717,100 @@ def _evaluate_temporal_stability_mc(
                     poses = chunk.get("poses")
                     K = chunk.get("K")
                     if depth_gt is None or poses is None or K is None:
-                        prev_rho = rho_pred[:, -1]
-                        prev_depth = None if depth_gt is None else depth_gt[:, -1]
-                        prev_pose = poses[:, -1] if poses is not None else None
-                    else:
-                        if depth_gt.dim() == 5:
-                            depth_gt = depth_gt[:, :, 0]
-                        if K.dim() == 2:
-                            K = K.unsqueeze(0).expand(rho_pred.shape[0], -1, -1)
+                        raise ValueError(
+                            "temporal_stability_mc validation requires depth_gt, poses, and K "
+                            f"for every chunk (sequence={seq.name}, start={chunk_start_idx})."
+                        )
+                    m_covis_prev = chunk.get("m_covis_prev")
+                    if m_covis_prev is None:
+                        raise ValueError(
+                            "temporal_stability_mc validation requires m_covis_prev "
+                            f"(sequence={seq.name}, start={chunk_start_idx})."
+                        )
+                    if depth_gt.dim() == 5:
+                        depth_gt = depth_gt[:, :, 0]
+                    if K.dim() == 2:
+                        K = K.unsqueeze(0).expand(rho_pred.shape[0], -1, -1)
 
-                        mask = chunk.get("m_gt")
-                        if mask is not None and mask.dim() == 5:
-                            mask = mask[:, :, 0]
-                        m_covis_prev = chunk.get("m_covis_prev")
-                        if m_covis_prev is not None and m_covis_prev.dim() == 5:
-                            m_covis_prev = m_covis_prev[:, :, 0]
+                    mask = chunk.get("m_gt")
+                    if mask is not None and mask.dim() == 5:
+                        mask = mask[:, :, 0]
+                    if m_covis_prev.dim() == 5:
+                        m_covis_prev = m_covis_prev[:, :, 0]
 
-                        if (
-                            prev_rho is not None
-                            and prev_depth is not None
-                            and prev_pose is not None
-                        ):
-                            mask0 = mask[:, 0] if mask is not None else None
-                            covis0 = m_covis_prev[:, 0] if m_covis_prev is not None else None
-                            num, den = _mc_metric_terms(
-                                prev_rho=prev_rho,
-                                curr_rho=rho_pred[:, 0],
-                                prev_depth=prev_depth,
-                                prev_pose=prev_pose,
-                                curr_pose=poses[:, 0],
-                                K=K,
-                                mask=mask0,
-                                covis=covis0,
-                            )
-                            seq_num += num
-                            seq_den += den
+                    if (
+                        prev_rho is not None
+                        and prev_depth is not None
+                        and prev_pose is not None
+                    ):
+                        mask0 = mask[:, 0] if mask is not None else None
+                        covis0 = m_covis_prev[:, 0]
+                        num, den = _mc_metric_terms(
+                            prev_rho=prev_rho,
+                            curr_rho=rho_pred[:, 0],
+                            prev_depth=prev_depth,
+                            prev_pose=prev_pose,
+                            curr_pose=poses[:, 0],
+                            K=K,
+                            mask=mask0,
+                            covis=covis0,
+                        )
+                        seq_num += num
+                        seq_den += den
 
-                        for t in range(1, rho_pred.shape[1]):
-                            mask_t = mask[:, t] if mask is not None else None
-                            covis_t = m_covis_prev[:, t] if m_covis_prev is not None else None
-                            num, den = _mc_metric_terms(
-                                prev_rho=rho_pred[:, t - 1],
-                                curr_rho=rho_pred[:, t],
-                                prev_depth=depth_gt[:, t - 1],
-                                prev_pose=poses[:, t - 1],
-                                curr_pose=poses[:, t],
-                                K=K,
-                                mask=mask_t,
-                                covis=covis_t,
-                            )
-                            seq_num += num
-                            seq_den += den
+                    for t in range(1, rho_pred.shape[1]):
+                        mask_t = mask[:, t] if mask is not None else None
+                        covis_t = m_covis_prev[:, t]
+                        num, den = _mc_metric_terms(
+                            prev_rho=rho_pred[:, t - 1],
+                            curr_rho=rho_pred[:, t],
+                            prev_depth=depth_gt[:, t - 1],
+                            prev_pose=poses[:, t - 1],
+                            curr_pose=poses[:, t],
+                            K=K,
+                            mask=mask_t,
+                            covis=covis_t,
+                        )
+                        seq_num += num
+                        seq_den += den
 
-                        prev_rho = rho_pred[:, -1]
-                        prev_depth = depth_gt[:, -1]
-                        prev_pose = poses[:, -1]
+                    prev_rho = rho_pred[:, -1]
+                    prev_depth = depth_gt[:, -1]
+                    prev_pose = poses[:, -1]
 
                     hit_reset = (
                         runtime_cfg.state_reset_interval > 0
                         and global_end % runtime_cfg.state_reset_interval == 0
+                    )
+                    hit_scene_cut = (
+                        scene_cut_ptr < len(scene_cut_boundaries)
+                        and global_end == scene_cut_boundaries[scene_cut_ptr]
                     )
                     hit_keyframe = (
                         runtime_cfg.state_reset_on_keyframe
                         and runtime_cfg.keyframe_interval > 0
                         and global_end % runtime_cfg.keyframe_interval == 0
                     )
-                    if hit_reset or hit_keyframe:
+                    if hit_reset or hit_keyframe or hit_scene_cut:
                         state = None
+                        if hit_scene_cut:
+                            scene_cut_ptr += 1
                     elif (
                         runtime_cfg.state_decay_interval > 0
                         and global_end % runtime_cfg.state_decay_interval == 0
                     ):
                         decay_streaming_state(state, runtime_cfg.state_decay)
+                    chunk_start = chunk_end
 
             if seq_den > 0.0:
                 seq_scores.append(seq_num / seq_den)
                 seq_weights.append(float(dataset.n_frames))
 
     if not seq_scores:
-        return None
+        raise ValueError(
+            "temporal_stability_mc validation produced no valid measurements. "
+            "Check that validation manifests include depth_gt, poses, intrinsics, and m_covis_prev."
+        )
     weight_total = max(sum(seq_weights), 1e-8)
     return sum(score * weight for score, weight in zip(seq_scores, seq_weights)) / weight_total
 
@@ -835,6 +879,39 @@ def _as_bt_hw(x: Optional[torch.Tensor], *, name: str) -> Optional[torch.Tensor]
     if x.dim() == 5 and x.shape[2] == 1:
         return x[:, :, 0]
     raise ValueError(f"{name} must be shaped (B,T,H,W) or (B,T,1,H,W), got {tuple(x.shape)}.")
+
+
+def _resolve_batch_luma(batch: Dict[str, torch.Tensor]) -> Optional[torch.Tensor]:
+    luma = batch.get("luma")
+    if luma is not None:
+        return _as_bt_hw(luma, name="luma")
+    rgb = batch.get("rgb")
+    if rgb is None:
+        return None
+    if rgb.dim() != 5 or rgb.shape[2] != 3:
+        raise ValueError(f"rgb must be shaped (B,T,3,H,W), got {tuple(rgb.shape)}.")
+    rgb_f = rgb.float()
+    return 0.2989 * rgb_f[:, :, 0] + 0.5870 * rgb_f[:, :, 1] + 0.1140 * rgb_f[:, :, 2]
+
+
+def _scene_cut_boundaries_for_batch(
+    batch: Dict[str, torch.Tensor],
+    *,
+    start_idx: int,
+    rho_threshold: float,
+    luma_threshold: float,
+) -> List[int]:
+    rho_pro = _as_bt_hw(batch.get("rho_pro"), name="rho_pro")
+    if rho_pro is None:
+        raise ValueError("Batch is missing required rho_pro.")
+    luma = _resolve_batch_luma(batch) if luma_threshold > 0.0 else None
+    return compute_scene_cut_boundaries(
+        rho_pro=rho_pro,
+        luma=luma,
+        rho_threshold=rho_threshold,
+        luma_threshold=luma_threshold,
+        base_frame_idx=start_idx,
+    )
 
 
 def _pair_from_prev_curr(prev: torch.Tensor, curr: torch.Tensor) -> torch.Tensor:
@@ -1016,14 +1093,30 @@ def _forward_streaming_train_chunks(
     rho_chunks: List[torch.Tensor] = []
     delta_chunks: List[torch.Tensor] = []
     time = int(batch["rho_pro"].shape[1])
-    for start, end, global_end in iter_time_segments(
+    scene_cut_boundaries = _scene_cut_boundaries_for_batch(
+        batch,
         start_idx=start_idx,
-        time=time,
-        chunk_len=chunk_len,
-        state_decay_interval=state_decay_interval,
-        state_reset_interval=state_reset_interval,
-        keyframe_interval=int(runtime_cfg.keyframe_interval),
-    ):
+        rho_threshold=float(runtime_cfg.scene_cut_rho_threshold),
+        luma_threshold=float(runtime_cfg.scene_cut_luma_threshold),
+    )
+    scene_cut_ptr = 0
+    start = 0
+    while start < time:
+        global_start = start_idx + start
+        global_end = min(start_idx + time, global_start + chunk_len)
+        global_end = next_boundary(global_start, global_end, state_decay_interval)
+        global_end = next_boundary(global_start, global_end, state_reset_interval)
+        global_end = next_boundary(global_start, global_end, int(runtime_cfg.keyframe_interval))
+        while (
+            scene_cut_ptr < len(scene_cut_boundaries)
+            and scene_cut_boundaries[scene_cut_ptr] <= global_start
+        ):
+            scene_cut_ptr += 1
+        if scene_cut_ptr < len(scene_cut_boundaries):
+            cut_boundary = int(scene_cut_boundaries[scene_cut_ptr])
+            if cut_boundary < global_end:
+                global_end = cut_boundary
+        end = global_end - start_idx
         chunk = _slice_batch_time(batch, start, end)
         with autocast_ctx:
             inputs = build_inputs_from_batch(chunk)
@@ -1056,19 +1149,28 @@ def _forward_streaming_train_chunks(
             delta_chunks.append(out.delta_rho_up)
 
         hit_reset = state_reset_interval > 0 and global_end % state_reset_interval == 0
+        hit_scene_cut = (
+            scene_cut_ptr < len(scene_cut_boundaries)
+            and global_end == scene_cut_boundaries[scene_cut_ptr]
+        )
         hit_keyframe = (
             runtime_cfg.state_reset_on_keyframe
             and runtime_cfg.keyframe_interval > 0
             and global_end % runtime_cfg.keyframe_interval == 0
         )
         hit_decay = state_decay_interval > 0 and global_end % state_decay_interval == 0
-        should_detach = detach_state_between_chunks or hit_reset or hit_keyframe or hit_decay
+        should_detach = (
+            detach_state_between_chunks or hit_reset or hit_keyframe or hit_scene_cut or hit_decay
+        )
         if should_detach:
             state = _detach_state(state)
-        if hit_reset or hit_keyframe:
+        if hit_reset or hit_keyframe or hit_scene_cut:
             state = None
+            if hit_scene_cut:
+                scene_cut_ptr += 1
         elif hit_decay:
             decay_streaming_state(state, state_decay)
+        start = end
 
     return rho_chunks, delta_chunks, state
 

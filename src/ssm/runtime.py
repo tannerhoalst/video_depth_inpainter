@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import Any, List, Optional, Sequence, Tuple
+from typing import Any, Optional, Sequence, Tuple
 
 import torch
 from torch import Tensor
@@ -10,6 +10,7 @@ from torch import Tensor
 from .model import SSMInputs, SSMRefiner
 from .streaming_common import (
     apply_keyframe_anchoring,
+    compute_scene_cut_boundaries,
     decay_streaming_state,
     next_boundary,
     validate_state_controls,
@@ -69,9 +70,15 @@ def _init_streaming_state(
     return model.init_ssm_state(batch_size, low_res_shape, device=device, dtype=dtype)
 
 
-def _flatten_temporal_input(x: Tensor) -> Tensor:
+def _flatten_temporal_input(name: str, x: Tensor) -> Tensor:
     if x.dim() == 5:
+        if x.shape[2] != 1:
+            raise ValueError(
+                f"{name} must have exactly one channel when 5D, got shape {tuple(x.shape)}."
+            )
         return x[:, :, 0]
+    if x.dim() != 4:
+        raise ValueError(f"{name} must be shaped (B,T,H,W) or (B,T,1,H,W); got {tuple(x.shape)}.")
     return x
 
 
@@ -83,12 +90,12 @@ def _validate_time_axis(name: str, x: Tensor, expected_time: int) -> None:
 
 
 def _resolve_conf_covis_sharp_for_gating(inputs: SSMInputs) -> Tensor:
-    return _flatten_temporal_input(inputs.conf_covis_sharp)
+    return _flatten_temporal_input("conf_covis_sharp", inputs.conf_covis_sharp)
 
 
 def _resolve_luma_for_scene_cut(inputs: SSMInputs) -> Optional[Tensor]:
     if inputs.luma is not None:
-        return _flatten_temporal_input(inputs.luma)
+        return _flatten_temporal_input("luma", inputs.luma)
     if inputs.rgb is None:
         return None
     rgb = inputs.rgb
@@ -97,46 +104,6 @@ def _resolve_luma_for_scene_cut(inputs: SSMInputs) -> Optional[Tensor]:
     rgb = rgb.to(dtype=torch.float32)
     luma = 0.2989 * rgb[:, :, 0] + 0.5870 * rgb[:, :, 1] + 0.1140 * rgb[:, :, 2]
     return luma
-
-
-def _compute_scene_cut_boundaries(
-    *,
-    inputs: SSMInputs,
-    cfg: SSMRuntimeConfig,
-    base_frame_idx: int,
-    time: int,
-    rho_pro: Tensor,
-) -> List[int]:
-    rho_threshold = float(cfg.scene_cut_rho_threshold)
-    luma_threshold = float(cfg.scene_cut_luma_threshold)
-    if rho_threshold < 0.0:
-        raise ValueError(f"scene_cut_rho_threshold must be >= 0, got {rho_threshold}.")
-    if luma_threshold < 0.0:
-        raise ValueError(f"scene_cut_luma_threshold must be >= 0, got {luma_threshold}.")
-    if time < 2 or (rho_threshold <= 0.0 and luma_threshold <= 0.0):
-        return []
-
-    cut_mask = torch.zeros((time - 1,), dtype=torch.bool, device=rho_pro.device)
-    if rho_threshold > 0.0:
-        rho_delta = (rho_pro[:, 1:] - rho_pro[:, :-1]).abs().mean(dim=(0, 2, 3))
-        cut_mask |= rho_delta > rho_threshold
-
-    if luma_threshold > 0.0:
-        luma = _resolve_luma_for_scene_cut(inputs)
-        if luma is None:
-            raise ValueError(
-                "scene_cut_luma_threshold > 0 requires luma or rgb in SSMInputs; "
-                "received neither."
-            )
-        luma = _flatten_temporal_input(luma).to(device=rho_pro.device, dtype=rho_pro.dtype)
-        _validate_time_axis("luma", luma, time)
-        luma_delta = (luma[:, 1:] - luma[:, :-1]).abs().mean(dim=(0, 2, 3))
-        cut_mask |= luma_delta > luma_threshold
-
-    if not bool(cut_mask.any()):
-        return []
-    cut_steps = (torch.nonzero(cut_mask, as_tuple=False).flatten() + 1).tolist()
-    return [base_frame_idx + int(step) for step in cut_steps]
 
 
 def refine_sequence_streaming(
@@ -159,7 +126,7 @@ def refine_sequence_streaming(
     was_training = model.training
     model.eval()
     try:
-        rho_pro = _flatten_temporal_input(inputs.rho_pro)
+        rho_pro = _flatten_temporal_input("rho_pro", inputs.rho_pro)
         time = rho_pro.shape[1]
         if ssm_state is None:
             ssm_state = _init_streaming_state(
@@ -174,11 +141,11 @@ def refine_sequence_streaming(
         conf_covis_sharp = _resolve_conf_covis_sharp_for_gating(inputs)
         _validate_time_axis("conf_covis_sharp", conf_covis_sharp, time)
         if c_final is None:
-            conf_depth = _flatten_temporal_input(inputs.conf_depth)
+            conf_depth = _flatten_temporal_input("conf_depth", inputs.conf_depth)
             _validate_time_axis("conf_depth", conf_depth, time)
             c_final = conf_depth * conf_covis_sharp
         else:
-            c_final = _flatten_temporal_input(c_final)
+            c_final = _flatten_temporal_input("c_final", c_final)
             _validate_time_axis("c_final", c_final, time)
         c_final = torch.clamp(c_final, 0.0, 1.0)
         if model.config.c_final_floor > 0.0:
@@ -188,12 +155,16 @@ def refine_sequence_streaming(
         outputs = []
         chunk_len = cfg.streaming_chunk_len if cfg.streaming_chunk_len > 0 else time
         base_frame_idx = int(start_frame_idx)
-        scene_cut_boundaries = _compute_scene_cut_boundaries(
-            inputs=inputs,
-            cfg=cfg,
-            base_frame_idx=base_frame_idx,
-            time=time,
+        luma_for_cut = _resolve_luma_for_scene_cut(inputs)
+        if luma_for_cut is not None:
+            luma_for_cut = luma_for_cut.to(device=rho_pro.device, dtype=rho_pro.dtype)
+            _validate_time_axis("luma", luma_for_cut, time)
+        scene_cut_boundaries = compute_scene_cut_boundaries(
             rho_pro=rho_pro,
+            luma=luma_for_cut,
+            rho_threshold=float(cfg.scene_cut_rho_threshold),
+            luma_threshold=float(cfg.scene_cut_luma_threshold),
+            base_frame_idx=base_frame_idx,
         )
         scene_cut_ptr = 0
         with torch.no_grad():

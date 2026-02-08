@@ -411,7 +411,19 @@ class SSMClipDataset(Dataset):
             e_u_t,
         )
 
-        if (
+        # Strict `pred` contract: consume precomputed c_covis_sharp directly to avoid
+        # train/eval/runtime beta drift unless we intentionally recalibrate at runtime.
+        if self._is_pred_conf_subdir and self.runtime_conf_calibration is None:
+            if c_covis_sharp_pre is None:
+                expected = (
+                    self.conf_dir / f"{self.cfg.confidence_prefix}_c_covis_sharp_{idx:06d}.npy"
+                )
+                raise FileNotFoundError(
+                    "Missing confidence map required by strict SSM pred schema: "
+                    f"{expected}"
+                )
+            c_covis_sharp_t = _to_tensor(c_covis_sharp_pre).float()
+        elif (
             self.cfg.prefer_precomputed_covis_sharp
             and c_covis_sharp_pre is not None
             and self.runtime_conf_calibration is None
@@ -483,12 +495,14 @@ class SSMClipDataset(Dataset):
         return _to_tensor(arr)
 
     def _resolve_ssm_dir(self, seq: SSMSequence) -> Optional[Path]:
-        if seq.ssm_dir and seq.ssm_dir.exists():
-            return seq.ssm_dir
-        inferred = seq.depthpro_dir.parent / "ssm"
-        if inferred.exists():
-            return inferred
-        return None
+        if seq.ssm_dir is None:
+            raise FileNotFoundError(
+                "use_precomputed_ssm=True requires an explicit sequence ssm_dir; "
+                "implicit depthpro/../ssm inference is disabled."
+            )
+        if not seq.ssm_dir.exists():
+            raise FileNotFoundError(f"Configured ssm_dir does not exist: {seq.ssm_dir}")
+        return seq.ssm_dir
 
     def _load_ssm(self, name: str, idx: int) -> Optional[torch.Tensor]:
         if self.ssm_dir is None:

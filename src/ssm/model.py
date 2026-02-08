@@ -451,7 +451,7 @@ class SSMRefiner(nn.Module):
         if inference_params is not None and (return_state or ssm_state is not None):
             raise ValueError("inference_params is mutually exclusive with ssm_state/return_state.")
         x_low, pack = self._pack_inputs(inputs)
-        rho_full = self._ensure_5d(inputs.rho_pro)
+        rho_full = self._ensure_5d(inputs.rho_pro, name="rho_pro")
         _, _, _, height, width = rho_full.shape
         bsz, time, _, height_low, width_low = x_low.shape
 
@@ -522,8 +522,8 @@ class SSMRefiner(nn.Module):
         rho_source = inputs.rho_pro
         if rho_source.dim() == 5:
             rho_source = rho_source[:, :, 0]
-        conf_depth_full = self._ensure_5d(inputs.conf_depth)
-        conf_covis_sharp_full = self._ensure_5d(inputs.conf_covis_sharp)
+        conf_depth_full = self._ensure_5d(inputs.conf_depth, name="conf_depth")
+        conf_covis_sharp_full = self._ensure_5d(inputs.conf_covis_sharp, name="conf_covis_sharp")
         c_final = torch.clamp(conf_depth_full * conf_covis_sharp_full, 0.0, 1.0)
         if self.config.c_final_floor > 0.0:
             c_floor = max(0.0, min(1.0, float(self.config.c_final_floor)))
@@ -547,12 +547,14 @@ class SSMRefiner(nn.Module):
         return self.forward(inputs, ssm_state=state, return_state=True)
 
     def _pack_inputs(self, inputs: SSMInputs) -> Tuple[torch.Tensor, dict]:
-        rho_pro = self._ensure_5d(inputs.rho_pro)
-        conf_depth = self._ensure_5d(inputs.conf_depth)
-        conf_covis_sharp = self._ensure_5d(inputs.conf_covis_sharp)
-        b_covis = self._ensure_5d(inputs.b_covis) if inputs.b_covis is not None else None
-        err_u = self._ensure_5d(inputs.err_u)
-        f_flicker = self._ensure_5d(inputs.f_flicker)
+        rho_pro = self._ensure_5d(inputs.rho_pro, name="rho_pro")
+        conf_depth = self._ensure_5d(inputs.conf_depth, name="conf_depth")
+        conf_covis_sharp = self._ensure_5d(inputs.conf_covis_sharp, name="conf_covis_sharp")
+        b_covis = (
+            self._ensure_5d(inputs.b_covis, name="b_covis") if inputs.b_covis is not None else None
+        )
+        err_u = self._ensure_5d(inputs.err_u, name="err_u")
+        f_flicker = self._ensure_5d(inputs.f_flicker, name="f_flicker")
 
         bsz, time, _, height, width = rho_pro.shape
         height_low = max(1, math.ceil(height / self.config.low_res_factor))
@@ -581,14 +583,14 @@ class SSMRefiner(nn.Module):
         f_flicker_low = self._normalize_clip(f_flicker_low, self.config.flicker_clip)
 
         if inputs.r_warp_feat_low is not None:
-            r_warp_low = self._ensure_5d(inputs.r_warp_feat_low)
+            r_warp_low = self._ensure_5d(inputs.r_warp_feat_low, name="r_warp_feat_low")
             if (r_warp_low.shape[-2], r_warp_low.shape[-1]) != (height_low, width_low):
                 r_warp_low = self._resize_tensor(r_warp_low, (height_low, width_low))
         elif inputs.r_warp_feat is None:
             r_warp_low = torch.zeros_like(rho_low)
         else:
             r_warp_low = self._resize_tensor(
-                self._ensure_5d(inputs.r_warp_feat), (height_low, width_low)
+                self._ensure_5d(inputs.r_warp_feat, name="r_warp_feat"), (height_low, width_low)
             )
 
         luma_full = self._build_luma_full(inputs, height, width)
@@ -602,7 +604,7 @@ class SSMRefiner(nn.Module):
         if inputs.luma_grad is None:
             g_y_low = self._grad_mag(luma_low)
         else:
-            g_y_full = self._ensure_5d(inputs.luma_grad)
+            g_y_full = self._ensure_5d(inputs.luma_grad, name="luma_grad")
             g_y_low = self._resize_tensor(g_y_full, (height_low, width_low))
 
         x_low = torch.cat(
@@ -629,7 +631,7 @@ class SSMRefiner(nn.Module):
 
     def _build_luma_full(self, inputs: SSMInputs, height: int, width: int) -> torch.Tensor:
         if inputs.luma is not None:
-            return self._ensure_5d(inputs.luma)
+            return self._ensure_5d(inputs.luma, name="luma")
         if inputs.rgb is None:
             raise ValueError("Either luma or rgb must be provided to build the input pack.")
         rgb = inputs.rgb
@@ -650,12 +652,23 @@ class SSMRefiner(nn.Module):
         return torch.clamp(x / clip_value, 0.0, 1.0)
 
     @staticmethod
-    def _ensure_5d(x: torch.Tensor) -> torch.Tensor:
+    def _ensure_5d(
+        x: torch.Tensor,
+        *,
+        name: str,
+        expected_channels: int = 1,
+    ) -> torch.Tensor:
         if x.dim() == 4:
             return x.unsqueeze(2)
         if x.dim() == 5:
+            if x.shape[2] != expected_channels:
+                raise ValueError(
+                    f"{name} must have {expected_channels} channel(s), got shape {tuple(x.shape)}."
+                )
             return x
-        raise ValueError("Expected tensor shaped (B, T, H, W) or (B, T, C, H, W).")
+        raise ValueError(
+            f"{name} must be shaped (B,T,H,W) or (B,T,C,H,W), got {tuple(x.shape)}."
+        )
 
     @staticmethod
     def _resize_tensor(x: torch.Tensor, size: Tuple[int, int]) -> torch.Tensor:

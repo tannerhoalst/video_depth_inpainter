@@ -5,8 +5,10 @@ import sys
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 
+import numpy as np
 import pytest
 import torch
+from PIL import Image
 from ssm.losses import SSMLossConfig
 from ssm.metrics import compute_metrics, drift_metric
 from ssm.runtime import SSMRuntimeConfig
@@ -180,6 +182,66 @@ def test_train_chunk_rollout_matches_full_grad_when_detach_disabled() -> None:
     assert grad_chunk_detached != pytest.approx(grad_full, rel=1e-4, abs=1e-4)
 
 
+def test_train_streaming_chunks_reset_state_on_scene_cut_threshold() -> None:
+    class _StateAccumulator(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.config = SimpleNamespace(c_final_floor=0.0)
+
+        def forward_streaming(self, inputs: SSMInputs, state):
+            rho = inputs.rho_pro
+            if state is None:
+                state = torch.zeros(
+                    (rho.shape[0], 1, rho.shape[2], rho.shape[3]),
+                    device=rho.device,
+                )
+            state_val = state
+            outs = []
+            for _ in range(rho.shape[1]):
+                state_val = state_val + 1.0
+                outs.append(state_val[:, 0])
+            rho_out = torch.stack(outs, dim=1)
+            delta = torch.zeros_like(rho_out).unsqueeze(2)
+            return SimpleNamespace(rho_final=rho_out, delta_rho_up=delta), state_val
+
+    rho = (
+        torch.tensor([0.0, 0.0, 10.0, 10.0], dtype=torch.float32)
+        .view(1, 4, 1, 1)
+        .expand(1, 4, 2, 2)
+    )
+    zeros = torch.zeros_like(rho)
+    batch = {
+        "rho_pro": rho,
+        "conf_depth": zeros,
+        "conf_covis_sharp": zeros,
+        "err_u": zeros,
+        "f_flicker": zeros,
+    }
+    runtime_cfg = SSMRuntimeConfig(
+        keyframe_interval=0,
+        state_reset_on_keyframe=False,
+        scene_cut_rho_threshold=1.0,
+        scene_cut_luma_threshold=0.0,
+    )
+    model = _StateAccumulator()
+    rho_chunks, _, _ = _TRAIN_SCRIPT._forward_streaming_train_chunks(  # noqa: SLF001
+        model=model,
+        batch=batch,
+        state=None,
+        start_idx=0,
+        chunk_len=4,
+        runtime_cfg=runtime_cfg,
+        state_decay=0.0,
+        state_decay_interval=0,
+        state_reset_interval=0,
+        detach_state_between_chunks=False,
+        autocast_ctx=contextlib.nullcontext(),
+    )
+    rho_out = torch.cat(rho_chunks, dim=1)
+    expected = torch.tensor([1.0, 2.0, 1.0, 2.0]).view(1, 4, 1, 1).expand_as(rho_out)
+    torch.testing.assert_close(rho_out, expected, rtol=0.0, atol=0.0)
+
+
 def test_train_boundary_temporal_losses_cover_window_edges() -> None:
     cfg = SSMLossConfig(
         lambda_temp=1.0,
@@ -334,6 +396,122 @@ def test_benchmark_manual_streaming_requires_luma_or_rgb_for_luma_scene_cut() ->
             cfg,
             train_mode=False,
         )
+
+
+def test_eval_streaming_resets_state_on_scene_cut_threshold(tmp_path: Path) -> None:
+    (tmp_path / "image").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "depthpro" / "invdepth").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "confidence" / "labels").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "confidence" / "meta").mkdir(parents=True, exist_ok=True)
+
+    for idx, rho in enumerate((0.0, 0.0, 10.0, 10.0)):
+        Image.fromarray(np.zeros((4, 4, 3), dtype=np.uint8)).save(
+            tmp_path / "image" / f"{idx:06d}.png"
+        )
+        np.save(
+            tmp_path / "depthpro" / "invdepth" / f"mono_invdepth_{idx:06d}.npy",
+            np.full((4, 4), rho, dtype=np.float32),
+        )
+        np.save(
+            tmp_path / "confidence" / "labels" / f"mono_c_depth_{idx:06d}.npy",
+            np.ones((4, 4), dtype=np.float32),
+        )
+        np.save(
+            tmp_path / "confidence" / "labels" / f"mono_c_covis_{idx:06d}.npy",
+            np.ones((4, 4), dtype=np.float32),
+        )
+        np.save(
+            tmp_path / "confidence" / "labels" / f"mono_b_covis_{idx:06d}.npy",
+            np.zeros((4, 4), dtype=np.float32),
+        )
+        np.save(
+            tmp_path / "confidence" / "labels" / f"mono_e_u_{idx:06d}.npy",
+            np.zeros((4, 4), dtype=np.float32),
+        )
+    np.save(
+        tmp_path / "confidence" / "meta" / "mono_u_scale.npy",
+        np.array([1.0], dtype=np.float32),
+    )
+
+    seq = _EVAL_SCRIPT.SSMSequence(  # noqa: SLF001
+        name="seq0",
+        rgb_dir=tmp_path / "image",
+        depthpro_dir=tmp_path / "depthpro",
+        confidence_dir=tmp_path / "confidence",
+        prefix="mono",
+    )
+
+    class _StateAccumulatorModel:
+        def __init__(self) -> None:
+            self.config = SimpleNamespace(low_res_factor=1, c_final_floor=0.0)
+            self.training = False
+            self.init_calls = 0
+
+        def eval(self) -> "_StateAccumulatorModel":
+            self.training = False
+            return self
+
+        def init_ssm_state(
+            self,
+            batch_size: int,
+            low_res_shape: tuple[int, int],
+            *,
+            device: torch.device,
+            dtype: torch.dtype,
+        ) -> list[torch.Tensor]:
+            self.init_calls += 1
+            h, w = low_res_shape
+            return [torch.zeros((batch_size, 1, h, w), device=device, dtype=dtype)]
+
+        def forward_streaming(
+            self,
+            inputs: SSMInputs,
+            state: list[torch.Tensor],
+        ) -> tuple[SimpleNamespace, list[torch.Tensor]]:
+            state_val = state[0]
+            outs = []
+            for _ in range(inputs.rho_pro.shape[1]):
+                state_val = state_val + 1.0
+                outs.append(state_val[:, 0])
+            return SimpleNamespace(rho_final=torch.stack(outs, dim=1)), [state_val]
+
+    args = SimpleNamespace(
+        use_precomputed_ssm=False,
+        confidence_subdir="labels",
+        confidence_prefix="mono",
+        confidence_calibration=None,
+        calibrate_pred_eu=False,
+        covis_sharp_beta=0.5,
+        prefer_precomputed_covis_sharp=False,
+        r_warp_downsample="bilinear",
+        r_warp_percentile=0.9,
+        r_warp_multiscale_pool="max_pool",
+        keyframe_interval=0,
+        keyframe_weight=0.8,
+        use_keyframe_weight_floor=False,
+        state_reset_on_keyframe=False,
+        state_decay=0.0,
+        state_decay_interval=0,
+        state_reset_interval=0,
+        scene_cut_rho_threshold=1.0,
+        scene_cut_luma_threshold=0.0,
+        streaming_chunk_len=4,
+        curves_out=None,
+        ema_alpha=0.0,
+    )
+
+    model = _StateAccumulatorModel()
+    payload, frames = _EVAL_SCRIPT._evaluate_sequence_streaming(  # noqa: SLF001
+        seq=seq,
+        args=args,
+        device=torch.device("cpu"),
+        model=model,
+        model_cfg=SSMRefinerConfig(low_res_factor=1, c_final_floor=0.0),
+        micro_desc="test",
+    )
+    assert frames == 4
+    assert payload["frames"] == 4
+    assert model.init_calls == 2
 
 
 def test_train_restore_checkpoint_rejects_param_mismatch(tmp_path: Path) -> None:

@@ -124,7 +124,7 @@ def _luma_from_rgb(rgb: Tensor) -> Tensor:
     return 0.2989 * r + 0.5870 * g + 0.1140 * b
 
 
-def _strip_channel(x: Optional[Tensor]) -> Optional[Tensor]:
+def _strip_channel(x: Optional[Tensor], *, name: str = "tensor") -> Optional[Tensor]:
     if x is None:
         return None
     if x.ndim == 5 and x.shape[2] == 1:
@@ -132,14 +132,18 @@ def _strip_channel(x: Optional[Tensor]) -> Optional[Tensor]:
     if x.ndim == 4:
         return x
     if x.ndim == 5:
-        return x[:, :, 0]
-    raise ValueError("Expected tensor shaped (B,T,H,W) or (B,T,1,H,W).")
+        raise ValueError(
+            f"{name} must have exactly one channel when 5D, got shape {tuple(x.shape)}."
+        )
+    raise ValueError(
+        f"{name} must be shaped (B,T,H,W) or (B,T,1,H,W), got {tuple(x.shape)}."
+    )
 
 
 def _upsample_weight(x: Optional[Tensor], size: Tuple[int, int]) -> Optional[Tensor]:
     if x is None:
         return None
-    x = _strip_channel(x)
+    x = _strip_channel(x, name="weight")
     if x is None:
         return None
     height, width = size
@@ -156,7 +160,7 @@ def _warp_weight_from_r_warp(
 ) -> Optional[Tensor]:
     if r_warp_raw_low is None:
         return None
-    r_warp = _strip_channel(r_warp_raw_low)
+    r_warp = _strip_channel(r_warp_raw_low, name="r_warp_raw_low")
     if r_warp is None:
         return None
     weight_low = torch.exp(-r_warp / max(tau, 1e-6))
@@ -166,7 +170,7 @@ def _warp_weight_from_r_warp(
 def _normalize_err_u(err_u: Optional[Tensor], u_scale: Optional[Tensor]) -> Optional[Tensor]:
     if err_u is None:
         return None
-    err = _strip_channel(err_u)
+    err = _strip_channel(err_u, name="err_u")
     if err is None:
         return None
     if u_scale is None:
@@ -378,12 +382,12 @@ def loss_edge_align(
         delta = delta_rho_up
     g_delta = _grad_mag(delta)
     if d_covis is not None:
-        d_map = _strip_channel(d_covis)
+        d_map = _strip_channel(d_covis, name="d_covis")
         if d_map is None:
             raise ValueError("d_covis is invalid.")
         m_flat = (d_map > cfg.flat_tau).float()
     elif b_covis is not None:
-        b_map = _strip_channel(b_covis)
+        b_map = _strip_channel(b_covis, name="b_covis")
         if b_map is None:
             raise ValueError("b_covis is invalid.")
         m_flat = (b_map < cfg.flat_tau).float()
@@ -416,7 +420,7 @@ def loss_edge_static(
     if r_warp_weight is not None:
         weight = weight * r_warp_weight[:, 1:]
     if b_covis is not None:
-        b_map = _strip_channel(b_covis)
+        b_map = _strip_channel(b_covis, name="b_covis")
         if b_map is not None:
             weight = weight * torch.clamp(1.0 - cfg.beta * b_map[:, 1:], 0.0, 1.0)
 
@@ -445,14 +449,14 @@ def loss_flicker_mc(
     if r_warp_weight is not None:
         weight = weight * r_warp_weight[:, 1:]
     if b_covis is not None:
-        b_map = _strip_channel(b_covis)
+        b_map = _strip_channel(b_covis, name="b_covis")
         if b_map is not None:
             weight = weight * torch.clamp(1.0 - cfg.beta * b_map[:, 1:], 0.0, 1.0)
     err_norm = _normalize_err_u(err_u, u_scale)
     if err_norm is not None:
         weight = weight * torch.clamp(1.0 - err_norm[:, 1:], 0.0, 1.0)
     if f_flicker is not None:
-        f_map = _strip_channel(f_flicker)
+        f_map = _strip_channel(f_flicker, name="f_flicker")
         if f_map is not None:
             weight = weight * torch.clamp(1.0 + cfg.gamma * f_map[:, 1:], 1.0, cfg.w_max)
 

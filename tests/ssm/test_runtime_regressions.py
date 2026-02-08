@@ -110,6 +110,30 @@ def test_runtime_rejects_confidence_time_mismatch_when_building_c_final() -> Non
     assert model.training is True
 
 
+def test_runtime_rejects_multichannel_confidence_maps() -> None:
+    model = _DummyStreamingModel()
+    rho = torch.rand(1, 3, 4, 4)
+    conf_depth = torch.rand(1, 3, 2, 4, 4)
+    conf_covis_sharp = torch.rand(1, 3, 1, 4, 4)
+    err_u = torch.rand(1, 3, 4, 4)
+    f_flicker = torch.rand(1, 3, 4, 4)
+    inputs = SSMInputs(
+        rho_pro=rho,
+        conf_depth=conf_depth,
+        conf_covis_sharp=conf_covis_sharp,
+        err_u=err_u,
+        f_flicker=f_flicker,
+        u_scale=torch.tensor(1.0),
+    )
+    cfg = SSMRuntimeConfig()
+
+    with pytest.raises(ValueError, match="conf_depth must have exactly one channel"):
+        _ = refine_sequence_streaming(model, inputs, cfg)
+
+    assert model.forward_calls == 0
+    assert model.training is True
+
+
 class _StateAccumulatorModel:
     def __init__(self) -> None:
         self.config = SimpleNamespace(low_res_factor=1, c_final_floor=0.0)

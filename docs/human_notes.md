@@ -44,3 +44,40 @@ ___________________________________________________________________________
     Output format:
     - Findings first (High → Medium → Low), then assumptions/questions, then change summary.
     - Keep unrelated files untouched.
+
+
+
+
+› You are a senior ML systems auditor. Do a deep, adversarial technical audit of the depth+confidence+SSM pipeline in this repo, with one goal: verify and improve cross-module synergy, correctness, and optimality.
+
+    - docs/confidence/confidence_todo_updated.md
+    - docs/ssm/ssm_todo_updated.md
+
+    Scope:
+    - src/ssm/*
+    - scripts/confidence/*
+    - scripts/ssm/*
+    - configs/confidence/*
+    - tests/ssm/*
+    - integration points between modules (manifests, dataset loading, runtime wiring, calibration, training/eval scripts)
+
+    2) Verify SSM uses confidence/depth signals correctly:
+       - conf_covis_sharp, conf_depth, err_u, b_covis, f_flicker, calibration, u_scale
+       - c_final construction and usage consistency in train/eval/runtime
+    3) Verify proper use of GT depth and geometry during training:
+    5) Detect train/eval/runtime mismatches and dead/unreachable/suboptimal code paths.
+    6) Propose and implement optimal upgrades with strict fail-fast behavior over silent fallback.
+
+    Output format (strict):
+    - Then assumptions/questions
+    - Then concise change summary
+
+    Implementation requirements:
+    - Prefer elegant, minimal, high-signal changes.
+    - Remove/forbid legacy compatibility paths that can hide incorrect behavior.
+    - If a fallback must remain, justify it and add explicit validation + test coverage.
+
+    Success criteria:
+    - Confidence + depth + SSM form a coherent, strict, and optimal pipeline.
+    - No silent contract drift.
+    - No “works but wrong” fallback behavior.

@@ -69,8 +69,8 @@ def _sequence_entry(seq_dir: Path, include_incomplete: bool) -> Optional[Dict[st
         return None
 
     return {
-        # Keep dataset unset so current TartanAir-only SSM loader does not reject the manifest.
-        "dataset": "",
+        # Explicit dataset prevents silent bypass of downstream dataset validation.
+        "dataset": "hypersim",
         "name": seq_dir.name,
         "rgb_dir": str(rgb_dir),
         "depthpro_dir": str(depthpro_dir),

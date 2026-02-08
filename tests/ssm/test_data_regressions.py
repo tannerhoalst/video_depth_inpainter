@@ -787,6 +787,10 @@ def test_sample_exposes_only_conf_covis_sharp_for_ssm_gating(tmp_path: Path) -> 
         np.full((4, 4), 0.1, np.float32),
     )
     np.save(
+        tmp_path / "confidence" / "pred" / "mono_c_covis_sharp_000000.npy",
+        np.full((4, 4), 0.3, np.float32),
+    )
+    np.save(
         tmp_path / "confidence" / "meta" / "mono_u_scale.npy",
         np.array([1.0], dtype=np.float32),
     )
@@ -814,7 +818,7 @@ def test_sample_exposes_only_conf_covis_sharp_for_ssm_gating(tmp_path: Path) -> 
     assert conf_keys == {"conf_depth", "conf_covis_sharp"}
 
 
-@pytest.mark.parametrize("missing_name", ["c_depth", "c_covis", "b_covis", "e_u"])
+@pytest.mark.parametrize("missing_name", ["c_depth", "c_covis", "b_covis", "c_covis_sharp", "e_u"])
 def test_pred_confidence_schema_requires_core_artifacts(tmp_path: Path, missing_name: str) -> None:
     (tmp_path / "image").mkdir(parents=True, exist_ok=True)
     (tmp_path / "depthpro" / "invdepth").mkdir(parents=True, exist_ok=True)
@@ -830,6 +834,7 @@ def test_pred_confidence_schema_requires_core_artifacts(tmp_path: Path, missing_
         "c_depth": np.full((4, 4), 0.5, dtype=np.float32),
         "c_covis": np.full((4, 4), 0.6, dtype=np.float32),
         "b_covis": np.full((4, 4), 0.1, dtype=np.float32),
+        "c_covis_sharp": np.full((4, 4), 0.5, dtype=np.float32),
         "e_u": np.full((4, 4), 0.2, dtype=np.float32),
     }.items():
         if name == missing_name:
@@ -859,4 +864,26 @@ def test_pred_confidence_schema_requires_core_artifacts(tmp_path: Path, missing_
     )
     expected_suffix = f"mono_{missing_name}_000000.npy"
     with pytest.raises(FileNotFoundError, match=expected_suffix):
+        _ = SSMClipDataset(seq, cfg)[0]
+
+
+def test_precomputed_mode_requires_explicit_ssm_dir(tmp_path: Path) -> None:
+    _write_minimal_frame_tree(tmp_path)
+    seq = SSMSequence(
+        name="seq0",
+        rgb_dir=tmp_path / "image",
+        depthpro_dir=tmp_path / "depthpro",
+        confidence_dir=tmp_path / "confidence",
+        prefix="mono",
+    )
+    cfg = SSMClipDatasetConfig(
+        clip_len=1,
+        stride=1,
+        random_start=False,
+        include_depth_gt=False,
+        include_masks=False,
+        compute_f_flicker=False,
+        use_precomputed_ssm=True,
+    )
+    with pytest.raises(FileNotFoundError, match="explicit sequence ssm_dir"):
         _ = SSMClipDataset(seq, cfg)[0]

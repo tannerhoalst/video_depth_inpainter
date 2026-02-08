@@ -2,6 +2,7 @@ import pytest
 import torch
 from ssm.streaming_common import (
     apply_keyframe_anchoring,
+    compute_scene_cut_boundaries,
     decay_streaming_state,
     iter_time_segments,
     keyframe_mix_weight,
@@ -208,3 +209,28 @@ def test_validate_state_controls_accepts_valid_inputs() -> None:
         scene_cut_rho_threshold=0.0,
         scene_cut_luma_threshold=0.0,
     )
+
+
+def test_compute_scene_cut_boundaries_detects_rho_discontinuities() -> None:
+    rho = torch.tensor([0.0, 0.0, 10.0, 10.0], dtype=torch.float32).view(1, 4, 1, 1)
+    rho = rho.expand(1, 4, 2, 2).clone()
+    boundaries = compute_scene_cut_boundaries(
+        rho_pro=rho,
+        luma=None,
+        rho_threshold=1.0,
+        luma_threshold=0.0,
+        base_frame_idx=7,
+    )
+    assert boundaries == [9]
+
+
+def test_compute_scene_cut_boundaries_requires_luma_when_luma_threshold_enabled() -> None:
+    rho = torch.zeros((1, 4, 2, 2), dtype=torch.float32)
+    with pytest.raises(ValueError, match="requires luma or rgb-derived luma"):
+        _ = compute_scene_cut_boundaries(
+            rho_pro=rho,
+            luma=None,
+            rho_threshold=0.0,
+            luma_threshold=0.5,
+            base_frame_idx=0,
+        )

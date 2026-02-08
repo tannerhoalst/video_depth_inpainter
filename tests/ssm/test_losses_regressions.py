@@ -123,6 +123,52 @@ def test_compute_supervised_losses_requires_mcovis_for_temp():
         )
 
 
+def test_compute_supervised_losses_rejects_multichannel_b_covis() -> None:
+    bsz, time, height, width = 1, 2, 4, 4
+    rho_final = torch.zeros(bsz, time, height, width)
+    rho_pro = torch.zeros_like(rho_final)
+    rho_gt = torch.zeros_like(rho_final)
+    depth_gt = torch.ones_like(rho_final)
+    delta_rho_up = torch.zeros(bsz, time, 1, height, width)
+    rgb = torch.zeros(bsz, time, 3, height, width)
+    c_final = torch.zeros_like(rho_final)
+    b_covis = torch.zeros(bsz, time, 2, height, width)
+
+    cfg = SSMLossConfig(
+        lambda_temp=0.0,
+        lambda_flicker=0.0,
+        lambda_anchor=0.0,
+        lambda_res_gate=0.0,
+        lambda_drift=0.0,
+        lambda_smooth=0.0,
+        lambda_edge_align=1.0,
+        lambda_edge_static=0.0,
+        lambda_static=0.0,
+    )
+
+    with pytest.raises(ValueError, match="b_covis must have exactly one channel"):
+        _ = compute_supervised_losses(
+            rho_final=rho_final,
+            rho_pro=rho_pro,
+            rho_gt=rho_gt,
+            depth_gt=depth_gt,
+            delta_rho_up=delta_rho_up,
+            rgb=rgb,
+            c_final=c_final,
+            m_gt=None,
+            m_covis_prev=None,
+            m_prev=None,
+            b_covis=b_covis,
+            err_u=None,
+            u_scale=None,
+            f_flicker=None,
+            r_warp_raw_low=None,
+            poses=None,
+            K=None,
+            cfg=cfg,
+        )
+
+
 @pytest.mark.parametrize(
     ("missing_key", "message"),
     [

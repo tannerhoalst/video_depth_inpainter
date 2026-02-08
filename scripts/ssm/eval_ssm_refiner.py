@@ -27,6 +27,7 @@ from ssm.metrics import (
 from ssm.runtime import SSMRuntimeConfig, refine_sequence
 from ssm.streaming_common import (
     apply_keyframe_anchoring,
+    compute_scene_cut_boundaries,
     decay_streaming_state,
     next_boundary,
     validate_state_controls,
@@ -265,6 +266,49 @@ def _slice_sample_time(
         else:
             sliced[key] = value
     return sliced
+
+
+def _truncate_batch_time(
+    sample: Dict[str, torch.Tensor],
+    *,
+    length: int,
+    total: int,
+) -> Dict[str, torch.Tensor]:
+    if length >= total:
+        return sample
+    truncated: Dict[str, torch.Tensor] = {}
+    for key, value in sample.items():
+        if (
+            isinstance(value, torch.Tensor)
+            and key in _TIME_MAJOR_KEYS
+            and value.dim() >= 2
+            and value.shape[1] == total
+        ):
+            truncated[key] = value[:, :length]
+        else:
+            truncated[key] = value
+    return truncated
+
+
+def _batch_luma_for_scene_cut(batch: Dict[str, torch.Tensor]) -> Optional[torch.Tensor]:
+    luma = batch.get("luma")
+    if isinstance(luma, torch.Tensor):
+        if luma.dim() == 5:
+            if luma.shape[2] != 1:
+                raise ValueError(
+                    f"luma must have one channel when 5D, got shape {tuple(luma.shape)}."
+                )
+            return luma[:, :, 0]
+        if luma.dim() == 4:
+            return luma
+        raise ValueError(f"luma must be shaped (B,T,H,W) or (B,T,1,H,W), got {tuple(luma.shape)}.")
+    rgb = batch.get("rgb")
+    if not isinstance(rgb, torch.Tensor):
+        return None
+    if rgb.dim() != 5 or rgb.shape[2] != 3:
+        raise ValueError(f"rgb must be shaped (B,T,3,H,W), got {tuple(rgb.shape)}.")
+    rgb_f = rgb.float()
+    return 0.2989 * rgb_f[:, :, 0] + 0.5870 * rgb_f[:, :, 1] + 0.1140 * rgb_f[:, :, 2]
 
 
 def _load_chunk(
@@ -853,6 +897,35 @@ def _evaluate_sequence_streaming(
                     k: (v.unsqueeze(0) if isinstance(v, torch.Tensor) else v)
                     for k, v in batch.items()
                 }
+                chunk_hit_scene_cut = False
+                loaded_len = int(batch["rho_pro"].shape[1])
+                if (
+                    runtime_cfg.scene_cut_rho_threshold > 0.0
+                    or runtime_cfg.scene_cut_luma_threshold > 0.0
+                ):
+                    luma = _batch_luma_for_scene_cut(batch)
+                    cut_boundaries = compute_scene_cut_boundaries(
+                        rho_pro=batch["rho_pro"],
+                        luma=luma,
+                        rho_threshold=float(runtime_cfg.scene_cut_rho_threshold),
+                        luma_threshold=float(runtime_cfg.scene_cut_luma_threshold),
+                        base_frame_idx=frame_idx,
+                    )
+                    cut_boundary = next(
+                        (
+                            int(boundary)
+                            for boundary in cut_boundaries
+                            if frame_idx < int(boundary) <= end_idx
+                        ),
+                        None,
+                    )
+                    if cut_boundary is not None:
+                        chunk_hit_scene_cut = True
+                        if cut_boundary < end_idx:
+                            cut_len = int(cut_boundary - frame_idx)
+                            batch = _truncate_batch_time(batch, length=cut_len, total=loaded_len)
+                            end_idx = cut_boundary
+
                 inputs = build_inputs_from_batch(batch)
                 inputs_gpu = _move_inputs_to_device(inputs, device)
                 if state is None:
@@ -955,12 +1028,13 @@ def _evaluate_sequence_streaming(
                     runtime_cfg.state_reset_interval > 0
                     and frame_idx % runtime_cfg.state_reset_interval == 0
                 )
+                hit_scene_cut = chunk_hit_scene_cut
                 hit_keyframe = (
                     runtime_cfg.state_reset_on_keyframe
                     and runtime_cfg.keyframe_interval > 0
                     and frame_idx % runtime_cfg.keyframe_interval == 0
                 )
-                if hit_reset or hit_keyframe:
+                if hit_reset or hit_keyframe or hit_scene_cut:
                     state = _init_streaming_state(model, inputs_gpu)
                 elif (
                     runtime_cfg.state_decay_interval > 0

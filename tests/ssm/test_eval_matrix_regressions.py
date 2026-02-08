@@ -236,6 +236,24 @@ def test_manifest_builder_requires_depthpro_m_gt(tmp_path: Path) -> None:
     assert entry is None
 
 
+def test_hypersim_manifest_builder_keeps_explicit_dataset_name(tmp_path: Path) -> None:
+    seq_dir = tmp_path / "seq0"
+    (seq_dir / "image").mkdir(parents=True, exist_ok=True)
+    (seq_dir / "depthpro").mkdir(parents=True, exist_ok=True)
+    (seq_dir / "depthpro" / "m_gt").mkdir(parents=True, exist_ok=True)
+    (seq_dir / "confidence").mkdir(parents=True, exist_ok=True)
+    (seq_dir / "depth").mkdir(parents=True, exist_ok=True)
+    (seq_dir / "geometry" / "masks").mkdir(parents=True, exist_ok=True)
+    (seq_dir / "geometry" / "maps").mkdir(parents=True, exist_ok=True)
+    (seq_dir / "ssm").mkdir(parents=True, exist_ok=True)
+    np.save(seq_dir / "K.npy", np.eye(3, dtype=np.float32))
+    np.save(seq_dir / "poses.npy", np.eye(4, dtype=np.float32)[None])
+
+    entry = _BUILD_MANIFESTS._sequence_entry(seq_dir, include_incomplete=False)  # noqa: SLF001
+    assert entry is not None
+    assert entry["dataset"] == "hypersim"
+
+
 def test_joint_manifest_builder_requires_depthpro_m_gt(tmp_path: Path) -> None:
     seq_dir = tmp_path / "seq0"
     (seq_dir / "image").mkdir(parents=True, exist_ok=True)
