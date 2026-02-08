@@ -85,10 +85,18 @@ def main() -> None:
     eu_clip_value_global = None
     if args.eu_clip_global and args.eu_clip_pct is not None:
         if not args.eu_clip_manifest:
-            raise SystemExit("eu_clip_global requires eu_clip_manifest in the config.")
+            raise SystemExit(
+                "eu_clip_global requires eu_clip_manifest in the config. "
+                "Run a bootstrap label pass with eu_clip_global=false, build manifests, "
+                "then rerun with eu_clip_global=true."
+            )
         manifest_path = Path(args.eu_clip_manifest)
         if not manifest_path.exists():
-            raise SystemExit(f"eu_clip_manifest not found: {manifest_path}")
+            raise SystemExit(
+                f"eu_clip_manifest not found: {manifest_path}. "
+                "Run a bootstrap label pass with eu_clip_global=false, build manifests, "
+                "then rerun with eu_clip_global=true."
+            )
         eu_clip_value_global = labels_precompute.estimate_eu_clip_from_manifest(
             manifest_path,
             prefix=str(args.prefix),

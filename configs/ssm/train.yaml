@@ -40,6 +40,8 @@ curriculum_warmup_epochs: 4
 curriculum_temporal_epochs: 4
 eval_every: 1
 checkpoint_metric: temporal_stability_mc
+# Reject best-checkpoint updates when refined MAE exceeds DepthPro MAE by >2% on val.
+checkpoint_max_mae_regression: 0.02
 lambda_temp: 4.0
 lambda_anchor: 0.2
 lambda_res_gate: 0.1

@@ -105,6 +105,7 @@ _DEFAULTS = {
     "curriculum_warmup_epochs": 3,
     "curriculum_temporal_epochs": 4,
     "checkpoint_metric": "temporal_stability_mc",
+    "checkpoint_max_mae_regression": 0.02,
     "eval_every": 1,
     "resume": False,
     "resume_checkpoint": None,
@@ -600,7 +601,7 @@ def _evaluate_temporal_stability_mc(
     args: argparse.Namespace,
     device: torch.device,
     window_len: int,
-) -> Optional[float]:
+) -> Optional[Dict[str, float]]:
     if not sequences:
         return None
     validate_state_controls(
@@ -612,8 +613,12 @@ def _evaluate_temporal_stability_mc(
         scene_cut_luma_threshold=float(args.scene_cut_luma_threshold),
     )
     model.eval()
-    seq_scores: List[float] = []
-    seq_weights: List[float] = []
+    total_mc_num = 0.0
+    total_mc_den = 0.0
+    total_mae_num = 0.0
+    total_mae_den = 0.0
+    total_depthpro_mae_num = 0.0
+    total_depthpro_mae_den = 0.0
     runtime_cfg = SSMRuntimeConfig(
         keyframe_interval=int(args.keyframe_interval),
         keyframe_weight=float(args.keyframe_weight),
@@ -642,6 +647,10 @@ def _evaluate_temporal_stability_mc(
             prev_pose: Optional[torch.Tensor] = None
             seq_num = 0.0
             seq_den = 0.0
+            seq_mae_num = 0.0
+            seq_mae_den = 0.0
+            seq_depthpro_mae_num = 0.0
+            seq_depthpro_mae_den = 0.0
 
             for idx in range(len(dataset)):
                 batch = _add_batch_dim(dataset[idx])
@@ -699,11 +708,11 @@ def _evaluate_temporal_stability_mc(
                     rho_pred = out.rho_final
                     if rho_pred.dim() == 5:
                         rho_pred = rho_pred[:, :, 0]
+                    rho_pro = chunk["rho_pro"]
+                    if rho_pro.dim() == 5:
+                        rho_pro = rho_pro[:, :, 0]
 
                     if runtime_cfg.keyframe_interval > 0:
-                        rho_pro = chunk["rho_pro"]
-                        if rho_pro.dim() == 5:
-                            rho_pro = rho_pro[:, :, 0]
                         c_final = torch.clamp(
                             chunk["conf_depth"] * resolve_conf_covis_sharp_for_gating(chunk),
                             0.0,
@@ -748,6 +757,23 @@ def _evaluate_temporal_stability_mc(
                         mask = mask[:, :, 0]
                     if m_covis_prev.dim() == 5:
                         m_covis_prev = m_covis_prev[:, :, 0]
+                    rho_gt = torch.zeros_like(depth_gt)
+                    valid_gt = depth_gt > 0
+                    rho_gt[valid_gt] = 1.0 / (depth_gt[valid_gt] + 1e-8)
+
+                    mae_diff = (rho_pred - rho_gt).abs()
+                    depthpro_mae_diff = (rho_pro - rho_gt).abs()
+                    if mask is None:
+                        seq_mae_num += float(mae_diff.sum().item())
+                        seq_mae_den += float(mae_diff.numel())
+                        seq_depthpro_mae_num += float(depthpro_mae_diff.sum().item())
+                        seq_depthpro_mae_den += float(depthpro_mae_diff.numel())
+                    else:
+                        mask_f = mask.float()
+                        seq_mae_num += float((mae_diff * mask_f).sum().item())
+                        seq_mae_den += float(mask_f.sum().item())
+                        seq_depthpro_mae_num += float((depthpro_mae_diff * mask_f).sum().item())
+                        seq_depthpro_mae_den += float(mask_f.sum().item())
 
                     if (
                         prev_rho is not None
@@ -813,17 +839,30 @@ def _evaluate_temporal_stability_mc(
                         decay_streaming_state(state, runtime_cfg.state_decay)
                     chunk_start = chunk_end
 
-            if seq_den > 0.0:
-                seq_scores.append(seq_num / seq_den)
-                seq_weights.append(float(dataset.n_frames))
+            total_mc_num += seq_num
+            total_mc_den += seq_den
+            total_mae_num += seq_mae_num
+            total_mae_den += seq_mae_den
+            total_depthpro_mae_num += seq_depthpro_mae_num
+            total_depthpro_mae_den += seq_depthpro_mae_den
 
-    if not seq_scores:
+    if total_mc_den <= 0.0:
         raise ValueError(
             "temporal_stability_mc validation produced no valid measurements. "
             "Check that validation manifests include depth_gt, poses, intrinsics, and m_covis_prev."
         )
-    weight_total = max(sum(seq_weights), 1e-8)
-    return sum(score * weight for score, weight in zip(seq_scores, seq_weights)) / weight_total
+    metrics: Dict[str, float] = {
+        "temporal_stability_mc": float(total_mc_num / max(total_mc_den, 1e-8))
+    }
+    if total_mae_den > 0.0:
+        metrics["mae_rho"] = float(total_mae_num / max(total_mae_den, 1e-8))
+    if total_depthpro_mae_den > 0.0:
+        metrics["depthpro_mae_rho"] = float(total_depthpro_mae_num / max(total_depthpro_mae_den, 1e-8))
+    if "mae_rho" in metrics and "depthpro_mae_rho" in metrics:
+        metrics["mae_rho_delta_vs_depthpro"] = (
+            float(metrics["mae_rho"]) - float(metrics["depthpro_mae_rho"])
+        )
+    return metrics
 
 
 def _collect_cfinal_stats(
@@ -1577,16 +1616,25 @@ def main() -> None:
             and ((epoch + 1) % int(args.eval_every) == 0)
         )
         if should_eval:
-            metric_mc = _evaluate_temporal_stability_mc(
+            eval_metrics = _evaluate_temporal_stability_mc(
                 model=model,
                 sequences=val_sequences,
                 args=args,
                 device=device,
                 window_len=int(window_len),
             )
-            if metric_mc is not None:
-                val_metrics["temporal_stability_mc"] = float(metric_mc)
-                print(f"Validation epoch {epoch + 1}: temporal_stability_mc={metric_mc:.6f}")
+            if eval_metrics is not None:
+                val_metrics.update({k: float(v) for k, v in eval_metrics.items()})
+                print(
+                    "Validation epoch "
+                    f"{epoch + 1}: temporal_stability_mc={val_metrics['temporal_stability_mc']:.6f}"
+                    + (
+                        f", mae_rho={val_metrics['mae_rho']:.6f}, "
+                        f"depthpro_mae_rho={val_metrics['depthpro_mae_rho']:.6f}"
+                        if "mae_rho" in val_metrics and "depthpro_mae_rho" in val_metrics
+                        else ""
+                    )
+                )
 
         ckpt = {
             "model": model.state_dict(),
@@ -1610,7 +1658,19 @@ def main() -> None:
         torch.save(ckpt, epoch_ckpt_path)
 
         metric_val = val_metrics.get(best_metric_name)
-        if metric_val is not None and metric_val < best_metric_value:
+        mae_guardrail_ok = True
+        mae_rho_val = val_metrics.get("mae_rho")
+        depthpro_mae_rho_val = val_metrics.get("depthpro_mae_rho")
+        mae_limit = None
+        if mae_rho_val is not None and depthpro_mae_rho_val is not None:
+            max_regression = max(0.0, float(args.checkpoint_max_mae_regression))
+            mae_limit = float(depthpro_mae_rho_val) * (1.0 + max_regression)
+            mae_guardrail_ok = float(mae_rho_val) <= mae_limit
+        if (
+            metric_val is not None
+            and metric_val < best_metric_value
+            and mae_guardrail_ok
+        ):
             best_metric_value = float(metric_val)
             best_metric_epoch = epoch + 1
             best_payload = dict(ckpt)
@@ -1621,6 +1681,15 @@ def main() -> None:
             print(
                 f"New best checkpoint at epoch {best_metric_epoch}: "
                 f"{best_metric_name}={best_metric_value:.6f} ({best_ckpt_path})"
+            )
+        elif metric_val is not None and metric_val < best_metric_value and not mae_guardrail_ok:
+            max_regression = max(0.0, float(args.checkpoint_max_mae_regression))
+            print(
+                "Best-checkpoint update skipped by MAE guardrail: "
+                f"mae_rho={float(mae_rho_val):.6f}, "
+                f"depthpro_mae_rho={float(depthpro_mae_rho_val):.6f}, "
+                f"allowed_max={float(mae_limit):.6f} "
+                f"(checkpoint_max_mae_regression={max_regression:.4f})."
             )
 
         in_progress_path.unlink(missing_ok=True)

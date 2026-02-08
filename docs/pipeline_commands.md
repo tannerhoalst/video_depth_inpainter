@@ -116,20 +116,19 @@ source .venv/bin/activate
 python scripts/confidence/run_confidence_sweep.py 
 ```
 
-Precompute geometry + confidence labels (uses fixed u_scale; requires DepthPro outputs):
+Precompute geometry + confidence labels (pass A bootstrap; uses fixed u_scale; requires DepthPro outputs):
 ```shell
 source .venv/bin/activate
 
-# Edit reports/confidence_sweep/best/precompute_geometry.json for roots, label strictness, and u_scale_path.
-# If eu_clip_global is enabled, make sure manifests/confidence/tartanairv2_train.json exists
-# (run the build manifest step first).
+# Edit configs/confidence/precompute_geometry.yaml for roots, label strictness, and u_scale_path.
+# Keep eu_clip_global: false for this first pass so label generation does not depend on manifests.
 # Set u_scale_path to the u_scale.json from the compute_u_scale step (no manual copy).
 # DepthPro uses fixed intrinsics (f=320, cx=cy=320 at 640x640) and emits g_invdepth.
 # Geometry writes geometry/maps (M_prev) and geometry/masks (m_covis_prev).
 # Labels include covis_boundary + covis_dist.
 # eu_clip_pct clamps E_u label outliers per sequence (see config).
 python scripts/confidence/precompute_confidence_geometry_labels_corpus.py \
-  --config reports/confidence_sweep/best/precompute_geometry.json
+  --config configs/confidence/precompute_geometry.yaml
 ```
 
 Build manifest (TartanAir v2):
@@ -139,6 +138,16 @@ source .venv/bin/activate
 # Edit configs/confidence/manifest.yaml to point at your prepared roots and split JSONs.
 python scripts/confidence/build_confidence_manifest.py \
   --config configs/confidence/manifest.yaml
+```
+
+Optional: rerun labels with global E_u clipping (pass B):
+```shell
+source .venv/bin/activate
+
+# After manifests exist, you can enable eu_clip_global: true and set eu_clip_manifest
+# (usually manifests/confidence/tartanairv2_train.json), then rerun label precompute.
+python scripts/confidence/precompute_confidence_geometry_labels_corpus.py \
+  --config configs/confidence/precompute_geometry.yaml
 ```
 
 Label health check (no checkpoint required):
@@ -249,6 +258,16 @@ Prereqs:
 # Ensure confidence/meta/{prefix}_u_scale.npy matches the global u_scale.
 ```
 
+Precompute ConfidenceNet predictions (SSM inputs):
+```shell
+source .venv/bin/activate
+
+# Writes confidence/pred for train/val/test confidence manifests (includes b_covis + c_covis_sharp).
+# Edit configs/confidence/precompute_confidence_predictions_splits.yaml for ckpt/calibration/gpu/manifests.
+python scripts/confidence/precompute_confidence_predictions_splits.py \
+  --config configs/confidence/precompute_confidence_predictions_splits.yaml
+```
+
 Build SSM manifests (TartanAir v2 only):
 ```shell
 source .venv/bin/activate
@@ -256,19 +275,10 @@ source .venv/bin/activate
 # TartanAir v2 only (no Hypersim branches).
 # Reuse the prepared TartanAir v2 data from the ConfidenceNet section.
 # Use the same splits you generated for ConfidenceNet.
+# This step validates that confidence/pred is already present.
 # Edit configs/ssm/build_joint_manifest.yaml for roots/splits/out path.
 python scripts/ssm/build_joint_ssm_manifest.py \
   --config configs/ssm/build_joint_manifest.yaml
-```
-
-Precompute ConfidenceNet predictions (SSM inputs):
-```shell
-source .venv/bin/activate
-
-# Writes confidence/pred for train/val/test manifests (includes b_covis + c_covis_sharp).
-# Edit configs/confidence/precompute_confidence_predictions_splits.yaml for ckpt/calibration/gpu.
-python scripts/confidence/precompute_confidence_predictions_splits.py \
-  --config configs/confidence/precompute_confidence_predictions_splits.yaml
 ```
 
 Precompute SSM inputs (corpus-level, optional but recommended):
@@ -286,8 +296,10 @@ Train (TartanAir v2, multi-sequence):
 ```shell
 source .venv/bin/activate
 
-# stride/low_res_factor defaults to 8; reduce to 4 only if edges blur in qual eval.
+# stride/low_res_factor defaults to 4.
 # If you skipped SSM precompute, set use_precomputed_ssm: false in configs/ssm/train.yaml.
+# Best-checkpoint selection includes an MAE guardrail:
+# checkpoint_max_mae_regression limits allowed refined MAE drift vs DepthPro on val.
 # Edit configs/ssm/train.yaml if you change manifest paths or training hyperparameters.
 python scripts/ssm/train_ssm_refiner_streaming.py \
   --config configs/ssm/train.yaml

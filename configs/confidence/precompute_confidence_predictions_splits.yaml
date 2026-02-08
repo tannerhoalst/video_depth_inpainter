@@ -1,4 +1,4 @@
-manifest_template: manifests/ssm/tartanair_ssm_{split}.json
+manifest_template: manifests/confidence/tartanairv2_{split}.json
 splits:
   - train
   - val
