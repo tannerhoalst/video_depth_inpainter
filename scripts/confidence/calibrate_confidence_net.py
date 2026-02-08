@@ -5,7 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 from pathlib import Path
-from typing import Dict, List, Tuple
+from typing import Any, Dict, List, Tuple
 
 import numpy as np
 import torch
@@ -13,6 +13,7 @@ from confidence.config_io import load_config
 from confidence.data.collate import safe_collate
 from confidence.data.multi_sampler import MultiSequenceConfidenceDataset, SequenceMeta
 from confidence.dataset_confidence import ConfidenceDataset, ConfidenceDatasetConfig
+from confidence.manifest_schema import load_manifest_sequences
 from confidence.network.confidence_net import ConfidenceNet, ConfidenceNetConfig
 from confidence.utils.conf_calibration import (
     fit_isotonic,
@@ -101,12 +102,22 @@ def parse_args() -> argparse.Namespace:
 
 
 def _load_manifest_sequences(path: Path) -> List[dict]:
-    data = json.loads(path.read_text())
-    if isinstance(data, list):
-        return data
-    if isinstance(data, dict) and "sequences" in data and isinstance(data["sequences"], list):
-        return data["sequences"]
-    raise ValueError("Manifest must be a list of sequences or a dict with a 'sequences' list.")
+    return load_manifest_sequences(path)
+
+
+def _require_manifest_str(
+    entry: Dict[str, Any],
+    key: str,
+    *,
+    dataset_key: str,
+    sequence_key: str,
+) -> str:
+    raw = entry.get(key)
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError(
+            f"Sequence {dataset_key}/{sequence_key} is missing required manifest field '{key}'."
+        )
+    return raw.strip()
 
 
 def _create_multi_dataset(args: argparse.Namespace) -> MultiSequenceConfidenceDataset:
@@ -116,7 +127,12 @@ def _create_multi_dataset(args: argparse.Namespace) -> MultiSequenceConfidenceDa
     for s in sequences:
         dataset_key = str(s.get("dataset", "dataset"))
         sequence_key = str(s.get("name") or s.get("env") or s.get("sequence") or "seq")
-        prefix = str(s.get("prefix", "mono"))
+        prefix = _require_manifest_str(
+            s,
+            "prefix",
+            dataset_key=dataset_key,
+            sequence_key=sequence_key,
+        )
         if override_u_scale_value is not None or override_u_scale_path is not None:
             u_scale_value, u_scale_path = override_u_scale_value, override_u_scale_path
         else:

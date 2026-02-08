@@ -6,6 +6,8 @@ from typing import Any, Mapping
 
 from .data import SSMSequence
 
+SSM_MANIFEST_SCHEMA_VERSION = "ssm_manifest/v1"
+
 _OPTIONAL_PATH_KEYS = {
     "confidence_dir",
     "ssm_dir",
@@ -84,9 +86,20 @@ def _validate_entry(entry: Any, *, index: int) -> dict[str, Any]:
 
 def load_manifest_entries(path: Path) -> list[dict[str, Any]]:
     payload = json.loads(path.read_text())
-    entries = payload.get("sequences", payload) if isinstance(payload, dict) else payload
+    if not isinstance(payload, dict):
+        raise ValueError("SSM manifest must be a JSON object with 'meta' and 'sequences'.")
+    meta = payload.get("meta")
+    if not isinstance(meta, dict):
+        raise ValueError("SSM manifest is missing required 'meta' object.")
+    schema_version = meta.get("schema_version")
+    if schema_version != SSM_MANIFEST_SCHEMA_VERSION:
+        raise ValueError(
+            "Unsupported SSM manifest schema_version: "
+            f"{schema_version!r}. Expected {SSM_MANIFEST_SCHEMA_VERSION!r}."
+        )
+    entries = payload.get("sequences")
     if not isinstance(entries, list):
-        raise ValueError("Manifest must contain a list or a dict with 'sequences'.")
+        raise ValueError("SSM manifest field 'sequences' must be a list.")
     return [_validate_entry(entry, index=i) for i, entry in enumerate(entries)]
 
 
@@ -172,6 +185,7 @@ def load_train_sequences(path: Path) -> list[SSMSequence]:
 
 
 __all__ = [
+    "SSM_MANIFEST_SCHEMA_VERSION",
     "load_eval_sequences",
     "load_manifest_entries",
     "load_train_sequences",

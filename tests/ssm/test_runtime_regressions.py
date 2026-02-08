@@ -309,3 +309,30 @@ def test_runtime_uses_conf_covis_sharp_for_cfinal() -> None:
 
     out, _ = refine_sequence_streaming(model, inputs, cfg)
     torch.testing.assert_close(out, rho, rtol=0.0, atol=0.0)
+
+
+def test_runtime_rejects_inconsistent_provided_c_final() -> None:
+    model = _DummyStreamingModel()
+    rho = torch.rand((1, 3, 2, 2), dtype=torch.float32)
+    ones = torch.ones_like(rho)
+    zeros = torch.zeros_like(rho)
+    inputs = SSMInputs(
+        rho_pro=rho,
+        conf_depth=ones,
+        conf_covis_sharp=ones,
+        err_u=zeros,
+        f_flicker=zeros,
+        u_scale=torch.tensor(1.0),
+    )
+    bad_c_final = torch.zeros_like(rho)
+    cfg = SSMRuntimeConfig(
+        keyframe_interval=1,
+        keyframe_weight=1.0,
+        state_decay=0.0,
+        state_decay_interval=0,
+        state_reset_interval=0,
+        streaming_chunk_len=0,
+    )
+
+    with pytest.raises(ValueError, match="Provided c_final does not match"):
+        _ = refine_sequence_streaming(model, inputs, cfg, c_final=bad_c_final)

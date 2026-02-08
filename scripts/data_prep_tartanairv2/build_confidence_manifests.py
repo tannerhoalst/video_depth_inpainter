@@ -8,6 +8,8 @@ import json
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from confidence.manifest_schema import build_manifest_payload
+
 
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Build a TartanAir v2 manifest for ConfidenceNet.")
@@ -107,11 +109,27 @@ def main() -> None:
             if missing:
                 print(f"[warn] {split_name}: missing {len(missing)} sequences in prepared root.")
             out_path = args.out_dir / f"{args.out_prefix}_{split_name}.json"
-            out_path.write_text(json.dumps({"sequences": seqs}, indent=2))
+            payload = build_manifest_payload(
+                seqs,
+                meta={
+                    "dataset": "tartanairv2",
+                    "split": split_name,
+                    "split_json": str(args.split_json) if args.split_json else None,
+                },
+            )
+            out_path.write_text(json.dumps(payload, indent=2))
             print(f"Wrote {len(seqs)} sequences to {out_path}")
     else:
         out_path = args.out_dir / f"{args.out_prefix}.json"
-        out_path.write_text(json.dumps({"sequences": sequences}, indent=2))
+        payload = build_manifest_payload(
+            sequences,
+            meta={
+                "dataset": "tartanairv2",
+                "split": None,
+                "split_json": str(args.split_json) if args.split_json else None,
+            },
+        )
+        out_path.write_text(json.dumps(payload, indent=2))
         print(f"Wrote {len(sequences)} sequences to {out_path}")
 
 

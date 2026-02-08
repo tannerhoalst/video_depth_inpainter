@@ -37,6 +37,9 @@ _BUILD_MANIFESTS = _load_script_module(
 _BUILD_JOINT = _load_script_module(
     "scripts/ssm/build_joint_ssm_manifest.py", "build_joint_ssm_manifest_script"
 )
+_BENCHMARK_SCRIPT = _load_script_module(
+    "scripts/ssm/benchmark_streaming.py", "benchmark_streaming_script"
+)
 
 
 def _write_minimal_sequence(
@@ -223,37 +226,30 @@ def test_slice_sample_time_keeps_intrinsics_matrix_shape() -> None:
     assert tuple(sliced["K"].shape) == (3, 3)
 
 
-def test_manifest_builder_requires_depthpro_m_gt(tmp_path: Path) -> None:
+def test_eval_c_final_helper_applies_floor_and_squeezes_channel() -> None:
+    batch = {
+        "conf_depth": torch.full((1, 2, 1, 2, 2), 0.1, dtype=torch.float32),
+        "conf_covis_sharp": torch.full((1, 2, 1, 2, 2), 0.2, dtype=torch.float32),
+    }
+    c_final = _EVAL_SCRIPT._compute_c_final_for_gating(batch, floor=0.3)  # noqa: SLF001
+    assert tuple(c_final.shape) == (1, 2, 2, 2)
+    torch.testing.assert_close(c_final, torch.full_like(c_final, 0.3), rtol=0.0, atol=0.0)
+
+
+def test_benchmark_c_final_helper_applies_floor() -> None:
+    batch = {
+        "conf_depth": torch.full((1, 2, 2, 2), 0.1, dtype=torch.float32),
+        "conf_covis_sharp": torch.full((1, 2, 2, 2), 0.2, dtype=torch.float32),
+    }
+    c_final = _BENCHMARK_SCRIPT._compute_c_final_for_gating(batch, floor=0.25)  # noqa: SLF001
+    torch.testing.assert_close(c_final, torch.full_like(c_final, 0.25), rtol=0.0, atol=0.0)
+
+
+def test_legacy_hypersim_manifest_builder_is_disabled(tmp_path: Path) -> None:
     seq_dir = tmp_path / "seq0"
     (seq_dir / "image").mkdir(parents=True, exist_ok=True)
-    (seq_dir / "depthpro").mkdir(parents=True, exist_ok=True)
-    (seq_dir / "confidence").mkdir(parents=True, exist_ok=True)
-    (seq_dir / "depth").mkdir(parents=True, exist_ok=True)
-    (seq_dir / "geometry" / "masks").mkdir(parents=True, exist_ok=True)
-    (seq_dir / "geometry" / "maps").mkdir(parents=True, exist_ok=True)
-    np.save(seq_dir / "K.npy", np.eye(3, dtype=np.float32))
-    np.save(seq_dir / "poses.npy", np.eye(4, dtype=np.float32)[None])
-
-    entry = _BUILD_MANIFESTS._sequence_entry(seq_dir, include_incomplete=False)  # noqa: SLF001
-    assert entry is None
-
-
-def test_hypersim_manifest_builder_keeps_explicit_dataset_name(tmp_path: Path) -> None:
-    seq_dir = tmp_path / "seq0"
-    (seq_dir / "image").mkdir(parents=True, exist_ok=True)
-    (seq_dir / "depthpro").mkdir(parents=True, exist_ok=True)
-    (seq_dir / "depthpro" / "m_gt").mkdir(parents=True, exist_ok=True)
-    (seq_dir / "confidence").mkdir(parents=True, exist_ok=True)
-    (seq_dir / "depth").mkdir(parents=True, exist_ok=True)
-    (seq_dir / "geometry" / "masks").mkdir(parents=True, exist_ok=True)
-    (seq_dir / "geometry" / "maps").mkdir(parents=True, exist_ok=True)
-    (seq_dir / "ssm").mkdir(parents=True, exist_ok=True)
-    np.save(seq_dir / "K.npy", np.eye(3, dtype=np.float32))
-    np.save(seq_dir / "poses.npy", np.eye(4, dtype=np.float32)[None])
-
-    entry = _BUILD_MANIFESTS._sequence_entry(seq_dir, include_incomplete=False)  # noqa: SLF001
-    assert entry is not None
-    assert entry["dataset"] == "hypersim"
+    with pytest.raises(SystemExit, match="deprecated and disabled"):
+        _ = _BUILD_MANIFESTS._sequence_entry(seq_dir, include_incomplete=False)  # noqa: SLF001
 
 
 def test_joint_manifest_builder_requires_depthpro_m_gt(tmp_path: Path) -> None:
@@ -271,6 +267,72 @@ def test_joint_manifest_builder_requires_depthpro_m_gt(tmp_path: Path) -> None:
     assert entries == []
     assert str(seq_dir) in incomplete
     assert "depthpro/m_gt/" in incomplete[str(seq_dir)]
+
+
+def test_joint_manifest_builder_requires_complete_indexed_artifacts(tmp_path: Path) -> None:
+    seq_dir = tmp_path / "seq0"
+    (seq_dir / "image").mkdir(parents=True, exist_ok=True)
+    (seq_dir / "depthpro" / "invdepth").mkdir(parents=True, exist_ok=True)
+    (seq_dir / "depthpro" / "m_gt").mkdir(parents=True, exist_ok=True)
+    (seq_dir / "confidence").mkdir(parents=True, exist_ok=True)
+    (seq_dir / "confidence" / "pred").mkdir(parents=True, exist_ok=True)
+    (seq_dir / "confidence" / "meta").mkdir(parents=True, exist_ok=True)
+    (seq_dir / "depth").mkdir(parents=True, exist_ok=True)
+    (seq_dir / "geometry" / "masks").mkdir(parents=True, exist_ok=True)
+    (seq_dir / "geometry" / "maps").mkdir(parents=True, exist_ok=True)
+    np.save(seq_dir / "K.npy", np.eye(3, dtype=np.float32))
+    np.save(seq_dir / "poses.npy", np.repeat(np.eye(4, dtype=np.float32)[None], 2, axis=0))
+    np.save(seq_dir / "confidence" / "meta" / "mono_u_scale.npy", np.array([1.0], dtype=np.float32))
+
+    for idx in range(2):
+        Image.fromarray(np.zeros((4, 4, 3), dtype=np.uint8)).save(
+            seq_dir / "image" / f"{idx:06d}.png"
+        )
+        np.save(seq_dir / "depth" / f"{idx:06d}.npy", np.ones((4, 4), dtype=np.float32))
+        np.save(
+            seq_dir / "depthpro" / f"mono_g_invdepth_{idx:06d}.npy",
+            np.ones((4, 4), dtype=np.float32),
+        )
+        np.save(
+            seq_dir / "depthpro" / "invdepth" / f"mono_invdepth_{idx:06d}.npy",
+            np.ones((4, 4), dtype=np.float32),
+        )
+        np.save(
+            seq_dir / "confidence" / "pred" / f"mono_c_depth_{idx:06d}.npy",
+            np.ones((4, 4), dtype=np.float32),
+        )
+        np.save(
+            seq_dir / "confidence" / "pred" / f"mono_c_covis_{idx:06d}.npy",
+            np.ones((4, 4), dtype=np.float32),
+        )
+        np.save(
+            seq_dir / "confidence" / "pred" / f"mono_b_covis_{idx:06d}.npy",
+            np.zeros((4, 4), dtype=np.float32),
+        )
+        np.save(
+            seq_dir / "confidence" / "pred" / f"mono_c_covis_sharp_{idx:06d}.npy",
+            np.ones((4, 4), dtype=np.float32),
+        )
+        np.save(
+            seq_dir / "confidence" / "pred" / f"mono_e_u_{idx:06d}.npy",
+            np.zeros((4, 4), dtype=np.float32),
+        )
+        np.save(
+            seq_dir / "geometry" / "masks" / f"mono_m_covis_prev_{idx:06d}.npy",
+            np.ones((4, 4), dtype=np.float32),
+        )
+        m_prev = np.zeros((4, 4, 3), dtype=np.float32)
+        m_prev[..., 2] = 1.0
+        np.save(seq_dir / "geometry" / "maps" / f"mono_M_prev_{idx:06d}.npy", m_prev)
+    np.save(
+        seq_dir / "depthpro" / "m_gt" / "mono_m_gt_000000.npy",
+        np.ones((4, 4), dtype=np.float32),
+    )
+
+    entries, incomplete = _BUILD_JOINT._tartanair_entries(tmp_path)  # noqa: SLF001
+    assert entries == []
+    missing = incomplete[str(seq_dir)]
+    assert any("depthpro/m_gt/ missing" in item for item in missing)
 
 
 def test_joint_manifest_main_raises_when_split_references_missing_sequence(tmp_path: Path) -> None:

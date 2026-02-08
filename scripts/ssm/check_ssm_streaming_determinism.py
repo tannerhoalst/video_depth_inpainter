@@ -11,7 +11,7 @@ from pathlib import Path
 
 import torch
 from ssm.runtime import SSMRuntimeConfig, refine_sequence_streaming
-from ssm.training import build_inputs_from_batch, resolve_conf_covis_sharp_for_gating
+from ssm.training import build_inputs_from_batch
 
 from ssm import SSMClipDataset, SSMClipDatasetConfig, SSMRefiner, SSMRefinerConfig, SSMSequence
 
@@ -152,7 +152,6 @@ def main() -> None:
         model_cfg.low_res_factor,
     )
     inputs = build_inputs_from_batch(batch)
-    c_final = batch["conf_depth"] * resolve_conf_covis_sharp_for_gating(batch)
 
     model = SSMRefiner(model_cfg).to(device)
     load_result = model.load_state_dict(ckpt["model"], strict=False)
@@ -180,8 +179,8 @@ def main() -> None:
         scene_cut_luma_threshold=float(args.scene_cut_luma_threshold),
         streaming_chunk_len=args.streaming_chunk_len,
     )
-    rho_base, _ = refine_sequence_streaming(model, inputs, runtime_cfg_base, c_final=c_final)
-    rho_test, _ = refine_sequence_streaming(model, inputs, runtime_cfg_test, c_final=c_final)
+    rho_base, _ = refine_sequence_streaming(model, inputs, runtime_cfg_base)
+    rho_test, _ = refine_sequence_streaming(model, inputs, runtime_cfg_test)
 
     diff = (rho_base - rho_test).abs()
     mean_abs = float(diff.mean().item()) if diff.numel() > 0 else 0.0

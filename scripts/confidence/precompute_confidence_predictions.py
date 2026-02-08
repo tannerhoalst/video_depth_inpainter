@@ -12,6 +12,7 @@ from typing import Dict, List, Optional, Sequence
 
 import numpy as np
 import torch
+from confidence.manifest_schema import load_manifest_sequences
 from confidence.network.confidence_net import ConfidenceNet, ConfidenceNetConfig
 from confidence.utils.conf_calibration import apply_calibration
 from confidence.utils.conf_features import build_confidence_feature_stack
@@ -75,15 +76,12 @@ def _load_g_invdepth(depthpro_dir: Path, prefix: str, idx: int) -> torch.Tensor:
 
 
 def _parse_manifest(path: Path) -> List[SequenceSpec]:
-    data = json.loads(path.read_text())
-    entries = data.get("sequences", data)
-    if not isinstance(entries, list):
-        raise ValueError("Manifest must be a list or contain a 'sequences' list.")
+    entries = load_manifest_sequences(path)
     specs: List[SequenceSpec] = []
     for idx, entry in enumerate(entries):
         if not isinstance(entry, dict):
             raise ValueError(f"Manifest sequence entry at index {idx} must be a mapping.")
-        for required_key in ("rgb_dir", "depthpro_dir", "confidence_dir"):
+        for required_key in ("rgb_dir", "depthpro_dir", "confidence_dir", "prefix"):
             value = entry.get(required_key)
             if not isinstance(value, str) or not value.strip():
                 raise ValueError(
@@ -93,7 +91,7 @@ def _parse_manifest(path: Path) -> List[SequenceSpec]:
         rgb_dir = Path(entry["rgb_dir"])
         depthpro_dir = Path(entry["depthpro_dir"])
         confidence_dir = Path(entry["confidence_dir"])
-        prefix = str(entry.get("prefix", "mono"))
+        prefix = str(entry["prefix"]).strip()
         specs.append(
             SequenceSpec(
                 name=entry.get("name", rgb_dir.parent.name),

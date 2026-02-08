@@ -224,6 +224,22 @@ def _init_streaming_state(model: SSMRefiner, inputs) -> Sequence[torch.Tensor]:
     )
 
 
+def _compute_c_final_for_gating(
+    batch: Dict[str, torch.Tensor],
+    *,
+    floor: float,
+) -> torch.Tensor:
+    c_final = torch.clamp(
+        batch["conf_depth"] * resolve_conf_covis_sharp_for_gating(batch),
+        0.0,
+        1.0,
+    )
+    c_floor = max(0.0, min(1.0, float(floor)))
+    if c_floor > 0.0:
+        c_final = torch.clamp(c_final, min=c_floor, max=1.0)
+    return c_final
+
+
 def _run_streaming_manual(
     model: SSMRefiner,
     inputs,
@@ -574,11 +590,8 @@ def main() -> None:
         )
         for seq, batch in batches:
             inputs = build_inputs_from_batch(batch)
-            c_final = batch["conf_depth"] * resolve_conf_covis_sharp_for_gating(batch)
             with torch.no_grad():
-                rho_stream, _ = refine_sequence_streaming(
-                    model, inputs, runtime_cfg, c_final=c_final
-                )
+                rho_stream, _ = refine_sequence_streaming(model, inputs, runtime_cfg)
             rho_pro = batch["rho_pro"]
             if rho_pro.dim() == 5:
                 rho_pro = rho_pro[:, :, 0]
@@ -666,7 +679,6 @@ def main() -> None:
         hygiene = []
         for seq, batch in bench_batches:
             inputs = build_inputs_from_batch(batch)
-            c_final = batch["conf_depth"] * resolve_conf_covis_sharp_for_gating(batch)
             base_cfg = SSMRuntimeConfig(
                 keyframe_interval=args.keyframe_interval,
                 keyframe_weight=args.keyframe_weight,
@@ -689,8 +701,8 @@ def main() -> None:
                 streaming_chunk_len=0,
             )
             with torch.no_grad():
-                rho_base, _ = refine_sequence_streaming(model, inputs, base_cfg, c_final=c_final)
-                rho_test, _ = refine_sequence_streaming(model, inputs, test_cfg, c_final=c_final)
+                rho_base, _ = refine_sequence_streaming(model, inputs, base_cfg)
+                rho_test, _ = refine_sequence_streaming(model, inputs, test_cfg)
             diff = (rho_test - rho_base).abs().mean(dim=(0, 2, 3))
             stability = per_frame_temporal_stability(rho_test, batch.get("m_gt"))
 
@@ -739,7 +751,7 @@ def main() -> None:
         parity = []
         for seq, batch in bench_batches:
             inputs = build_inputs_from_batch(batch)
-            c_final = batch["conf_depth"] * resolve_conf_covis_sharp_for_gating(batch)
+            c_final = _compute_c_final_for_gating(batch, floor=float(model.config.c_final_floor))
             runtime_cfg = SSMRuntimeConfig(
                 keyframe_interval=args.keyframe_interval,
                 keyframe_weight=args.keyframe_weight,

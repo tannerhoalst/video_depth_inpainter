@@ -19,11 +19,11 @@ Root mode expects the prepared layout:
 """
 
 import argparse
-import json
 from pathlib import Path
 from typing import List, Optional, Tuple
 
 import numpy as np
+from confidence.manifest_schema import load_manifest_sequences
 from confidence.utils.u_scale import resolve_u_scale_value
 from PIL import Image
 from scipy import ndimage as ndi
@@ -277,12 +277,7 @@ def _compute_erho(
 
 
 def _load_manifest_sequences(path: Path) -> List[dict]:
-    data = json.loads(path.read_text())
-    if isinstance(data, list):
-        return data
-    if isinstance(data, dict) and "sequences" in data and isinstance(data["sequences"], list):
-        return data["sequences"]
-    raise ValueError("Manifest must be a list of sequences or a dict with a 'sequences' list.")
+    return load_manifest_sequences(path)
 
 
 def _resolve_intrinsics_from_entry(entry: dict) -> np.ndarray:

@@ -11,7 +11,7 @@ import pytest
 import torch
 from PIL import Image
 from ssm.losses import SSMLossConfig
-from ssm.manifest import load_manifest_entries, load_train_sequences
+from ssm.manifest import SSM_MANIFEST_SCHEMA_VERSION, load_manifest_entries, load_train_sequences
 from ssm.metrics import compute_metrics, drift_metric
 from ssm.runtime import SSMRuntimeConfig
 from ssm.streaming_common import keyframe_mix_weight
@@ -20,6 +20,13 @@ from ssm.training import build_inputs_from_batch
 from ssm import SSMInputs, SSMRefiner, SSMRefinerConfig, SSMSequence
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
+
+
+def _manifest_payload(entries: list[dict[str, object]]) -> dict[str, object]:
+    return {
+        "meta": {"schema_version": SSM_MANIFEST_SCHEMA_VERSION},
+        "sequences": entries,
+    }
 
 
 def _load_script_module(rel_path: str, module_name: str) -> ModuleType:
@@ -669,8 +676,8 @@ def test_curves_out_requires_single_sequence_manifest(tmp_path: Path) -> None:
     manifest_path = tmp_path / "manifest.json"
     manifest_path.write_text(
         json.dumps(
-            {
-                "sequences": [
+            _manifest_payload(
+                [
                     {
                         "name": "a",
                         "rgb_dir": "/tmp/a",
@@ -684,7 +691,7 @@ def test_curves_out_requires_single_sequence_manifest(tmp_path: Path) -> None:
                         "prefix": "mono",
                     },
                 ]
-            }
+            )
         )
     )
     ckpt_path = tmp_path / "dummy.pt"
@@ -772,8 +779,8 @@ def test_ssm_manifest_rejects_unknown_entry_fields(tmp_path: Path) -> None:
     manifest = tmp_path / "manifest.json"
     manifest.write_text(
         json.dumps(
-            {
-                "sequences": [
+            _manifest_payload(
+                [
                     {
                         "name": "seq0",
                         "rgb_dir": str(seq_root / "image"),
@@ -782,7 +789,7 @@ def test_ssm_manifest_rejects_unknown_entry_fields(tmp_path: Path) -> None:
                         "legacy_field": "bad",
                     }
                 ]
-            }
+            )
         )
     )
     with pytest.raises(ValueError, match="unknown fields: legacy_field"):
@@ -796,15 +803,15 @@ def test_ssm_manifest_requires_prefix(tmp_path: Path) -> None:
     manifest = tmp_path / "manifest.json"
     manifest.write_text(
         json.dumps(
-            {
-                "sequences": [
+            _manifest_payload(
+                [
                     {
                         "name": "seq0",
                         "rgb_dir": str(seq_root / "image"),
                         "depthpro_dir": str(seq_root / "depthpro"),
                     }
                 ]
-            }
+            )
         )
     )
     with pytest.raises(ValueError, match="missing 'prefix'"):
@@ -817,8 +824,8 @@ def test_ssm_train_manifest_requires_existing_rgb_and_depthpro_paths(tmp_path: P
     manifest = tmp_path / "manifest.json"
     manifest.write_text(
         json.dumps(
-            {
-                "sequences": [
+            _manifest_payload(
+                [
                     {
                         "name": "seq0",
                         "rgb_dir": str(seq_root / "missing_image"),
@@ -831,7 +838,7 @@ def test_ssm_train_manifest_requires_existing_rgb_and_depthpro_paths(tmp_path: P
                         "prefix": "mono",
                     }
                 ]
-            }
+            )
         )
     )
     with pytest.raises(FileNotFoundError, match="Manifest path does not exist"):

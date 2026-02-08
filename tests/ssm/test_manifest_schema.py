@@ -3,6 +3,7 @@ from pathlib import Path
 
 import pytest
 from ssm.manifest import (
+    SSM_MANIFEST_SCHEMA_VERSION,
     load_manifest_entries,
     load_train_sequences,
     sequence_from_entry_eval,
@@ -14,21 +15,25 @@ def _write_manifest(path: Path, payload: object) -> None:
     path.write_text(json.dumps(payload))
 
 
-def test_load_manifest_entries_accepts_dict_and_list_payloads(tmp_path: Path) -> None:
-    dict_path = tmp_path / "dict.json"
-    list_path = tmp_path / "list.json"
-    entries = [{"rgb_dir": "/tmp/rgb", "depthpro_dir": "/tmp/depthpro"}]
+def _manifest_payload(entries: list[dict[str, object]]) -> dict[str, object]:
+    return {
+        "meta": {"schema_version": SSM_MANIFEST_SCHEMA_VERSION},
+        "sequences": entries,
+    }
 
-    _write_manifest(dict_path, {"sequences": entries})
-    _write_manifest(list_path, entries)
+
+def test_load_manifest_entries_accepts_schema_versioned_payload(tmp_path: Path) -> None:
+    dict_path = tmp_path / "dict.json"
+    entries = [{"rgb_dir": "/tmp/rgb", "depthpro_dir": "/tmp/depthpro", "prefix": "mono"}]
+
+    _write_manifest(dict_path, _manifest_payload(entries))
 
     assert load_manifest_entries(dict_path) == entries
-    assert load_manifest_entries(list_path) == entries
 
 
 def test_load_manifest_entries_rejects_missing_required_fields(tmp_path: Path) -> None:
     path = tmp_path / "manifest.json"
-    _write_manifest(path, {"sequences": [{"rgb_dir": "/tmp/rgb"}]})
+    _write_manifest(path, _manifest_payload([{"rgb_dir": "/tmp/rgb"}]))
 
     with pytest.raises(ValueError, match="missing 'depthpro_dir'"):
         _ = load_manifest_entries(path)
@@ -36,9 +41,17 @@ def test_load_manifest_entries_rejects_missing_required_fields(tmp_path: Path) -
 
 def test_load_manifest_entries_rejects_invalid_field_types(tmp_path: Path) -> None:
     path = tmp_path / "manifest.json"
-    _write_manifest(path, {"sequences": [{"rgb_dir": 123, "depthpro_dir": "/tmp/depthpro"}]})
+    _write_manifest(path, _manifest_payload([{"rgb_dir": 123, "depthpro_dir": "/tmp/depthpro"}]))
 
     with pytest.raises(ValueError, match="must be a non-empty path string"):
+        _ = load_manifest_entries(path)
+
+
+def test_load_manifest_entries_rejects_missing_schema_version(tmp_path: Path) -> None:
+    path = tmp_path / "manifest.json"
+    _write_manifest(path, {"sequences": [{"rgb_dir": "/tmp/rgb", "depthpro_dir": "/tmp/depthpro"}]})
+
+    with pytest.raises(ValueError, match="missing required 'meta' object"):
         _ = load_manifest_entries(path)
 
 
@@ -116,8 +129,8 @@ def test_load_train_sequences_returns_typed_sequences(tmp_path: Path) -> None:
     manifest = tmp_path / "train_manifest.json"
     _write_manifest(
         manifest,
-        {
-            "sequences": [
+        _manifest_payload(
+            [
                 {
                     "name": "seq0",
                     "rgb_dir": str(seq_root / "image"),
@@ -130,7 +143,7 @@ def test_load_train_sequences_returns_typed_sequences(tmp_path: Path) -> None:
                     "prefix": "mono",
                 }
             ]
-        },
+        ),
     )
     sequences = load_train_sequences(manifest)
 

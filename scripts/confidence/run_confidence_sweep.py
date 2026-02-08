@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Sequence, Tuple
 
 from confidence.config_io import load_config
+from confidence.manifest_schema import build_manifest_payload, load_manifest_sequences
 
 
 def _parse_args() -> argparse.Namespace:
@@ -105,12 +106,7 @@ def _repo_root() -> Path:
 
 
 def _load_manifest(path: Path) -> List[Dict[str, Any]]:
-    payload = json.loads(path.read_text())
-    if isinstance(payload, list):
-        return payload
-    if isinstance(payload, dict) and isinstance(payload.get("sequences"), list):
-        return payload["sequences"]
-    raise ValueError(f"Manifest format not recognized: {path}")
+    return load_manifest_sequences(path)
 
 
 def _select_sequences(
@@ -186,6 +182,18 @@ def _write_json(path: Path, payload: Any) -> None:
     path.write_text(json.dumps(payload, indent=2))
 
 
+def _write_manifest(path: Path, sequences: Sequence[Dict[str, Any]], *, split: str) -> None:
+    payload = build_manifest_payload(
+        sequences,
+        meta={
+            "dataset": "tartanairv2",
+            "split": split,
+            "generated_by": "scripts/confidence/run_confidence_sweep.py",
+        },
+    )
+    _write_json(path, payload)
+
+
 def _merge_config(base: Dict[str, Any], override: Dict[str, Any]) -> Dict[str, Any]:
     merged = dict(base)
     for key, val in override.items():
@@ -221,9 +229,9 @@ def _build_subset_manifests(
         "val": out_dir / "val.json",
         "test": out_dir / "test.json",
     }
-    _write_json(manifests["train"], train_sel)
-    _write_json(manifests["val"], val_sel)
-    _write_json(manifests["test"], test_sel)
+    _write_manifest(manifests["train"], train_sel, split="train")
+    _write_manifest(manifests["val"], val_sel, split="val")
+    _write_manifest(manifests["test"], test_sel, split="test")
     return train_sel, val_sel, test_sel, manifests
 
 
@@ -455,9 +463,9 @@ def main() -> None:
         delta_train_manifest = delta_manifest_dir / "train.json"
         delta_val_manifest = delta_manifest_dir / "val.json"
         delta_test_manifest = delta_manifest_dir / "test.json"
-        _write_json(delta_train_manifest, _override_prefix(train_sel, prefix))
-        _write_json(delta_val_manifest, _override_prefix(val_sel, prefix))
-        _write_json(delta_test_manifest, _override_prefix(test_sel, prefix))
+        _write_manifest(delta_train_manifest, _override_prefix(train_sel, prefix), split="train")
+        _write_manifest(delta_val_manifest, _override_prefix(val_sel, prefix), split="val")
+        _write_manifest(delta_test_manifest, _override_prefix(test_sel, prefix), split="test")
 
         for lambda_eu in args.lambda_eu:
             le_token = _format_token(lambda_eu)

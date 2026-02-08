@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from confidence.config_io import load_config
+from confidence.manifest_schema import build_manifest_payload
 
 
 def _apply_config_defaults(parser: argparse.ArgumentParser, defaults: Dict[str, object]) -> None:
@@ -278,11 +279,31 @@ def main() -> None:
         for split_name in split_names:
             seqs = _collect_split(split_name, splits, sequences, args.tartanair_split_default)
             out_path = args.out_dir / f"{args.out_prefix}_{split_name}.json"
-            out_path.write_text(json.dumps({"sequences": seqs}, indent=2))
+            payload = build_manifest_payload(
+                seqs,
+                meta={
+                    "dataset": "tartanairv2",
+                    "split": split_name,
+                    "tartanair_split_json": (
+                        str(args.tartanair_split_json) if args.tartanair_split_json else None
+                    ),
+                },
+            )
+            out_path.write_text(json.dumps(payload, indent=2))
             print(f"Wrote {len(seqs)} sequences to {out_path}")
     else:
         out_path = args.out_dir / f"{args.out_prefix}.json"
-        out_path.write_text(json.dumps({"sequences": sequences}, indent=2))
+        payload = build_manifest_payload(
+            sequences,
+            meta={
+                "dataset": "tartanairv2",
+                "split": None,
+                "tartanair_split_json": (
+                    str(args.tartanair_split_json) if args.tartanair_split_json else None
+                ),
+            },
+        )
+        out_path.write_text(json.dumps(payload, indent=2))
         print(f"Wrote {len(sequences)} sequences to {out_path}")
 
 

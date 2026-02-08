@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Tuple
 
 from confidence.config_io import load_config
+from ssm.manifest import SSM_MANIFEST_SCHEMA_VERSION
 
 
 def _apply_config_defaults(parser: argparse.ArgumentParser, defaults: Dict[str, object]) -> None:
@@ -77,6 +78,30 @@ def _load_splits(path: Path) -> Dict[str, List[str]]:
     return out
 
 
+def _rgb_frame_count(rgb_dir: Path) -> int:
+    exts = {".png", ".jpg", ".jpeg"}
+    return sum(1 for p in rgb_dir.iterdir() if p.is_file() and p.suffix.lower() in exts)
+
+
+def _missing_indexed_files(
+    base_dir: Path,
+    template: str,
+    *,
+    frame_count: int,
+    preview_limit: int = 3,
+) -> Tuple[int, List[str]]:
+    missing_count = 0
+    preview: List[str] = []
+    for idx in range(frame_count):
+        path = base_dir / template.format(idx=idx)
+        if path.exists():
+            continue
+        missing_count += 1
+        if len(preview) < preview_limit:
+            preview.append(path.name)
+    return missing_count, preview
+
+
 def _tartanair_entries(root: Path) -> Tuple[List[Dict[str, Any]], Dict[str, List[str]]]:
     seqs: List[Dict[str, Any]] = []
     incomplete: Dict[str, List[str]] = {}
@@ -90,6 +115,9 @@ def _tartanair_entries(root: Path) -> Tuple[List[Dict[str, Any]], Dict[str, List
         depthpro_dir = seq_dir / "depthpro"
         depthpro_m_gt_dir = depthpro_dir / "m_gt"
         confidence_dir = seq_dir / "confidence"
+        confidence_pred_dir = confidence_dir / "pred"
+        confidence_meta_dir = confidence_dir / "meta"
+        u_scale_path = confidence_meta_dir / "mono_u_scale.npy"
         depth_gt_dir = seq_dir / "depth"
         geometry_dir = seq_dir / "geometry"
         geometry_masks_dir = geometry_dir / "masks"
@@ -105,6 +133,12 @@ def _tartanair_entries(root: Path) -> Tuple[List[Dict[str, Any]], Dict[str, List
             missing.append("depthpro/m_gt/")
         if not confidence_dir.exists():
             missing.append("confidence/")
+        if not confidence_pred_dir.exists():
+            missing.append("confidence/pred/")
+        if not confidence_meta_dir.exists():
+            missing.append("confidence/meta/")
+        if confidence_meta_dir.exists() and not u_scale_path.exists():
+            missing.append("confidence/meta/mono_u_scale.npy")
         if not depth_gt_dir.exists():
             missing.append("depth/")
         if not geometry_dir.exists():
@@ -115,6 +149,41 @@ def _tartanair_entries(root: Path) -> Tuple[List[Dict[str, Any]], Dict[str, List
             missing.append("geometry/maps/")
         if not poses_path.exists():
             missing.append("poses.npy")
+        frame_count = _rgb_frame_count(rgb_dir)
+        if frame_count == 0:
+            missing.append("image/*.png|*.jpg|*.jpeg")
+        if not missing:
+            per_frame_specs = [
+                ("depth/", depth_gt_dir, "{idx:06d}.npy"),
+                ("depthpro/", depthpro_dir, "mono_g_invdepth_{idx:06d}.npy"),
+                ("depthpro/invdepth/", depthpro_dir / "invdepth", "mono_invdepth_{idx:06d}.npy"),
+                ("depthpro/m_gt/", depthpro_m_gt_dir, "mono_m_gt_{idx:06d}.npy"),
+                ("confidence/pred/", confidence_pred_dir, "mono_c_depth_{idx:06d}.npy"),
+                ("confidence/pred/", confidence_pred_dir, "mono_c_covis_{idx:06d}.npy"),
+                ("confidence/pred/", confidence_pred_dir, "mono_b_covis_{idx:06d}.npy"),
+                ("confidence/pred/", confidence_pred_dir, "mono_c_covis_sharp_{idx:06d}.npy"),
+                ("confidence/pred/", confidence_pred_dir, "mono_e_u_{idx:06d}.npy"),
+                (
+                    "geometry/masks/",
+                    geometry_masks_dir,
+                    "mono_m_covis_prev_{idx:06d}.npy",
+                ),
+                ("geometry/maps/", geometry_maps_dir, "mono_M_prev_{idx:06d}.npy"),
+            ]
+            for label, base_dir, template in per_frame_specs:
+                missing_count, preview = _missing_indexed_files(
+                    base_dir,
+                    template,
+                    frame_count=frame_count,
+                )
+                if missing_count <= 0:
+                    continue
+                preview_text = ", ".join(preview) if preview else template.format(idx=0)
+                suffix = " ..." if missing_count > len(preview) else ""
+                missing.append(
+                    f"{label} missing {missing_count}/{frame_count} indexed files "
+                    f"(e.g. {preview_text}{suffix})"
+                )
         if missing:
             incomplete[str(seq_dir)] = missing
             continue
@@ -225,6 +294,7 @@ def main() -> None:
         payload: Dict[str, Any] = {
             "sequences": seqs,
             "meta": {
+                "schema_version": SSM_MANIFEST_SCHEMA_VERSION,
                 "tartanair_split_json": str(args.tartanair_split_json),
                 "tartanair_split": split,
                 "seed": int(args.seed),

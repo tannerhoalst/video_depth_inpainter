@@ -9,16 +9,12 @@ from pathlib import Path
 from typing import Dict, List
 
 import numpy as np
+from confidence.manifest_schema import load_manifest_sequences
 from tqdm import tqdm
 
 
 def _load_manifest_sequences(path: Path) -> List[dict]:
-    data = json.loads(path.read_text())
-    if isinstance(data, list):
-        return data
-    if isinstance(data, dict) and "sequences" in data and isinstance(data["sequences"], list):
-        return data["sequences"]
-    raise ValueError("Manifest must be a list of sequences or a dict with a 'sequences' list.")
+    return load_manifest_sequences(path)
 
 
 def _infer_prefix(labels_dir: Path) -> str:

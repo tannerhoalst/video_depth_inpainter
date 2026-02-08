@@ -319,6 +319,24 @@ def _batch_luma_for_scene_cut(batch: Dict[str, torch.Tensor]) -> Optional[torch.
     return 0.2989 * rgb_f[:, :, 0] + 0.5870 * rgb_f[:, :, 1] + 0.1140 * rgb_f[:, :, 2]
 
 
+def _compute_c_final_for_gating(
+    batch: Dict[str, torch.Tensor],
+    *,
+    floor: float,
+) -> torch.Tensor:
+    c_final = torch.clamp(
+        batch["conf_depth"] * resolve_conf_covis_sharp_for_gating(batch),
+        0.0,
+        1.0,
+    )
+    c_floor = max(0.0, min(1.0, float(floor)))
+    if c_floor > 0.0:
+        c_final = torch.clamp(c_final, min=c_floor, max=1.0)
+    if c_final.dim() == 5:
+        c_final = c_final[:, :, 0]
+    return c_final
+
+
 def _load_chunk(
     dataset: SSMClipDataset,
     *,
@@ -945,16 +963,10 @@ def _evaluate_sequence_streaming(
                     chunk_rho_pro = chunk_rho_pro[:, :, 0]
 
                 if runtime_cfg.keyframe_interval > 0:
-                    chunk_c_final = torch.clamp(
-                        batch["conf_depth"] * resolve_conf_covis_sharp_for_gating(batch),
-                        0.0,
-                        1.0,
+                    chunk_c_final = _compute_c_final_for_gating(
+                        batch,
+                        floor=float(model_cfg.c_final_floor),
                     )
-                    if model_cfg.c_final_floor > 0.0:
-                        c_floor = max(0.0, min(1.0, float(model_cfg.c_final_floor)))
-                        chunk_c_final = torch.clamp(chunk_c_final, min=c_floor, max=1.0)
-                    if chunk_c_final.dim() == 5:
-                        chunk_c_final = chunk_c_final[:, :, 0]
                     rho_chunk = apply_keyframe_anchoring(
                         rho_pred=rho_chunk,
                         rho_ref=chunk_rho_pro,
@@ -1162,9 +1174,8 @@ def _evaluate_sequence(
         )
         batch = {k: (v.to(device) if isinstance(v, torch.Tensor) else v) for k, v in batch.items()}
         inputs = build_inputs_from_batch(batch)
-        c_final = batch["conf_depth"] * resolve_conf_covis_sharp_for_gating(batch)
         micro_pbar.update(1)
-        rho_final, _ = refine_sequence(model, inputs, runtime_cfg, c_final=c_final)
+        rho_final, _ = refine_sequence(model, inputs, runtime_cfg)
         micro_pbar.update(1)
 
         depth_gt = batch.get("depth_gt")

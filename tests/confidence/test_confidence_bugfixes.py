@@ -10,6 +10,7 @@ from types import ModuleType
 import numpy as np
 import pytest
 import torch
+from confidence.manifest_schema import CONFIDENCE_MANIFEST_SCHEMA_VERSION
 from confidence.utils.conf_calibration import apply_calibration
 from confidence.utils.conf_features import (
     build_confidence_feature_stack,
@@ -18,6 +19,13 @@ from confidence.utils.conf_features import (
 from PIL import Image
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
+
+
+def _confidence_manifest_payload(sequences: list[dict[str, object]]) -> dict[str, object]:
+    return {
+        "meta": {"schema_version": CONFIDENCE_MANIFEST_SCHEMA_VERSION},
+        "sequences": sequences,
+    }
 
 
 def _load_script_module(
@@ -714,18 +722,67 @@ def test_prediction_manifest_requires_explicit_confidence_dir(tmp_path: Path) ->
     manifest = tmp_path / "manifest.json"
     manifest.write_text(
         json.dumps(
-            {
-                "sequences": [
+            _confidence_manifest_payload(
+                [
                     {
                         "name": "seq0",
                         "rgb_dir": str(tmp_path / "seq0" / "image"),
                         "depthpro_dir": str(tmp_path / "seq0" / "depthpro"),
                     }
                 ]
-            }
+            )
         )
     )
     with pytest.raises(ValueError, match="missing required field 'confidence_dir'"):
+        module._parse_manifest(manifest)  # noqa: SLF001
+
+
+def test_prediction_manifest_requires_explicit_prefix(tmp_path: Path) -> None:
+    module = _load_script_module(
+        "scripts/confidence/precompute_confidence_predictions.py",
+        "precompute_confidence_predictions_script_for_prefix_contract_tests",
+    )
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text(
+        json.dumps(
+            _confidence_manifest_payload(
+                [
+                    {
+                        "name": "seq0",
+                        "rgb_dir": str(tmp_path / "seq0" / "image"),
+                        "depthpro_dir": str(tmp_path / "seq0" / "depthpro"),
+                        "confidence_dir": str(tmp_path / "seq0" / "confidence"),
+                    }
+                ]
+            )
+        )
+    )
+    with pytest.raises(ValueError, match="missing required field 'prefix'"):
+        module._parse_manifest(manifest)  # noqa: SLF001
+
+
+def test_prediction_manifest_requires_schema_version(tmp_path: Path) -> None:
+    module = _load_script_module(
+        "scripts/confidence/precompute_confidence_predictions.py",
+        "precompute_confidence_predictions_script_for_schema_contract_tests",
+    )
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text(
+        json.dumps(
+            {
+                "sequences": [
+                    {
+                        "name": "seq0",
+                        "rgb_dir": str(tmp_path / "seq0" / "image"),
+                        "depthpro_dir": str(tmp_path / "seq0" / "depthpro"),
+                        "confidence_dir": str(tmp_path / "seq0" / "confidence"),
+                        "prefix": "mono",
+                    }
+                ]
+            }
+        )
+    )
+    with pytest.raises(ValueError, match="missing required 'meta' object"):
         module._parse_manifest(manifest)  # noqa: SLF001
 
 
@@ -819,8 +876,8 @@ def test_train_multi_dataset_requires_manifest_sigma_rho(tmp_path: Path) -> None
     manifest = tmp_path / "manifest.json"
     manifest.write_text(
         json.dumps(
-            {
-                "sequences": [
+            _confidence_manifest_payload(
+                [
                     {
                         "dataset": "toy",
                         "name": "seq",
@@ -832,7 +889,7 @@ def test_train_multi_dataset_requires_manifest_sigma_rho(tmp_path: Path) -> None
                         "prefix": "mono",
                     }
                 ]
-            }
+            )
         )
     )
 
@@ -849,6 +906,33 @@ def test_train_multi_dataset_requires_manifest_sigma_rho(tmp_path: Path) -> None
     args.seed = 0
 
     with pytest.raises(ValueError, match="missing required manifest field 'sigma_rho'"):
+        module.create_multi_dataset_and_sampler(args)
+
+
+def test_train_multi_dataset_requires_manifest_prefix(tmp_path: Path) -> None:
+    module = _load_script_module(
+        "scripts/confidence/train_confidence_net.py",
+        "train_confidence_net_script_for_prefix_contract_tests",
+    )
+
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text(
+        json.dumps(_confidence_manifest_payload([{"dataset": "toy", "name": "seq"}]))
+    )
+
+    args = ModuleType("args")
+    args.manifest = manifest
+    args.augment = False
+    args.augment_config = None
+    args.u_scale = None
+    args.u_scale_path = None
+    args.rho_scale = 2.0
+    args.batch_size = 2
+    args.batches_per_epoch = 1
+    args.dataset_weights = None
+    args.seed = 0
+
+    with pytest.raises(ValueError, match="missing required manifest field 'prefix'"):
         module.create_multi_dataset_and_sampler(args)
 
 
@@ -877,8 +961,8 @@ def test_calib_eval_multi_dataset_requires_manifest_sigma_rho(
     manifest = tmp_path / "manifest.json"
     manifest.write_text(
         json.dumps(
-            {
-                "sequences": [
+            _confidence_manifest_payload(
+                [
                     {
                         "dataset": "toy",
                         "name": "seq",
@@ -890,7 +974,7 @@ def test_calib_eval_multi_dataset_requires_manifest_sigma_rho(
                         "prefix": "mono",
                     }
                 ]
-            }
+            )
         )
     )
 
@@ -901,6 +985,41 @@ def test_calib_eval_multi_dataset_requires_manifest_sigma_rho(
     args.rho_scale = 2.0
 
     with pytest.raises(ValueError, match="missing required manifest field 'sigma_rho'"):
+        module._create_multi_dataset(args)  # noqa: SLF001
+
+
+@pytest.mark.parametrize(
+    ("script_path", "module_name"),
+    [
+        (
+            "scripts/confidence/calibrate_confidence_net.py",
+            "calibrate_confidence_net_script_for_prefix_contract_tests",
+        ),
+        (
+            "scripts/confidence/eval_confidence_net.py",
+            "eval_confidence_net_script_for_prefix_contract_tests",
+        ),
+    ],
+)
+def test_calib_eval_multi_dataset_requires_manifest_prefix(
+    tmp_path: Path,
+    script_path: str,
+    module_name: str,
+) -> None:
+    module = _load_script_module(script_path, module_name)
+
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text(
+        json.dumps(_confidence_manifest_payload([{"dataset": "toy", "name": "seq"}]))
+    )
+
+    args = ModuleType("args")
+    args.manifest = manifest
+    args.u_scale = None
+    args.u_scale_path = None
+    args.rho_scale = 2.0
+
+    with pytest.raises(ValueError, match="missing required manifest field 'prefix'"):
         module._create_multi_dataset(args)  # noqa: SLF001
 
 

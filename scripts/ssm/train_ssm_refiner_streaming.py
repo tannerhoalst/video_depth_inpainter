@@ -67,7 +67,7 @@ _DEFAULTS = {
     "calibrate_pred_eu": False,
     "covis_sharp_beta": 0.5,
     "prefer_precomputed_covis_sharp": False,
-    "use_precomputed_ssm": False,
+    "use_precomputed_ssm": True,
     "r_warp_downsample": "bilinear",
     "r_warp_percentile": 0.9,
     "r_warp_multiscale_pool": "max_pool",
@@ -1397,20 +1397,21 @@ def main() -> None:
     loader = DataLoader(dataset, batch_size=batch_size, shuffle=False, num_workers=0)
 
     preview_sample = _add_batch_dim(datasets[0][0])
+    requested_floor = float(model_cfg.c_final_floor)
     resolved_floor, c_stats = _resolve_c_final_floor(
         preview_sample["conf_depth"],
         resolve_conf_covis_sharp_for_gating(preview_sample),
-        requested_floor=float(model_cfg.c_final_floor),
+        requested_floor=requested_floor,
         max_clamp_fraction=float(args.c_final_floor_max_clamp_fraction),
     )
-    if resolved_floor < float(model_cfg.c_final_floor):
-        print(
-            "Warning: c_final floor is over-clamping in preview data; "
-            f"relaxing floor {float(model_cfg.c_final_floor):.4f} -> {resolved_floor:.4f} "
-            f"(max_clamp_fraction={float(args.c_final_floor_max_clamp_fraction):.2f})."
+    if resolved_floor + 1e-8 < requested_floor:
+        raise ValueError(
+            "Configured c_final_floor over-clamps preview confidence mass. "
+            f"requested={requested_floor:.4f}, "
+            f"max_clamp_fraction={float(args.c_final_floor_max_clamp_fraction):.2f}, "
+            f"observed_floor_fraction={c_stats['c_final_floor_fraction']:.4f}. "
+            "Reduce c_final_floor or increase c_final_floor_max_clamp_fraction explicitly."
         )
-        model_cfg.c_final_floor = float(resolved_floor)
-        model.config.c_final_floor = float(resolved_floor)
     print("Initial c_final stats: " + ", ".join(f"{k}={v:.4f}" for k, v in c_stats.items()))
 
     args.save_dir.mkdir(parents=True, exist_ok=True)

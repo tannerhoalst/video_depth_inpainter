@@ -124,8 +124,6 @@ def _to_tensor(arr: np.ndarray) -> torch.Tensor:
 class SSMClipDataset(Dataset):
     """Returns clips of consecutive frames with DepthPro + confidence inputs."""
 
-    _warned_pred_eu_skip_global = False
-
     def __init__(self, seq: SSMSequence, cfg: SSMClipDatasetConfig) -> None:
         self.seq = seq
         self.cfg = cfg
@@ -138,6 +136,13 @@ class SSMClipDataset(Dataset):
         self.conf_calibration = self._load_conf_calibration(cfg.confidence_calibration)
         self.runtime_conf_calibration = self._resolve_runtime_conf_calibration()
         self._is_pred_conf_subdir = str(cfg.confidence_subdir).strip().lower().startswith("pred")
+        if self._is_pred_conf_subdir and self.runtime_conf_calibration is not None:
+            raise ValueError(
+                "Runtime confidence calibration is forbidden for confidence_subdir='pred'. "
+                "Pred artifacts are an offline-calibrated contract for SSM "
+                "(c_depth/c_covis/b_covis/c_covis_sharp/e_u). "
+                "Regenerate confidence/pred with the desired calibration instead."
+            )
         self.geometry_dir = seq.geometry_dir
         self.ssm_dir = self._resolve_ssm_dir(seq) if cfg.use_precomputed_ssm else None
         self.u_scale = self._load_u_scale()
@@ -343,26 +348,6 @@ class SSMClipDataset(Dataset):
         calib = self.runtime_conf_calibration
         if calib is None:
             return c_depth_t, c_covis_t, e_u_t
-
-        # `pred` maps are already post-processed by precompute; keep e_u unchanged by default.
-        if self._is_pred_conf_subdir and not bool(self.cfg.calibrate_pred_eu):
-            outputs = {
-                "c_depth": c_depth_t.unsqueeze(0).unsqueeze(0),
-                "c_covis": c_covis_t.unsqueeze(0).unsqueeze(0),
-            }
-            outputs = apply_calibration(outputs, calib)
-            if not SSMClipDataset._warned_pred_eu_skip_global:
-                print(
-                    "Warning: applying runtime calibration to c_depth/c_covis for "
-                    "confidence_subdir='pred' while keeping e_u unchanged. "
-                    "Set calibrate_pred_eu=true to recalibrate e_u as well."
-                )
-                SSMClipDataset._warned_pred_eu_skip_global = True
-            return (
-                outputs["c_depth"][0, 0].detach().to(dtype=torch.float32),
-                outputs["c_covis"][0, 0].detach().to(dtype=torch.float32),
-                e_u_t,
-            )
 
         outputs = {
             "c_depth": c_depth_t.unsqueeze(0).unsqueeze(0),

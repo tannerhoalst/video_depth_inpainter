@@ -93,6 +93,18 @@ def _resolve_conf_covis_sharp_for_gating(inputs: SSMInputs) -> Tensor:
     return _flatten_temporal_input("conf_covis_sharp", inputs.conf_covis_sharp)
 
 
+def _compute_c_final_from_inputs(model: Any, inputs: SSMInputs, time: int) -> Tensor:
+    conf_depth = _flatten_temporal_input("conf_depth", inputs.conf_depth)
+    conf_covis_sharp = _resolve_conf_covis_sharp_for_gating(inputs)
+    _validate_time_axis("conf_depth", conf_depth, time)
+    _validate_time_axis("conf_covis_sharp", conf_covis_sharp, time)
+    c_final = torch.clamp(conf_depth * conf_covis_sharp, 0.0, 1.0)
+    if model.config.c_final_floor > 0.0:
+        c_floor = max(0.0, min(1.0, float(model.config.c_final_floor)))
+        c_final = torch.clamp(c_final, min=c_floor, max=1.0)
+    return c_final
+
+
 def _resolve_luma_for_scene_cut(inputs: SSMInputs) -> Optional[Tensor]:
     if inputs.luma is not None:
         return _flatten_temporal_input("luma", inputs.luma)
@@ -138,19 +150,20 @@ def refine_sequence_streaming(
         if time == 0:
             return rho_pro[:, :0], ssm_state
 
-        conf_covis_sharp = _resolve_conf_covis_sharp_for_gating(inputs)
-        _validate_time_axis("conf_covis_sharp", conf_covis_sharp, time)
+        c_final_expected = _compute_c_final_from_inputs(model, inputs, time)
         if c_final is None:
-            conf_depth = _flatten_temporal_input("conf_depth", inputs.conf_depth)
-            _validate_time_axis("conf_depth", conf_depth, time)
-            c_final = conf_depth * conf_covis_sharp
+            c_final = c_final_expected
         else:
             c_final = _flatten_temporal_input("c_final", c_final)
             _validate_time_axis("c_final", c_final, time)
-        c_final = torch.clamp(c_final, 0.0, 1.0)
-        if model.config.c_final_floor > 0.0:
-            c_floor = max(0.0, min(1.0, float(model.config.c_final_floor)))
-            c_final = torch.clamp(c_final, min=c_floor, max=1.0)
+            c_final = torch.clamp(c_final, 0.0, 1.0)
+            max_abs = float((c_final - c_final_expected).abs().max().item())
+            if max_abs > 1e-5:
+                raise ValueError(
+                    "Provided c_final does not match conf_depth*conf_covis_sharp "
+                    f"after runtime clamps (max_abs_diff={max_abs:.3e})."
+                )
+            c_final = c_final_expected
 
         outputs = []
         chunk_len = cfg.streaming_chunk_len if cfg.streaming_chunk_len > 0 else time
