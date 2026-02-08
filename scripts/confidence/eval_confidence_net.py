@@ -266,7 +266,15 @@ def _plot_sparsification(
     plt.close(fig)
 
 
-def _plot_histogram(edges: np.ndarray, counts: np.ndarray, out_path: Path, title: str) -> None:
+def _plot_histogram(
+    edges: np.ndarray,
+    counts: np.ndarray,
+    out_path: Path,
+    title: str,
+    *,
+    xlabel: str,
+    xlim: Optional[Tuple[float, float]] = None,
+) -> None:
     plt = _require_matplotlib()
     fig = plt.figure(figsize=(4.5, 4.0))
     ax = fig.add_subplot(1, 1, 1)
@@ -275,8 +283,11 @@ def _plot_histogram(edges: np.ndarray, counts: np.ndarray, out_path: Path, title
     total = counts.sum()
     values = counts / total if total > 0 else counts
     ax.bar(centers, values, width=widths, align="center", edgecolor="black", linewidth=0.5)
-    ax.set_xlim(0.0, 1.0)
-    ax.set_xlabel("c_final")
+    if xlim is not None:
+        ax.set_xlim(float(xlim[0]), float(xlim[1]))
+    else:
+        ax.set_xlim(float(edges[0]), float(edges[-1]))
+    ax.set_xlabel(xlabel)
     ax.set_ylabel("Fraction of pixels" if total > 0 else "Count")
     ax.set_title(title)
     fig.tight_layout()
@@ -1147,7 +1158,14 @@ def main() -> None:
         and hist_counts.sum() > 0
     ):
         plot_dir = args.plot_dir
-        _plot_histogram(hist_edges, hist_counts, plot_dir / "hist_c_final.png", "c_final")
+        _plot_histogram(
+            hist_edges,
+            hist_counts,
+            plot_dir / "hist_c_final.png",
+            "c_final",
+            xlabel="c_final",
+            xlim=(0.0, 1.0),
+        )
     if (
         args.plot_dir
         and label_hist_edges is not None
@@ -1160,6 +1178,8 @@ def main() -> None:
             label_hist_counts,
             plot_dir / "hist_label_c_depth.png",
             "label c_depth",
+            xlabel="label c_depth",
+            xlim=(0.0, 1.0),
         )
     if (
         args.plot_dir
@@ -1173,7 +1193,14 @@ def main() -> None:
         hi = float(np.max(label_eu_samples_np))
         edges = np.linspace(lo, hi, bins + 1)
         counts = np.histogram(label_eu_samples_np, bins=edges)[0]
-        _plot_histogram(edges, counts, plot_dir / "hist_label_e_u.png", "label e_u")
+        _plot_histogram(
+            edges,
+            counts,
+            plot_dir / "hist_label_e_u.png",
+            "label e_u",
+            xlabel="label e_u (px)",
+            xlim=None,
+        )
 
     metrics["run_metadata"] = {
         "checkpoint": {"path": str(ckpt_path), "sha256": _file_sha256(ckpt_path)},

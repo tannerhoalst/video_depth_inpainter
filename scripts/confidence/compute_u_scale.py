@@ -71,11 +71,29 @@ def _iter_sequence_dirs(
     if split_json is None:
         seqs: List[Path] = []
         for root in roots:
-            seqs.extend([p for p in sorted(root.iterdir()) if p.is_dir() and p.name != "splits"])
+            if not root.exists():
+                raise FileNotFoundError(f"Root does not exist: {root}")
+            if (root / "image").is_dir():
+                seqs.append(root)
+                continue
+            seqs.extend(
+                [
+                    p
+                    for p in sorted(root.iterdir())
+                    if p.is_dir() and p.name != "splits" and (p / "image").is_dir()
+                ]
+            )
         return seqs
     names = _load_split_names(split_json, split)
     seqs = []
     for root in roots:
+        if not root.exists():
+            raise FileNotFoundError(f"Root does not exist: {root}")
+        if (root / "image").is_dir():
+            raise ValueError(
+                "split-json mode expects dataset roots, but got a sequence dir: "
+                f"{root}. Pass its parent root instead."
+            )
         for name in names:
             seq_dir = root / name
             if not seq_dir.exists():

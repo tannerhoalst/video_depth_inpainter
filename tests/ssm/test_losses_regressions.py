@@ -3,6 +3,11 @@ import torch
 from ssm.losses import SSMLossConfig, _split_m_prev, compute_supervised_losses
 
 
+def test_static_loss_default_is_disabled():
+    cfg = SSMLossConfig()
+    assert cfg.lambda_static == pytest.approx(0.0)
+
+
 def test_split_m_prev_requires_channel_first_layout():
     torch.manual_seed(0)
     m_prev_cf = torch.randn(2, 4, 3, 5, 6)
@@ -69,3 +74,50 @@ def test_compute_supervised_losses_skips_zero_weight_terms():
     assert losses["edge_align"].item() == 0.0
     assert losses["edge_static"].item() == 0.0
     assert losses["static"].item() == 0.0
+
+
+def test_compute_supervised_losses_requires_mcovis_for_temp():
+    bsz, time, height, width = 1, 2, 4, 4
+    rho_final = torch.zeros(bsz, time, height, width)
+    rho_pro = torch.zeros_like(rho_final)
+    rho_gt = torch.zeros_like(rho_final)
+    depth_gt = torch.ones_like(rho_final)
+    delta_rho_up = torch.zeros(bsz, time, 1, height, width)
+    rgb = torch.zeros(bsz, time, 3, height, width)
+    c_final = torch.zeros_like(rho_final)
+    poses = torch.eye(4).view(1, 1, 4, 4).repeat(bsz, time, 1, 1)
+    K = torch.eye(3).view(1, 3, 3)
+
+    cfg = SSMLossConfig(
+        lambda_temp=1.0,
+        lambda_flicker=0.0,
+        lambda_anchor=0.0,
+        lambda_res_gate=0.0,
+        lambda_drift=0.0,
+        lambda_smooth=0.0,
+        lambda_edge_align=0.0,
+        lambda_edge_static=0.0,
+        lambda_static=0.0,
+    )
+
+    with pytest.raises(ValueError, match="L_temp requires m_covis_prev"):
+        _ = compute_supervised_losses(
+            rho_final=rho_final,
+            rho_pro=rho_pro,
+            rho_gt=rho_gt,
+            depth_gt=depth_gt,
+            delta_rho_up=delta_rho_up,
+            rgb=rgb,
+            c_final=c_final,
+            m_gt=None,
+            m_covis_prev=None,
+            m_prev=None,
+            b_covis=None,
+            err_u=None,
+            u_scale=None,
+            f_flicker=None,
+            r_warp_raw_low=None,
+            poses=poses,
+            K=K,
+            cfg=cfg,
+        )

@@ -53,12 +53,22 @@ def grad_mag(x: torch.Tensor) -> torch.Tensor:
 
 def local_contrast_normalize(y: torch.Tensor, ksize: int = 5, eps: float = 1e-4) -> torch.Tensor:
     """Local contrast normalization for luminance. y: HxW float in [0,1]."""
+    ksize = int(ksize)
+    if ksize < 1:
+        raise ValueError(f"ksize must be >= 1, got {ksize}")
     if y.dim() == 2:
         y = y.unsqueeze(0)
     y4d = y.unsqueeze(0)  # 1x1xHxW
-    pad = ksize // 2
-    mean = F.avg_pool2d(y4d, ksize, stride=1, padding=pad)
-    mean_sq = F.avg_pool2d(y4d * y4d, ksize, stride=1, padding=pad)
+
+    # Explicit "same" padding keeps HxW for both odd and even kernels.
+    pad_left = (ksize - 1) // 2
+    pad_right = (ksize - 1) - pad_left
+    pad_top = pad_left
+    pad_bottom = pad_right
+    y_pad = F.pad(y4d, (pad_left, pad_right, pad_top, pad_bottom), mode="constant", value=0.0)
+
+    mean = F.avg_pool2d(y_pad, ksize, stride=1)
+    mean_sq = F.avg_pool2d(y_pad * y_pad, ksize, stride=1)
     var = torch.clamp(mean_sq - mean * mean, min=0.0)
     std = torch.sqrt(var + eps)
     y_norm = (y4d - mean) / (std + eps)

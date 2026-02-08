@@ -153,6 +153,11 @@ def _reset_progress(progress: tqdm, total: int, desc: str) -> None:
     progress.reset(total=total)
 
 
+def _resolve_sequence_baseline(seq_dir: Path, fallback: float) -> float:
+    """Load per-sequence baseline when available, otherwise use fallback."""
+    return float(label_precompute.load_baseline(seq_dir / "baseline.txt", fallback))
+
+
 def precompute_sequence(
     cfg: SequenceConfig,
     *,
@@ -185,6 +190,7 @@ def precompute_sequence(
     mcovis_dir = geometry_out / "masks"
     labels_out = seq_dir / "confidence"
     K: Optional[np.ndarray] = None
+    baseline = _resolve_sequence_baseline(seq_dir, cfg.baseline_default)
 
     owns_progress = False
     if progress is None:
@@ -263,7 +269,7 @@ def precompute_sequence(
             mprev_dir=geometry_out / "maps",
             out_dir=labels_out,
             prefix=cfg.prefix,
-            baseline=cfg.baseline_default,
+            baseline=baseline,
             K=K,
             delta_u_tol=cfg.delta_u_tol,
             lowres_factor=cfg.lowres_factor,

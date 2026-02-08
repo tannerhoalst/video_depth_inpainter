@@ -17,7 +17,7 @@ from ssm.checkpoint_io import safe_load_checkpoint
 from ssm.config_io import load_config
 from ssm.corruption import SSMCorruptionConfig
 from ssm.geometry import forward_warp, relative_transform
-from ssm.losses import compute_supervised_losses
+from ssm.losses import compute_supervised_losses, loss_edge_static, loss_flicker_mc, loss_temp
 from ssm.manifest import load_manifest_entries, load_train_sequences
 from ssm.streaming_common import (
     apply_keyframe_anchoring,
@@ -797,6 +797,185 @@ def _resolve_c_final_floor(
     return relaxed_floor, relaxed_stats
 
 
+def _depth_to_rho(depth_gt: torch.Tensor) -> torch.Tensor:
+    rho_gt = torch.zeros_like(depth_gt)
+    valid = depth_gt > 0
+    rho_gt[valid] = 1.0 / (depth_gt[valid] + 1e-8)
+    return rho_gt
+
+
+def _as_bt_hw(x: Optional[torch.Tensor], *, name: str) -> Optional[torch.Tensor]:
+    if x is None:
+        return None
+    if x.dim() == 4:
+        return x
+    if x.dim() == 5 and x.shape[2] == 1:
+        return x[:, :, 0]
+    raise ValueError(f"{name} must be shaped (B,T,H,W) or (B,T,1,H,W), got {tuple(x.shape)}.")
+
+
+def _pair_from_prev_curr(prev: torch.Tensor, curr: torch.Tensor) -> torch.Tensor:
+    return torch.stack([prev, curr], dim=1)
+
+
+def _pair_with_dummy_prev(curr: torch.Tensor) -> torch.Tensor:
+    return _pair_from_prev_curr(torch.zeros_like(curr), curr)
+
+
+def _blend_pairwise_loss(
+    base_loss: torch.Tensor,
+    *,
+    base_pairs: int,
+    boundary_loss: torch.Tensor,
+) -> torch.Tensor:
+    base_w = max(int(base_pairs), 0)
+    if base_w == 0:
+        return boundary_loss
+    return (base_loss * float(base_w) + boundary_loss) / float(base_w + 1)
+
+
+def _recompute_total_loss(losses: Dict[str, torch.Tensor], cfg: SSMLossConfig) -> torch.Tensor:
+    return (
+        losses["gt"]
+        + cfg.lambda_flicker * losses["flicker_mc"]
+        + cfg.lambda_temp * losses["temp"]
+        + cfg.lambda_anchor * losses["anchor"]
+        + cfg.lambda_res_gate * losses["res_gate"]
+        + cfg.lambda_drift * losses["drift"]
+        + cfg.lambda_smooth * losses["smooth"]
+        + cfg.lambda_edge_align * losses["edge_align"]
+        + cfg.lambda_edge_static * losses["edge_static"]
+        + cfg.lambda_static * losses["static"]
+    )
+
+
+def _build_temporal_boundary_context(
+    *,
+    rho_final: torch.Tensor,
+    rho_gt: torch.Tensor,
+    batch: Dict[str, torch.Tensor],
+) -> Optional[Dict[str, torch.Tensor]]:
+    if int(rho_final.shape[1]) == 0:
+        return None
+    depth_gt = _as_bt_hw(batch.get("depth_gt"), name="depth_gt")
+    poses = batch.get("poses")
+    rgb = batch.get("rgb")
+    ctx: Dict[str, torch.Tensor] = {
+        "rho_final_last": rho_final[:, -1].detach(),
+        "rho_gt_last": rho_gt[:, -1].detach(),
+    }
+    if depth_gt is not None:
+        ctx["depth_gt_last"] = depth_gt[:, -1].detach()
+    if poses is not None:
+        ctx["pose_last"] = poses[:, -1].detach()
+    if rgb is not None:
+        if rgb.dim() != 5 or rgb.shape[2] != 3:
+            raise ValueError(f"rgb must be shaped (B,T,3,H,W), got {tuple(rgb.shape)}.")
+        ctx["rgb_last"] = rgb[:, -1].detach()
+    return ctx
+
+
+def _apply_boundary_temporal_losses(
+    *,
+    losses: Dict[str, torch.Tensor],
+    rho_final: torch.Tensor,
+    rho_gt: torch.Tensor,
+    batch: Dict[str, torch.Tensor],
+    loss_cfg: SSMLossConfig,
+    prev_ctx: Optional[Dict[str, torch.Tensor]],
+) -> Dict[str, torch.Tensor]:
+    if prev_ctx is None or int(rho_final.shape[1]) == 0:
+        return losses
+
+    base_pairs = max(int(rho_final.shape[1]) - 1, 0)
+    rho_pair = _pair_from_prev_curr(prev_ctx["rho_final_last"], rho_final[:, 0])
+
+    if loss_cfg.lambda_temp > 0:
+        if (
+            "rho_gt_last" not in prev_ctx
+            or "depth_gt_last" not in prev_ctx
+            or "pose_last" not in prev_ctx
+        ):
+            raise ValueError(
+                "Boundary L_temp requires prior rho_gt, depth_gt, and pose context."
+            )
+        depth_gt = _as_bt_hw(batch.get("depth_gt"), name="depth_gt")
+        poses = batch.get("poses")
+        K = batch.get("K")
+        m_covis_prev = _as_bt_hw(batch.get("m_covis_prev"), name="m_covis_prev")
+        if depth_gt is None or poses is None or K is None or m_covis_prev is None:
+            raise ValueError("Boundary L_temp requires depth_gt, poses, K, and m_covis_prev.")
+        if K.dim() == 2:
+            K = K.unsqueeze(0).expand(rho_final.shape[0], -1, -1)
+        m_gt = _as_bt_hw(batch.get("m_gt"), name="m_gt")
+        m_gt_pair = _pair_with_dummy_prev(m_gt[:, 0]) if m_gt is not None else None
+        temp_boundary = loss_temp(
+            rho_final=rho_pair,
+            rho_gt=_pair_from_prev_curr(prev_ctx["rho_gt_last"], rho_gt[:, 0]),
+            depth_gt=_pair_from_prev_curr(prev_ctx["depth_gt_last"], depth_gt[:, 0]),
+            poses=_pair_from_prev_curr(prev_ctx["pose_last"], poses[:, 0]),
+            K=K,
+            m_covis_prev=_pair_with_dummy_prev(m_covis_prev[:, 0]),
+            m_gt=m_gt_pair,
+            cfg=loss_cfg,
+        )
+        losses["temp"] = _blend_pairwise_loss(
+            losses["temp"], base_pairs=base_pairs, boundary_loss=temp_boundary
+        )
+
+    if loss_cfg.lambda_flicker > 0:
+        m_prev = batch.get("M_prev")
+        r_warp_raw_low = _as_bt_hw(batch.get("r_warp_raw_low"), name="r_warp_raw_low")
+        if m_prev is None or r_warp_raw_low is None:
+            raise ValueError("Boundary L_flicker_mc requires M_prev and r_warp_raw_low.")
+        if m_prev.dim() != 5 or m_prev.shape[2] != 3:
+            raise ValueError(f"M_prev must be shaped (B,T,3,H,W), got {tuple(m_prev.shape)}.")
+        b_covis = _as_bt_hw(batch.get("b_covis"), name="b_covis")
+        err_u = _as_bt_hw(batch.get("err_u"), name="err_u")
+        f_flicker = _as_bt_hw(batch.get("f_flicker"), name="f_flicker")
+        flicker_boundary = loss_flicker_mc(
+            rho_final=rho_pair,
+            m_prev=_pair_from_prev_curr(torch.zeros_like(m_prev[:, 0]), m_prev[:, 0]),
+            f_flicker=_pair_with_dummy_prev(f_flicker[:, 0]) if f_flicker is not None else None,
+            r_warp_raw_low=_pair_with_dummy_prev(r_warp_raw_low[:, 0]),
+            b_covis=_pair_with_dummy_prev(b_covis[:, 0]) if b_covis is not None else None,
+            err_u=_pair_with_dummy_prev(err_u[:, 0]) if err_u is not None else None,
+            u_scale=batch.get("u_scale"),
+            cfg=loss_cfg,
+        )
+        losses["flicker_mc"] = _blend_pairwise_loss(
+            losses["flicker_mc"], base_pairs=base_pairs, boundary_loss=flicker_boundary
+        )
+
+    if loss_cfg.lambda_edge_static > 0:
+        if "rgb_last" not in prev_ctx:
+            raise ValueError("Boundary L_edge_static requires prior rgb context.")
+        m_prev = batch.get("M_prev")
+        r_warp_raw_low = _as_bt_hw(batch.get("r_warp_raw_low"), name="r_warp_raw_low")
+        rgb = batch.get("rgb")
+        if m_prev is None or r_warp_raw_low is None or rgb is None:
+            raise ValueError("Boundary L_edge_static requires M_prev, r_warp_raw_low, and rgb.")
+        if m_prev.dim() != 5 or m_prev.shape[2] != 3:
+            raise ValueError(f"M_prev must be shaped (B,T,3,H,W), got {tuple(m_prev.shape)}.")
+        if rgb.dim() != 5 or rgb.shape[2] != 3:
+            raise ValueError(f"rgb must be shaped (B,T,3,H,W), got {tuple(rgb.shape)}.")
+        b_covis = _as_bt_hw(batch.get("b_covis"), name="b_covis")
+        edge_boundary = loss_edge_static(
+            rho_final=rho_pair,
+            rgb=_pair_from_prev_curr(prev_ctx["rgb_last"], rgb[:, 0]),
+            m_prev=_pair_from_prev_curr(torch.zeros_like(m_prev[:, 0]), m_prev[:, 0]),
+            b_covis=_pair_with_dummy_prev(b_covis[:, 0]) if b_covis is not None else None,
+            r_warp_raw_low=_pair_with_dummy_prev(r_warp_raw_low[:, 0]),
+            cfg=loss_cfg,
+        )
+        losses["edge_static"] = _blend_pairwise_loss(
+            losses["edge_static"], base_pairs=base_pairs, boundary_loss=edge_boundary
+        )
+
+    losses["total"] = _recompute_total_loss(losses, loss_cfg)
+    return losses
+
+
 def _forward_streaming_train_chunks(
     *,
     model: SSMRefiner,
@@ -948,15 +1127,22 @@ def main() -> None:
         elif args.resume_checkpoint is not None:
             raise SystemExit(f"Resume checkpoint not found: {args.resume_checkpoint}")
 
-    def compute_losses_with_cfg(*, rho_final, delta_rho_up, batch, loss_cfg: SSMLossConfig):
+    def compute_losses_with_cfg(
+        *,
+        rho_final,
+        delta_rho_up,
+        batch,
+        loss_cfg: SSMLossConfig,
+        prev_ctx: Optional[Dict[str, torch.Tensor]] = None,
+        rho_gt: Optional[torch.Tensor] = None,
+    ):
         conf_depth = batch["conf_depth"]
         conf_covis = batch["conf_covis"]
         _, c_final = _build_c_final(conf_depth, conf_covis, floor=float(model_cfg.c_final_floor))
         b_covis = batch.get("b_covis")
         depth_gt = batch["depth_gt"]
-        rho_gt = torch.zeros_like(depth_gt)
-        valid = depth_gt > 0
-        rho_gt[valid] = 1.0 / (depth_gt[valid] + 1e-8)
+        if rho_gt is None:
+            rho_gt = _depth_to_rho(depth_gt)
         losses = compute_supervised_losses(
             rho_final=rho_final,
             rho_pro=batch["rho_pro"],
@@ -978,6 +1164,14 @@ def main() -> None:
             cfg=loss_cfg,
         )
 
+        losses = _apply_boundary_temporal_losses(
+            losses=losses,
+            rho_final=rho_final,
+            rho_gt=rho_gt,
+            batch=batch,
+            loss_cfg=loss_cfg,
+            prev_ctx=prev_ctx,
+        )
         return losses
 
     warmup_loss_cfg, _ = _loss_cfg_for_epoch(
@@ -1096,7 +1290,12 @@ def main() -> None:
         use_keyframe_weight_floor=bool(args.use_keyframe_weight_floor),
     )
 
-    def train_window_ssm_state(batch: Dict[str, torch.Tensor], state, loss_cfg: SSMLossConfig):
+    def train_window_ssm_state(
+        batch: Dict[str, torch.Tensor],
+        state,
+        prev_ctx: Optional[Dict[str, torch.Tensor]],
+        loss_cfg: SSMLossConfig,
+    ):
         model.train()
         optimizer.zero_grad(set_to_none=True)
         state = _maybe_state_dropout(state, args.state_dropout_prob)
@@ -1118,12 +1317,17 @@ def main() -> None:
             autocast_ctx=autocast_ctx,
         )
 
+        rho_final = torch.cat(rho_chunks, dim=1)
+        delta_rho_up = torch.cat(delta_chunks, dim=1)
+        rho_gt = _depth_to_rho(batch["depth_gt"])
         with autocast_ctx:
             losses = compute_losses_with_cfg(
-                rho_final=torch.cat(rho_chunks, dim=1),
-                delta_rho_up=torch.cat(delta_chunks, dim=1),
+                rho_final=rho_final,
+                delta_rho_up=delta_rho_up,
                 batch=batch,
                 loss_cfg=loss_cfg,
+                prev_ctx=prev_ctx,
+                rho_gt=rho_gt,
             )
             total = losses["total"]
         if scaler is not None and use_amp and amp_dtype == torch.float16:
@@ -1136,11 +1340,21 @@ def main() -> None:
             scaler.update()
         else:
             optimizer.step()
+        next_ctx = _build_temporal_boundary_context(
+            rho_final=rho_final,
+            rho_gt=rho_gt,
+            batch=batch,
+        )
         state = _detach_state(state)
-        return {k: v.detach() for k, v in losses.items()}, state
+        return {k: v.detach() for k, v in losses.items()}, state, next_ctx
 
-    def train_window(batch: Dict[str, torch.Tensor], state, loss_cfg: SSMLossConfig):
-        return train_window_ssm_state(batch, state, loss_cfg)
+    def train_window(
+        batch: Dict[str, torch.Tensor],
+        state,
+        prev_ctx: Optional[Dict[str, torch.Tensor]],
+        loss_cfg: SSMLossConfig,
+    ):
+        return train_window_ssm_state(batch, state, prev_ctx, loss_cfg)
 
     best_metric_name = str(args.checkpoint_metric)
     best_metric_value = float("inf")
@@ -1173,6 +1387,7 @@ def main() -> None:
         )
         running: Dict[str, float] = {}
         state = None
+        prev_ctx = None
         last_seq_id = None
         loader_iter = tqdm(
             loader,
@@ -1184,9 +1399,10 @@ def main() -> None:
             is_start = _extract_is_start(batch.get("is_start"))
             if last_seq_id is None or seq_id != last_seq_id or is_start:
                 state = None
+                prev_ctx = None
             last_seq_id = seq_id
 
-            losses, state = train_window(batch, state, epoch_loss_cfg)
+            losses, state, prev_ctx = train_window(batch, state, prev_ctx, epoch_loss_cfg)
             for k, v in losses.items():
                 running[k] = running.get(k, 0.0) + float(v.detach().cpu())
             if step % 5 == 0 or step == len(loader):

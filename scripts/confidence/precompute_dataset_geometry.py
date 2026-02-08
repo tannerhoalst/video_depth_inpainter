@@ -403,7 +403,10 @@ def main() -> None:
         return
 
     if args.out_dir is not None:
-        raise SystemExit("When using --root/--roots, use --out-subdir instead of --out-dir.")
+        raise SystemExit(
+            "When using --root/--roots, outputs are written to each sequence's geometry/ "
+            "directory; --out-dir is only valid with --depth-dir."
+        )
     disallowed = [
         args.poses_npz,
         args.poses_txt,

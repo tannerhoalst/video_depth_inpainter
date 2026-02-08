@@ -8,6 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from ssm.losses import SSMLossConfig
 from ssm.metrics import compute_metrics, drift_metric
 from ssm.runtime import SSMRuntimeConfig
 from ssm.streaming_common import keyframe_mix_weight
@@ -123,6 +124,65 @@ def test_train_chunk_rollout_matches_full_grad_when_detach_disabled() -> None:
 
     assert grad_chunk_connected == pytest.approx(grad_full, rel=1e-6, abs=1e-6)
     assert grad_chunk_detached != pytest.approx(grad_full, rel=1e-4, abs=1e-4)
+
+
+def test_train_boundary_temporal_losses_cover_window_edges() -> None:
+    cfg = SSMLossConfig(
+        lambda_temp=1.0,
+        lambda_flicker=0.0,
+        lambda_anchor=0.0,
+        lambda_res_gate=0.0,
+        lambda_drift=0.0,
+        lambda_smooth=0.0,
+        lambda_edge_align=0.0,
+        lambda_edge_static=0.0,
+        lambda_static=0.0,
+    )
+    bsz, time, height, width = 1, 1, 2, 2
+    rho_final = torch.ones(bsz, time, height, width)
+    rho_gt = torch.zeros_like(rho_final)
+    depth_gt = torch.ones_like(rho_final)
+    poses = torch.eye(4).view(1, 1, 4, 4).repeat(bsz, time, 1, 1)
+    K = torch.eye(3).view(1, 3, 3)
+    m_covis_prev = torch.ones(bsz, time, height, width)
+    m_gt = torch.ones_like(m_covis_prev)
+    losses = {
+        "gt": rho_final.new_tensor(0.0),
+        "temp": rho_final.new_tensor(0.0),
+        "flicker_mc": rho_final.new_tensor(0.0),
+        "anchor": rho_final.new_tensor(0.0),
+        "res_gate": rho_final.new_tensor(0.0),
+        "drift": rho_final.new_tensor(0.0),
+        "smooth": rho_final.new_tensor(0.0),
+        "edge_align": rho_final.new_tensor(0.0),
+        "edge_static": rho_final.new_tensor(0.0),
+        "static": rho_final.new_tensor(0.0),
+        "total": rho_final.new_tensor(0.0),
+    }
+    prev_ctx = {
+        "rho_final_last": torch.zeros(bsz, height, width),
+        "rho_gt_last": torch.zeros(bsz, height, width),
+        "depth_gt_last": torch.ones(bsz, height, width),
+        "pose_last": torch.eye(4).view(1, 4, 4).repeat(bsz, 1, 1),
+    }
+    batch = {
+        "depth_gt": depth_gt,
+        "poses": poses,
+        "K": K,
+        "m_covis_prev": m_covis_prev,
+        "m_gt": m_gt,
+    }
+
+    out = _TRAIN_SCRIPT._apply_boundary_temporal_losses(  # noqa: SLF001
+        losses=losses,
+        rho_final=rho_final,
+        rho_gt=rho_gt,
+        batch=batch,
+        loss_cfg=cfg,
+        prev_ctx=prev_ctx,
+    )
+    assert float(out["temp"].item()) > 0.5
+    assert float(out["total"].item()) == pytest.approx(float(out["temp"].item()))
 
 
 def test_streaming_metrics_omits_mc_for_zero_denom() -> None:

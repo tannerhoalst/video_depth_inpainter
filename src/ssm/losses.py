@@ -20,7 +20,7 @@ class SSMLossConfig:
     lambda_smooth: float = 0.1
     lambda_edge_align: float = 0.1
     lambda_edge_static: float = 0.05
-    lambda_static: float = 1.0
+    lambda_static: float = 0.0
     lambda_anchor_real: float = 1.0
     lambda_res_gate_real: float = 1.0
     tau_warp: float = 0.02
@@ -292,6 +292,8 @@ def loss_temp(
         return rho_final.new_tensor(0.0)
     if poses is None or K is None:
         raise ValueError("loss_temp requires poses and intrinsics.")
+    if m_covis_prev is None:
+        raise ValueError("loss_temp requires m_covis_prev.")
     rho_prev_warp = compute_temporal_warp(rho_final, depth_gt, poses, K)
     rho_gt_prev_warp = compute_temporal_warp(rho_gt, depth_gt, poses, K)
     diff = (rho_final - rho_prev_warp) - (rho_gt - rho_gt_prev_warp)
@@ -299,10 +301,7 @@ def loss_temp(
         diff = _huber(diff, cfg.huber_delta)
     else:
         diff = diff.abs()
-    if m_covis_prev is None:
-        w_temp = torch.ones_like(diff)
-    else:
-        w_temp = m_covis_prev
+    w_temp = m_covis_prev
     if m_gt is not None:
         w_temp = w_temp * m_gt
     diff = diff[:, 1:]
@@ -506,6 +505,8 @@ def compute_supervised_losses(
     losses: Dict[str, Tensor] = {}
     losses["gt"] = loss_gt(rho_final, rho_gt, m_gt, cfg)
     if cfg.lambda_temp > 0:
+        if m_covis_prev is None:
+            raise ValueError("L_temp requires m_covis_prev.")
         losses["temp"] = loss_temp(rho_final, rho_gt, depth_gt, poses, K, m_covis_prev, m_gt, cfg)
     else:
         losses["temp"] = rho_final.new_tensor(0.0)
