@@ -6,9 +6,13 @@ import argparse
 import json
 import re
 from pathlib import Path
-from typing import Dict, Iterable, List, Tuple
+from typing import Any, Dict, Iterable, List, Mapping, Tuple, cast
 
 import numpy as np
+
+
+def _save_npz(path: Path, arrays: Mapping[str, np.ndarray]) -> None:
+    np.savez(path, **cast(dict[str, Any], dict(arrays)))
 
 
 def _require_matplotlib():
@@ -241,7 +245,7 @@ def main() -> None:
         "metrics": summary_stats,
     }
     summary_json.write_text(json.dumps(summary_payload, indent=2, sort_keys=True))
-    np.savez(summary_npz, **summary_curves)
+    _save_npz(summary_npz, summary_curves)
 
     if args.plot_dir:
         summary_plot_dir = args.plot_dir / "summary"

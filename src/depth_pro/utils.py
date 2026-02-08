@@ -2,18 +2,19 @@
 
 import logging
 from pathlib import Path
-from typing import Any, Dict, List, Tuple, Union
+from typing import Any, Dict, Tuple, Union
 
 import numpy as np
 import pillow_heif
 from PIL import ExifTags, Image, TiffTags
+from PIL.Image import Image as PILImage
 from pillow_heif import register_heif_opener
 
 register_heif_opener()
 LOGGER = logging.getLogger(__name__)
 
 
-def extract_exif(img_pil: Image) -> Dict[str, Any]:
+def extract_exif(img_pil: PILImage) -> Dict[str, Any]:
     """Return exif information as a dictionary.
 
     Args:
@@ -42,7 +43,7 @@ def fpx_from_f35(width: float, height: float, f_mm: float = 50) -> float:
 
 def load_rgb(
     path: Union[Path, str], auto_rotate: bool = True, remove_alpha: bool = True
-) -> Tuple[np.ndarray, List[bytes], float]:
+) -> Tuple[np.ndarray, Any | None, float | None]:
     """Load an RGB image.
 
     Args:
@@ -74,11 +75,11 @@ def load_rgb(
     if auto_rotate:
         exif_orientation = img_exif.get("Orientation", 1)
         if exif_orientation == 3:
-            img_pil = img_pil.transpose(Image.ROTATE_180)
+            img_pil = img_pil.transpose(Image.Transpose.ROTATE_180)
         elif exif_orientation == 6:
-            img_pil = img_pil.transpose(Image.ROTATE_270)
+            img_pil = img_pil.transpose(Image.Transpose.ROTATE_270)
         elif exif_orientation == 8:
-            img_pil = img_pil.transpose(Image.ROTATE_90)
+            img_pil = img_pil.transpose(Image.Transpose.ROTATE_90)
         elif exif_orientation != 1:
             LOGGER.warning(f"Ignoring image orientation {exif_orientation}.")
 

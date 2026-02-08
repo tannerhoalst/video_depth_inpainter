@@ -42,34 +42,77 @@ def test_load_manifest_entries_rejects_invalid_field_types(tmp_path: Path) -> No
         _ = load_manifest_entries(path)
 
 
-def test_sequence_from_entry_eval_requires_existing_explicit_optional_paths() -> None:
+def test_sequence_from_entry_eval_requires_existing_explicit_optional_paths(
+    tmp_path: Path,
+) -> None:
+    seq_root = tmp_path / "seq0"
+    (seq_root / "image").mkdir(parents=True, exist_ok=True)
+    (seq_root / "depthpro").mkdir(parents=True, exist_ok=True)
+    (seq_root / "confidence").mkdir(parents=True, exist_ok=True)
+    (seq_root / "geometry").mkdir(parents=True, exist_ok=True)
+    (seq_root / "depth").mkdir(parents=True, exist_ok=True)
+    (seq_root / "poses.npy").write_bytes(b"0")
     entry = {
         "name": "seq0",
-        "rgb_dir": "/tmp/rgb",
-        "depthpro_dir": "/tmp/depthpro",
-        "K_path": "/definitely/missing/K.npy",
+        "rgb_dir": str(seq_root / "image"),
+        "depthpro_dir": str(seq_root / "depthpro"),
+        "confidence_dir": str(seq_root / "confidence"),
+        "geometry_dir": str(seq_root / "geometry"),
+        "depth_gt_dir": str(seq_root / "depth"),
+        "K_path": str(seq_root / "K.npy"),
+        "poses_path": str(seq_root / "poses.npy"),
     }
     with pytest.raises(FileNotFoundError, match="Manifest path does not exist"):
         _ = sequence_from_entry_eval(entry)
 
 
-def test_sequence_from_entry_train_applies_sibling_defaults() -> None:
+def test_sequence_from_entry_train_requires_explicit_contract_paths(tmp_path: Path) -> None:
+    seq_root = tmp_path / "seq0"
+    (seq_root / "image").mkdir(parents=True, exist_ok=True)
+    (seq_root / "depthpro").mkdir(parents=True, exist_ok=True)
+    (seq_root / "confidence").mkdir(parents=True, exist_ok=True)
+    (seq_root / "geometry").mkdir(parents=True, exist_ok=True)
+    (seq_root / "depth").mkdir(parents=True, exist_ok=True)
+    (seq_root / "K.npy").write_bytes(b"0")
+    (seq_root / "poses.npy").write_bytes(b"0")
     entry = {
         "name": "seq0",
-        "rgb_dir": "/tmp/seq/image",
-        "depthpro_dir": "/tmp/seq/depthpro",
+        "rgb_dir": str(seq_root / "image"),
+        "depthpro_dir": str(seq_root / "depthpro"),
+        "confidence_dir": str(seq_root / "confidence"),
+        "geometry_dir": str(seq_root / "geometry"),
+        "depth_gt_dir": str(seq_root / "depth"),
+        "K_path": str(seq_root / "K.npy"),
+        "poses_path": str(seq_root / "poses.npy"),
+        "prefix": "mono",
     }
     seq = sequence_from_entry_train(entry)
 
-    assert seq.confidence_dir == Path("/tmp/seq/confidence")
-    assert seq.geometry_dir == Path("/tmp/seq/geometry")
-    assert seq.depth_gt_dir == Path("/tmp/seq/depth")
-    assert seq.K_path == Path("/tmp/seq/K.npy")
-    assert seq.poses_path == Path("/tmp/seq/poses.npy")
+    assert seq.confidence_dir == seq_root / "confidence"
+    assert seq.geometry_dir == seq_root / "geometry"
+    assert seq.depth_gt_dir == seq_root / "depth"
+    assert seq.K_path == seq_root / "K.npy"
+    assert seq.poses_path == seq_root / "poses.npy"
     assert seq.prefix == "mono"
+
+    missing_path_entry = {
+        "name": "seq0",
+        "rgb_dir": str(seq_root / "image"),
+        "depthpro_dir": str(seq_root / "depthpro"),
+    }
+    with pytest.raises(ValueError, match="missing required field"):
+        _ = sequence_from_entry_train(missing_path_entry)
 
 
 def test_load_train_sequences_returns_typed_sequences(tmp_path: Path) -> None:
+    seq_root = tmp_path / "seq0"
+    (seq_root / "image").mkdir(parents=True, exist_ok=True)
+    (seq_root / "depthpro").mkdir(parents=True, exist_ok=True)
+    (seq_root / "confidence").mkdir(parents=True, exist_ok=True)
+    (seq_root / "geometry").mkdir(parents=True, exist_ok=True)
+    (seq_root / "depth").mkdir(parents=True, exist_ok=True)
+    (seq_root / "K.npy").write_bytes(b"0")
+    (seq_root / "poses.npy").write_bytes(b"0")
     manifest = tmp_path / "train_manifest.json"
     _write_manifest(
         manifest,
@@ -77,8 +120,13 @@ def test_load_train_sequences_returns_typed_sequences(tmp_path: Path) -> None:
             "sequences": [
                 {
                     "name": "seq0",
-                    "rgb_dir": "/tmp/seq/image",
-                    "depthpro_dir": "/tmp/seq/depthpro",
+                    "rgb_dir": str(seq_root / "image"),
+                    "depthpro_dir": str(seq_root / "depthpro"),
+                    "confidence_dir": str(seq_root / "confidence"),
+                    "geometry_dir": str(seq_root / "geometry"),
+                    "depth_gt_dir": str(seq_root / "depth"),
+                    "K_path": str(seq_root / "K.npy"),
+                    "poses_path": str(seq_root / "poses.npy"),
                     "prefix": "mono",
                 }
             ]
@@ -88,4 +136,4 @@ def test_load_train_sequences_returns_typed_sequences(tmp_path: Path) -> None:
 
     assert len(sequences) == 1
     assert sequences[0].name == "seq0"
-    assert sequences[0].depthpro_dir == Path("/tmp/seq/depthpro")
+    assert sequences[0].depthpro_dir == seq_root / "depthpro"

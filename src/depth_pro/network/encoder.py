@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 import math
-from typing import Iterable, Optional
+from typing import Any, Iterable, Optional
 
 import torch
 import torch.nn as nn
@@ -20,8 +20,8 @@ class DepthProEncoder(nn.Module):
     def __init__(
         self,
         dims_encoder: Iterable[int],
-        patch_encoder: nn.Module,
-        image_encoder: nn.Module,
+        patch_encoder: Any,
+        image_encoder: Any,
         hook_block_ids: Iterable[int],
         decoder_features: int,
     ):
@@ -133,10 +133,10 @@ class DepthProEncoder(nn.Module):
         self.patch_encoder.blocks[self.hook_block_ids[0]].register_forward_hook(self._hook0)
         self.patch_encoder.blocks[self.hook_block_ids[1]].register_forward_hook(self._hook1)
 
-    def _hook0(self, model, input, output):
+    def _hook0(self, model: Any, input: Any, output: torch.Tensor) -> None:
         self.backbone_highres_hook0 = output
 
-    def _hook1(self, model, input, output):
+    def _hook1(self, model: Any, input: Any, output: torch.Tensor) -> None:
         self.backbone_highres_hook1 = output
 
     @property
@@ -206,7 +206,13 @@ class DepthProEncoder(nn.Module):
         output = torch.cat(output_list, dim=-2)
         return output
 
-    def reshape_feature(self, embeddings: torch.Tensor, width, height, cls_token_offset=1):
+    def reshape_feature(
+        self,
+        embeddings: torch.Tensor,
+        width: int,
+        height: int,
+        cls_token_offset: int = 1,
+    ) -> torch.Tensor:
         """Discard class token and reshape 1D feature map to a 2D grid."""
         b, hw, c = embeddings.shape
 

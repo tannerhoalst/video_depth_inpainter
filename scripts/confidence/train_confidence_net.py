@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import json
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
@@ -490,7 +491,7 @@ def main() -> None:
     optim = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
     amp_device = "cuda" if device.type == "cuda" else "cpu"
     amp_enabled = args.precision != "fp32" and amp_device == "cuda"
-    scaler = torch.amp.GradScaler(amp_device, enabled=amp_enabled)
+    scaler = torch.cuda.amp.GradScaler(enabled=amp_enabled)
 
     if args.ckpt and args.ckpt.exists():
         with torch.serialization.safe_globals([ConfidenceNetConfig]):
@@ -518,7 +519,12 @@ def main() -> None:
                 k: (v.to(device) if isinstance(v, torch.Tensor) else v) for k, v in batch.items()
             }
 
-            with torch.amp.autocast(device_type=amp_device, enabled=amp_enabled, dtype=amp_dtype):
+            autocast_ctx = (
+                torch.autocast(device_type=amp_device, enabled=True, dtype=amp_dtype)
+                if amp_enabled
+                else nullcontext()
+            )
+            with autocast_ctx:
                 losses = forward_loss(batch, model, args, prior_weight=prior_weight)
                 total = losses["total"]
 

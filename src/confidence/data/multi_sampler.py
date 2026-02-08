@@ -7,7 +7,7 @@ Goal: avoid overfitting a single large scene by sampling uniformly over sequence
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Dict, Iterator, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple, cast
 
 import torch
 from torch.utils.data import Dataset, Sampler
@@ -40,7 +40,7 @@ class MultiSequenceConfidenceDataset(Dataset):
 
         offset = 0
         for ds, meta in sequences:
-            n = len(ds)
+            n = int(cast(Any, ds).__len__())
             if n <= 0:
                 raise ValueError(f"Sequence {meta.sequence_key} is empty.")
             self._datasets.append(ds)

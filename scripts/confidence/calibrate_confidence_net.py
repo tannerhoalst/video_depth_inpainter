@@ -310,6 +310,7 @@ def main() -> None:
     except TypeError:
         total_batches = None
     if use_reservoir:
+        assert reservoir is not None
         with torch.inference_mode():
             progress = tqdm(
                 loader, total=total_batches, desc="Calibration", unit="batch", dynamic_ncols=True

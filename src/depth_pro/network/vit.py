@@ -1,61 +1,69 @@
 # Copyright (C) 2024 Apple Inc. All Rights Reserved.
 
 
+from typing import Any, Callable, Sequence, cast
+
 try:
-    from timm.layers import resample_abs_pos_embed
+    from timm.layers.pos_embed import resample_abs_pos_embed
 except ImportError as err:
     print("ImportError: {0}".format(err))
+    resample_abs_pos_embed = None
 import torch
 import torch.nn as nn
 from torch.utils.checkpoint import checkpoint
 
 
 def make_vit_b16_backbone(
-    model,
-    encoder_feature_dims,
-    encoder_feature_layer_ids,
-    vit_features,
-    start_index=1,
-    use_grad_checkpointing=False,
+    model: Any,
+    encoder_feature_dims: Sequence[int],
+    encoder_feature_layer_ids: Sequence[int],
+    vit_features: int,
+    start_index: int = 1,
+    use_grad_checkpointing: bool = False,
 ) -> nn.Module:
     """Make a ViTb16 backbone for the DPT model."""
     if use_grad_checkpointing:
         model.set_grad_checkpointing()
 
     vit_model = nn.Module()
-    vit_model.hooks = encoder_feature_layer_ids
-    vit_model.model = model
-    vit_model.features = encoder_feature_dims
-    vit_model.vit_features = vit_features
-    vit_model.model.start_index = start_index
-    vit_model.model.patch_size = vit_model.model.patch_embed.patch_size
-    vit_model.model.is_vit = True
-    vit_model.model.forward = vit_model.model.forward_features
+    vit_module = cast(Any, vit_model)
+    vit_module.hooks = encoder_feature_layer_ids
+    vit_module.model = model
+    vit_module.features = encoder_feature_dims
+    vit_module.vit_features = vit_features
+    backbone = cast(Any, vit_module.model)
+    backbone.start_index = start_index
+    backbone.patch_size = backbone.patch_embed.patch_size
+    backbone.is_vit = True
+    backbone.forward = backbone.forward_features
 
     return vit_model
 
 
-def forward_features_eva_fixed(self, x):
+def forward_features_eva_fixed(self: Any, x: torch.Tensor) -> torch.Tensor:
     """Encode features."""
     x = self.patch_embed(x)
     x, rot_pos_embed = self._pos_embed(x)
     for blk in self.blocks:
         if self.grad_checkpointing:
-            x = checkpoint(blk, x, rot_pos_embed)
+            x = cast(torch.Tensor, checkpoint(blk, x, rot_pos_embed))
         else:
             x = blk(x, rot_pos_embed)
     x = self.norm(x)
     return x
 
 
-def resize_vit(model: nn.Module, img_size) -> nn.Module:
+def resize_vit(model: Any, img_size: Sequence[int]) -> Any:
     """Resample the ViT module to the given size."""
+    if resample_abs_pos_embed is None:
+        raise ImportError("timm positional embedding resampler is unavailable.")
+    resample_fn = cast(Callable[..., torch.Tensor], resample_abs_pos_embed)
     patch_size = model.patch_embed.patch_size
     model.patch_embed.img_size = img_size
     grid_size = tuple([s // p for s, p in zip(img_size, patch_size)])
     model.patch_embed.grid_size = grid_size
 
-    pos_embed = resample_abs_pos_embed(
+    pos_embed = resample_fn(
         model.pos_embed,
         grid_size,  # img_size
         num_prefix_tokens=(
@@ -67,7 +75,7 @@ def resize_vit(model: nn.Module, img_size) -> nn.Module:
     return model
 
 
-def resize_patch_embed(model: nn.Module, new_patch_size=(16, 16)) -> nn.Module:
+def resize_patch_embed(model: Any, new_patch_size: tuple[int, int] = (16, 16)) -> Any:
     """Resample the ViT patch size to the given one."""
     # interpolate patch embedding
     if hasattr(model, "patch_embed"):

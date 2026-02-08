@@ -2,12 +2,13 @@
 
 import argparse
 from pathlib import Path
+from typing import cast
 
 import depth_pro
-import matplotlib.cm as cm
 import numpy as np
 import torch
 from confidence.config_io import load_config
+from matplotlib import colormaps
 from PIL import Image
 
 
@@ -93,7 +94,7 @@ def main() -> None:
     model.eval()
 
     image, _, f_px = depth_pro.load_rgb(image_path)
-    image = transform(image)
+    image = cast(torch.Tensor, transform(image))
 
     with torch.no_grad():
         prediction = model.infer(image, f_px=f_px)
@@ -132,7 +133,7 @@ def depth_to_colormap(depth: np.ndarray) -> np.ndarray:
     depth_norm = np.clip((depth - vmin) / (vmax - vmin + 1e-8), 0, 1)
     depth_norm[~finite] = 0
 
-    rgba = cm.inferno(depth_norm)  # values in [0,1], shape HxWx4
+    rgba = colormaps["inferno"](depth_norm)  # values in [0,1], shape HxWx4
     rgb = (rgba[..., :3] * 255).astype(np.uint8)
     return rgb
 

@@ -1,9 +1,9 @@
-from typing import List, Tuple
+from typing import Iterator, List, Tuple
 
 import numpy as np
 
 
-def connected_component(r: np.ndarray, c: np.ndarray) -> List[List[int]]:
+def connected_component(r: np.ndarray, c: np.ndarray) -> Iterator[List[int]]:
     """Find connected components in the given row and column indices.
 
     Args:

@@ -375,7 +375,8 @@ def precompute_geometry(
                 progress.update(1)
     finally:
         if owns_progress:
-            frame_iter.close()
+            if progress is not None:
+                progress.close()
 
 
 def main() -> None:

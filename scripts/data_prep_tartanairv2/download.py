@@ -47,7 +47,7 @@ def _ensure_path(value: object) -> Path:
         return value
     if value is None:
         raise SystemExit("Missing required path value.")
-    return Path(value)
+    return Path(str(value))
 
 
 def _split_csv(value: object) -> List[str]:
@@ -138,7 +138,8 @@ def filter_files_for_env(
 def _list_repo_files_with_sizes() -> Dict[str, int]:
     api = HfApi()
     info = api.dataset_info(REPO_ID, files_metadata=True)
-    return {sibling.rfilename: int(sibling.size or 0) for sibling in info.siblings}
+    siblings = info.siblings or []
+    return {sibling.rfilename: int(sibling.size or 0) for sibling in siblings}
 
 
 def _download_and_extract(

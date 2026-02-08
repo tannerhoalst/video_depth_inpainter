@@ -400,7 +400,7 @@ def compute_covis_targets(
         boundary |= _depth_edge_mask(depth, m_gt, depth_edge_quantile, eps)
 
     if np.any(boundary):
-        dist = ndi.distance_transform_edt(~boundary).astype(np.float32)
+        dist = np.asarray(ndi.distance_transform_edt(~boundary), dtype=np.float32)
     else:
         dist = np.full_like(mask, fill_value=max(mask.shape), dtype=np.float32)
 
@@ -614,7 +614,8 @@ def precompute_labels(
                 progress.update(1)
     finally:
         if owns_progress:
-            frame_iter.close()
+            if progress is not None:
+                progress.close()
 
     u_scale_val = float(u_scale)
     np.save(meta_dir / f"{prefix}_u_scale.npy", np.array([u_scale_val], dtype=np.float32))

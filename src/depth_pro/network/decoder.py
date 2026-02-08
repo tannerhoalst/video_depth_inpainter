@@ -11,6 +11,7 @@ from typing import Iterable
 
 import torch
 from torch import nn
+from torch.ao.nn import quantized as nnq
 
 
 class MultiresConvDecoder(nn.Module):
@@ -71,7 +72,7 @@ class MultiresConvDecoder(nn.Module):
             )
         self.fusions = nn.ModuleList(fusions)
 
-    def forward(self, encodings: torch.Tensor) -> torch.Tensor:
+    def forward(self, encodings: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """Decode the multi-resolution encodings."""
         num_levels = len(encodings)
         num_encoders = len(self.dims_encoder)
@@ -161,7 +162,7 @@ class FeatureFusionBlock2d(nn.Module):
             bias=True,
         )
 
-        self.skip_add = nn.quantized.FloatFunctional()
+        self.skip_add = nnq.FloatFunctional()
 
     def forward(self, x0: torch.Tensor, x1: torch.Tensor | None = None) -> torch.Tensor:
         """Process and fuse input features."""

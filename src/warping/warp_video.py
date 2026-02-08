@@ -8,7 +8,7 @@ import ctypes
 import queue
 import threading
 from pathlib import Path
-from typing import Iterable, Optional, Tuple
+from typing import Any, Iterable, Optional, Tuple, cast
 
 import imageio.v2 as imageio
 import numpy as np
@@ -40,7 +40,7 @@ class NvVideoReader:
         *,
         device: Optional[torch.device] = None,
         use_device_memory: bool = False,
-        output_color_type: nvc.OutputColorType = nvc.OutputColorType.RGB,
+        output_color_type: Any = cast(Any, nvc).OutputColorType.RGB,
     ) -> None:
         self._device = device
         self._use_device_memory = use_device_memory
@@ -53,7 +53,8 @@ class NvVideoReader:
                 with torch.cuda.device(gpu_id):
                     torch.cuda.init()
 
-        self._decoder = nvc.CreateSimpleDecoder(
+        nvc_api = cast(Any, nvc)
+        self._decoder = nvc_api.CreateSimpleDecoder(
             str(path),
             gpuid=gpu_id,
             useDeviceMemory=use_device_memory,
@@ -147,7 +148,7 @@ def _decoded_frame_to_numpy(frame, fallback_shape: Tuple[int, int, int]) -> np.n
 
     nbytes = getattr(frame, "framesize", None)
     if nbytes is None:
-        nbytes = int(np.prod(shape)) * int(dtype.itemsize)
+        nbytes = int(np.prod(shape)) * int(getattr(dtype, "itemsize", 1))
 
     buf_type = ctypes.c_uint8 * int(nbytes)
     buf = buf_type.from_address(int(addr))
@@ -170,7 +171,6 @@ class AsyncVideoWriter:
         self._fps = float(fps)
         self._save_kwargs = dict(save_kwargs)
         self._queue: "queue.Queue[Optional[np.ndarray]]" = queue.Queue(maxsize=max(1, queue_size))
-        self._sentinel = object()
         self._exception: Optional[BaseException] = None
         self._closed = False
         self._thread = threading.Thread(target=self._run_writer, daemon=True)
@@ -179,7 +179,7 @@ class AsyncVideoWriter:
     def _frame_iterator(self):
         while True:
             item = self._queue.get()
-            if item is self._sentinel:
+            if item is None:
                 break
             yield item
 
@@ -214,7 +214,7 @@ class AsyncVideoWriter:
         if self._closed:
             return
         self._closed = True
-        self._put(self._sentinel)
+        self._put(None)
         self._thread.join()
         if self._exception is not None:
             raise RuntimeError("Video writer failed") from self._exception
@@ -222,7 +222,10 @@ class AsyncVideoWriter:
 
 def open_video(path: Path, *, device: torch.device) -> Tuple[NvVideoReader, float, int, int, int]:
     use_device_memory = device.type == "cuda"
-    output_color_type = nvc.OutputColorType.RGBP if use_device_memory else nvc.OutputColorType.RGB
+    nvc_api = cast(Any, nvc)
+    output_color_type = (
+        nvc_api.OutputColorType.RGBP if use_device_memory else nvc_api.OutputColorType.RGB
+    )
     vr = NvVideoReader(
         path,
         device=device,
@@ -307,7 +310,7 @@ def _resize_depth_to_frame(
         raise ValueError(f"Unsupported depth resize mode: {mode}")
 
     depth_chunk = depth_chunk.unsqueeze(1)
-    interpolate_kwargs = dict(size=(frame_height, frame_width), mode=mode)
+    interpolate_kwargs: dict[str, Any] = {"size": (frame_height, frame_width), "mode": mode}
     if mode != "nearest":
         interpolate_kwargs["align_corners"] = False
     depth_chunk = F.interpolate(depth_chunk, **interpolate_kwargs)
@@ -682,10 +685,11 @@ def main() -> None:
     depth_vis_path = output_dir / f"{direction_label}_warped_depth.mp4"
     npz_path = output_dir / f"{direction_label}_warped_outputs.npz"
 
-    rgb_store = _create_memmap(rgb_store_path, (total_frames, height, width, 3), np.float16)
-    conf_store = _create_memmap(conf_store_path, (total_frames, height, width), np.float16)
-    depth_store = _create_memmap(depth_store_path, (total_frames, height, width), np.float16)
-    flow_store = _create_memmap(flow_store_path, (total_frames, height, width, 2), np.float16)
+    fp16_dtype = np.dtype(np.float16)
+    rgb_store = _create_memmap(rgb_store_path, (total_frames, height, width, 3), fp16_dtype)
+    conf_store = _create_memmap(conf_store_path, (total_frames, height, width), fp16_dtype)
+    depth_store = _create_memmap(depth_store_path, (total_frames, height, width), fp16_dtype)
+    flow_store = _create_memmap(flow_store_path, (total_frames, height, width, 2), fp16_dtype)
 
     rgb_writer = AsyncVideoWriter(rgb_path, fps=fps)
     depth_writer = AsyncVideoWriter(depth_vis_path, fps=fps)

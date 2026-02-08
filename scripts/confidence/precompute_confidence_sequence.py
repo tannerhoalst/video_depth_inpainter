@@ -21,7 +21,7 @@ from __future__ import annotations
 import argparse
 from dataclasses import dataclass
 from pathlib import Path
-from typing import List, Optional, Tuple
+from typing import Any, List, Optional, Tuple, cast
 
 import numpy as np
 import precompute_dataset_confidence_labels as label_precompute
@@ -110,7 +110,7 @@ class DepthProContext:
     autocast_dtype: Optional[object] = None
 
     def ensure(self) -> Tuple[object, object, object]:
-        if self.model is not None:
+        if self.model is not None and self.autocast_dtype is not None and self.device is not None:
             return self.model, self.autocast_dtype, self.device
         import depth_pro
         import torch
@@ -237,9 +237,9 @@ def precompute_sequence(
                 save_invdepth=not cfg.no_save_invdepth,
                 gt_scale=1.0,
                 output_format="npy",
-                model=model,
-                autocast_dtype=autocast_dtype,
-                device=device,
+                model=cast(Any, model),
+                autocast_dtype=cast(Any, autocast_dtype),
+                device=cast(Any, device),
                 f_px=float(K[0, 0]),
                 progress=progress,
                 progress_label=f"{seq_dir.name}: depthpro",

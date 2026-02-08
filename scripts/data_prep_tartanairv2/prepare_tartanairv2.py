@@ -32,10 +32,23 @@ def _apply_config_defaults(parser: argparse.ArgumentParser, defaults: Dict[str, 
     parser.set_defaults(**defaults)
 
 
-def _ensure_path(value: object) -> Optional[Path]:
-    if value is None or isinstance(value, Path):
+def _ensure_path(value: object) -> Path:
+    if isinstance(value, Path):
         return value
-    return Path(value)
+    if value is None:
+        raise SystemExit("Missing required path value.")
+    return Path(str(value))
+
+
+def _ensure_optional_path(value: object) -> Optional[Path]:
+    if value is None:
+        return None
+    if isinstance(value, Path):
+        return value
+    text = str(value).strip()
+    if not text:
+        return None
+    return Path(text)
 
 
 def _parse_csv_list(value: object) -> List[str]:
@@ -270,10 +283,20 @@ def _load_intrinsics(args: argparse.Namespace, image_dir: Path, sample_image: Pa
 
 
 def _K_from_params(params: Dict[str, object]) -> np.ndarray:
-    fx = float(params["fx"])
-    fy = float(params["fy"])
-    cx = float(params["cx"])
-    cy = float(params["cy"])
+    def _get_float(key: str) -> float:
+        value = params.get(key)
+        if value is None:
+            raise ValueError(f"Missing '{key}' in intrinsics params.")
+        if isinstance(value, (int, float, np.integer, np.floating)):
+            return float(value)
+        if isinstance(value, str):
+            return float(value.strip())
+        raise ValueError(f"Unsupported non-numeric value for '{key}': {type(value).__name__}")
+
+    fx = _get_float("fx")
+    fy = _get_float("fy")
+    cx = _get_float("cx")
+    cy = _get_float("cy")
     return np.array([[fx, 0.0, cx], [0.0, fy, cy], [0.0, 0.0, 1.0]], dtype=np.float32)
 
 
@@ -484,7 +507,7 @@ def main() -> None:
         raise SystemExit("Provide --out-root (or set out_root in --config).")
     args.tartanair_root = _ensure_path(args.tartanair_root)
     args.out_root = _ensure_path(args.out_root)
-    args.intrinsics_json = _ensure_path(args.intrinsics_json)
+    args.intrinsics_json = _ensure_optional_path(args.intrinsics_json)
     tartanair_root = args.tartanair_root
     out_root = args.out_root
     out_root.mkdir(parents=True, exist_ok=True)

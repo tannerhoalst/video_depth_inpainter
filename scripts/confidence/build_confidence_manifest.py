@@ -11,6 +11,16 @@ from typing import Any, Dict, List, Optional
 from confidence.config_io import load_config
 
 
+def _apply_config_defaults(parser: argparse.ArgumentParser, defaults: Dict[str, object]) -> None:
+    if not defaults:
+        return
+    valid = {action.dest for action in parser._actions}
+    unknown = sorted(set(defaults) - valid)
+    if unknown:
+        raise SystemExit(f"Unknown config keys: {', '.join(unknown)}")
+    parser.set_defaults(**defaults)
+
+
 def parse_args() -> argparse.Namespace:
     pre = argparse.ArgumentParser(add_help=False)
     pre.add_argument("--config", type=Path, help="Optional YAML/JSON config.")
@@ -45,8 +55,7 @@ def parse_args() -> argparse.Namespace:
         choices=["train", "val", "test", "none"],
         help="Split name for TartanAir v2 when no splits are provided.",
     )
-    if defaults:
-        p.set_defaults(**defaults)
+    _apply_config_defaults(p, defaults)
     return p.parse_args()
 
 
@@ -161,9 +170,9 @@ def _collect_split(
             else:
                 missing.append(s)
         if missing:
-            print(
-                f"[warn] tartanairv2 {split_name}: "
-                f"missing {len(missing)} sequences in prepared root."
+            raise SystemExit(
+                "Split references sequences missing from prepared root or required artifacts.\n"
+                f"split={split_name}, missing={sorted(set(missing))}"
             )
         return seqs
 
@@ -196,6 +205,11 @@ def main() -> None:
         ent = _sequence_entry(d, args.baseline_tartanair_default, bool(args.include_incomplete))
         if ent is not None:
             sequences.append(ent)
+    if not sequences:
+        raise SystemExit(
+            "No complete sequences found for manifest construction. "
+            "Run precompute steps or pass --include-incomplete explicitly."
+        )
 
     splits = _load_splits(args.tartanair_split_json, args.tartanair_split_dir)
     split_names: List[str] = []

@@ -113,15 +113,17 @@ def _load_batch(
 
 
 def _safe_load_checkpoint(path: Path) -> dict:
-    load_kwargs = {"map_location": "cpu"}
-    if "weights_only" in inspect.signature(torch.load).parameters:
-        load_kwargs["weights_only"] = False
+    def _load() -> dict:
+        if "weights_only" in inspect.signature(torch.load).parameters:
+            return torch.load(path, map_location="cpu", weights_only=False)
+        return torch.load(path, map_location="cpu")
+
     if hasattr(torch.serialization, "safe_globals"):
         with torch.serialization.safe_globals(
             [SSMRefinerConfig, pathlib.PosixPath, pathlib.WindowsPath]
         ):
-            return torch.load(path, **load_kwargs)
-    return torch.load(path, **load_kwargs)
+            return _load()
+    return _load()
 
 
 def _model_config_from_checkpoint(ckpt: dict) -> SSMRefinerConfig:

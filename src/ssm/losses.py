@@ -416,7 +416,8 @@ def loss_edge_static(
     g_rho_curr = g_rho[:, 1:]
 
     weight = vflag * m_edge[:, 1:]
-    r_warp_weight = _warp_weight_from_r_warp(r_warp_raw_low, g_rho.shape[-2:], cfg.tau_warp)
+    spatial_size = (int(g_rho.shape[-2]), int(g_rho.shape[-1]))
+    r_warp_weight = _warp_weight_from_r_warp(r_warp_raw_low, spatial_size, cfg.tau_warp)
     if r_warp_weight is not None:
         weight = weight * r_warp_weight[:, 1:]
     if b_covis is not None:
@@ -445,7 +446,8 @@ def loss_flicker_mc(
     rho_prev_warp, vflag = _sample_prev_map(rho_prev, m_prev)
 
     weight = vflag
-    r_warp_weight = _warp_weight_from_r_warp(r_warp_raw_low, rho_final.shape[-2:], cfg.tau_warp)
+    spatial_size = (int(rho_final.shape[-2]), int(rho_final.shape[-1]))
+    r_warp_weight = _warp_weight_from_r_warp(r_warp_raw_low, spatial_size, cfg.tau_warp)
     if r_warp_weight is not None:
         weight = weight * r_warp_weight[:, 1:]
     if b_covis is not None:

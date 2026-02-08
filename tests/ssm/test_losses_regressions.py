@@ -1,3 +1,5 @@
+from typing import Any, cast
+
 import pytest
 import torch
 from ssm.losses import SSMLossConfig, _split_m_prev, compute_supervised_losses
@@ -197,7 +199,7 @@ def test_compute_supervised_losses_requires_flicker_artifacts(
     f_flicker = torch.zeros_like(rho_final)
     u_scale = torch.tensor(1.0)
 
-    kwargs = {
+    kwargs: dict[str, object] = {
         "m_prev": m_prev,
         "r_warp_raw_low": r_warp_raw_low,
         "err_u": err_u,
@@ -233,5 +235,5 @@ def test_compute_supervised_losses_requires_flicker_artifacts(
             poses=None,
             K=None,
             cfg=cfg,
-            **kwargs,
+            **cast(dict[str, Any], kwargs),
         )

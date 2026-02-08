@@ -403,7 +403,7 @@ def build_warped_inputs(
     mask_f = mask.float().unsqueeze(2)
     warp_rgb = warp_rgb * (1.0 - mask_f)
 
-    return {
+    outputs = {
         "warp_rgb": warp_rgb,
         "warp_depth": warp_depth,
         "warp_c_depth": warp_c_depth,
@@ -414,8 +414,10 @@ def build_warped_inputs(
         "occ_conf": occ_conf,
         "tgt_rgb": tgt_rgb,
         "tgt_depth_pro": tgt_depth_pro,
-        "u_scale": u_scale,
     }
+    if u_scale is not None:
+        outputs["u_scale"] = u_scale
+    return outputs
 
 
 def build_context_tensor(

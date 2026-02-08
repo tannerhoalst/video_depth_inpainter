@@ -9,7 +9,7 @@ import random
 import re
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple, cast
 
 import numpy as np
 import torch
@@ -201,7 +201,7 @@ def _restore_checkpoint(
     *,
     model: SSMRefiner,
     optimizer: torch.optim.Optimizer,
-    scaler: Optional[torch.amp.GradScaler],
+    scaler: Optional[torch.cuda.amp.GradScaler],
 ) -> dict:
     ckpt = _safe_load_checkpoint(path)
     load_result = model.load_state_dict(ckpt["model"], strict=False)
@@ -343,7 +343,7 @@ def _probe_peak_memory(
     device: torch.device,
     use_amp: bool,
     amp_dtype: torch.dtype,
-    scaler: Optional[torch.amp.GradScaler],
+    scaler: Optional[torch.cuda.amp.GradScaler],
 ) -> int:
     cfg = _make_streaming_cfg(
         args,
@@ -397,7 +397,7 @@ def _auto_window_len(
     device: torch.device,
     use_amp: bool,
     amp_dtype: torch.dtype,
-    scaler: Optional[torch.amp.GradScaler],
+    scaler: Optional[torch.cuda.amp.GradScaler],
 ) -> int:
     base_cfg = _make_streaming_cfg(
         args,
@@ -682,7 +682,10 @@ def _evaluate_temporal_stability_mc(
                     chunk = _slice_batch_time(batch, chunk_start, chunk_end)
                     chunk_start_idx = start_idx + chunk_start
                     inputs = build_inputs_from_batch(chunk)
-                    out, state = model.forward_streaming(inputs, state)
+                    out, state = model.forward_streaming(
+                        inputs,
+                        cast(Optional[Sequence[Any]], state),
+                    )
                     state = _detach_state(state)
 
                     rho_pred = out.rho_final
@@ -1120,7 +1123,10 @@ def _forward_streaming_train_chunks(
         chunk = _slice_batch_time(batch, start, end)
         with autocast_ctx:
             inputs = build_inputs_from_batch(chunk)
-            out, state = model.forward_streaming(inputs, state)
+            out, state = model.forward_streaming(
+                inputs,
+                cast(Optional[Sequence[Any]], state),
+            )
             rho_chunk = out.rho_final
             if runtime_cfg.keyframe_interval > 0:
                 rho_pro = chunk["rho_pro"]
@@ -1195,8 +1201,11 @@ def main() -> None:
 
     sequences = _build_sequences(args)
     val_sequences: List[SSMSequence] = []
-    if args.val_manifest is not None and Path(args.val_manifest).exists():
-        val_sequences = _build_sequences_from_manifest(Path(args.val_manifest))
+    if args.val_manifest is not None:
+        val_manifest_path = Path(args.val_manifest)
+        if not val_manifest_path.exists():
+            raise SystemExit(f"Validation manifest not found: {args.val_manifest}")
+        val_sequences = _build_sequences_from_manifest(val_manifest_path)
 
     model_cfg = SSMRefinerConfig(
         temporal_checkpoint=not args.no_checkpoint_temporal,
@@ -1222,7 +1231,7 @@ def main() -> None:
     )
     use_amp = args.amp and device.type == "cuda"
     amp_dtype = torch.bfloat16 if args.amp_dtype == "bf16" else torch.float16
-    scaler = torch.amp.GradScaler("cuda", enabled=use_amp and amp_dtype == torch.float16)
+    scaler = torch.cuda.amp.GradScaler(enabled=use_amp and amp_dtype == torch.float16)
     autocast_ctx = (
         torch.autocast(device_type="cuda", dtype=amp_dtype) if use_amp else contextlib.nullcontext()
     )
@@ -1397,11 +1406,6 @@ def main() -> None:
     print("Initial c_final stats: " + ", ".join(f"{k}={v:.4f}" for k, v in c_stats.items()))
 
     args.save_dir.mkdir(parents=True, exist_ok=True)
-    if args.val_manifest is not None and not Path(args.val_manifest).exists():
-        print(
-            f"Validation manifest not found: {args.val_manifest}; "
-            "best-checkpoint selection disabled."
-        )
 
     if args.resume and resume_epoch > 0:
         if in_progress is not None:

@@ -39,7 +39,7 @@ def _ensure_path(value: object) -> Path:
         return value
     if value is None:
         raise SystemExit("Missing required path value.")
-    return Path(value)
+    return Path(str(value))
 
 
 def _ensure_optional_path(value: object) -> Optional[Path]:

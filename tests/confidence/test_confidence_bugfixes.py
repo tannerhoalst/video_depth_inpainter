@@ -1,3 +1,4 @@
+# pyright: reportAttributeAccessIssue=false, reportArgumentType=false, reportOptionalMemberAccess=false
 from __future__ import annotations
 
 import importlib.util
@@ -557,6 +558,56 @@ def test_manifest_entry_skips_incomplete_artifacts_when_strict(tmp_path: Path) -
 
     assert module._sequence_entry(seq, baseline_default=0.065, include_incomplete=False) is None
     assert module._sequence_entry(seq, baseline_default=0.065, include_incomplete=True) is not None
+
+
+def test_manifest_collect_split_raises_for_missing_sequences() -> None:
+    module = _load_script_module(
+        "scripts/confidence/build_confidence_manifest.py",
+        "build_confidence_manifest_script_for_split_tests",
+    )
+    sequences = [
+        {
+            "name": "seq_present",
+            "rgb_dir": "/tmp/rgb",
+            "depthpro_dir": "/tmp/depthpro",
+            "labels_dir": "/tmp/labels",
+            "baseline": 0.065,
+            "intrinsics_npy": "/tmp/K.npy",
+        }
+    ]
+    splits = {"train": ["seq_present", "seq_missing"]}
+    with pytest.raises(SystemExit, match="Split references sequences missing"):
+        module._collect_split("train", splits, sequences, split_default="train")
+
+
+def test_manifest_parse_args_rejects_unknown_config_keys(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    module = _load_script_module(
+        "scripts/confidence/build_confidence_manifest.py",
+        "build_confidence_manifest_script_for_unknown_key_tests",
+    )
+    cfg_path = tmp_path / "manifest_config.json"
+    cfg_path.write_text(
+        json.dumps(
+            {
+                "out_dir": str(tmp_path / "out"),
+                "tartanair_root": str(tmp_path / "prepared"),
+                "unexpected_key": 1,
+            }
+        )
+    )
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "build_confidence_manifest.py",
+            "--config",
+            str(cfg_path),
+        ],
+    )
+    with pytest.raises(SystemExit, match="Unknown config keys"):
+        module.parse_args()
 
 
 def test_train_masked_losses_align_target_channel_dimension() -> None:

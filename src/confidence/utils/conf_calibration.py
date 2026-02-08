@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Dict, Iterable, Optional, Tuple
+from typing import Dict, Iterable, Mapping, Optional, Tuple
 
 import numpy as np
 import torch
@@ -96,7 +96,7 @@ def apply_isotonic_probs(
     if x.numel() == 0 or y.numel() == 0:
         return p
     if x.numel() == 1:
-        return torch.full_like(p, y[0])
+        return torch.full_like(p, float(y[0].item()))
     idx = torch.bucketize(p, x, right=True)
     idx = torch.clamp(idx, 1, x.numel() - 1)
     x0 = x[idx - 1]
@@ -110,32 +110,44 @@ def apply_isotonic_probs(
 
 def apply_calibration(
     outputs: Dict[str, torch.Tensor],
-    calib: Optional[Dict[str, float]],
+    calib: Optional[Mapping[str, object]],
 ) -> Dict[str, torch.Tensor]:
     out = dict(outputs)
-    calib = calib or {}
-    temps = calib.get("temperature", {}) if isinstance(calib.get("temperature", {}), dict) else {}
-    iso = calib.get("isotonic", {}) if isinstance(calib.get("isotonic", {}), dict) else {}
+    calib_map = dict(calib) if calib is not None else {}
+    temps_obj = calib_map.get("temperature", {})
+    iso_obj = calib_map.get("isotonic", {})
+    temps = temps_obj if isinstance(temps_obj, dict) else {}
+    iso = iso_obj if isinstance(iso_obj, dict) else {}
+    def _to_float(value: object, default: float) -> float:
+        if isinstance(value, (int, float)):
+            return float(value)
+        if isinstance(value, str):
+            try:
+                return float(value)
+            except ValueError:
+                return default
+        return default
+
     for key, t in temps.items():
         if key in out and key not in iso:
-            out[key] = apply_temperature_probs(out[key], float(t))
+            out[key] = apply_temperature_probs(out[key], _to_float(t, 1.0))
     for key, mapping in iso.items():
         if key in out and isinstance(mapping, dict):
             knots = mapping.get("x", [])
             values = mapping.get("y", [])
             out[key] = apply_isotonic_probs(out[key], knots, values)
     if "e_u" in out:
-        eu_eps = float(calib.get("eu_log_eps", 1e-6))
+        eu_eps = _to_float(calib_map.get("eu_log_eps", 1e-6), 1e-6)
         log_eu = out["e_u"]
-        if "eu_scale" in calib:
-            scale = float(calib.get("eu_scale", 1.0))
-            bias = float(calib.get("eu_bias", 0.0))
+        if "eu_scale" in calib_map:
+            scale = _to_float(calib_map.get("eu_scale", 1.0), 1.0)
+            bias = _to_float(calib_map.get("eu_bias", 0.0), 0.0)
             log_eu = log_eu * scale + bias
-        log_min = calib.get("eu_log_min")
-        log_max = calib.get("eu_log_max")
+        log_min = calib_map.get("eu_log_min")
+        log_max = calib_map.get("eu_log_max")
         if log_min is not None or log_max is not None:
-            min_val = float(log_min) if log_min is not None else -float("inf")
-            max_val = float(log_max) if log_max is not None else float("inf")
+            min_val = _to_float(log_min, -float("inf")) if log_min is not None else -float("inf")
+            max_val = _to_float(log_max, float("inf")) if log_max is not None else float("inf")
             log_eu = torch.clamp(log_eu, min=min_val, max=max_val)
         out["e_u"] = torch.clamp(torch.exp(log_eu) - eu_eps, min=0.0)
     return out

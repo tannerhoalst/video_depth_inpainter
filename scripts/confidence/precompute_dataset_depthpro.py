@@ -11,12 +11,13 @@ import argparse
 import shutil
 import subprocess
 from pathlib import Path
-from typing import List, Optional, Sequence
+from typing import Any, List, Optional, Sequence, cast
 
-import matplotlib.cm as cm
 import numpy as np
 import torch
+from matplotlib import colormaps
 from PIL import Image
+from torch.utils import dlpack as torch_dlpack
 from tqdm import tqdm
 
 # Lazy imports for video pipeline; dataset mode should not require VPF.
@@ -195,7 +196,7 @@ def _resolve_f_px(intrinsics_npy: Optional[Path], fallback_f_px: float) -> float
 
 def create_lut(device: torch.device) -> torch.Tensor:
     """Inferno colormap LUT as uint8 on the given device."""
-    lut_np = (cm.inferno(np.linspace(0, 1, 256))[:, :3] * 255).astype("uint8")
+    lut_np = (colormaps["inferno"](np.linspace(0, 1, 256))[:, :3] * 255).astype("uint8")
     return torch.as_tensor(lut_np, device=device, dtype=torch.uint8)
 
 
@@ -240,7 +241,7 @@ def preprocess_frame(frame_chw_uint8: torch.Tensor, precision: torch.dtype) -> t
 
 def tensor_from_decoded_frame(frame) -> torch.Tensor:
     """Convert VPF DecodedFrame to CUDA uint8 tensor CHW."""
-    t = torch.utils.dlpack.from_dlpack(frame)
+    t = torch_dlpack.from_dlpack(frame)
     if t.dim() != 3:
         raise ValueError(f"Unexpected decoded frame dims: {t.shape}")
     if t.shape[0] in (3, 4):  # CHW
@@ -251,13 +252,13 @@ def tensor_from_decoded_frame(frame) -> torch.Tensor:
 
 
 def encode_frame(
-    encoder: nvc.PyNvEncoder, frame_chw_uint8: torch.Tensor, pic_flags: int = 0
+    encoder: Any, frame_chw_uint8: torch.Tensor, pic_flags: int = 0
 ) -> bytes:
     """Encode a CHW uint8 tensor living on CUDA."""
     return encoder.Encode(frame_chw_uint8, pic_flags)
 
 
-def flush_encoder(encoder: nvc.PyNvEncoder, device: torch.device) -> bytes:
+def flush_encoder(encoder: Any, device: torch.device) -> bytes:
     """Send EOS to encoder and return remaining bytes."""
     return encoder.EndEncode()
 
@@ -335,6 +336,7 @@ def process_dataset_dir(
         np.save(depth_dir / f"{prefix}_g_invdepth_{idx:06d}.npy", g_inv)
 
         if has_gt:
+            assert gt_dir is not None
             gt_path = find_matching_gt(rgb_path.stem, gt_dir, prefix=prefix)
             if gt_path is None:
                 print(f"[warn] No GT depth for {rgb_path.name}; skipping mask.")
@@ -540,8 +542,10 @@ def main() -> None:
     if cuda is None or nvc is None:
         raise ImportError("pycuda/PyNvVideoCodec not available; video mode requires VPF stack.")
 
-    cuda.init()
-    cuda_device = cuda.Device(args.gpu_id)
+    cuda_api = cast(Any, cuda)
+    nvc_api = cast(Any, nvc)
+    cuda_api.init()
+    cuda_device = cuda_api.Device(args.gpu_id)
     cuda_ctx = cuda_device.retain_primary_context()
     encoder = None
     decoder = None
@@ -551,15 +555,15 @@ def main() -> None:
     npy_dir = None
 
     cuda_ctx.push()
-    cuda_stream = cuda.Stream()
+    cuda_stream = cuda_api.Stream()
 
     try:
-        decoder = nvc.SimpleDecoder(
+        decoder = nvc_api.SimpleDecoder(
             str(args.video),
             gpu_id=args.gpu_id,
             cuda_context=int(cuda_ctx.handle),
             cuda_stream=int(cuda_stream.handle),
-            output_color_type=nvc.OutputColorType.RGB,
+            output_color_type=nvc_api.OutputColorType.RGB,
         )
         meta = decoder.get_stream_metadata()
         width, height = meta.width, meta.height
@@ -596,7 +600,7 @@ def main() -> None:
             enc_params = {k: v for k, v in enc_params.items() if v is not None}
 
             # Use "ARGB" format.
-            encoder = nvc.PyNvEncoder(
+            encoder = nvc_api.PyNvEncoder(
                 width,
                 height,
                 "ARGB",
@@ -636,6 +640,7 @@ def main() -> None:
             depth = pred["depth"]
 
             if args.format == "npy":
+                assert npy_dir is not None
                 np.save(npy_dir / f"depth_{frame_idx:06d}.npy", depth.cpu().numpy())
             else:
                 vis_chw = depth_to_colormap_cuda(depth, lut)
@@ -658,7 +663,7 @@ def main() -> None:
                     dim=2,
                 )
                 packet = encode_frame(encoder, bgra)
-                if packet:
+                if packet and outfile is not None:
                     outfile.write(packet)
 
             frame_idx += 1

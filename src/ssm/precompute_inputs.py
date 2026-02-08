@@ -167,6 +167,8 @@ def precompute_sequence(seq_dir: Path, cfg: PrecomputeSSMInputsConfig) -> Path:
         if cfg.compute_r_warp and idx > 0:
             if K is None or poses is None:
                 raise SystemExit("r_warp requires K.npy and poses.npy.")
+            if rho_prev is None:
+                raise RuntimeError("Internal error: previous frame rho is missing.")
             depth_prev = np.zeros_like(rho_prev, dtype=np.float32)
             valid = rho_prev > 0
             depth_prev[valid] = 1.0 / (rho_prev[valid] + 1e-8)

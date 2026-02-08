@@ -7,7 +7,7 @@ import argparse
 import json
 import random
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Tuple
 
 from confidence.config_io import load_config
 
@@ -44,8 +44,9 @@ def _load_splits(path: Path) -> Dict[str, List[str]]:
     return out
 
 
-def _tartanair_entries(root: Path) -> List[Dict[str, Any]]:
+def _tartanair_entries(root: Path) -> Tuple[List[Dict[str, Any]], Dict[str, List[str]]]:
     seqs: List[Dict[str, Any]] = []
+    incomplete: Dict[str, List[str]] = {}
     for seq_dir in sorted(root.iterdir()):
         if not seq_dir.is_dir():
             continue
@@ -82,7 +83,7 @@ def _tartanair_entries(root: Path) -> List[Dict[str, Any]]:
         if not poses_path.exists():
             missing.append("poses.npy")
         if missing:
-            print(f"[warn] Skipping incomplete sequence: {seq_dir} (missing: {', '.join(missing)})")
+            incomplete[str(seq_dir)] = missing
             continue
         seqs.append(
             {
@@ -99,7 +100,7 @@ def _tartanair_entries(root: Path) -> List[Dict[str, Any]]:
                 "prefix": "mono",
             }
         )
-    return seqs
+    return seqs, incomplete
 
 
 def parse_args() -> argparse.Namespace:
@@ -155,7 +156,17 @@ def main() -> None:
         raise SystemExit("When using multiple splits, include {split} in --out.")
 
     split_map = _load_splits(args.tartanair_split_json)
-    all_entries = _tartanair_entries(args.tartanair_root)
+    all_entries, incomplete = _tartanair_entries(args.tartanair_root)
+    if incomplete:
+        details = "\n".join(
+            f"- {seq}: missing {', '.join(missing)}"
+            for seq, missing in sorted(incomplete.items())
+        )
+        raise SystemExit(
+            "Prepared root contains incomplete sequences referenced by SSM manifests.\n"
+            "Fix the missing artifacts before building manifests:\n"
+            f"{details}"
+        )
     by_name = {str(s["name"]): s for s in all_entries}
 
     for split in splits:
@@ -170,8 +181,9 @@ def main() -> None:
             else:
                 missing.append(name)
         if missing:
-            print(
-                f"[warn] {len(missing)} sequences missing from prepared root for split '{split}'."
+            raise SystemExit(
+                "Split references sequences missing from prepared root.\n"
+                f"split={split}, missing={sorted(set(missing))}"
             )
 
         _shuffle_in_place(seqs, args.seed, split)

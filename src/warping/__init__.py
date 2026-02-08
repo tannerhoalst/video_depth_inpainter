@@ -1,7 +1,10 @@
 """Stereo warping utilities for VR pipelines."""
 
 from importlib import import_module
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from .warp import ForwardWarp, StereoWarp
 
 __version__ = "1.0.0"
 __author__ = "VR Project Team"

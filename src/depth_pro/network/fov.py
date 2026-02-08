@@ -1,7 +1,7 @@
 # Copyright (C) 2024 Apple Inc. All Rights Reserved.
 # Field of View network architecture.
 
-from typing import Optional
+from typing import Any, Optional, cast
 
 import torch
 from torch import nn
@@ -45,8 +45,9 @@ class FOVNetwork(nn.Module):
             nn.Conv2d(num_features // 8, 1, kernel_size=6, stride=1, padding=0),
         ]
         if fov_encoder is not None:
+            encoder_any = cast(Any, fov_encoder)
             self.encoder = nn.Sequential(
-                fov_encoder, nn.Linear(fov_encoder.embed_dim, num_features // 2)
+                fov_encoder, nn.Linear(int(encoder_any.embed_dim), num_features // 2)
             )
             self.downsample = nn.Sequential(*fov_head0)
         else:

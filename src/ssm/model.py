@@ -2,10 +2,10 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import Any, Optional, Sequence, Tuple
+from typing import Any, Callable, Optional, Sequence, Tuple, cast
 
 import torch
-from timm.layers import DropPath
+from timm.layers.drop import DropPath
 from torch import nn
 from torch.nn import functional as F
 from torch.utils import checkpoint as ckpt
@@ -48,25 +48,28 @@ class SSMInputs:
     u_scale: Optional[torch.Tensor] = None
 
     def slice_time(self, start: int, end: int) -> "SSMInputs":
-        def _slice(value: Optional[torch.Tensor]) -> Optional[torch.Tensor]:
+        def _slice_required(value: torch.Tensor) -> torch.Tensor:
+            return value[:, start:end]
+
+        def _slice_optional(value: Optional[torch.Tensor]) -> Optional[torch.Tensor]:
             if value is None:
                 return None
             return value[:, start:end]
 
         return SSMInputs(
-            rho_pro=_slice(self.rho_pro),
-            conf_depth=_slice(self.conf_depth),
-            conf_covis_sharp=_slice(self.conf_covis_sharp),
-            b_covis=_slice(self.b_covis),
-            err_u=_slice(self.err_u),
-            f_flicker=_slice(self.f_flicker),
-            rgb=_slice(self.rgb),
-            luma=_slice(self.luma),
-            luma_grad=_slice(self.luma_grad),
-            r_warp_feat=_slice(self.r_warp_feat),
-            r_warp_feat_low=_slice(self.r_warp_feat_low),
-            r_warp_raw=_slice(self.r_warp_raw),
-            r_warp_raw_low=_slice(self.r_warp_raw_low),
+            rho_pro=_slice_required(self.rho_pro),
+            conf_depth=_slice_required(self.conf_depth),
+            conf_covis_sharp=_slice_required(self.conf_covis_sharp),
+            b_covis=_slice_optional(self.b_covis),
+            err_u=_slice_required(self.err_u),
+            f_flicker=_slice_required(self.f_flicker),
+            rgb=_slice_optional(self.rgb),
+            luma=_slice_optional(self.luma),
+            luma_grad=_slice_optional(self.luma_grad),
+            r_warp_feat=_slice_optional(self.r_warp_feat),
+            r_warp_feat_low=_slice_optional(self.r_warp_feat_low),
+            r_warp_raw=_slice_optional(self.r_warp_raw),
+            r_warp_raw_low=_slice_optional(self.r_warp_raw_low),
             u_scale=self.u_scale,
         )
 
@@ -130,7 +133,7 @@ class Patchify(nn.Module):
             return x, (0, 0)
         return F.pad(x, (0, pad_w, 0, pad_h)), (pad_h, pad_w)
 
-    def patchify(self, x: torch.Tensor) -> Tuple[torch.Tensor, Tuple[int, int, int, int]]:
+    def patchify(self, x: torch.Tensor) -> Tuple[torch.Tensor, Tuple[int, int, int, int, int, int]]:
         bsz, time, channels, height, width = x.shape
         x = x.reshape(bsz * time, channels, height, width)
         x, (pad_h, pad_w) = self._pad_to_patch(x)
@@ -176,16 +179,19 @@ class TemporalMambaCore(nn.Module):
         super().__init__()
         if create_block is None:
             raise ImportError("VideoMamba is required for TemporalMambaCore.") from _IMPORT_ERROR
+        if rms_norm and RMSNorm is None:
+            raise ImportError("rms_norm=True requires VideoMamba RMSNorm.")
         if fused_add_norm and (layer_norm_fn is None or rms_norm_fn is None or RMSNorm is None):
             raise ImportError("Fused add-norm requested but RMSNorm kernels are unavailable.")
         self.fused_add_norm = fused_add_norm
         self.residual_in_fp32 = residual_in_fp32
         self.rms_norm = rms_norm
+        create_block_fn = cast(Callable[..., nn.Module], create_block)
         dpr = [x.item() for x in torch.linspace(0, drop_path_rate, depth)]
         inter_dpr = [0.0] + dpr
         self.layers = nn.ModuleList(
             [
-                create_block(
+                create_block_fn(
                     embed_dim,
                     ssm_cfg=ssm_cfg,
                     rms_norm=rms_norm,
@@ -198,8 +204,12 @@ class TemporalMambaCore(nn.Module):
                 for i in range(depth)
             ]
         )
-        norm_cls = nn.LayerNorm if not rms_norm else RMSNorm
-        self.norm = norm_cls(embed_dim, eps=1e-5)
+        norm_cls: type[nn.Module]
+        if rms_norm:
+            norm_cls = cast(type[nn.Module], RMSNorm)
+        else:
+            norm_cls = nn.LayerNorm
+        self.norm: Any = norm_cls(embed_dim, eps=1e-5)
         self.drop_path = DropPath(drop_path_rate) if drop_path_rate > 0 else nn.Identity()
 
     def _get_layer_state(self, ssm_state: Optional[Sequence[Any]], layer_idx: int) -> Optional[Any]:
@@ -235,14 +245,22 @@ class TemporalMambaCore(nn.Module):
         device: Optional[torch.device] = None,
         dtype: Optional[torch.dtype] = None,
     ) -> Sequence[Any]:
-        states = []
-        for layer in self.layers:
-            if hasattr(layer, "mixer") and hasattr(layer.mixer, "allocate_state"):
-                layer_state = layer.mixer.allocate_state(batch_size, dtype=dtype, device=device)
+        states: list[Any] = []
+        for layer_mod in self.layers:
+            layer = cast(nn.Module, layer_mod)
+            mixer = getattr(layer, "mixer", None)
+            allocate_state = getattr(mixer, "allocate_state", None)
+            if callable(allocate_state):
+                layer_state = allocate_state(batch_size, dtype=dtype, device=device)
             else:
-                _, layer_state = layer.allocate_inference_cache(
-                    batch_size, max_seqlen=1, dtype=dtype
-                )
+                allocate_cache = getattr(layer, "allocate_inference_cache", None)
+                if not callable(allocate_cache):
+                    raise AttributeError("Temporal block does not provide state allocation hooks.")
+                cache = allocate_cache(batch_size, max_seqlen=1, dtype=dtype)
+                if isinstance(cache, tuple) and len(cache) == 2:
+                    _, layer_state = cache
+                else:
+                    layer_state = cache
             layer_state = self._move_state(layer_state, device, dtype)
             states.append(layer_state)
         return states
@@ -257,7 +275,7 @@ class TemporalMambaCore(nn.Module):
             raise ValueError("Provide either inference_params or ssm_state, not both.")
         residual = None
         hidden_states = x
-        new_states: Optional[dict[int, Any] | list[Any]] = None
+        new_states: Optional[list[Any]] = None
         return_tuple_state = False
         for idx, layer in enumerate(self.layers):
             if inference_params is not None:
@@ -269,11 +287,8 @@ class TemporalMambaCore(nn.Module):
                 is_full_state = isinstance(layer_state, (list, tuple)) and len(layer_state) == 2
                 if is_full_state:
                     if new_states is None:
-                        if isinstance(ssm_state, dict):
-                            new_states = {}
-                        else:
-                            new_states = [None] * len(self.layers)
-                            return_tuple_state = isinstance(ssm_state, tuple)
+                        new_states = [None] * len(self.layers)
+                        return_tuple_state = isinstance(ssm_state, tuple)
                     hidden_states, residual, layer_state = layer(
                         hidden_states,
                         residual,
@@ -281,10 +296,7 @@ class TemporalMambaCore(nn.Module):
                         state=layer_state,
                         return_state=True,
                     )
-                    if isinstance(new_states, dict):
-                        new_states[idx] = layer_state
-                    else:
-                        new_states[idx] = layer_state
+                    new_states[idx] = layer_state
                 else:
                     hidden_states, residual = layer(
                         hidden_states, residual, inference_params=None, ssm_state=layer_state
@@ -296,7 +308,10 @@ class TemporalMambaCore(nn.Module):
                 residual = residual + self.drop_path(hidden_states)
             hidden_states = self.norm(residual.to(dtype=self.norm.weight.dtype))
         else:
-            fused_add_norm_fn = rms_norm_fn if isinstance(self.norm, RMSNorm) else layer_norm_fn
+            use_rms_norm_fn = RMSNorm is not None and isinstance(self.norm, RMSNorm)
+            fused_add_norm_fn = rms_norm_fn if use_rms_norm_fn else layer_norm_fn
+            if fused_add_norm_fn is None:
+                raise ImportError("Missing fused add-norm function for selected norm type.")
             hidden_states = fused_add_norm_fn(
                 self.drop_path(hidden_states),
                 self.norm.weight,
@@ -311,7 +326,7 @@ class TemporalMambaCore(nn.Module):
                 ssm_state = tuple(new_states)
             else:
                 ssm_state = new_states
-        return hidden_states, ssm_state
+        return cast(torch.Tensor, hidden_states), cast(Optional[Sequence[Any]], ssm_state)
 
 
 class ResidualHead(nn.Module):
@@ -420,11 +435,11 @@ class SSMRefiner(nn.Module):
             self.guided_upsampler = BilinearUpsampler(mode=upsample_mode)
 
     @staticmethod
-    def _checkpoint(fn, *args):
+    def _checkpoint(fn: Callable[[torch.Tensor], torch.Tensor], x: torch.Tensor) -> torch.Tensor:
         try:
-            return ckpt.checkpoint(fn, *args, use_reentrant=False)
+            return cast(torch.Tensor, ckpt.checkpoint(fn, x, use_reentrant=False))
         except TypeError:
-            return ckpt.checkpoint(fn, *args)
+            return cast(torch.Tensor, ckpt.checkpoint(fn, x))
 
     def init_ssm_state(
         self,
@@ -544,7 +559,10 @@ class SSMRefiner(nn.Module):
         inputs: SSMInputs,
         state: Optional[Sequence[Any]] = None,
     ) -> Tuple[SSMRefinerOutput, Optional[Sequence[Any]]]:
-        return self.forward(inputs, ssm_state=state, return_state=True)
+        out = self.forward(inputs, ssm_state=state, return_state=True)
+        if not isinstance(out, tuple):
+            raise RuntimeError("Expected tuple output in streaming mode.")
+        return out
 
     def _pack_inputs(self, inputs: SSMInputs) -> Tuple[torch.Tensor, dict]:
         rho_pro = self._ensure_5d(inputs.rho_pro, name="rho_pro")

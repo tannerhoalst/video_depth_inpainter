@@ -79,6 +79,33 @@ def _load_manifest(path: Path) -> List[Dict[str, object]]:
     return seqs
 
 
+def _required_path(entry: Dict[str, object], key: str) -> Path:
+    value = entry.get(key)
+    if value is None:
+        raise ValueError(f"Manifest entry is missing required key '{key}'.")
+    return Path(str(value))
+
+
+def _optional_path(entry: Dict[str, object], key: str) -> Path | None:
+    value = entry.get(key)
+    if value is None:
+        return None
+    text = str(value).strip()
+    return Path(text) if text else None
+
+
+def _optional_float(entry: Dict[str, object], key: str) -> float | None:
+    value = entry.get(key)
+    if value is None:
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    if isinstance(value, str):
+        text = value.strip()
+        return float(text) if text else None
+    raise ValueError(f"Manifest field '{key}' must be numeric, got {type(value).__name__}.")
+
+
 def _build_sequences(args: argparse.Namespace) -> List[StereoSequence]:
     if args.manifest:
         seqs = []
@@ -86,13 +113,11 @@ def _build_sequences(args: argparse.Namespace) -> List[StereoSequence]:
             seqs.append(
                 StereoSequence(
                     name=str(entry.get("name", "stereo_seq")),
-                    left_dir=Path(entry["left_dir"]),
-                    right_dir=Path(entry["right_dir"]),
-                    baseline_m=float(entry.get("baseline_m", args.baseline_m)),
-                    intrinsics_path=Path(entry["intrinsics_path"])
-                    if entry.get("intrinsics_path")
-                    else None,
-                    focal_length_px=entry.get("focal_length_px"),
+                    left_dir=_required_path(entry, "left_dir"),
+                    right_dir=_required_path(entry, "right_dir"),
+                    baseline_m=_optional_float(entry, "baseline_m") or float(args.baseline_m),
+                    intrinsics_path=_optional_path(entry, "intrinsics_path"),
+                    focal_length_px=_optional_float(entry, "focal_length_px"),
                     prefix=str(entry.get("prefix", args.prefix)),
                 )
             )

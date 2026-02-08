@@ -8,7 +8,7 @@ import json
 import time
 from dataclasses import replace
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, cast
 
 import numpy as np
 import torch
@@ -32,6 +32,10 @@ from ssm import (
     SSMRefinerConfig,
     SSMSequence,
 )
+
+
+def _save_npz(path: Path, arrays: Mapping[str, np.ndarray]) -> None:
+    np.savez(path, **cast(dict[str, Any], dict(arrays)))
 
 
 def _safe_load_checkpoint(path: Path) -> dict:
@@ -639,7 +643,7 @@ def main() -> None:
                         m_covis_prev=batch.get("m_covis_prev"),
                     )
                 )
-                np.savez(curves_dir / f"{seq.name}_curves.npz", **curves)
+                _save_npz(curves_dir / f"{seq.name}_curves.npz", curves)
         results["quality"] = quality
 
         csv_path = output_dir / "quality_metrics.csv"
@@ -721,12 +725,12 @@ def main() -> None:
                 }
             )
             out_path = output_dir / f"{seq.name}_state_hygiene.npz"
-            np.savez(
-                out_path,
-                diff=_to_numpy(diff),
-                stability=_to_numpy(stability),
+            payload = {
+                "diff": _to_numpy(diff),
+                "stability": _to_numpy(stability),
                 **windows,
-            )
+            }
+            _save_npz(out_path, payload)
             if args.plots_dir:
                 _maybe_plot_series(args.plots_dir, f"{seq.name}_hygiene", {"diff": _to_numpy(diff)})
         results["state_hygiene"] = hygiene

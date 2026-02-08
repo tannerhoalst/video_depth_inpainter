@@ -107,9 +107,10 @@ class ConfidenceDataset(Dataset):
 
         # central labels/masks
         labels = self._load_labels(t)
-        m_gt = self._load_mask(self.cfg.mgt_dir, t, default_shape=inv_seq[1].shape[-2:])
+        mask_shape = (int(inv_seq[1].shape[-2]), int(inv_seq[1].shape[-1]))
+        m_gt = self._load_mask(self.cfg.mgt_dir, t, default_shape=mask_shape)
         m_covis_prev = self._load_mask(
-            self.cfg.mcovis_dir, t, name="m_covis_prev", default_shape=inv_seq[1].shape[-2:]
+            self.cfg.mcovis_dir, t, name="m_covis_prev", default_shape=mask_shape
         )
 
         feats = build_confidence_feature_stack(

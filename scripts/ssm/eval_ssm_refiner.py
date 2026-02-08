@@ -793,6 +793,24 @@ def _sequence_from_entry(entry: Dict[str, Any]) -> SSMSequence:
     return sequence_from_entry_eval(entry)
 
 
+def _require_seq_path(seq: SSMSequence, field: str) -> Path:
+    path = getattr(seq, field)
+    if path is None:
+        raise SystemExit(f"Manifest sequence '{seq.name}' is missing required field '{field}'.")
+    if not path.exists():
+        raise SystemExit(
+            f"Manifest sequence '{seq.name}' has non-existent '{field}': {path}"
+        )
+    return path
+
+
+def _validate_eval_sequence_contract(seq: SSMSequence, *, use_precomputed_ssm: bool) -> None:
+    for field in ("depth_gt_dir", "geometry_dir", "K_path", "poses_path"):
+        _require_seq_path(seq, field)
+    if use_precomputed_ssm:
+        _require_seq_path(seq, "ssm_dir")
+
+
 def _evaluate_sequence_streaming(
     seq: SSMSequence,
     args: argparse.Namespace,
@@ -802,27 +820,7 @@ def _evaluate_sequence_streaming(
     *,
     micro_desc: str,
 ) -> Tuple[Dict[str, Any], int]:
-    depth_gt_dir = seq.depth_gt_dir if (seq.depth_gt_dir and seq.depth_gt_dir.exists()) else None
-    geometry_dir = seq.geometry_dir if (seq.geometry_dir and seq.geometry_dir.exists()) else None
-    ssm_dir = seq.ssm_dir if (seq.ssm_dir and seq.ssm_dir.exists()) else None
-    K_path = seq.K_path if (seq.K_path and seq.K_path.exists()) else None
-    poses_path = seq.poses_path if (seq.poses_path and seq.poses_path.exists()) else None
-
-    seq = SSMSequence(
-        name=seq.name,
-        rgb_dir=seq.rgb_dir,
-        depthpro_dir=seq.depthpro_dir,
-        confidence_dir=seq.confidence_dir,
-        dataset=seq.dataset,
-        camera_forward_neg_z=seq.camera_forward_neg_z,
-        depth_is_euclidean=seq.depth_is_euclidean,
-        ssm_dir=ssm_dir,
-        geometry_dir=geometry_dir,
-        depth_gt_dir=depth_gt_dir,
-        K_path=K_path,
-        poses_path=poses_path,
-        prefix=seq.prefix,
-    )
+    _validate_eval_sequence_contract(seq, use_precomputed_ssm=bool(args.use_precomputed_ssm))
     compute_r_warp = _should_enable_r_warp(seq, use_precomputed_ssm=bool(args.use_precomputed_ssm))
 
     cfg = SSMClipDatasetConfig(
@@ -836,8 +834,8 @@ def _evaluate_sequence_streaming(
         covis_sharp_beta=float(args.covis_sharp_beta),
         prefer_precomputed_covis_sharp=bool(args.prefer_precomputed_covis_sharp),
         use_precomputed_ssm=args.use_precomputed_ssm,
-        include_depth_gt=depth_gt_dir is not None,
-        include_masks=geometry_dir is not None,
+        include_depth_gt=True,
+        include_masks=True,
         compute_r_warp=compute_r_warp,
         r_warp_lowres_factor=model_cfg.low_res_factor,
         r_warp_downsample=args.r_warp_downsample,
@@ -1101,27 +1099,7 @@ def _evaluate_sequence(
             micro_desc=micro_desc,
         )
 
-    depth_gt_dir = seq.depth_gt_dir if (seq.depth_gt_dir and seq.depth_gt_dir.exists()) else None
-    geometry_dir = seq.geometry_dir if (seq.geometry_dir and seq.geometry_dir.exists()) else None
-    ssm_dir = seq.ssm_dir if (seq.ssm_dir and seq.ssm_dir.exists()) else None
-    K_path = seq.K_path if (seq.K_path and seq.K_path.exists()) else None
-    poses_path = seq.poses_path if (seq.poses_path and seq.poses_path.exists()) else None
-
-    seq = SSMSequence(
-        name=seq.name,
-        rgb_dir=seq.rgb_dir,
-        depthpro_dir=seq.depthpro_dir,
-        confidence_dir=seq.confidence_dir,
-        dataset=seq.dataset,
-        camera_forward_neg_z=seq.camera_forward_neg_z,
-        depth_is_euclidean=seq.depth_is_euclidean,
-        ssm_dir=ssm_dir,
-        geometry_dir=geometry_dir,
-        depth_gt_dir=depth_gt_dir,
-        K_path=K_path,
-        poses_path=poses_path,
-        prefix=seq.prefix,
-    )
+    _validate_eval_sequence_contract(seq, use_precomputed_ssm=bool(args.use_precomputed_ssm))
     compute_r_warp = _should_enable_r_warp(seq, use_precomputed_ssm=bool(args.use_precomputed_ssm))
 
     cfg = SSMClipDatasetConfig(
@@ -1135,8 +1113,8 @@ def _evaluate_sequence(
         covis_sharp_beta=float(args.covis_sharp_beta),
         prefer_precomputed_covis_sharp=bool(args.prefer_precomputed_covis_sharp),
         use_precomputed_ssm=args.use_precomputed_ssm,
-        include_depth_gt=depth_gt_dir is not None,
-        include_masks=geometry_dir is not None,
+        include_depth_gt=True,
+        include_masks=True,
         compute_r_warp=compute_r_warp,
         r_warp_lowres_factor=model_cfg.low_res_factor,
         r_warp_downsample=args.r_warp_downsample,

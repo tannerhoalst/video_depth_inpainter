@@ -4,7 +4,7 @@ import json
 import math
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple, cast
 
 import numpy as np
 import torch
@@ -399,6 +399,8 @@ class SSMClipDataset(Dataset):
         b_covis = self._load_conf_array("b_covis", idx, required=True)
         c_covis_sharp_pre = self._load_conf_array("c_covis_sharp", idx, required=False)
         e_u = self._load_conf_array("e_u", idx, required=True)
+        if c_depth is None or c_covis is None or b_covis is None or e_u is None:
+            raise FileNotFoundError(f"Missing required confidence maps for frame {idx}.")
 
         c_depth_t = _to_tensor(c_depth).float()
         c_covis_t = _to_tensor(c_covis).float()
@@ -529,7 +531,8 @@ class SSMClipDataset(Dataset):
     ) -> torch.Tensor:
         if not self.cfg.compute_f_flicker:
             return torch.zeros_like(rho_seq)
-        self._validate_precomputed_shape("f_flicker", ids, precomputed, rho_seq.shape[-2:])
+        expected_hw = (int(rho_seq.shape[-2]), int(rho_seq.shape[-1]))
+        self._validate_precomputed_shape("f_flicker", ids, precomputed, expected_hw)
         if self.cfg.recompute_f_flicker_with_runtime_covis:
             return self._compute_f_flicker_with_runtime_covis(ids, rho_seq, c_covis)
         needs_compute = any(v is None for v in precomputed)
@@ -542,11 +545,16 @@ class SSMClipDataset(Dataset):
                 f"missing frame indices: {preview}{suffix}"
             )
         computed = self._compute_f_flicker(rho_seq, c_covis) if needs_compute else None
-        out = []
+        if needs_compute and computed is None:
+            raise RuntimeError("Failed to compute fallback f_flicker maps.")
+        out: List[torch.Tensor] = []
         for i in range(len(ids)):
-            if precomputed[i] is not None:
-                out.append(precomputed[i])
+            precomputed_i = precomputed[i]
+            if precomputed_i is not None:
+                out.append(precomputed_i)
             else:
+                if computed is None:
+                    raise RuntimeError("Missing computed f_flicker tensor.")
                 out.append(computed[i])
         return torch.stack(out, dim=0)
 
@@ -608,13 +616,14 @@ class SSMClipDataset(Dataset):
         c_covis: torch.Tensor,
         precomputed_feat: List[Optional[torch.Tensor]],
         precomputed_raw: List[Optional[torch.Tensor]],
-    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         if not self.cfg.compute_r_warp:
             height_low, width_low = self._lowres_size(rho_seq.shape[-2], rho_seq.shape[-1])
             low = torch.zeros((rho_seq.shape[0], height_low, width_low), dtype=rho_seq.dtype)
             zero = torch.zeros_like(rho_seq)
             return zero, low, zero, low
-        self._validate_precomputed_shape("r_warp_raw", ids, precomputed_raw, rho_seq.shape[-2:])
+        expected_hw = (int(rho_seq.shape[-2]), int(rho_seq.shape[-1]))
+        self._validate_precomputed_shape("r_warp_raw", ids, precomputed_raw, expected_hw)
         mode = str(self.cfg.r_warp_downsample).lower()
         if self.cfg.use_precomputed_ssm:
             missing_raw = [ids[i] for i in range(len(ids)) if precomputed_raw[i] is None]
@@ -626,7 +635,15 @@ class SSMClipDataset(Dataset):
                     "use_precomputed_ssm=True requires complete precomputed r_warp_raw coverage; "
                     f"missing frame indices: {preview}{suffix}"
                 )
-            r_warp_raw_full = torch.stack([precomputed_raw[i] for i in range(len(ids))], dim=0)
+            raw_frames = [precomputed_raw[i] for i in range(len(ids))]
+            if any(frame is None for frame in raw_frames):
+                raise RuntimeError(
+                    "Unexpected missing precomputed r_warp_raw frame after validation."
+                )
+            r_warp_raw_full = torch.stack(
+                [cast(torch.Tensor, frame) for frame in raw_frames],
+                dim=0,
+            )
             r_warp_raw_low = None
         else:
             if self.K is None or self.poses is None:
@@ -903,9 +920,10 @@ class SSMStreamingDataset(SSMClipDataset):
     def __getitem__(self, idx: int) -> Dict[str, torch.Tensor]:
         sample = super().__getitem__(idx)
         start = int(sample["index_start"].item())
-        sample["sequence_id"] = self.sequence_id
-        sample["is_start"] = torch.tensor(start == 0, dtype=torch.bool)
-        return sample
+        sample_with_meta: Dict[str, Any] = dict(sample)
+        sample_with_meta["sequence_id"] = self.sequence_id
+        sample_with_meta["is_start"] = torch.tensor(start == 0, dtype=torch.bool)
+        return cast(Dict[str, torch.Tensor], sample_with_meta)
 
 
 __all__ = [

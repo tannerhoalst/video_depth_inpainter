@@ -7,6 +7,7 @@ Copyright (C) 2024 Apple Inc. All Rights Reserved.
 import argparse
 import logging
 from pathlib import Path
+from typing import cast
 
 import numpy as np
 import PIL.Image
@@ -48,6 +49,9 @@ def run(args):
     else:
         relative_path = args.image_path.parent
 
+    fig = None
+    ax_rgb = None
+    ax_disp = None
     if not args.skip_display:
         plt.ion()
         fig = plt.figure()
@@ -64,7 +68,7 @@ def run(args):
             continue
         # Run prediction. If `f_px` is provided, it is used to estimate the final metric depth,
         # otherwise the model estimates `f_px` to compute the depth metricness.
-        prediction = model.infer(transform(image), f_px=f_px)
+        prediction = model.infer(cast(torch.Tensor, transform(image)), f_px=f_px)
 
         # Extract the depth and focal length.
         depth = prediction["depth"].detach().cpu().numpy().squeeze()
@@ -101,6 +105,7 @@ def run(args):
 
         # Display the image and estimated depth map.
         if not args.skip_display:
+            assert ax_rgb is not None and ax_disp is not None and fig is not None
             ax_rgb.imshow(image)
             ax_disp.imshow(inverse_depth_normalized, cmap="turbo")
             fig.canvas.draw()

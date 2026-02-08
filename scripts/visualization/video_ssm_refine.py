@@ -11,7 +11,7 @@ import shutil
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
-from typing import IO, Optional, Protocol, Sequence, cast
+from typing import IO, Any, Optional, Protocol, Sequence, cast
 
 import depth_pro
 import matplotlib.cm as cm
@@ -287,14 +287,16 @@ def _compute_invdepth(depth: torch.Tensor) -> torch.Tensor:
     return inv
 
 
-def _safe_load_checkpoint(path: Path, safe_types: list[type]) -> dict:
-    load_kwargs = {"map_location": "cpu"}
-    if "weights_only" in inspect.signature(torch.load).parameters:
-        load_kwargs["weights_only"] = False
+def _safe_load_checkpoint(path: Path, safe_types: list[type[object]]) -> dict:
+    def _load() -> dict:
+        if "weights_only" in inspect.signature(torch.load).parameters:
+            return torch.load(path, map_location="cpu", weights_only=False)
+        return torch.load(path, map_location="cpu")
+
     if hasattr(torch.serialization, "safe_globals"):
-        with torch.serialization.safe_globals(safe_types):
-            return torch.load(path, **load_kwargs)
-    return torch.load(path, **load_kwargs)
+        with torch.serialization.safe_globals(cast(Any, safe_types)):
+            return _load()
+    return _load()
 
 
 def _load_confidence_model(

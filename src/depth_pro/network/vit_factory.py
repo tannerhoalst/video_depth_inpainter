@@ -6,8 +6,8 @@ from __future__ import annotations
 
 import logging
 import types
-from dataclasses import dataclass
-from typing import Dict, List, Literal, Optional
+from dataclasses import dataclass, field
+from typing import Any, Dict, List, Literal, Optional, cast
 
 import timm
 import torch
@@ -42,9 +42,9 @@ class ViTConfig:
     timm_patch_size: int = 16
 
     # The following 2 parameters are only used by DPT.  See dpt_factory.py.
-    encoder_feature_layer_ids: List[int] = None
+    encoder_feature_layer_ids: List[int] = field(default_factory=list)
     """The layers in the Beit/ViT used to constructs encoder features for DPT."""
-    encoder_feature_dims: List[int] = None
+    encoder_feature_dims: List[int] = field(default_factory=list)
     """The dimension of features of encoder layers from Beit/ViT features for DPT."""
 
 
@@ -84,17 +84,18 @@ def create_vit(
 
     """
     config = VIT_CONFIG_DICT[preset]
+    timm_preset = config.timm_preset
+    if timm_preset is None:
+        raise ValueError(f"Missing timm_preset for ViT preset '{preset}'.")
 
     img_size = (config.img_size, config.img_size)
     patch_size = (config.patch_size, config.patch_size)
 
-    if "eva02" in preset:
-        model = timm.create_model(config.timm_preset, pretrained=use_pretrained)
+    if "eva02" in timm_preset:
+        model: Any = timm.create_model(timm_preset, pretrained=use_pretrained)
         model.forward_features = types.MethodType(forward_features_eva_fixed, model)
     else:
-        model = timm.create_model(
-            config.timm_preset, pretrained=use_pretrained, dynamic_img_size=True
-        )
+        model = timm.create_model(timm_preset, pretrained=use_pretrained, dynamic_img_size=True)
     model = make_vit_b16_backbone(
         model,
         encoder_feature_dims=config.encoder_feature_dims,
@@ -117,4 +118,4 @@ def create_vit(
             raise KeyError(f"Keys are missing when loading vit: {missing_keys}")
 
     LOGGER.info(model)
-    return model.model
+    return cast(nn.Module, model.model)

@@ -7,7 +7,7 @@ from __future__ import annotations
 import logging
 from contextlib import nullcontext
 from dataclasses import dataclass
-from typing import Mapping, Optional, Tuple, Union
+from typing import Any, Mapping, Optional, Tuple, Union, cast
 
 import torch
 from torch import nn
@@ -22,7 +22,7 @@ from torchvision.transforms import (
 from .network.decoder import MultiresConvDecoder
 from .network.encoder import DepthProEncoder
 from .network.fov import FOVNetwork
-from .network.vit_factory import VIT_CONFIG_DICT, ViTPreset, create_vit
+from .network.vit_factory import VIT_CONFIG_DICT, ViTConfig, ViTPreset, create_vit
 
 LOGGER = logging.getLogger(__name__)
 
@@ -50,7 +50,7 @@ DEFAULT_MONODEPTH_CONFIG_DICT = DepthProConfig(
 )
 
 
-def create_backbone_model(preset: ViTPreset) -> Tuple[nn.Module, ViTPreset]:
+def create_backbone_model(preset: ViTPreset) -> Tuple[nn.Module, ViTConfig]:
     """Create and load a backbone model given a config.
 
     Args:
@@ -148,13 +148,13 @@ def create_model_and_transforms(
         model = model.to(dtype=precision)
 
     if channels_last and device.type == "cuda":
-        model = model.to(memory_format=torch.channels_last)
-        model._channels_last = True
+        model = cast(DepthPro, cast(Any, model).to(memory_format=torch.channels_last))
+        setattr(model, "_channels_last", True)
     else:
-        model._channels_last = False
+        setattr(model, "_channels_last", False)
 
-    model._autocast_dtype = autocast_dtype if autocast_dtype != torch.float32 else None
-    model._enable_autocast = model._autocast_dtype is not None
+    setattr(model, "_autocast_dtype", autocast_dtype if autocast_dtype != torch.float32 else None)
+    setattr(model, "_enable_autocast", getattr(model, "_autocast_dtype") is not None)
 
     transform = Compose(
         [
@@ -179,7 +179,7 @@ def create_model_and_transforms(
             raise KeyError(f"Keys are missing when loading monodepth: {missing_keys}")
 
     if compile_model:
-        model = torch.compile(model, mode="reduce-overhead", fullgraph=False)
+        model = cast(DepthPro, torch.compile(model, mode="reduce-overhead", fullgraph=False))
 
     return model, transform
 
@@ -235,7 +235,9 @@ class DepthPro(nn.Module):
         )
 
         # Set the final convolution layer's bias to be 0.
-        self.head[4].bias.data.fill_(0)
+        last_conv = cast(nn.Conv2d, self.head[4])
+        if last_conv.bias is not None:
+            last_conv.bias.data.fill_(0)
 
         # Set the FOV estimation head.
         if use_fov_head:
@@ -331,6 +333,8 @@ class DepthPro(nn.Module):
             canonical_inverse_depth, fov_deg = self.forward(x)
 
         if f_px is None:
+            if fov_deg is None:
+                raise RuntimeError("FOV head is required when focal length is not provided.")
             f_px = 0.5 * W / torch.tan(0.5 * torch.deg2rad(fov_deg.to(torch.float)))
 
         inverse_depth = canonical_inverse_depth * (W / f_px)
@@ -375,7 +379,7 @@ def _enable_fused_attention(module: nn.Module) -> int:
     for sub in module.modules():
         if hasattr(sub, "fused_attn"):
             try:
-                sub.fused_attn = True
+                setattr(sub, "fused_attn", True)
                 enabled += 1
             except Exception:
                 continue

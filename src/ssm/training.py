@@ -1,12 +1,22 @@
 from __future__ import annotations
 
 import contextlib
-from typing import Any, Dict, Optional, Sequence, Tuple
+from typing import Any, Dict, Optional, Protocol, Sequence, Tuple, cast
 
 import torch
 from torch import Tensor
 
 from .model import SSMInputs, SSMRefiner
+
+
+class GradScalerLike(Protocol):
+    def scale(self, outputs: Tensor) -> Tensor: ...
+
+    def unscale_(self, optimizer: torch.optim.Optimizer) -> None: ...
+
+    def step(self, optimizer: torch.optim.Optimizer) -> None: ...
+
+    def update(self) -> None: ...
 
 
 def resolve_conf_covis_sharp_for_gating(batch: Dict[str, Tensor]) -> Tensor:
@@ -98,7 +108,7 @@ def train_step(
     device: Optional[torch.device] = None,
     use_amp: bool = False,
     amp_dtype: Optional[torch.dtype] = None,
-    scaler: Optional[torch.amp.GradScaler] = None,
+    scaler: Optional[GradScalerLike] = None,
     clip_grad_norm: Optional[float] = 1.0,
 ) -> Tuple[Dict[str, Tensor], Optional[Sequence[Any]]]:
     model.train()
@@ -113,7 +123,7 @@ def train_step(
     use_scaler = scaler is not None and use_amp and amp_dtype == torch.float16
 
     def _step_optimizer(loss: Tensor) -> None:
-        if use_scaler:
+        if use_scaler and scaler is not None:
             scaler.scale(loss).backward()
             if clip_grad_norm is not None and clip_grad_norm > 0:
                 scaler.unscale_(optimizer)
@@ -141,7 +151,7 @@ def train_step(
             )
             total = losses["total"]
         _step_optimizer(total)
-        return losses, _detach_state(state)
+        return losses, cast(Optional[Sequence[Any]], _detach_state(state))
 
     time = batch["rho_pro"].shape[1]
     state = previous_state
@@ -168,14 +178,14 @@ def train_step(
             total = losses["total"]
         _step_optimizer(total)
 
-        state = _detach_state(state)
+        state = cast(Optional[Sequence[Any]], _detach_state(state))
         for key, value in losses.items():
             if key in total_losses:
                 total_losses[key] = total_losses[key] + value.detach() * weight
             else:
                 total_losses[key] = value.detach() * weight
 
-    return total_losses, state
+    return total_losses, cast(Optional[Sequence[Any]], state)
 
 
 def eval_step(

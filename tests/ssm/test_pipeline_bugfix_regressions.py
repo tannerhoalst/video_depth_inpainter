@@ -15,7 +15,7 @@ from ssm.runtime import SSMRuntimeConfig
 from ssm.streaming_common import keyframe_mix_weight
 from ssm.training import build_inputs_from_batch
 
-from ssm import SSMInputs, SSMRefiner, SSMRefinerConfig
+from ssm import SSMInputs, SSMRefiner, SSMRefinerConfig, SSMSequence
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -79,6 +79,51 @@ def test_train_eval_defaults_do_not_reset_state_on_keyframe() -> None:
     assert _TRAIN_SCRIPT._DEFAULTS["scene_cut_luma_threshold"] == pytest.approx(0.0)  # noqa: SLF001
     assert _EVAL_SCRIPT._DEFAULTS["scene_cut_rho_threshold"] == pytest.approx(0.0)  # noqa: SLF001
     assert _EVAL_SCRIPT._DEFAULTS["scene_cut_luma_threshold"] == pytest.approx(0.0)  # noqa: SLF001
+
+
+def test_train_raises_when_val_manifest_path_is_missing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    args = SimpleNamespace(
+        checkpoint_metric="temporal_stability_mc",
+        state_decay=0.0,
+        state_decay_interval=0,
+        state_reset_interval=0,
+        keyframe_interval=0,
+        scene_cut_rho_threshold=0.0,
+        scene_cut_luma_threshold=0.0,
+        seed=0,
+        device="cpu",
+        val_manifest=tmp_path / "missing_val_manifest.json",
+    )
+    monkeypatch.setattr(_TRAIN_SCRIPT, "parse_args", lambda: args)
+    monkeypatch.setattr(
+        _TRAIN_SCRIPT,
+        "_build_sequences",
+        lambda _args: [SimpleNamespace(name="seq0")],
+    )
+
+    with pytest.raises(SystemExit, match="Validation manifest not found"):
+        _TRAIN_SCRIPT.main()
+
+
+def test_eval_requires_full_sequence_contract(tmp_path: Path) -> None:
+    seq = SSMSequence(
+        name="seq0",
+        rgb_dir=tmp_path / "image",
+        depthpro_dir=tmp_path / "depthpro",
+        confidence_dir=tmp_path / "confidence",
+        depth_gt_dir=None,
+        geometry_dir=None,
+        K_path=None,
+        poses_path=None,
+        prefix="mono",
+    )
+    with pytest.raises(SystemExit, match="missing required field 'depth_gt_dir'"):
+        _EVAL_SCRIPT._validate_eval_sequence_contract(  # noqa: SLF001
+            seq,
+            use_precomputed_ssm=False,
+        )
 
 
 def test_aux_scripts_restore_model_config_from_checkpoint() -> None:
@@ -172,6 +217,7 @@ def test_train_chunk_rollout_matches_full_grad_when_detach_disabled() -> None:
         )
         loss = torch.cat(rho_chunks, dim=1)[:, -1].sum()
         loss.backward()
+        assert model.scale.grad is not None
         return float(model.scale.grad.item())
 
     grad_full = _grad_for(chunk_len=4, detach_state_between_chunks=False)
@@ -401,8 +447,12 @@ def test_benchmark_manual_streaming_requires_luma_or_rgb_for_luma_scene_cut() ->
 def test_eval_streaming_resets_state_on_scene_cut_threshold(tmp_path: Path) -> None:
     (tmp_path / "image").mkdir(parents=True, exist_ok=True)
     (tmp_path / "depthpro" / "invdepth").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "depthpro" / "m_gt").mkdir(parents=True, exist_ok=True)
     (tmp_path / "confidence" / "labels").mkdir(parents=True, exist_ok=True)
     (tmp_path / "confidence" / "meta").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "depth").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "geometry" / "masks").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "geometry" / "maps").mkdir(parents=True, exist_ok=True)
 
     for idx, rho in enumerate((0.0, 0.0, 10.0, 10.0)):
         Image.fromarray(np.zeros((4, 4, 3), dtype=np.uint8)).save(
@@ -428,16 +478,44 @@ def test_eval_streaming_resets_state_on_scene_cut_threshold(tmp_path: Path) -> N
             tmp_path / "confidence" / "labels" / f"mono_e_u_{idx:06d}.npy",
             np.zeros((4, 4), dtype=np.float32),
         )
+        np.save(
+            tmp_path / "depth" / f"{idx:06d}.npy",
+            np.ones((4, 4), dtype=np.float32),
+        )
+        np.save(
+            tmp_path / "depthpro" / "m_gt" / f"mono_m_gt_{idx:06d}.npy",
+            np.ones((4, 4), dtype=np.float32),
+        )
+        np.save(
+            tmp_path / "geometry" / "masks" / f"mono_m_covis_prev_{idx:06d}.npy",
+            np.ones((4, 4), dtype=np.float32),
+        )
+        m_prev = np.zeros((4, 4, 3), dtype=np.float32)
+        m_prev[..., 2] = 1.0
+        np.save(
+            tmp_path / "geometry" / "maps" / f"mono_M_prev_{idx:06d}.npy",
+            m_prev,
+        )
     np.save(
         tmp_path / "confidence" / "meta" / "mono_u_scale.npy",
         np.array([1.0], dtype=np.float32),
     )
+    np.save(
+        tmp_path / "K.npy",
+        np.array([[4.0, 0.0, 1.5], [0.0, 4.0, 1.5], [0.0, 0.0, 1.0]], dtype=np.float32),
+    )
+    poses = np.repeat(np.eye(4, dtype=np.float32)[None], 4, axis=0)
+    np.save(tmp_path / "poses.npy", poses)
 
     seq = _EVAL_SCRIPT.SSMSequence(  # noqa: SLF001
         name="seq0",
         rgb_dir=tmp_path / "image",
         depthpro_dir=tmp_path / "depthpro",
         confidence_dir=tmp_path / "confidence",
+        depth_gt_dir=tmp_path / "depth",
+        geometry_dir=tmp_path / "geometry",
+        K_path=tmp_path / "K.npy",
+        poses_path=tmp_path / "poses.npy",
         prefix="mono",
     )
 
@@ -597,12 +675,23 @@ def test_eval_resolve_checkpoint_does_not_fallback_to_parent_latest(tmp_path: Pa
         _EVAL_SCRIPT._resolve_checkpoint(missing)  # noqa: SLF001
 
 
-def test_eval_manifest_entry_raises_on_missing_explicit_path() -> None:
+def test_eval_manifest_entry_raises_on_missing_explicit_path(tmp_path: Path) -> None:
+    seq_root = tmp_path / "seq0"
+    (seq_root / "image").mkdir(parents=True, exist_ok=True)
+    (seq_root / "depthpro").mkdir(parents=True, exist_ok=True)
+    (seq_root / "confidence").mkdir(parents=True, exist_ok=True)
+    (seq_root / "geometry").mkdir(parents=True, exist_ok=True)
+    (seq_root / "depth").mkdir(parents=True, exist_ok=True)
+    (seq_root / "poses.npy").write_bytes(b"0")
     entry = {
         "name": "seq0",
-        "rgb_dir": "/tmp/rgb",
-        "depthpro_dir": "/tmp/depthpro",
-        "K_path": "/definitely/missing/K.npy",
+        "rgb_dir": str(seq_root / "image"),
+        "depthpro_dir": str(seq_root / "depthpro"),
+        "confidence_dir": str(seq_root / "confidence"),
+        "geometry_dir": str(seq_root / "geometry"),
+        "depth_gt_dir": str(seq_root / "depth"),
+        "K_path": str(seq_root / "K.npy"),
+        "poses_path": str(seq_root / "poses.npy"),
     }
     with pytest.raises(FileNotFoundError, match="Manifest path does not exist"):
         _EVAL_SCRIPT._sequence_from_entry(entry)  # noqa: SLF001

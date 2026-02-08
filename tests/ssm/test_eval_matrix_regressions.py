@@ -1,4 +1,6 @@
+# pyright: reportAttributeAccessIssue=false
 import importlib.util
+import json
 from pathlib import Path
 from types import ModuleType
 
@@ -265,5 +267,23 @@ def test_joint_manifest_builder_requires_depthpro_m_gt(tmp_path: Path) -> None:
     np.save(seq_dir / "K.npy", np.eye(3, dtype=np.float32))
     np.save(seq_dir / "poses.npy", np.eye(4, dtype=np.float32)[None])
 
-    entries = _BUILD_JOINT._tartanair_entries(tmp_path)  # noqa: SLF001
+    entries, incomplete = _BUILD_JOINT._tartanair_entries(tmp_path)  # noqa: SLF001
     assert entries == []
+    assert str(seq_dir) in incomplete
+    assert "depthpro/m_gt/" in incomplete[str(seq_dir)]
+
+
+def test_joint_manifest_main_raises_when_split_references_missing_sequence(tmp_path: Path) -> None:
+    split_json = tmp_path / "splits.json"
+    split_json.write_text(json.dumps({"splits": {"train": ["missing_seq"]}}))
+
+    args = ModuleType("args")
+    args.out = tmp_path / "out_{split}.json"
+    args.tartanair_root = tmp_path
+    args.tartanair_split_json = split_json
+    args.splits = "train"
+    args.seed = 0
+    _BUILD_JOINT.parse_args = lambda: args  # type: ignore[assignment]
+
+    with pytest.raises(SystemExit, match="Split references sequences missing from prepared root"):
+        _BUILD_JOINT.main()

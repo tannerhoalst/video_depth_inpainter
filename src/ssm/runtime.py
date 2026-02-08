@@ -7,7 +7,7 @@ from typing import Any, Optional, Sequence, Tuple
 import torch
 from torch import Tensor
 
-from .model import SSMInputs, SSMRefiner
+from .model import SSMInputs
 from .streaming_common import (
     apply_keyframe_anchoring,
     compute_scene_cut_boundaries,
@@ -32,7 +32,7 @@ class SSMRuntimeConfig:
 
 
 def refine_sequence(
-    model: SSMRefiner,
+    model: Any,
     inputs: SSMInputs,
     cfg: SSMRuntimeConfig,
     *,
@@ -50,7 +50,7 @@ def refine_sequence(
     )
 
 
-def _low_res_shape(model: SSMRefiner, inputs: SSMInputs) -> Tuple[int, int]:
+def _low_res_shape(model: Any, inputs: SSMInputs) -> Tuple[int, int]:
     rho_pro = inputs.rho_pro
     height, width = rho_pro.shape[-2:]
     height_low = max(1, math.ceil(height / model.config.low_res_factor))
@@ -59,7 +59,7 @@ def _low_res_shape(model: SSMRefiner, inputs: SSMInputs) -> Tuple[int, int]:
 
 
 def _init_streaming_state(
-    model: SSMRefiner,
+    model: Any,
     inputs: SSMInputs,
     *,
     device: torch.device,
@@ -107,7 +107,7 @@ def _resolve_luma_for_scene_cut(inputs: SSMInputs) -> Optional[Tensor]:
 
 
 def refine_sequence_streaming(
-    model: SSMRefiner,
+    model: Any,
     inputs: SSMInputs,
     cfg: SSMRuntimeConfig,
     *,

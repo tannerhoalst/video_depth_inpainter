@@ -423,6 +423,7 @@ def main() -> None:
             roots.append(root)
 
     results: List[Dict[str, Any]] = []
+    summary_headers = ["delta_u_tol", "lambda_eu", "ece_c_depth", "brier_c_depth", "ause_E_u"]
 
     for delta_u in args.delta_u_tol:
         du_token = _format_token(delta_u)
@@ -559,7 +560,6 @@ def main() -> None:
             results.append(row)
 
     if results:
-        summary_headers = ["delta_u_tol", "lambda_eu", "ece_c_depth", "brier_c_depth", "ause_E_u"]
         _print_table(results, summary_headers, "Summary")
         summary_path = out_root / "summary.json"
         _write_json(summary_path, results)
