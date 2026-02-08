@@ -10,6 +10,7 @@ from types import ModuleType
 import numpy as np
 import pytest
 import torch
+from confidence.utils.conf_calibration import apply_calibration
 from confidence.utils.conf_features import (
     build_confidence_feature_stack,
     local_contrast_normalize,
@@ -368,6 +369,43 @@ def test_depthpro_dataset_precompute_passes_resolved_f_px_to_model(tmp_path: Pat
     assert model.calls == [pytest.approx(432.0)]
 
 
+def test_depthpro_dataset_precompute_fails_fast_when_gt_is_missing(tmp_path: Path) -> None:
+    depth_pro_mod = ModuleType("depth_pro")
+    depth_pro_mod.DepthPro = type("DepthPro", (), {})  # type: ignore[attr-defined]
+    module = _load_script_module(
+        "scripts/confidence/precompute_dataset_depthpro.py",
+        "precompute_dataset_depthpro_script_for_missing_gt_tests",
+        injected_modules={"depth_pro": depth_pro_mod},
+    )
+
+    rgb_dir = tmp_path / "image"
+    gt_dir = tmp_path / "depth"
+    out_dir = tmp_path / "depthpro"
+    rgb_dir.mkdir(parents=True, exist_ok=True)
+    gt_dir.mkdir(parents=True, exist_ok=True)
+    Image.fromarray(np.zeros((4, 4, 3), dtype=np.uint8)).save(rgb_dir / "000000.png")
+
+    class _DummyModel:
+        def infer(self, inp: torch.Tensor, f_px: float) -> dict[str, torch.Tensor]:
+            h, w = int(inp.shape[-2]), int(inp.shape[-1])
+            return {"depth": torch.ones((1, h, w), dtype=torch.float32, device=inp.device)}
+
+    with pytest.raises(FileNotFoundError, match="Missing GT depth for frame 0"):
+        module.process_dataset_dir(
+            rgb_dir=rgb_dir,
+            out_dir=out_dir,
+            gt_dir=gt_dir,
+            prefix="mono",
+            save_invdepth=True,
+            gt_scale=1.0,
+            output_format="npy",
+            model=_DummyModel(),
+            autocast_dtype=torch.float32,
+            device=torch.device("cpu"),
+            f_px=320.0,
+        )
+
+
 def test_covis_targets_do_not_inject_positive_mass_when_mask_is_all_zero() -> None:
     module = _load_script_module(
         "scripts/confidence/precompute_dataset_confidence_labels.py",
@@ -436,6 +474,49 @@ def test_geometry_root_mode_accepts_sequence_root(
     assert Path(calls[0]["depth_dir"]) == seq / "depth"
 
 
+def test_geometry_root_mode_reports_missing_depth_instead_of_silent_skip(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    module = _load_script_module(
+        "scripts/confidence/precompute_dataset_geometry.py",
+        "precompute_dataset_geometry_script_for_missing_depth_tests",
+    )
+
+    seq = tmp_path / "seq"
+    (seq / "image").mkdir(parents=True, exist_ok=True)
+    np.save(seq / "K.npy", np.eye(3, dtype=np.float32))
+    np.save(seq / "poses.npy", np.repeat(np.eye(4, dtype=np.float32)[None], 1, axis=0))
+
+    called = {"count": 0}
+
+    def _fake_precompute_geometry(**kwargs: object) -> None:
+        called["count"] += 1
+
+    monkeypatch.setattr(module, "precompute_geometry", _fake_precompute_geometry)
+
+    args = ModuleType("args")
+    args.depth_dir = None
+    args.roots = [seq]
+    args.out_dir = None
+    args.poses_npz = None
+    args.poses_txt = None
+    args.poses_dir = None
+    args.intrinsics_npy = None
+    args.fx = None
+    args.fy = None
+    args.cx = None
+    args.cy = None
+    args.prefix = "mono"
+    args.occlusion_tol = 0.0
+    args.min_depth = 1e-4
+    monkeypatch.setattr(module, "parse_args", lambda: args)
+
+    with pytest.raises(SystemExit) as exc_info:
+        module.main()
+    assert exc_info.value.code == 1
+    assert called["count"] == 0
+
+
 def test_labels_root_mode_accepts_sequence_root(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -482,6 +563,51 @@ def test_labels_root_mode_accepts_sequence_root(
     assert len(calls) == 1
     assert Path(calls[0]["rgb_dir"]) == seq / "image"
     assert Path(calls[0]["out_dir"]) == seq / "confidence"
+
+
+def test_labels_root_mode_reports_missing_depth_instead_of_silent_skip(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    module = _load_script_module(
+        "scripts/confidence/precompute_dataset_confidence_labels.py",
+        "precompute_dataset_confidence_labels_script_for_missing_depth_tests",
+    )
+
+    seq = tmp_path / "seq"
+    (seq / "image").mkdir(parents=True, exist_ok=True)
+    (seq / "depthpro").mkdir(parents=True, exist_ok=True)
+    (seq / "geometry" / "masks").mkdir(parents=True, exist_ok=True)
+    (seq / "geometry" / "maps").mkdir(parents=True, exist_ok=True)
+    np.save(seq / "K.npy", np.eye(3, dtype=np.float32))
+
+    called = {"count": 0}
+
+    def _fake_precompute_labels(**kwargs: object) -> None:
+        called["count"] += 1
+
+    monkeypatch.setattr(module, "precompute_labels", _fake_precompute_labels)
+
+    args = ModuleType("args")
+    args.roots = [seq]
+    args.prefix = "mono"
+    args.baseline_default = 0.065
+    args.delta_u_tol = 1.5
+    args.lowres_factor = 1.0
+    args.strictness_scale = 1.0
+    args.eps = 1e-8
+    args.covis_band_px = -1.0
+    args.covis_smooth_eps = 0.02
+    args.covis_depth_edge_quantile = 0.9
+    args.u_scale = 1.0
+    args.u_scale_path = None
+    args.eu_clip_pct = None
+    args.eu_clip_max_samples = 1000
+    monkeypatch.setattr(module, "parse_args", lambda: args)
+
+    with pytest.raises(SystemExit) as exc_info:
+        module.main()
+    assert exc_info.value.code == 1
+    assert called["count"] == 0
 
 
 def test_manifest_entry_uses_baseline_file_value(tmp_path: Path) -> None:
@@ -580,6 +706,29 @@ def test_manifest_collect_split_raises_for_missing_sequences() -> None:
         module._collect_split("train", splits, sequences, split_default="train")
 
 
+def test_prediction_manifest_requires_explicit_confidence_dir(tmp_path: Path) -> None:
+    module = _load_script_module(
+        "scripts/confidence/precompute_confidence_predictions.py",
+        "precompute_confidence_predictions_script_for_manifest_contract_tests",
+    )
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text(
+        json.dumps(
+            {
+                "sequences": [
+                    {
+                        "name": "seq0",
+                        "rgb_dir": str(tmp_path / "seq0" / "image"),
+                        "depthpro_dir": str(tmp_path / "seq0" / "depthpro"),
+                    }
+                ]
+            }
+        )
+    )
+    with pytest.raises(ValueError, match="missing required field 'confidence_dir'"):
+        module._parse_manifest(manifest)  # noqa: SLF001
+
+
 def test_manifest_parse_args_rejects_unknown_config_keys(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -610,6 +759,38 @@ def test_manifest_parse_args_rejects_unknown_config_keys(
         module.parse_args()
 
 
+@pytest.mark.parametrize(
+    ("script_path", "module_name"),
+    [
+        (
+            "scripts/confidence/train_confidence_net.py",
+            "train_confidence_net_script_for_unknown_key_tests",
+        ),
+        (
+            "scripts/confidence/calibrate_confidence_net.py",
+            "calibrate_confidence_net_script_for_unknown_key_tests",
+        ),
+        (
+            "scripts/confidence/eval_confidence_net.py",
+            "eval_confidence_net_script_for_unknown_key_tests",
+        ),
+    ],
+)
+def test_confidence_parse_args_rejects_unknown_config_keys(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    script_path: str,
+    module_name: str,
+) -> None:
+    module = _load_script_module(script_path, module_name)
+    cfg_path = tmp_path / "unknown_keys.json"
+    cfg_path.write_text(json.dumps({"manifest": "dummy.json", "unknown_key": 1}))
+    script_name = Path(script_path).name
+    monkeypatch.setattr(sys, "argv", [script_name, "--config", str(cfg_path)])
+    with pytest.raises(SystemExit, match="Unknown config keys"):
+        module.parse_args()
+
+
 def test_train_masked_losses_align_target_channel_dimension() -> None:
     module = _load_script_module(
         "scripts/confidence/train_confidence_net.py",
@@ -627,10 +808,10 @@ def test_train_masked_losses_align_target_channel_dimension() -> None:
     assert huber.item() == pytest.approx(0.5)
 
 
-def test_train_multi_dataset_falls_back_to_labels_meta_sigma_rho(tmp_path: Path) -> None:
+def test_train_multi_dataset_requires_manifest_sigma_rho(tmp_path: Path) -> None:
     module = _load_script_module(
         "scripts/confidence/train_confidence_net.py",
-        "train_confidence_net_script_for_sigma_fallback_tests",
+        "train_confidence_net_script_for_sigma_contract_tests",
     )
 
     labels_dir = tmp_path / "confidence" / "labels"
@@ -655,20 +836,6 @@ def test_train_multi_dataset_falls_back_to_labels_meta_sigma_rho(tmp_path: Path)
         )
     )
 
-    captured_cfgs: list[object] = []
-
-    class _DummyDataset:
-        def __init__(self, cfg: object) -> None:
-            captured_cfgs.append(cfg)
-
-        def __len__(self) -> int:
-            return 4
-
-        def __getitem__(self, idx: int) -> dict[str, int]:
-            return {"index": idx}
-
-    module.ConfidenceDataset = _DummyDataset  # type: ignore[attr-defined]
-
     args = ModuleType("args")
     args.manifest = manifest
     args.augment = False
@@ -681,11 +848,8 @@ def test_train_multi_dataset_falls_back_to_labels_meta_sigma_rho(tmp_path: Path)
     args.dataset_weights = None
     args.seed = 0
 
-    module.create_multi_dataset_and_sampler(args)
-    assert len(captured_cfgs) == 1
-    cfg = captured_cfgs[0]
-    assert cfg.sigma_rho_path == labels_dir.parent / "meta" / "mono_sigma_rho.npy"
-    assert cfg.delta_u_tol is None
+    with pytest.raises(ValueError, match="missing required manifest field 'sigma_rho'"):
+        module.create_multi_dataset_and_sampler(args)
 
 
 @pytest.mark.parametrize(
@@ -693,15 +857,15 @@ def test_train_multi_dataset_falls_back_to_labels_meta_sigma_rho(tmp_path: Path)
     [
         (
             "scripts/confidence/calibrate_confidence_net.py",
-            "calibrate_confidence_net_script_for_sigma_fallback_tests",
+            "calibrate_confidence_net_script_for_sigma_contract_tests",
         ),
         (
             "scripts/confidence/eval_confidence_net.py",
-            "eval_confidence_net_script_for_sigma_fallback_tests",
+            "eval_confidence_net_script_for_sigma_contract_tests",
         ),
     ],
 )
-def test_calib_eval_multi_dataset_falls_back_to_labels_meta_sigma_rho(
+def test_calib_eval_multi_dataset_requires_manifest_sigma_rho(
     tmp_path: Path,
     script_path: str,
     module_name: str,
@@ -730,31 +894,14 @@ def test_calib_eval_multi_dataset_falls_back_to_labels_meta_sigma_rho(
         )
     )
 
-    captured_cfgs: list[object] = []
-
-    class _DummyDataset:
-        def __init__(self, cfg: object) -> None:
-            captured_cfgs.append(cfg)
-
-        def __len__(self) -> int:
-            return 4
-
-        def __getitem__(self, idx: int) -> dict[str, int]:
-            return {"index": idx}
-
-    module.ConfidenceDataset = _DummyDataset  # type: ignore[attr-defined]
-
     args = ModuleType("args")
     args.manifest = manifest
     args.u_scale = None
     args.u_scale_path = None
     args.rho_scale = 2.0
 
-    module._create_multi_dataset(args)  # noqa: SLF001
-    assert len(captured_cfgs) == 1
-    cfg = captured_cfgs[0]
-    assert cfg.sigma_rho_path == labels_dir.parent / "meta" / "mono_sigma_rho.npy"
-    assert cfg.delta_u_tol is None
+    with pytest.raises(ValueError, match="missing required manifest field 'sigma_rho'"):
+        module._create_multi_dataset(args)  # noqa: SLF001
 
 
 def test_precompute_predictions_splits_allows_disabled_calibration() -> None:
@@ -782,3 +929,24 @@ def test_precompute_predictions_splits_allows_disabled_calibration() -> None:
     cmd = module._build_command(Path("manifest.json"), Path("runner.py"), args)  # noqa: SLF001
     calib_idx = cmd.index("--calibration") + 1
     assert cmd[calib_idx] == ""
+
+
+def test_build_confidence_manifest_rejects_split_overlap(tmp_path: Path) -> None:
+    module = _load_script_module(
+        "scripts/confidence/build_confidence_manifest.py",
+        "build_confidence_manifest_script_for_split_overlap_tests",
+    )
+    split_path = tmp_path / "splits.json"
+    split_path.write_text(
+        json.dumps({"splits": {"train": ["seq_a"], "val": ["seq_a"], "test": ["seq_b"]}})
+    )
+
+    with pytest.raises(SystemExit, match="Split leakage detected"):
+        module._load_splits(split_path, None)  # noqa: SLF001
+
+
+def test_apply_calibration_rejects_invalid_numeric_values() -> None:
+    outputs = {"c_depth": torch.full((1, 1, 1, 1), 0.5, dtype=torch.float32)}
+    calib = {"temperature": {"c_depth": "not_a_number"}}
+    with pytest.raises(ValueError, match="temperature.c_depth"):
+        apply_calibration(outputs, calib)

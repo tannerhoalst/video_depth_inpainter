@@ -116,13 +116,21 @@ _QUANTILE_NUMEL_LIMIT = 1 << 24
 _SUPPORTED_CHECKPOINT_METRICS = {"temporal_stability_mc"}
 
 
+def _merge_strict_defaults(overrides: Dict[str, Any]) -> Dict[str, Any]:
+    unknown = sorted(set(overrides) - set(_DEFAULTS))
+    if unknown:
+        raise SystemExit(f"Unknown config keys: {', '.join(unknown)}")
+    merged = dict(_DEFAULTS)
+    merged.update(overrides)
+    return merged
+
+
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Train the VideoMamba SSM refiner (streaming).")
     p.add_argument("--config", type=Path, required=True, help="YAML/JSON config file.")
     p.add_argument("--seed", type=int, help="Optional seed override (default: 0).")
     args = p.parse_args()
-    cfg = dict(_DEFAULTS)
-    cfg.update(load_config(args.config))
+    cfg = _merge_strict_defaults(load_config(args.config))
     if args.seed is not None:
         cfg["seed"] = int(args.seed)
     if cfg.get("seed") is None:

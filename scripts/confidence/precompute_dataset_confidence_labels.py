@@ -661,7 +661,14 @@ def main() -> None:
             try:
                 rgb_dir = seq_dir / "image"
                 gt_depth_dir = seq_dir / "depth"
-                if not rgb_dir.exists() or not gt_depth_dir.exists():
+                missing_data = []
+                if not rgb_dir.exists():
+                    missing_data.append(str(rgb_dir))
+                if not gt_depth_dir.exists():
+                    missing_data.append(str(gt_depth_dir))
+                if missing_data:
+                    failures.append((str(seq_dir), f"Missing: {', '.join(missing_data)}"))
+                    print(f"[error] {seq_dir}: missing {', '.join(missing_data)}")
                     continue
 
                 depth_pro_dir = seq_dir / "depthpro"

@@ -456,8 +456,6 @@ def main() -> None:
             )
             try:
                 depth_dir = seq_dir / "depth"
-                if not depth_dir.exists():
-                    continue
                 poses_path = seq_dir / "poses.npy"
                 intr_path = seq_dir / "K.npy"
                 out_dir = seq_dir / "geometry"

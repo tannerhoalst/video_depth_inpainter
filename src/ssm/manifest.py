@@ -15,7 +15,8 @@ _OPTIONAL_PATH_KEYS = {
     "poses_path",
 }
 _OPTIONAL_BOOL_KEYS = {"camera_forward_neg_z", "depth_is_euclidean"}
-_OPTIONAL_STR_KEYS = {"name", "dataset", "prefix"}
+_OPTIONAL_STR_KEYS = {"name", "dataset"}
+_REQUIRED_STR_KEYS = {"prefix"}
 _REQUIRED_PATH_KEYS = {"rgb_dir", "depthpro_dir"}
 _REQUIRED_SEQUENCE_PATH_KEYS = (
     "confidence_dir",
@@ -23,6 +24,13 @@ _REQUIRED_SEQUENCE_PATH_KEYS = (
     "depth_gt_dir",
     "K_path",
     "poses_path",
+)
+_ALLOWED_ENTRY_KEYS = (
+    _REQUIRED_PATH_KEYS
+    | _OPTIONAL_PATH_KEYS
+    | _OPTIONAL_BOOL_KEYS
+    | _OPTIONAL_STR_KEYS
+    | _REQUIRED_STR_KEYS
 )
 
 
@@ -38,6 +46,12 @@ def _validate_entry(entry: Any, *, index: int) -> dict[str, Any]:
     if not isinstance(entry, dict):
         raise ValueError(f"Manifest sequence entry at index {index} must be a mapping.")
     normalized = dict(entry)
+    unknown = sorted(set(normalized) - _ALLOWED_ENTRY_KEYS)
+    if unknown:
+        raise ValueError(
+            "Manifest sequence entry at index "
+            f"{index} has unknown fields: {', '.join(unknown)}."
+        )
 
     for key in _REQUIRED_PATH_KEYS:
         if key not in normalized:
@@ -60,8 +74,11 @@ def _validate_entry(entry: Any, *, index: int) -> dict[str, Any]:
             continue
         if not isinstance(normalized[key], str):
             raise ValueError(f"Manifest field '{key}' must be a string when provided.")
-        if key == "prefix" and not normalized[key].strip():
-            raise ValueError("Manifest field 'prefix' must be a non-empty string.")
+    for key in _REQUIRED_STR_KEYS:
+        if key not in normalized:
+            raise ValueError(f"Manifest sequence entry at index {index} is missing '{key}'.")
+        if not isinstance(normalized[key], str) or not normalized[key].strip():
+            raise ValueError(f"Manifest field '{key}' must be a non-empty string.")
     return normalized
 
 
@@ -97,14 +114,15 @@ def _require_existing_path(entry: Mapping[str, Any], *, key: str) -> Path:
 
 
 def sequence_from_entry_eval(entry: Mapping[str, Any]) -> SSMSequence:
-    depthpro_dir = Path(_coerce_path_value(entry.get("depthpro_dir"), field="depthpro_dir"))
+    rgb_dir = _require_existing_path(entry, key="rgb_dir")
+    depthpro_dir = _require_existing_path(entry, key="depthpro_dir")
     required_paths = {
         key: _require_existing_path(entry, key=key) for key in _REQUIRED_SEQUENCE_PATH_KEYS
     }
 
     return SSMSequence(
         name=str(entry.get("name", depthpro_dir.parent.name)),
-        rgb_dir=Path(_coerce_path_value(entry.get("rgb_dir"), field="rgb_dir")),
+        rgb_dir=rgb_dir,
         depthpro_dir=depthpro_dir,
         confidence_dir=required_paths["confidence_dir"],
         dataset=entry.get("dataset"),
@@ -115,12 +133,13 @@ def sequence_from_entry_eval(entry: Mapping[str, Any]) -> SSMSequence:
         depth_gt_dir=required_paths["depth_gt_dir"],
         K_path=required_paths["K_path"],
         poses_path=required_paths["poses_path"],
-        prefix=str(entry.get("prefix", "mono")),
+        prefix=str(entry["prefix"]),
     )
 
 
 def sequence_from_entry_train(entry: Mapping[str, Any]) -> SSMSequence:
-    depthpro_dir = Path(_coerce_path_value(entry.get("depthpro_dir"), field="depthpro_dir"))
+    rgb_dir = _require_existing_path(entry, key="rgb_dir")
+    depthpro_dir = _require_existing_path(entry, key="depthpro_dir")
     required_paths = {
         key: _require_existing_path(entry, key=key) for key in _REQUIRED_SEQUENCE_PATH_KEYS
     }
@@ -129,7 +148,7 @@ def sequence_from_entry_train(entry: Mapping[str, Any]) -> SSMSequence:
     ssm_dir = _maybe_existing_path(ssm_raw, key="ssm_dir", require_exists=True)
     return SSMSequence(
         name=str(entry.get("name", depthpro_dir.parent.name)),
-        rgb_dir=Path(_coerce_path_value(entry.get("rgb_dir"), field="rgb_dir")),
+        rgb_dir=rgb_dir,
         depthpro_dir=depthpro_dir,
         confidence_dir=required_paths["confidence_dir"],
         dataset=entry.get("dataset"),
@@ -140,7 +159,7 @@ def sequence_from_entry_train(entry: Mapping[str, Any]) -> SSMSequence:
         depth_gt_dir=required_paths["depth_gt_dir"],
         K_path=required_paths["K_path"],
         poses_path=required_paths["poses_path"],
-        prefix=str(entry.get("prefix", "mono")),
+        prefix=str(entry["prefix"]),
     )
 
 

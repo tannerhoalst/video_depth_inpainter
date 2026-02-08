@@ -138,18 +138,72 @@ def _sequence_entry(
 
 
 def _load_splits(split_json: Optional[Path], split_dir: Optional[Path]) -> Dict[str, List[str]]:
+    def _normalize_split_entries(
+        split_name: str,
+        items: object,
+        *,
+        source: Path,
+    ) -> List[str]:
+        if not isinstance(items, list):
+            raise SystemExit(
+                f"Split '{split_name}' in {source} must be a list of sequence names."
+            )
+        names: List[str] = []
+        for idx, item in enumerate(items):
+            if not isinstance(item, str) or not item.strip():
+                raise SystemExit(
+                    f"Split '{split_name}' in {source} has invalid entry at index {idx}: {item!r}"
+                )
+            names.append(item.strip())
+        dup = sorted({name for name in names if names.count(name) > 1})
+        if dup:
+            raise SystemExit(
+                f"Split '{split_name}' in {source} has duplicate sequence names: {dup}"
+            )
+        return names
+
     splits: Dict[str, List[str]] = {}
     if split_json:
         payload = json.loads(split_json.read_text())
         if not isinstance(payload, dict) or "splits" not in payload:
             raise SystemExit(f"Split JSON missing 'splits': {split_json}")
-        splits = {k: list(v) for k, v in payload["splits"].items()}
+        raw_splits = payload["splits"]
+        if not isinstance(raw_splits, dict):
+            raise SystemExit(f"Split JSON field 'splits' must be an object: {split_json}")
+        for split_name, items in raw_splits.items():
+            if not isinstance(split_name, str) or not split_name.strip():
+                raise SystemExit(f"Invalid split name in {split_json}: {split_name!r}")
+            splits[split_name] = _normalize_split_entries(
+                split_name,
+                items,
+                source=split_json,
+            )
     if split_dir:
         for key in ("train", "val", "test"):
             split_path = split_dir / f"{key}.txt"
             if not split_path.exists():
                 raise SystemExit(f"Missing split file: {split_path}")
-            splits[key] = [s.strip() for s in split_path.read_text().splitlines() if s.strip()]
+            splits[key] = _normalize_split_entries(
+                key,
+                [s.strip() for s in split_path.read_text().splitlines() if s.strip()],
+                source=split_path,
+            )
+
+    seen: Dict[str, str] = {}
+    overlaps: Dict[str, List[str]] = {}
+    for split_name, names in splits.items():
+        for name in names:
+            prev = seen.get(name)
+            if prev is not None and prev != split_name:
+                key = f"{prev},{split_name}"
+                overlaps.setdefault(key, []).append(name)
+            else:
+                seen[name] = split_name
+    if overlaps:
+        detail = "; ".join(
+            f"{pair}: {sorted(set(names))}" for pair, names in sorted(overlaps.items())
+        )
+        raise SystemExit(f"Split leakage detected (sequence appears in multiple splits): {detail}")
     return splits
 
 

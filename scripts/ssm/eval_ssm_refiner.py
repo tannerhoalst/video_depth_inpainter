@@ -99,12 +99,20 @@ _TIME_MAJOR_KEYS = {
 }
 
 
+def _merge_strict_defaults(overrides: Dict[str, Any]) -> Dict[str, Any]:
+    unknown = sorted(set(overrides) - set(_DEFAULTS))
+    if unknown:
+        raise SystemExit(f"Unknown config keys: {', '.join(unknown)}")
+    merged = dict(_DEFAULTS)
+    merged.update(overrides)
+    return merged
+
+
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Evaluate the SSM refiner on one or more sequences.")
     p.add_argument("--config", type=Path, required=True, help="YAML/JSON config file.")
     args = p.parse_args()
-    cfg = dict(_DEFAULTS)
-    cfg.update(load_config(args.config))
+    cfg = _merge_strict_defaults(load_config(args.config))
     if cfg.get("manifest") is not None:
         cfg["manifest"] = Path(cfg["manifest"])
     if cfg.get("checkpoint") is not None:

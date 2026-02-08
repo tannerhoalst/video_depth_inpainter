@@ -25,14 +25,22 @@ _DEFAULTS = {
 }
 
 
+def _merge_strict_defaults(overrides: dict) -> dict:
+    unknown = sorted(set(overrides) - set(_DEFAULTS))
+    if unknown:
+        raise SystemExit(f"Unknown config keys: {', '.join(unknown)}")
+    merged = dict(_DEFAULTS)
+    merged.update(overrides)
+    return merged
+
+
 def _parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Precompute SSM inputs for multiple sequences.")
     p.add_argument(
         "--config", type=Path, required=True, help="YAML/JSON config with root and options."
     )
     args = p.parse_args()
-    cfg = dict(_DEFAULTS)
-    cfg.update(load_config(args.config))
+    cfg = _merge_strict_defaults(load_config(args.config))
     root = cfg.get("root") or ""
     if isinstance(root, (list, tuple)):
         if len(root) != 1:

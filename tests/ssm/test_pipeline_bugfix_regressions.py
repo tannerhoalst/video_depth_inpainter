@@ -1,5 +1,6 @@
 import contextlib
 import importlib.util
+import json
 import subprocess
 import sys
 from pathlib import Path
@@ -10,6 +11,7 @@ import pytest
 import torch
 from PIL import Image
 from ssm.losses import SSMLossConfig
+from ssm.manifest import load_manifest_entries, load_train_sequences
 from ssm.metrics import compute_metrics, drift_metric
 from ssm.runtime import SSMRuntimeConfig
 from ssm.streaming_common import keyframe_mix_weight
@@ -79,6 +81,36 @@ def test_train_eval_defaults_do_not_reset_state_on_keyframe() -> None:
     assert _TRAIN_SCRIPT._DEFAULTS["scene_cut_luma_threshold"] == pytest.approx(0.0)  # noqa: SLF001
     assert _EVAL_SCRIPT._DEFAULTS["scene_cut_rho_threshold"] == pytest.approx(0.0)  # noqa: SLF001
     assert _EVAL_SCRIPT._DEFAULTS["scene_cut_luma_threshold"] == pytest.approx(0.0)  # noqa: SLF001
+
+
+@pytest.mark.parametrize(
+    ("module", "parser_name", "script_name"),
+    [
+        (_TRAIN_SCRIPT, "parse_args", "train_ssm_refiner_streaming.py"),
+        (_EVAL_SCRIPT, "parse_args", "eval_ssm_refiner.py"),
+        (
+            _load_script_module(
+                "scripts/ssm/precompute_ssm_corpus.py",
+                "precompute_ssm_corpus_bugfix_script",
+            ),
+            "_parse_args",
+            "precompute_ssm_corpus.py",
+        ),
+    ],
+)
+def test_ssm_config_parsers_reject_unknown_keys(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    module: ModuleType,
+    parser_name: str,
+    script_name: str,
+) -> None:
+    cfg_path = tmp_path / "unknown_keys.json"
+    cfg_path.write_text('{"unknown_key": 1}')
+    monkeypatch.setattr(sys, "argv", [script_name, "--config", str(cfg_path)])
+    parser = getattr(module, parser_name)
+    with pytest.raises(SystemExit, match="Unknown config keys"):
+        parser()
 
 
 def test_train_raises_when_val_manifest_path_is_missing(
@@ -636,11 +668,23 @@ def test_train_relaxes_c_final_floor_when_floor_clamps_too_much() -> None:
 def test_curves_out_requires_single_sequence_manifest(tmp_path: Path) -> None:
     manifest_path = tmp_path / "manifest.json"
     manifest_path.write_text(
-        (
-            '{"sequences": ['
-            '{"name": "a", "rgb_dir": "/tmp/a", "depthpro_dir": "/tmp/a/depthpro"},'
-            '{"name": "b", "rgb_dir": "/tmp/b", "depthpro_dir": "/tmp/b/depthpro"}'
-            "]}"
+        json.dumps(
+            {
+                "sequences": [
+                    {
+                        "name": "a",
+                        "rgb_dir": "/tmp/a",
+                        "depthpro_dir": "/tmp/a/depthpro",
+                        "prefix": "mono",
+                    },
+                    {
+                        "name": "b",
+                        "rgb_dir": "/tmp/b",
+                        "depthpro_dir": "/tmp/b/depthpro",
+                        "prefix": "mono",
+                    },
+                ]
+            }
         )
     )
     ckpt_path = tmp_path / "dummy.pt"
@@ -705,3 +749,90 @@ def test_drift_metric_short_sequence_returns_zero_not_nan() -> None:
 
     metrics = compute_metrics(rho)
     assert float(metrics["drift"]) == pytest.approx(0.0)
+
+
+def test_build_joint_ssm_manifest_rejects_split_overlap(tmp_path: Path) -> None:
+    module = _load_script_module(
+        "scripts/ssm/build_joint_ssm_manifest.py",
+        "build_joint_ssm_manifest_script_for_split_overlap_tests",
+    )
+    split_path = tmp_path / "splits.json"
+    split_path.write_text(
+        json.dumps({"splits": {"train": ["seq_a"], "val": ["seq_a"], "test": ["seq_b"]}})
+    )
+
+    with pytest.raises(SystemExit, match="Split leakage detected"):
+        module._load_splits(split_path)  # noqa: SLF001
+
+
+def test_ssm_manifest_rejects_unknown_entry_fields(tmp_path: Path) -> None:
+    seq_root = tmp_path / "seq0"
+    (seq_root / "image").mkdir(parents=True, exist_ok=True)
+    (seq_root / "depthpro").mkdir(parents=True, exist_ok=True)
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text(
+        json.dumps(
+            {
+                "sequences": [
+                    {
+                        "name": "seq0",
+                        "rgb_dir": str(seq_root / "image"),
+                        "depthpro_dir": str(seq_root / "depthpro"),
+                        "prefix": "mono",
+                        "legacy_field": "bad",
+                    }
+                ]
+            }
+        )
+    )
+    with pytest.raises(ValueError, match="unknown fields: legacy_field"):
+        load_manifest_entries(manifest)
+
+
+def test_ssm_manifest_requires_prefix(tmp_path: Path) -> None:
+    seq_root = tmp_path / "seq0"
+    (seq_root / "image").mkdir(parents=True, exist_ok=True)
+    (seq_root / "depthpro").mkdir(parents=True, exist_ok=True)
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text(
+        json.dumps(
+            {
+                "sequences": [
+                    {
+                        "name": "seq0",
+                        "rgb_dir": str(seq_root / "image"),
+                        "depthpro_dir": str(seq_root / "depthpro"),
+                    }
+                ]
+            }
+        )
+    )
+    with pytest.raises(ValueError, match="missing 'prefix'"):
+        load_manifest_entries(manifest)
+
+
+def test_ssm_train_manifest_requires_existing_rgb_and_depthpro_paths(tmp_path: Path) -> None:
+    seq_root = tmp_path / "seq0"
+    seq_root.mkdir(parents=True, exist_ok=True)
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text(
+        json.dumps(
+            {
+                "sequences": [
+                    {
+                        "name": "seq0",
+                        "rgb_dir": str(seq_root / "missing_image"),
+                        "depthpro_dir": str(seq_root / "missing_depthpro"),
+                        "confidence_dir": str(seq_root / "confidence"),
+                        "geometry_dir": str(seq_root / "geometry"),
+                        "depth_gt_dir": str(seq_root / "depth"),
+                        "K_path": str(seq_root / "K.npy"),
+                        "poses_path": str(seq_root / "poses.npy"),
+                        "prefix": "mono",
+                    }
+                ]
+            }
+        )
+    )
+    with pytest.raises(FileNotFoundError, match="Manifest path does not exist"):
+        load_train_sequences(manifest)

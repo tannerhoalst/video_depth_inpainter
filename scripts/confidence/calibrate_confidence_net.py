@@ -5,7 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 from pathlib import Path
-from typing import List, Tuple
+from typing import Dict, List, Tuple
 
 import numpy as np
 import torch
@@ -23,6 +23,16 @@ from confidence.utils.conf_calibration import (
 from confidence.utils.u_scale import parse_u_scale_spec, resolve_u_scale
 from torch.utils.data import DataLoader
 from tqdm import tqdm
+
+
+def _apply_config_defaults(parser: argparse.ArgumentParser, defaults: Dict[str, object]) -> None:
+    if not defaults:
+        return
+    valid = {action.dest for action in parser._actions}
+    unknown = sorted(set(defaults) - valid)
+    if unknown:
+        raise SystemExit(f"Unknown config keys: {', '.join(unknown)}")
+    parser.set_defaults(**defaults)
 
 
 def parse_args() -> argparse.Namespace:
@@ -86,8 +96,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--log-interval", type=int, default=50, help="Log progress every N batches.")
     p.add_argument("--out", type=Path, help="Output JSON calibration file.")
     p.add_argument("--seed", type=int, help="Random seed for sampling.")
-    if defaults:
-        p.set_defaults(**defaults)
+    _apply_config_defaults(p, defaults)
     return p.parse_args()
 
 
@@ -113,9 +122,18 @@ def _create_multi_dataset(args: argparse.Namespace) -> MultiSequenceConfidenceDa
         else:
             u_scale_value, u_scale_path = parse_u_scale_spec(s.get("u_scale"))
             u_scale_value, u_scale_path = resolve_u_scale(u_scale_value, u_scale_path)
-        sigma_rho_path = Path(s["sigma_rho"]) if s.get("sigma_rho") else None
-        if sigma_rho_path is None:
-            sigma_rho_path = Path(s["labels_dir"]).parent / "meta" / f"{prefix}_sigma_rho.npy"
+        sigma_rho_raw = s.get("sigma_rho")
+        if not isinstance(sigma_rho_raw, str) or not sigma_rho_raw.strip():
+            raise ValueError(
+                f"Sequence {dataset_key}/{sequence_key} is missing required manifest field "
+                "'sigma_rho'. Inferred sigma_rho path fallback is disabled."
+            )
+        sigma_rho_path = Path(sigma_rho_raw.strip())
+        if not sigma_rho_path.exists():
+            raise FileNotFoundError(
+                f"Sequence {dataset_key}/{sequence_key} has non-existent sigma_rho path: "
+                f"{sigma_rho_path}"
+            )
         cfg = ConfidenceDatasetConfig(
             rgb_dir=Path(s["rgb_dir"]),
             depthpro_dir=Path(s["depthpro_dir"]),

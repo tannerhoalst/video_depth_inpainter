@@ -37,10 +37,43 @@ def _load_splits(path: Path) -> Dict[str, List[str]]:
     splits = payload.get("splits", {})
     if not isinstance(splits, dict):
         raise SystemExit(f"Split JSON missing 'splits': {path}")
+
+    def _normalize_split_entries(split_name: str, items: object) -> List[str]:
+        if not isinstance(items, list):
+            raise SystemExit(f"Split '{split_name}' in {path} must be a list of sequence names.")
+        names: List[str] = []
+        for idx, item in enumerate(items):
+            if not isinstance(item, str) or not item.strip():
+                raise SystemExit(
+                    f"Split '{split_name}' in {path} has invalid entry at index {idx}: {item!r}"
+                )
+            names.append(item.strip())
+        dup = sorted({name for name in names if names.count(name) > 1})
+        if dup:
+            raise SystemExit(f"Split '{split_name}' in {path} has duplicate sequence names: {dup}")
+        return names
+
     out: Dict[str, List[str]] = {}
     for name, items in splits.items():
-        if isinstance(items, list):
-            out[str(name)] = [str(v) for v in items]
+        if not isinstance(name, str) or not name.strip():
+            raise SystemExit(f"Invalid split name in {path}: {name!r}")
+        out[name] = _normalize_split_entries(name, items)
+
+    seen: Dict[str, str] = {}
+    overlaps: Dict[str, List[str]] = {}
+    for split_name, names in out.items():
+        for seq_name in names:
+            prev = seen.get(seq_name)
+            if prev is not None and prev != split_name:
+                key = f"{prev},{split_name}"
+                overlaps.setdefault(key, []).append(seq_name)
+            else:
+                seen[seq_name] = split_name
+    if overlaps:
+        detail = "; ".join(
+            f"{pair}: {sorted(set(names))}" for pair, names in sorted(overlaps.items())
+        )
+        raise SystemExit(f"Split leakage detected (sequence appears in multiple splits): {detail}")
     return out
 
 

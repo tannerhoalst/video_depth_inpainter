@@ -144,6 +144,13 @@ def load_rgb_image(path: Path, device: torch.device) -> torch.Tensor:
 
 
 def find_matching_gt(stem: str, gt_dir: Path, prefix: Optional[str] = None) -> Optional[Path]:
+    for cand in _gt_candidates(stem, gt_dir, prefix=prefix):
+        if cand.exists():
+            return cand
+    return None
+
+
+def _gt_candidates(stem: str, gt_dir: Path, prefix: Optional[str]) -> List[Path]:
     exts: Sequence[str] = (".npy", ".npz", ".png")
     names: List[str] = [stem]
     if prefix:
@@ -152,12 +159,7 @@ def find_matching_gt(stem: str, gt_dir: Path, prefix: Optional[str] = None) -> O
     for name in names:
         if name not in dedup_names:
             dedup_names.append(name)
-    for name in dedup_names:
-        for ext in exts:
-            cand = gt_dir / f"{name}{ext}"
-            if cand.exists():
-                return cand
-    return None
+    return [gt_dir / f"{name}{ext}" for name in dedup_names for ext in exts]
 
 
 def load_gt_depth(path: Path, scale: float) -> np.ndarray:
@@ -304,10 +306,9 @@ def process_dataset_dir(
     if inv_dir:
         inv_dir.mkdir(parents=True, exist_ok=True)
 
-    has_gt = gt_dir is not None and gt_dir.exists()
-    if gt_dir and not gt_dir.exists():
-        print(f"GT dir {gt_dir} not found; skipping m_gt generation.")
-        has_gt = False
+    has_gt = gt_dir is not None
+    if has_gt and gt_dir is not None and not gt_dir.exists():
+        raise FileNotFoundError(f"GT dir not found: {gt_dir}")
 
     for idx, rgb_path in enumerate(rgb_paths):
         frame_uint8 = load_rgb_image(rgb_path, device=device)
@@ -339,11 +340,16 @@ def process_dataset_dir(
             assert gt_dir is not None
             gt_path = find_matching_gt(rgb_path.stem, gt_dir, prefix=prefix)
             if gt_path is None:
-                print(f"[warn] No GT depth for {rgb_path.name}; skipping mask.")
-            else:
-                gt_depth = load_gt_depth(gt_path, scale=gt_scale)
-                mask = (np.isfinite(gt_depth) & (gt_depth > 0)).astype(np.uint8)
-                np.save(mask_dir / f"{prefix}_m_gt_{idx:06d}.npy", mask)
+                tried = ", ".join(
+                    path.name for path in _gt_candidates(rgb_path.stem, gt_dir, prefix)
+                )
+                raise FileNotFoundError(
+                    f"Missing GT depth for frame {idx} ({rgb_path.name}) in {gt_dir}. "
+                    f"Tried: {tried}"
+                )
+            gt_depth = load_gt_depth(gt_path, scale=gt_scale)
+            mask = (np.isfinite(gt_depth) & (gt_depth > 0)).astype(np.uint8)
+            np.save(mask_dir / f"{prefix}_m_gt_{idx:06d}.npy", mask)
 
         if progress is not None:
             progress.update(1)

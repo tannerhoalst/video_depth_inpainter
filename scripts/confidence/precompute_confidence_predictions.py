@@ -80,11 +80,20 @@ def _parse_manifest(path: Path) -> List[SequenceSpec]:
     if not isinstance(entries, list):
         raise ValueError("Manifest must be a list or contain a 'sequences' list.")
     specs: List[SequenceSpec] = []
-    for entry in entries:
+    for idx, entry in enumerate(entries):
+        if not isinstance(entry, dict):
+            raise ValueError(f"Manifest sequence entry at index {idx} must be a mapping.")
+        for required_key in ("rgb_dir", "depthpro_dir", "confidence_dir"):
+            value = entry.get(required_key)
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError(
+                    f"Manifest sequence entry at index {idx} is missing required "
+                    f"field '{required_key}'."
+                )
         rgb_dir = Path(entry["rgb_dir"])
         depthpro_dir = Path(entry["depthpro_dir"])
-        confidence_dir = Path(entry.get("confidence_dir", rgb_dir.parent / "confidence"))
-        prefix = entry.get("prefix", "mono")
+        confidence_dir = Path(entry["confidence_dir"])
+        prefix = str(entry.get("prefix", "mono"))
         specs.append(
             SequenceSpec(
                 name=entry.get("name", rgb_dir.parent.name),
