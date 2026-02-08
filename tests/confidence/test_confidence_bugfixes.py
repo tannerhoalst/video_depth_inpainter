@@ -310,6 +310,63 @@ def test_depthpro_gt_match_supports_prefixed_depth_names(tmp_path: Path) -> None
     assert matched == prefixed
 
 
+def test_depthpro_resolve_f_px_prefers_intrinsics_when_available(tmp_path: Path) -> None:
+    depth_pro_mod = ModuleType("depth_pro")
+    depth_pro_mod.DepthPro = type("DepthPro", (), {})  # type: ignore[attr-defined]
+    module = _load_script_module(
+        "scripts/confidence/precompute_dataset_depthpro.py",
+        "precompute_dataset_depthpro_script_for_fpx_tests",
+        injected_modules={"depth_pro": depth_pro_mod},
+    )
+
+    intrinsics = tmp_path / "K.npy"
+    K = np.array([[555.0, 0.0, 0.0], [0.0, 555.0, 0.0], [0.0, 0.0, 1.0]], dtype=np.float32)
+    np.save(intrinsics, K)
+
+    assert module._resolve_f_px(intrinsics, 320.0) == pytest.approx(555.0)  # noqa: SLF001
+    assert module._resolve_f_px(None, 320.0) == pytest.approx(320.0)  # noqa: SLF001
+
+
+def test_depthpro_dataset_precompute_passes_resolved_f_px_to_model(tmp_path: Path) -> None:
+    depth_pro_mod = ModuleType("depth_pro")
+    depth_pro_mod.DepthPro = type("DepthPro", (), {})  # type: ignore[attr-defined]
+    module = _load_script_module(
+        "scripts/confidence/precompute_dataset_depthpro.py",
+        "precompute_dataset_depthpro_script_for_process_fpx_tests",
+        injected_modules={"depth_pro": depth_pro_mod},
+    )
+
+    rgb_dir = tmp_path / "image"
+    out_dir = tmp_path / "depthpro"
+    rgb_dir.mkdir(parents=True, exist_ok=True)
+    Image.fromarray(np.zeros((4, 4, 3), dtype=np.uint8)).save(rgb_dir / "000000.png")
+
+    class _DummyModel:
+        def __init__(self) -> None:
+            self.calls: list[float] = []
+
+        def infer(self, inp: torch.Tensor, f_px: float) -> dict[str, torch.Tensor]:
+            self.calls.append(float(f_px))
+            h, w = int(inp.shape[-2]), int(inp.shape[-1])
+            return {"depth": torch.ones((1, h, w), dtype=torch.float32, device=inp.device)}
+
+    model = _DummyModel()
+    module.process_dataset_dir(
+        rgb_dir=rgb_dir,
+        out_dir=out_dir,
+        gt_dir=None,
+        prefix="mono",
+        save_invdepth=True,
+        gt_scale=1.0,
+        output_format="npy",
+        model=model,
+        autocast_dtype=torch.float32,
+        device=torch.device("cpu"),
+        f_px=432.0,
+    )
+    assert model.calls == [pytest.approx(432.0)]
+
+
 def test_covis_targets_do_not_inject_positive_mass_when_mask_is_all_zero() -> None:
     module = _load_script_module(
         "scripts/confidence/precompute_dataset_confidence_labels.py",
@@ -435,9 +492,43 @@ def test_manifest_entry_uses_baseline_file_value(tmp_path: Path) -> None:
     seq = tmp_path / "seq"
     (seq / "image").mkdir(parents=True, exist_ok=True)
     (seq / "depthpro").mkdir(parents=True, exist_ok=True)
+    (seq / "depthpro" / "invdepth").mkdir(parents=True, exist_ok=True)
+    (seq / "depthpro" / "m_gt").mkdir(parents=True, exist_ok=True)
+    (seq / "geometry" / "masks").mkdir(parents=True, exist_ok=True)
     (seq / "confidence" / "labels").mkdir(parents=True, exist_ok=True)
     (seq / "confidence" / "meta").mkdir(parents=True, exist_ok=True)
     np.save(seq / "K.npy", np.eye(3, dtype=np.float32))
+    np.save(seq / "depthpro" / "mono_depth_000000.npy", np.ones((2, 2), dtype=np.float32))
+    np.save(seq / "depthpro" / "mono_g_invdepth_000000.npy", np.ones((2, 2), dtype=np.float32))
+    np.save(
+        seq / "depthpro" / "invdepth" / "mono_invdepth_000000.npy",
+        np.ones((2, 2), dtype=np.float32),
+    )
+    np.save(seq / "depthpro" / "m_gt" / "mono_m_gt_000000.npy", np.ones((2, 2), dtype=np.uint8))
+    np.save(
+        seq / "geometry" / "masks" / "mono_m_covis_prev_000000.npy",
+        np.zeros((2, 2), dtype=np.uint8),
+    )
+    np.save(
+        seq / "confidence" / "labels" / "mono_c_depth_000000.npy",
+        np.ones((2, 2), dtype=np.float32),
+    )
+    np.save(
+        seq / "confidence" / "labels" / "mono_c_covis_000000.npy",
+        np.ones((2, 2), dtype=np.float32),
+    )
+    np.save(
+        seq / "confidence" / "labels" / "mono_covis_boundary_000000.npy",
+        np.zeros((2, 2), dtype=np.float32),
+    )
+    np.save(
+        seq / "confidence" / "labels" / "mono_covis_dist_000000.npy",
+        np.zeros((2, 2), dtype=np.float32),
+    )
+    np.save(
+        seq / "confidence" / "labels" / "mono_e_u_000000.npy",
+        np.ones((2, 2), dtype=np.float32),
+    )
     np.save(seq / "confidence" / "meta" / "mono_sigma_rho.npy", np.array([0.1], dtype=np.float32))
     np.save(seq / "confidence" / "meta" / "mono_u_scale.npy", np.array([1.0], dtype=np.float32))
     (seq / "baseline.txt").write_text("0.123\n")
@@ -447,6 +538,42 @@ def test_manifest_entry_uses_baseline_file_value(tmp_path: Path) -> None:
     assert float(entry["baseline"]) == pytest.approx(0.123)
     assert entry["sigma_rho"] == str(seq / "confidence" / "meta" / "mono_sigma_rho.npy")
     assert entry["u_scale"] == str(seq / "confidence" / "meta" / "mono_u_scale.npy")
+
+
+def test_manifest_entry_skips_incomplete_artifacts_when_strict(tmp_path: Path) -> None:
+    module = _load_script_module(
+        "scripts/confidence/build_confidence_manifest.py",
+        "build_confidence_manifest_script_for_strictness_tests",
+    )
+
+    seq = tmp_path / "seq"
+    (seq / "image").mkdir(parents=True, exist_ok=True)
+    (seq / "depthpro").mkdir(parents=True, exist_ok=True)
+    (seq / "confidence" / "labels").mkdir(parents=True, exist_ok=True)
+    (seq / "confidence" / "meta").mkdir(parents=True, exist_ok=True)
+    np.save(seq / "K.npy", np.eye(3, dtype=np.float32))
+    np.save(seq / "confidence" / "meta" / "mono_sigma_rho.npy", np.array([0.1], dtype=np.float32))
+    np.save(seq / "confidence" / "meta" / "mono_u_scale.npy", np.array([1.0], dtype=np.float32))
+
+    assert module._sequence_entry(seq, baseline_default=0.065, include_incomplete=False) is None
+    assert module._sequence_entry(seq, baseline_default=0.065, include_incomplete=True) is not None
+
+
+def test_train_masked_losses_align_target_channel_dimension() -> None:
+    module = _load_script_module(
+        "scripts/confidence/train_confidence_net.py",
+        "train_confidence_net_script_for_masked_losses_tests",
+    )
+
+    pred = torch.tensor([[[[1.0]]], [[[3.0]]]], dtype=torch.float32)
+    target = torch.tensor([[[0.0]], [[4.0]]], dtype=torch.float32)
+    mask = torch.ones((2, 1, 1), dtype=torch.float32)
+
+    l1 = module.masked_l1(pred, target, mask)
+    huber = module.masked_huber(pred, target, mask, delta=10.0)
+
+    assert l1.item() == pytest.approx(1.0)
+    assert huber.item() == pytest.approx(0.5)
 
 
 def test_train_multi_dataset_falls_back_to_labels_meta_sigma_rho(tmp_path: Path) -> None:
@@ -577,3 +704,30 @@ def test_calib_eval_multi_dataset_falls_back_to_labels_meta_sigma_rho(
     cfg = captured_cfgs[0]
     assert cfg.sigma_rho_path == labels_dir.parent / "meta" / "mono_sigma_rho.npy"
     assert cfg.delta_u_tol is None
+
+
+def test_precompute_predictions_splits_allows_disabled_calibration() -> None:
+    module = _load_script_module(
+        "scripts/confidence/precompute_confidence_predictions_splits.py",
+        "precompute_confidence_predictions_splits_script_for_calibration_tests",
+    )
+
+    assert module._ensure_optional_path("") is None  # noqa: SLF001
+    assert module._ensure_optional_path(None) is None  # noqa: SLF001
+
+    args = ModuleType("args")
+    args.out_subdir = "pred"
+    args.ckpt = Path("checkpoints/confidence/confnet_epoch019.pt")
+    args.calibration = None
+    args.device = "cuda"
+    args.precision = "auto"
+    args.rho_scale = 2.0
+    args.local_norm_ksize = 5
+    args.batch_size = 1
+    args.max_frames = 0
+    args.eu_log_eps = 1e-3
+    args.covis_sharp_beta = 0.5
+
+    cmd = module._build_command(Path("manifest.json"), Path("runner.py"), args)  # noqa: SLF001
+    calib_idx = cmd.index("--calibration") + 1
+    assert cmd[calib_idx] == ""

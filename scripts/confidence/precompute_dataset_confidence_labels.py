@@ -662,7 +662,6 @@ def main() -> None:
                 gt_depth_dir = seq_dir / "depth"
                 if not rgb_dir.exists() or not gt_depth_dir.exists():
                     continue
-                total_sequences += 1
 
                 depth_pro_dir = seq_dir / "depthpro"
                 mcovis_dir = seq_dir / "geometry" / "masks"
@@ -680,6 +679,7 @@ def main() -> None:
                     failures.append((str(seq_dir), f"Missing: {', '.join(missing)}"))
                     print(f"[error] {seq_dir}: missing {', '.join(missing)}")
                     continue
+                total_sequences += 1
 
                 mgt_dir = depth_pro_dir / "m_gt"
                 if not mgt_dir.exists():

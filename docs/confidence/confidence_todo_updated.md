@@ -1,6 +1,6 @@
 # confidence_todo.md — Temporal ConfidenceNet (Depth Accuracy + Covisibility + Reprojection Error, Calibrated)
 
-A lightweight temporal CNN that ingests Depth Pro outputs across 3 frames (t-1, t, t+1) plus cheap appearance/difference features, and predicts confidence signals used for temporal refinement and warp gating.
+A lightweight offline temporal CNN that ingests Depth Pro outputs across 3 frames (t-1, t, t+1) plus cheap appearance/difference features, and predicts confidence signals used for temporal refinement and warp gating.
 
 Outputs:
 - ĉ_depth(x,t) in [0,1]: is Depth Pro accurate here
@@ -18,6 +18,7 @@ Notes:
   - If you want higher confidence mass, increase δu_tol (less strict) and/or increase covis_band_px.
 - Auxiliary reprojection regression (ê_u) is the primary geometry-violation severity signal for SSM gating.
 - Tie sigma_rho to pixel density (δu_tol and focal length) so confidence tracks the display and sensor scale.
+- Pipeline mode is offline-only: this model uses future context (t+1) and is intended for precompute before SSM.
 
 ---
 
@@ -200,7 +201,7 @@ File naming convention (labels + masks):
 - example: view_c_depth_000123.npy
 
 All features are per-pixel channels computed at the target resolution for each frame.
-We avoid optical flow at inference. Use 3 frames (t-1, t, t+1) to capture temporal
+We avoid optical flow at offline inference/precompute. Use 3 frames (t-1, t, t+1) to capture temporal
 inconsistency and boundary motion without expensive flow.
 
 Recommended features (C_in = 10):
@@ -271,6 +272,13 @@ Notes:
 - Normalize e_u by a percentile or fixed scale, then clamp to [0,1].
 - Lock u_scale at train time (e.g., 95th percentile of E_u) and reuse at inference.
 - Set ρdiff_scale from a training percentile of |ρ_diff_prev_low|.
+- f_flicker_low is derived for SSM from temporal depth differences and covisibility gating; it is not a ConfidenceNet head output.
+- Confidence precompute artifact contract for SSM (`confidence/pred/`):
+  - `<prefix>_c_depth_<frame>.npy`
+  - `<prefix>_c_covis_<frame>.npy`
+  - `<prefix>_b_covis_<frame>.npy`
+  - `<prefix>_c_covis_sharp_<frame>.npy`
+  - `<prefix>_e_u_<frame>.npy`
 
 ---
 
@@ -365,7 +373,7 @@ Covisibility head:
 - boundary head: F1 / precision / recall vs b*_covis
 
 Downstream VR proxy:
-- c_final = ĉ_depth * ĉ_covis to gate warping vs no-warp
+- c_final = ĉ_depth * c_covis_sharp to gate warping vs no-warp
 - measure hole/occlusion area and visible artifact proxy
 - visualize overlays and per-frame histograms
 Script: scripts/confidence/eval_confidence_net.py
@@ -475,5 +483,5 @@ Train/Eval
 - [x] Evaluate AUSE + calibration + downstream VR proxy
 - [x] Reliability + sparsification plots (matplotlib)
 - [x] Temperature scaling calibration
-- [x] Integrate runtime gating: c_final = ĉ_depth * ĉ_covis
+- [x] Integrate runtime gating: c_final = ĉ_depth * c_covis_sharp
 - [x] Track grad_norm of ĉ_depth and tune α/λ_smooth to avoid texture-copy artifacts

@@ -31,7 +31,7 @@ from ssm.streaming_common import (
     next_boundary,
     validate_state_controls,
 )
-from ssm.training import build_inputs_from_batch
+from ssm.training import build_inputs_from_batch, resolve_conf_covis_sharp_for_gating
 from tqdm import tqdm
 
 from ssm import (
@@ -47,7 +47,7 @@ _DEFAULTS = {
     "manifest": None,
     "checkpoint": None,
     "device": "cuda" if torch.cuda.is_available() else "cpu",
-    "confidence_subdir": "labels",
+    "confidence_subdir": "pred",
     "confidence_prefix": "mono",
     "confidence_calibration": None,
     "calibrate_pred_eu": False,
@@ -64,10 +64,13 @@ _DEFAULTS = {
     "keyframe_interval": 120,
     "keyframe_weight": 0.8,
     "use_keyframe_weight_floor": False,
+    "state_reset_on_keyframe": False,
     "streaming_chunk_len": 0,
     "state_decay": 0.05,
     "state_decay_interval": 256,
     "state_reset_interval": 0,
+    "scene_cut_rho_threshold": 0.0,
+    "scene_cut_luma_threshold": 0.0,
     "c_final_floor": None,
     "curves_out": None,
     "per_seq_out": None,
@@ -78,7 +81,7 @@ _CKPT_RE = re.compile(r"^ssm_refiner_epoch_(\d{3})\.pt$")
 _TIME_MAJOR_KEYS = {
     "rho_pro",
     "conf_depth",
-    "conf_covis",
+    "conf_covis_sharp",
     "b_covis",
     "err_u",
     "f_flicker",
@@ -204,7 +207,7 @@ def _move_inputs_to_device(inputs: SSMInputs, device: torch.device) -> SSMInputs
     return SSMInputs(
         rho_pro=_move_required(inputs.rho_pro),
         conf_depth=_move_required(inputs.conf_depth),
-        conf_covis=_move_required(inputs.conf_covis),
+        conf_covis_sharp=_move_required(inputs.conf_covis_sharp),
         err_u=_move_required(inputs.err_u),
         f_flicker=_move_required(inputs.f_flicker),
         b_covis=_move_optional(inputs.b_covis),
@@ -278,7 +281,7 @@ def _load_chunk(
 
     rho_pro = []
     conf_depth = []
-    conf_covis = []
+    conf_covis_sharp = []
     b_covis = []
     err_u = []
     rgb = []
@@ -291,9 +294,14 @@ def _load_chunk(
 
     for frame_idx in ids_ctx:
         rho_pro.append(dataset._load_invdepth(frame_idx))
-        conf_depth_i, conf_covis_i, b_covis_i, err_u_i = dataset._load_confidence_bundle(frame_idx)
+        (
+            conf_depth_i,
+            conf_covis_sharp_i,
+            b_covis_i,
+            err_u_i,
+        ) = dataset._load_confidence_bundle(frame_idx)
         conf_depth.append(conf_depth_i)
-        conf_covis.append(conf_covis_i)
+        conf_covis_sharp.append(conf_covis_sharp_i)
         b_covis.append(b_covis_i)
         err_u.append(err_u_i)
 
@@ -315,15 +323,15 @@ def _load_chunk(
 
     rho_pro_t = torch.stack(rho_pro, dim=0)
     conf_depth_t = torch.stack(conf_depth, dim=0)
-    conf_covis_t = torch.stack(conf_covis, dim=0)
+    conf_covis_sharp_t = torch.stack(conf_covis_sharp, dim=0)
     b_covis_t = torch.stack(b_covis, dim=0)
     err_u_t = torch.stack(err_u, dim=0)
 
-    f_flicker_t = dataset._resolve_f_flicker(ids_ctx, rho_pro_t, conf_covis_t, f_flicker)
+    f_flicker_t = dataset._resolve_f_flicker(ids_ctx, rho_pro_t, conf_covis_sharp_t, f_flicker)
     r_warp_raw_t, r_warp_raw_low_t, r_warp_feat_t, r_warp_feat_low_t = dataset._resolve_r_warp(
         ids_ctx,
         rho_pro_t,
-        conf_covis_t,
+        conf_covis_sharp_t,
         r_warp_feat,
         r_warp_raw,
     )
@@ -333,7 +341,7 @@ def _load_chunk(
     sample: Dict[str, torch.Tensor] = {
         "rho_pro": rho_pro_t,
         "conf_depth": conf_depth_t,
-        "conf_covis": conf_covis_t,
+        "conf_covis_sharp": conf_covis_sharp_t,
         "b_covis": b_covis_t,
         "err_u": err_u_t,
         "f_flicker": f_flicker_t,
@@ -797,9 +805,12 @@ def _evaluate_sequence_streaming(
         keyframe_interval=args.keyframe_interval,
         keyframe_weight=args.keyframe_weight,
         use_keyframe_weight_floor=args.use_keyframe_weight_floor,
+        state_reset_on_keyframe=bool(args.state_reset_on_keyframe),
         state_decay=args.state_decay,
         state_decay_interval=args.state_decay_interval,
         state_reset_interval=args.state_reset_interval,
+        scene_cut_rho_threshold=args.scene_cut_rho_threshold,
+        scene_cut_luma_threshold=args.scene_cut_luma_threshold,
         streaming_chunk_len=args.streaming_chunk_len,
     )
 
@@ -855,7 +866,11 @@ def _evaluate_sequence_streaming(
                     chunk_rho_pro = chunk_rho_pro[:, :, 0]
 
                 if runtime_cfg.keyframe_interval > 0:
-                    chunk_c_final = torch.clamp(batch["conf_depth"] * batch["conf_covis"], 0.0, 1.0)
+                    chunk_c_final = torch.clamp(
+                        batch["conf_depth"] * resolve_conf_covis_sharp_for_gating(batch),
+                        0.0,
+                        1.0,
+                    )
                     if model_cfg.c_final_floor > 0.0:
                         c_floor = max(0.0, min(1.0, float(model_cfg.c_final_floor)))
                         chunk_c_final = torch.clamp(chunk_c_final, min=c_floor, max=1.0)
@@ -1077,14 +1092,17 @@ def _evaluate_sequence(
             keyframe_interval=args.keyframe_interval,
             keyframe_weight=args.keyframe_weight,
             use_keyframe_weight_floor=args.use_keyframe_weight_floor,
+            state_reset_on_keyframe=bool(args.state_reset_on_keyframe),
             state_decay=args.state_decay,
             state_decay_interval=args.state_decay_interval,
             state_reset_interval=args.state_reset_interval,
+            scene_cut_rho_threshold=args.scene_cut_rho_threshold,
+            scene_cut_luma_threshold=args.scene_cut_luma_threshold,
             streaming_chunk_len=args.streaming_chunk_len,
         )
         batch = {k: (v.to(device) if isinstance(v, torch.Tensor) else v) for k, v in batch.items()}
         inputs = build_inputs_from_batch(batch)
-        c_final = batch["conf_depth"] * batch["conf_covis"]
+        c_final = batch["conf_depth"] * resolve_conf_covis_sharp_for_gating(batch)
         micro_pbar.update(1)
         rho_final, _ = refine_sequence(model, inputs, runtime_cfg, c_final=c_final)
         micro_pbar.update(1)
@@ -1220,6 +1238,8 @@ def main() -> None:
         state_decay_interval=int(args.state_decay_interval),
         state_reset_interval=int(args.state_reset_interval),
         keyframe_interval=int(args.keyframe_interval),
+        scene_cut_rho_threshold=float(args.scene_cut_rho_threshold),
+        scene_cut_luma_threshold=float(args.scene_cut_luma_threshold),
     )
     if args.checkpoint is None:
         raise SystemExit("Provide --checkpoint (or set checkpoint in --config).")
@@ -1324,9 +1344,12 @@ def main() -> None:
             "keyframe_interval": args.keyframe_interval,
             "keyframe_weight": args.keyframe_weight,
             "use_keyframe_weight_floor": bool(args.use_keyframe_weight_floor),
+            "state_reset_on_keyframe": bool(args.state_reset_on_keyframe),
             "state_decay": args.state_decay,
             "state_decay_interval": args.state_decay_interval,
             "state_reset_interval": args.state_reset_interval,
+            "scene_cut_rho_threshold": args.scene_cut_rho_threshold,
+            "scene_cut_luma_threshold": args.scene_cut_luma_threshold,
             "streaming_chunk_len": args.streaming_chunk_len,
         },
         "model": {

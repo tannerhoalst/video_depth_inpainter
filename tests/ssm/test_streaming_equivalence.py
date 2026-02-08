@@ -20,14 +20,14 @@ def _build_inputs(
     torch.manual_seed(0)
     rho_pro = torch.rand(batch, time, height, width, device=device)
     conf_depth = torch.rand(batch, time, height, width, device=device)
-    conf_covis = torch.rand(batch, time, height, width, device=device)
+    conf_covis_sharp = torch.rand(batch, time, height, width, device=device)
     err_u = torch.rand(batch, time, height, width, device=device)
     f_flicker = torch.rand(batch, time, height, width, device=device)
     rgb = torch.rand(batch, time, 3, height, width, device=device)
     return SSMInputs(
         rho_pro=rho_pro,
         conf_depth=conf_depth,
-        conf_covis=conf_covis,
+        conf_covis_sharp=conf_covis_sharp,
         err_u=err_u,
         f_flicker=f_flicker,
         rgb=rgb,

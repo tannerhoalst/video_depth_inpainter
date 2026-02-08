@@ -6,11 +6,12 @@ import argparse
 import inspect
 import json
 import pathlib
+from dataclasses import replace
 from pathlib import Path
 
 import torch
 from ssm.runtime import SSMRuntimeConfig, refine_sequence_streaming
-from ssm.training import build_inputs_from_batch
+from ssm.training import build_inputs_from_batch, resolve_conf_covis_sharp_for_gating
 
 from ssm import SSMClipDataset, SSMClipDatasetConfig, SSMRefiner, SSMRefinerConfig, SSMSequence
 
@@ -20,7 +21,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--seq-dir", type=Path, required=True)
     p.add_argument("--checkpoint", type=Path, required=True)
     p.add_argument("--device", type=str, default="cuda" if torch.cuda.is_available() else "cpu")
-    p.add_argument("--confidence-subdir", default="labels")
+    p.add_argument("--confidence-subdir", default="pred")
     p.add_argument(
         "--use-precomputed-ssm", action="store_true", help="Load r_warp/f_flicker from seq/ssm."
     )
@@ -44,6 +45,9 @@ def parse_args() -> argparse.Namespace:
     )
     p.add_argument("--keyframe-interval", type=int, default=120)
     p.add_argument("--keyframe-weight", type=float, default=0.8)
+    p.add_argument("--state-reset-on-keyframe", action="store_true")
+    p.add_argument("--scene-cut-rho-threshold", type=float, default=0.0)
+    p.add_argument("--scene-cut-luma-threshold", type=float, default=0.0)
     p.add_argument(
         "--streaming-chunk-len",
         type=int,
@@ -120,11 +124,21 @@ def _safe_load_checkpoint(path: Path) -> dict:
     return torch.load(path, **load_kwargs)
 
 
+def _model_config_from_checkpoint(ckpt: dict) -> SSMRefinerConfig:
+    cfg_obj = ckpt.get("config")
+    if isinstance(cfg_obj, SSMRefinerConfig):
+        return replace(cfg_obj)
+    if isinstance(cfg_obj, dict):
+        return SSMRefinerConfig(**cfg_obj)
+    return SSMRefinerConfig()
+
+
 def main() -> None:
     args = parse_args()
     device = torch.device(args.device)
 
-    model_cfg = SSMRefinerConfig()
+    ckpt = _safe_load_checkpoint(args.checkpoint)
+    model_cfg = _model_config_from_checkpoint(ckpt)
     batch = _load_batch(
         args.seq_dir,
         args.confidence_subdir,
@@ -136,21 +150,32 @@ def main() -> None:
         model_cfg.low_res_factor,
     )
     inputs = build_inputs_from_batch(batch)
-    c_final = batch["conf_depth"] * batch["conf_covis"]
+    c_final = batch["conf_depth"] * resolve_conf_covis_sharp_for_gating(batch)
 
     model = SSMRefiner(model_cfg).to(device)
-    ckpt = _safe_load_checkpoint(args.checkpoint)
-    model.load_state_dict(ckpt["model"], strict=False)
+    load_result = model.load_state_dict(ckpt["model"], strict=False)
+    if load_result.missing_keys or load_result.unexpected_keys:
+        raise RuntimeError(
+            "Checkpoint/model parameter mismatch for determinism run: "
+            f"missing={load_result.missing_keys[:8]}, "
+            f"unexpected={load_result.unexpected_keys[:8]}"
+        )
     model.eval()
 
     runtime_cfg_base = SSMRuntimeConfig(
         keyframe_interval=args.keyframe_interval,
         keyframe_weight=args.keyframe_weight,
+        state_reset_on_keyframe=bool(args.state_reset_on_keyframe),
+        scene_cut_rho_threshold=float(args.scene_cut_rho_threshold),
+        scene_cut_luma_threshold=float(args.scene_cut_luma_threshold),
         streaming_chunk_len=0,
     )
     runtime_cfg_test = SSMRuntimeConfig(
         keyframe_interval=args.keyframe_interval,
         keyframe_weight=args.keyframe_weight,
+        state_reset_on_keyframe=bool(args.state_reset_on_keyframe),
+        scene_cut_rho_threshold=float(args.scene_cut_rho_threshold),
+        scene_cut_luma_threshold=float(args.scene_cut_luma_threshold),
         streaming_chunk_len=args.streaming_chunk_len,
     )
     rho_base, _ = refine_sequence_streaming(model, inputs, runtime_cfg_base, c_final=c_final)
@@ -170,6 +195,9 @@ def main() -> None:
         "runtime": {
             "keyframe_interval": args.keyframe_interval,
             "keyframe_weight": args.keyframe_weight,
+            "state_reset_on_keyframe": bool(args.state_reset_on_keyframe),
+            "scene_cut_rho_threshold": float(args.scene_cut_rho_threshold),
+            "scene_cut_luma_threshold": float(args.scene_cut_luma_threshold),
             "base_streaming_chunk_len": 0,
             "streaming_chunk_len": args.streaming_chunk_len,
         },

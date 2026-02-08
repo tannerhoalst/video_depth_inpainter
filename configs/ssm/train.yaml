@@ -12,9 +12,12 @@ state_dropout_prob: 0.1
 keyframe_interval: 120
 keyframe_weight: 0.8
 use_keyframe_weight_floor: false
+state_reset_on_keyframe: false
 state_decay: 0.05
 state_decay_interval: 256
 state_reset_interval: 0
+scene_cut_rho_threshold: 0.0
+scene_cut_luma_threshold: 0.0
 # Keep gradients continuous across intra-window chunks unless explicitly enabling TBPTT truncation.
 detach_state_between_chunks: false
 save_dir: checkpoints/ssm

@@ -25,7 +25,11 @@ from ssm.streaming_common import (
     iter_time_segments,
     validate_state_controls,
 )
-from ssm.training import _detach_state, build_inputs_from_batch
+from ssm.training import (
+    _detach_state,
+    build_inputs_from_batch,
+    resolve_conf_covis_sharp_for_gating,
+)
 from torch.utils.data import ConcatDataset, DataLoader
 from tqdm import tqdm
 
@@ -56,7 +60,7 @@ _DEFAULTS = {
     "low_res_factor": _MODEL_DEFAULTS.low_res_factor,
     "c_final_floor": _MODEL_DEFAULTS.c_final_floor,
     "c_final_floor_max_clamp_fraction": 0.5,
-    "confidence_subdir": "labels",
+    "confidence_subdir": "pred",
     "confidence_prefix": "mono",
     "confidence_calibration": None,
     "calibrate_pred_eu": False,
@@ -75,9 +79,12 @@ _DEFAULTS = {
     "keyframe_interval": 120,
     "keyframe_weight": 0.8,
     "use_keyframe_weight_floor": False,
+    "state_reset_on_keyframe": False,
     "state_decay": 0.05,
     "state_decay_interval": 256,
     "state_reset_interval": 0,
+    "scene_cut_rho_threshold": 0.0,
+    "scene_cut_luma_threshold": 0.0,
     "detach_state_between_chunks": False,
     "seed": 0,
     "lambda_temp": _LOSS_DEFAULTS.lambda_temp,
@@ -448,11 +455,11 @@ def _auto_window_len(
 
 def _build_c_final(
     conf_depth: torch.Tensor,
-    conf_covis: torch.Tensor,
+    conf_covis_sharp: torch.Tensor,
     *,
     floor: float,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
-    c_pre = torch.clamp(conf_depth * conf_covis, 0.0, 1.0)
+    c_pre = torch.clamp(conf_depth * conf_covis_sharp, 0.0, 1.0)
     if floor <= 0.0:
         return c_pre, c_pre
     c_floor = max(0.0, min(1.0, float(floor)))
@@ -592,6 +599,8 @@ def _evaluate_temporal_stability_mc(
         state_decay_interval=int(args.state_decay_interval),
         state_reset_interval=int(args.state_reset_interval),
         keyframe_interval=int(args.keyframe_interval),
+        scene_cut_rho_threshold=float(args.scene_cut_rho_threshold),
+        scene_cut_luma_threshold=float(args.scene_cut_luma_threshold),
     )
     model.eval()
     seq_scores: List[float] = []
@@ -600,9 +609,12 @@ def _evaluate_temporal_stability_mc(
         keyframe_interval=int(args.keyframe_interval),
         keyframe_weight=float(args.keyframe_weight),
         use_keyframe_weight_floor=bool(args.use_keyframe_weight_floor),
+        state_reset_on_keyframe=bool(args.state_reset_on_keyframe),
         state_decay=float(args.state_decay),
         state_decay_interval=int(args.state_decay_interval),
         state_reset_interval=int(args.state_reset_interval),
+        scene_cut_rho_threshold=float(args.scene_cut_rho_threshold),
+        scene_cut_luma_threshold=float(args.scene_cut_luma_threshold),
         streaming_chunk_len=0,
     )
 
@@ -652,7 +664,11 @@ def _evaluate_temporal_stability_mc(
                         rho_pro = chunk["rho_pro"]
                         if rho_pro.dim() == 5:
                             rho_pro = rho_pro[:, :, 0]
-                        c_final = torch.clamp(chunk["conf_depth"] * chunk["conf_covis"], 0.0, 1.0)
+                        c_final = torch.clamp(
+                            chunk["conf_depth"] * resolve_conf_covis_sharp_for_gating(chunk),
+                            0.0,
+                            1.0,
+                        )
                         if model.config.c_final_floor > 0.0:
                             c_floor = max(0.0, min(1.0, float(model.config.c_final_floor)))
                             c_final = torch.clamp(c_final, min=c_floor, max=1.0)
@@ -757,11 +773,11 @@ def _evaluate_temporal_stability_mc(
 
 def _collect_cfinal_stats(
     conf_depth: torch.Tensor,
-    conf_covis: torch.Tensor,
+    conf_covis_sharp: torch.Tensor,
     *,
     floor: float,
 ) -> Dict[str, float]:
-    c_pre, c_post = _build_c_final(conf_depth, conf_covis, floor=floor)
+    c_pre, c_post = _build_c_final(conf_depth, conf_covis_sharp, floor=floor)
     flat_pre = c_pre.detach().reshape(-1).float()
     q10, q50, q90 = _quantiles_linear_safe(flat_pre, (0.10, 0.50, 0.90))
     floor_frac = 0.0
@@ -779,13 +795,13 @@ def _collect_cfinal_stats(
 
 def _resolve_c_final_floor(
     conf_depth: torch.Tensor,
-    conf_covis: torch.Tensor,
+    conf_covis_sharp: torch.Tensor,
     *,
     requested_floor: float,
     max_clamp_fraction: float,
 ) -> Tuple[float, Dict[str, float]]:
     floor = max(0.0, min(1.0, float(requested_floor)))
-    stats = _collect_cfinal_stats(conf_depth, conf_covis, floor=floor)
+    stats = _collect_cfinal_stats(conf_depth, conf_covis_sharp, floor=floor)
     if floor <= 0.0:
         return 0.0, stats
 
@@ -794,13 +810,13 @@ def _resolve_c_final_floor(
     if floor_frac <= clamp_threshold:
         return floor, stats
 
-    c_pre = torch.clamp(conf_depth * conf_covis, 0.0, 1.0)
+    c_pre = torch.clamp(conf_depth * conf_covis_sharp, 0.0, 1.0)
     flat_pre = c_pre.detach().reshape(-1).float()
     relaxed_floor = _quantiles_linear_safe(flat_pre, (clamp_threshold,))[0]
     if not np.isfinite(relaxed_floor):
         relaxed_floor = 0.0
     relaxed_floor = max(0.0, min(floor, float(relaxed_floor)))
-    relaxed_stats = _collect_cfinal_stats(conf_depth, conf_covis, floor=relaxed_floor)
+    relaxed_stats = _collect_cfinal_stats(conf_depth, conf_covis_sharp, floor=relaxed_floor)
     return relaxed_floor, relaxed_stats
 
 
@@ -1017,7 +1033,11 @@ def _forward_streaming_train_chunks(
                 rho_pro = chunk["rho_pro"]
                 if rho_pro.dim() == 5:
                     rho_pro = rho_pro[:, :, 0]
-                c_final = torch.clamp(chunk["conf_depth"] * chunk["conf_covis"], 0.0, 1.0)
+                c_final = torch.clamp(
+                    chunk["conf_depth"] * resolve_conf_covis_sharp_for_gating(chunk),
+                    0.0,
+                    1.0,
+                )
                 if model.config.c_final_floor > 0.0:
                     c_floor = max(0.0, min(1.0, float(model.config.c_final_floor)))
                     c_final = torch.clamp(c_final, min=c_floor, max=1.0)
@@ -1061,6 +1081,8 @@ def main() -> None:
         state_decay_interval=int(args.state_decay_interval),
         state_reset_interval=int(args.state_reset_interval),
         keyframe_interval=int(args.keyframe_interval),
+        scene_cut_rho_threshold=float(args.scene_cut_rho_threshold),
+        scene_cut_luma_threshold=float(args.scene_cut_luma_threshold),
     )
     random.seed(args.seed)
     np.random.seed(args.seed)
@@ -1150,8 +1172,12 @@ def main() -> None:
         rho_gt: Optional[torch.Tensor] = None,
     ):
         conf_depth = batch["conf_depth"]
-        conf_covis = batch["conf_covis"]
-        _, c_final = _build_c_final(conf_depth, conf_covis, floor=float(model_cfg.c_final_floor))
+        conf_covis_sharp = resolve_conf_covis_sharp_for_gating(batch)
+        _, c_final = _build_c_final(
+            conf_depth,
+            conf_covis_sharp,
+            floor=float(model_cfg.c_final_floor),
+        )
         b_covis = batch.get("b_covis")
         depth_gt = batch["depth_gt"]
         if rho_gt is None:
@@ -1254,7 +1280,7 @@ def main() -> None:
     preview_sample = _add_batch_dim(datasets[0][0])
     resolved_floor, c_stats = _resolve_c_final_floor(
         preview_sample["conf_depth"],
-        preview_sample["conf_covis"],
+        resolve_conf_covis_sharp_for_gating(preview_sample),
         requested_floor=float(model_cfg.c_final_floor),
         max_clamp_fraction=float(args.c_final_floor_max_clamp_fraction),
     )
@@ -1301,6 +1327,9 @@ def main() -> None:
         keyframe_interval=int(args.keyframe_interval),
         keyframe_weight=float(args.keyframe_weight),
         use_keyframe_weight_floor=bool(args.use_keyframe_weight_floor),
+        state_reset_on_keyframe=bool(args.state_reset_on_keyframe),
+        scene_cut_rho_threshold=float(args.scene_cut_rho_threshold),
+        scene_cut_luma_threshold=float(args.scene_cut_luma_threshold),
     )
 
     def train_window_ssm_state(

@@ -1,10 +1,9 @@
-import importlib.util
 import contextlib
+import importlib.util
 import subprocess
 import sys
 from pathlib import Path
-from types import ModuleType
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 
 import pytest
 import torch
@@ -12,8 +11,9 @@ from ssm.losses import SSMLossConfig
 from ssm.metrics import compute_metrics, drift_metric
 from ssm.runtime import SSMRuntimeConfig
 from ssm.streaming_common import keyframe_mix_weight
+from ssm.training import build_inputs_from_batch
 
-from ssm import SSMRefiner, SSMRefinerConfig
+from ssm import SSMInputs, SSMRefiner, SSMRefinerConfig
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -33,6 +33,13 @@ _EVAL_SCRIPT = _load_script_module(
 )
 _TRAIN_SCRIPT = _load_script_module(
     "scripts/ssm/train_ssm_refiner_streaming.py", "train_ssm_refiner_bugfix_script"
+)
+_DETERMINISM_SCRIPT = _load_script_module(
+    "scripts/ssm/check_ssm_streaming_determinism.py",
+    "check_ssm_streaming_determinism_bugfix_script",
+)
+_BENCHMARK_SCRIPT = _load_script_module(
+    "scripts/ssm/benchmark_streaming.py", "benchmark_streaming_bugfix_script"
 )
 
 
@@ -63,6 +70,53 @@ def test_train_defaults_keep_chunk_gradients_connected() -> None:
     assert _TRAIN_SCRIPT._DEFAULTS["detach_state_between_chunks"] is False  # noqa: SLF001
 
 
+def test_train_eval_defaults_do_not_reset_state_on_keyframe() -> None:
+    assert _TRAIN_SCRIPT._DEFAULTS["state_reset_on_keyframe"] is False  # noqa: SLF001
+    assert _EVAL_SCRIPT._DEFAULTS["state_reset_on_keyframe"] is False  # noqa: SLF001
+    assert _TRAIN_SCRIPT._DEFAULTS["scene_cut_rho_threshold"] == pytest.approx(0.0)  # noqa: SLF001
+    assert _TRAIN_SCRIPT._DEFAULTS["scene_cut_luma_threshold"] == pytest.approx(0.0)  # noqa: SLF001
+    assert _EVAL_SCRIPT._DEFAULTS["scene_cut_rho_threshold"] == pytest.approx(0.0)  # noqa: SLF001
+    assert _EVAL_SCRIPT._DEFAULTS["scene_cut_luma_threshold"] == pytest.approx(0.0)  # noqa: SLF001
+
+
+def test_aux_scripts_restore_model_config_from_checkpoint() -> None:
+    ckpt_cfg = SSMRefinerConfig(low_res_factor=8, c_final_floor=0.6)
+    for module in (_DETERMINISM_SCRIPT, _BENCHMARK_SCRIPT):
+        restored = module._model_config_from_checkpoint({"config": ckpt_cfg})  # noqa: SLF001
+        assert restored.low_res_factor == 8
+        assert restored.c_final_floor == pytest.approx(0.6)
+    assert ckpt_cfg.low_res_factor == 8
+    assert ckpt_cfg.c_final_floor == pytest.approx(0.6)
+
+
+def test_build_inputs_uses_conf_covis_sharp_for_gating() -> None:
+    rho = torch.ones((1, 2, 2, 2), dtype=torch.float32)
+    zeros = torch.zeros_like(rho)
+    ones = torch.ones_like(rho)
+    batch = {
+        "rho_pro": rho,
+        "conf_depth": ones,
+        "conf_covis_sharp": ones,
+        "err_u": zeros,
+        "f_flicker": zeros,
+    }
+    inputs = build_inputs_from_batch(batch)
+    torch.testing.assert_close(inputs.conf_covis_sharp, ones, rtol=0.0, atol=0.0)
+
+
+def test_build_inputs_requires_conf_covis_sharp() -> None:
+    rho = torch.ones((1, 2, 2, 2), dtype=torch.float32)
+    zeros = torch.zeros_like(rho)
+    batch = {
+        "rho_pro": rho,
+        "conf_depth": zeros,
+        "err_u": zeros,
+        "f_flicker": zeros,
+    }
+    with pytest.raises(KeyError, match="conf_covis_sharp"):
+        _ = build_inputs_from_batch(batch)
+
+
 def test_train_chunk_rollout_matches_full_grad_when_detach_disabled() -> None:
     class _TinyStateModel(torch.nn.Module):
         def __init__(self) -> None:
@@ -89,7 +143,7 @@ def test_train_chunk_rollout_matches_full_grad_when_detach_disabled() -> None:
         return {
             "rho_pro": rho,
             "conf_depth": zeros,
-            "conf_covis": zeros,
+            "conf_covis_sharp": zeros,
             "err_u": zeros,
             "f_flicker": zeros,
         }
@@ -226,6 +280,62 @@ def test_runtime_keyframe_weight_floor_varies_with_confidence() -> None:
     assert float(w_hi.mean()) > float(w_lo.mean())
 
 
+def test_benchmark_manual_streaming_requires_luma_or_rgb_for_luma_scene_cut() -> None:
+    class _DummyStreamingModel:
+        def __init__(self) -> None:
+            self.config = SimpleNamespace(low_res_factor=1)
+            self.training = False
+
+        def train(self, mode: bool = True) -> "_DummyStreamingModel":
+            self.training = mode
+            return self
+
+        def init_ssm_state(
+            self,
+            batch_size: int,
+            low_res_shape: tuple[int, int],
+            *,
+            device: torch.device,
+            dtype: torch.dtype,
+        ) -> list[torch.Tensor]:
+            h, w = low_res_shape
+            return [torch.zeros((batch_size, 1, h, w), device=device, dtype=dtype)]
+
+        def forward_streaming(
+            self,
+            inputs: SSMInputs,
+            state: list[torch.Tensor],
+        ) -> tuple[SimpleNamespace, list[torch.Tensor]]:
+            return SimpleNamespace(rho_final=inputs.rho_pro), state
+
+    model = _DummyStreamingModel()
+    zeros = torch.zeros((1, 4, 2, 2), dtype=torch.float32)
+    inputs = SSMInputs(
+        rho_pro=zeros,
+        conf_depth=zeros,
+        conf_covis_sharp=zeros,
+        err_u=zeros,
+        f_flicker=zeros,
+        u_scale=torch.tensor(1.0),
+    )
+    cfg = SSMRuntimeConfig(
+        keyframe_interval=0,
+        state_decay=0.0,
+        state_decay_interval=0,
+        state_reset_interval=0,
+        scene_cut_luma_threshold=0.5,
+        streaming_chunk_len=4,
+    )
+
+    with pytest.raises(ValueError, match="requires luma or rgb"):
+        _ = _BENCHMARK_SCRIPT._run_streaming_manual(  # noqa: SLF001
+            model,
+            inputs,
+            cfg,
+            train_mode=False,
+        )
+
+
 def test_train_restore_checkpoint_rejects_param_mismatch(tmp_path: Path) -> None:
     model = SSMRefiner(
         SSMRefinerConfig(
@@ -254,11 +364,11 @@ def test_train_restore_checkpoint_rejects_param_mismatch(tmp_path: Path) -> None
 
 def test_train_relaxes_c_final_floor_when_floor_clamps_too_much() -> None:
     conf_depth = torch.full((1, 2, 4, 4), 0.1)
-    conf_covis = torch.full((1, 2, 4, 4), 0.1)
+    conf_covis_sharp = torch.full((1, 2, 4, 4), 0.1)
 
     resolved_floor, stats = _TRAIN_SCRIPT._resolve_c_final_floor(  # noqa: SLF001
         conf_depth,
-        conf_covis,
+        conf_covis_sharp,
         requested_floor=0.3,
         max_clamp_fraction=0.5,
     )

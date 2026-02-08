@@ -259,7 +259,7 @@ can you help me implement these changes to the codebase (specifically the ssm mo
   Model + upsampling
 
   - src/ssm/model.py:
-      - ensure conf_covis input reflects c_covis_sharp.
+      - ensure conf_covis_sharp input reflects c_covis_sharp.
       - feed b̂_covis_full into upsampler guidance along with luma.
   - src/ssm/guided_upsample.py (if needed):
       - accept an extra guidance channel for b̂_covis.

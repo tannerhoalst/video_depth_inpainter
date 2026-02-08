@@ -121,3 +121,71 @@ def test_compute_supervised_losses_requires_mcovis_for_temp():
             K=K,
             cfg=cfg,
         )
+
+
+@pytest.mark.parametrize(
+    ("missing_key", "message"),
+    [
+        ("err_u", "L_flicker_mc requires err_u"),
+        ("u_scale", "L_flicker_mc requires u_scale"),
+        ("f_flicker", "L_flicker_mc requires f_flicker"),
+    ],
+)
+def test_compute_supervised_losses_requires_flicker_artifacts(
+    missing_key: str,
+    message: str,
+) -> None:
+    bsz, time, height, width = 1, 2, 4, 4
+    rho_final = torch.zeros(bsz, time, height, width)
+    rho_pro = torch.zeros_like(rho_final)
+    rho_gt = torch.zeros_like(rho_final)
+    depth_gt = torch.ones_like(rho_final)
+    delta_rho_up = torch.zeros(bsz, time, 1, height, width)
+    rgb = torch.zeros(bsz, time, 3, height, width)
+    c_final = torch.zeros_like(rho_final)
+
+    m_prev = torch.zeros(bsz, time, 3, height, width)
+    m_prev[:, :, 2] = 1.0
+    r_warp_raw_low = torch.zeros_like(rho_final)
+    err_u = torch.zeros_like(rho_final)
+    f_flicker = torch.zeros_like(rho_final)
+    u_scale = torch.tensor(1.0)
+
+    kwargs = {
+        "m_prev": m_prev,
+        "r_warp_raw_low": r_warp_raw_low,
+        "err_u": err_u,
+        "u_scale": u_scale,
+        "f_flicker": f_flicker,
+    }
+    kwargs[missing_key] = None
+
+    cfg = SSMLossConfig(
+        lambda_temp=0.0,
+        lambda_flicker=1.0,
+        lambda_anchor=0.0,
+        lambda_res_gate=0.0,
+        lambda_drift=0.0,
+        lambda_smooth=0.0,
+        lambda_edge_align=0.0,
+        lambda_edge_static=0.0,
+        lambda_static=0.0,
+    )
+
+    with pytest.raises(ValueError, match=message):
+        _ = compute_supervised_losses(
+            rho_final=rho_final,
+            rho_pro=rho_pro,
+            rho_gt=rho_gt,
+            depth_gt=depth_gt,
+            delta_rho_up=delta_rho_up,
+            rgb=rgb,
+            c_final=c_final,
+            m_gt=None,
+            m_covis_prev=None,
+            b_covis=None,
+            poses=None,
+            K=None,
+            cfg=cfg,
+            **kwargs,
+        )

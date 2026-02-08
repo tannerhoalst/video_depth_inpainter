@@ -515,6 +515,12 @@ def compute_supervised_losses(
             raise ValueError("L_flicker_mc requires M_prev.")
         if r_warp_raw_low is None:
             raise ValueError("L_flicker_mc requires r_warp_raw_low.")
+        if err_u is None:
+            raise ValueError("L_flicker_mc requires err_u.")
+        if u_scale is None:
+            raise ValueError("L_flicker_mc requires u_scale.")
+        if f_flicker is None:
+            raise ValueError("L_flicker_mc requires f_flicker.")
         losses["flicker_mc"] = loss_flicker_mc(
             rho_final,
             m_prev,

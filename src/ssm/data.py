@@ -204,7 +204,7 @@ class SSMClipDataset(Dataset):
 
         rho_pro = []
         conf_depth = []
-        conf_covis = []
+        conf_covis_sharp = []
         b_covis = []
         err_u = []
         rgb = []
@@ -218,9 +218,14 @@ class SSMClipDataset(Dataset):
 
         for i, frame_idx in enumerate(ids):
             rho_pro.append(self._load_invdepth(frame_idx))
-            conf_depth_i, conf_covis_i, b_covis_i, err_u_i = self._load_confidence_bundle(frame_idx)
+            (
+                conf_depth_i,
+                conf_covis_sharp_i,
+                b_covis_i,
+                err_u_i,
+            ) = self._load_confidence_bundle(frame_idx)
             conf_depth.append(conf_depth_i)
-            conf_covis.append(conf_covis_i)
+            conf_covis_sharp.append(conf_covis_sharp_i)
             b_covis.append(b_covis_i)
             err_u.append(err_u_i)
 
@@ -243,15 +248,15 @@ class SSMClipDataset(Dataset):
 
         rho_pro_t = torch.stack(rho_pro, dim=0)  # TxHxW
         conf_depth_t = torch.stack(conf_depth, dim=0)
-        conf_covis_t = torch.stack(conf_covis, dim=0)
+        conf_covis_sharp_t = torch.stack(conf_covis_sharp, dim=0)
         b_covis_t = torch.stack(b_covis, dim=0)
         err_u_t = torch.stack(err_u, dim=0)
 
-        f_flicker_t = self._resolve_f_flicker(ids, rho_pro_t, conf_covis_t, f_flicker)
+        f_flicker_t = self._resolve_f_flicker(ids, rho_pro_t, conf_covis_sharp_t, f_flicker)
         r_warp_raw_t, r_warp_raw_low_t, r_warp_feat_t, r_warp_feat_low_t = self._resolve_r_warp(
             ids,
             rho_pro_t,
-            conf_covis_t,
+            conf_covis_sharp_t,
             r_warp_feat,
             r_warp_raw,
         )
@@ -261,7 +266,7 @@ class SSMClipDataset(Dataset):
         sample: Dict[str, torch.Tensor] = {
             "rho_pro": rho_pro_t,
             "conf_depth": conf_depth_t,
-            "conf_covis": conf_covis_t,
+            "conf_covis_sharp": conf_covis_sharp_t,
             "b_covis": b_covis_t,
             "err_u": err_u_t,
             "f_flicker": f_flicker_t,
@@ -631,7 +636,7 @@ class SSMClipDataset(Dataset):
             r_warp_raw_full = self._resize_hw(r_warp_raw_low, (height, width))
 
         r_warp_feat_full = self._apply_covis_gate(r_warp_raw_full, c_covis)
-        c_covis_low = self._resize_hw(c_covis, (height_low, width_low))
+        c_covis_low = self._pool_hw(c_covis, (height_low, width_low), mode="min")
         r_warp_feat_low = self._apply_covis_gate(r_warp_raw_low, c_covis_low)
 
         return r_warp_raw_full, r_warp_raw_low, r_warp_feat_full, r_warp_feat_low
@@ -776,6 +781,19 @@ class SSMClipDataset(Dataset):
         x4d = x.unsqueeze(1)
         x4d = F.interpolate(x4d, size=size, mode="bilinear", align_corners=False)
         return x4d.squeeze(1)
+
+    @staticmethod
+    def _pool_hw(x: torch.Tensor, size: Tuple[int, int], mode: str) -> torch.Tensor:
+        if x.dim() != 3:
+            raise ValueError("Expected tensor shaped (T,H,W) for pooling.")
+        x4d = x.unsqueeze(1)
+        if mode == "avg":
+            pooled = F.adaptive_avg_pool2d(x4d, output_size=size)
+        elif mode == "min":
+            pooled = -F.adaptive_max_pool2d(-x4d, output_size=size)
+        else:
+            raise ValueError(f"Unsupported pool mode: {mode}")
+        return pooled.squeeze(1)
 
     def _maybe_corrupt_rho(self, rho_seq: torch.Tensor, index: int) -> torch.Tensor:
         if self.cfg.corruption is None or not self.cfg.corruption.enable:

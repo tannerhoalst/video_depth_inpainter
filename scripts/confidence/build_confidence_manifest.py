@@ -63,19 +63,43 @@ def _sequence_entry(
         raise SystemExit(f"Missing K.npy in {seq_dir}")
 
     depthpro_dir = seq_dir / "depthpro"
+    invdepth_dir = depthpro_dir / "invdepth"
+    mgt_dir = depthpro_dir / "m_gt"
     labels_dir = seq_dir / "confidence" / "labels"
+    mcovis_dir = seq_dir / "geometry" / "masks"
     meta_dir = seq_dir / "confidence" / "meta"
     sigma_rho = meta_dir / "mono_sigma_rho.npy"
     u_scale = meta_dir / "mono_u_scale.npy"
     if not include_incomplete:
         if not depthpro_dir.exists():
             return None
+        if not invdepth_dir.exists():
+            return None
+        if not mgt_dir.exists():
+            return None
         if not labels_dir.exists():
+            return None
+        if not mcovis_dir.exists():
             return None
         if not sigma_rho.exists():
             return None
         if not u_scale.exists():
             return None
+        required_patterns = [
+            (depthpro_dir, "mono_depth_*.npy"),
+            (depthpro_dir, "mono_g_invdepth_*.npy"),
+            (invdepth_dir, "mono_invdepth_*.npy"),
+            (mgt_dir, "mono_m_gt_*.npy"),
+            (labels_dir, "mono_c_depth_*.npy"),
+            (labels_dir, "mono_c_covis_*.npy"),
+            (labels_dir, "mono_covis_boundary_*.npy"),
+            (labels_dir, "mono_covis_dist_*.npy"),
+            (labels_dir, "mono_e_u_*.npy"),
+            (mcovis_dir, "mono_m_covis_prev_*.npy"),
+        ]
+        for base_dir, pattern in required_patterns:
+            if not any(base_dir.glob(pattern)):
+                return None
     baseline_path = seq_dir / "baseline.txt"
     baseline = float(baseline_default)
     if baseline_path.exists():
@@ -92,10 +116,10 @@ def _sequence_entry(
         "name": seq_dir.name,
         "rgb_dir": str(rgb_dir),
         "depthpro_dir": str(depthpro_dir),
-        "invdepth_dir": str(depthpro_dir / "invdepth"),
-        "mgt_dir": str(depthpro_dir / "m_gt"),
+        "invdepth_dir": str(invdepth_dir),
+        "mgt_dir": str(mgt_dir),
         "labels_dir": str(labels_dir),
-        "mcovis_dir": str(seq_dir / "geometry" / "masks"),
+        "mcovis_dir": str(mcovis_dir),
         "intrinsics_npy": str(intr),
         "baseline": baseline,
         "sigma_rho": str(sigma_rho),

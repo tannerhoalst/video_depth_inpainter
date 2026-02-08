@@ -87,6 +87,8 @@ def validate_state_controls(
     state_decay_interval: int,
     state_reset_interval: int,
     keyframe_interval: Optional[int] = None,
+    scene_cut_rho_threshold: Optional[float] = None,
+    scene_cut_luma_threshold: Optional[float] = None,
 ) -> None:
     if not (0.0 <= float(state_decay) <= 1.0):
         raise ValueError(f"state_decay must be in [0, 1], got {state_decay}.")
@@ -96,6 +98,14 @@ def validate_state_controls(
         raise ValueError(f"state_reset_interval must be >= 0, got {state_reset_interval}.")
     if keyframe_interval is not None and int(keyframe_interval) < 0:
         raise ValueError(f"keyframe_interval must be >= 0, got {keyframe_interval}.")
+    if scene_cut_rho_threshold is not None and float(scene_cut_rho_threshold) < 0.0:
+        raise ValueError(
+            f"scene_cut_rho_threshold must be >= 0, got {scene_cut_rho_threshold}."
+        )
+    if scene_cut_luma_threshold is not None and float(scene_cut_luma_threshold) < 0.0:
+        raise ValueError(
+            f"scene_cut_luma_threshold must be >= 0, got {scene_cut_luma_threshold}."
+        )
 
 
 def next_boundary(start: int, end: int, interval: int) -> int:

@@ -30,6 +30,8 @@ except Exception:  # noqa: BLE001
 import depth_pro
 from confidence.config_io import load_config
 
+_DEFAULT_F_PX = 320.0
+
 
 def parse_args() -> argparse.Namespace:
     pre = argparse.ArgumentParser(add_help=False)
@@ -76,6 +78,20 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--gt-scale", type=float, default=1.0, help="Multiply loaded GT depth by this scale."
+    )
+    parser.add_argument(
+        "--f-px",
+        type=float,
+        default=_DEFAULT_F_PX,
+        help=(
+            "Fallback focal length (pixels) for DepthPro inference in dataset modes. "
+            "When intrinsics are available, fx from K is used instead."
+        ),
+    )
+    parser.add_argument(
+        "--intrinsics-npy",
+        type=Path,
+        help="Optional 3x3 intrinsics file for --rgb-dir mode (uses fx as f_px).",
     )
     parser.add_argument("--gpu-id", type=int, default=0, help="CUDA GPU id to use.")
     parser.add_argument("--bitrate", default="10M", help="Target bitrate for encoded mp4.")
@@ -154,6 +170,27 @@ def load_gt_depth(path: Path, scale: float) -> np.ndarray:
         depth = np.array(img, dtype=np.float32)
     depth = depth.astype(np.float32) * scale
     return depth
+
+
+def _load_intrinsics_matrix(path: Path) -> np.ndarray:
+    arr = np.load(path)
+    if isinstance(arr, np.lib.npyio.NpzFile):
+        arr = arr[list(arr.files)[0]]
+    if arr.ndim == 3 and arr.shape[0] == 1:
+        arr = arr[0]
+    if arr.shape != (3, 3):
+        raise ValueError(f"Expected intrinsics 3x3, got {arr.shape} from {path}")
+    return arr.astype(np.float32)
+
+
+def _resolve_f_px(intrinsics_npy: Optional[Path], fallback_f_px: float) -> float:
+    if intrinsics_npy is None:
+        return float(fallback_f_px)
+    K = _load_intrinsics_matrix(intrinsics_npy)
+    fx = float(K[0, 0])
+    if not np.isfinite(fx) or fx <= 0.0:
+        raise ValueError(f"Invalid fx={fx} in intrinsics file: {intrinsics_npy}")
+    return fx
 
 
 def create_lut(device: torch.device) -> torch.Tensor:
@@ -237,6 +274,7 @@ def process_dataset_dir(
     model: depth_pro.DepthPro,
     autocast_dtype: torch.dtype,
     device: torch.device,
+    f_px: float,
     progress: Optional[tqdm] = None,
     progress_label: Optional[str] = None,
 ) -> None:
@@ -281,7 +319,7 @@ def process_dataset_dir(
                 enabled=(autocast_dtype != torch.float32),
             ),
         ):
-            pred = model.infer(inp, f_px=320.0)
+            pred = model.infer(inp, f_px=float(f_px))
         depth = pred["depth"].squeeze(0).detach().cpu().numpy()
 
         depth_fname = depth_dir / f"{prefix}_depth_{idx:06d}.npy"
@@ -376,6 +414,8 @@ def main() -> None:
         args.out_dir = Path(args.out_dir)
     if args.gt_dir is not None and not isinstance(args.gt_dir, Path):
         args.gt_dir = Path(args.gt_dir)
+    if args.intrinsics_npy is not None and not isinstance(args.intrinsics_npy, Path):
+        args.intrinsics_npy = Path(args.intrinsics_npy)
     if args.out_dir is not None:
         args.out_dir.mkdir(parents=True, exist_ok=True)
     if not torch.cuda.is_available():
@@ -430,6 +470,11 @@ def main() -> None:
                 rgb_dir = seq_dir / "image"
                 out_dir = seq_dir / "depthpro"
                 gt_dir = seq_dir / "depth"
+                seq_intrinsics = seq_dir / "K.npy"
+                if seq_intrinsics.exists():
+                    f_px = _resolve_f_px(seq_intrinsics, args.f_px)
+                else:
+                    f_px = float(args.f_px)
                 process_dataset_dir(
                     rgb_dir,
                     out_dir,
@@ -441,6 +486,7 @@ def main() -> None:
                     model=model,
                     autocast_dtype=autocast_dtype,
                     device=device,
+                    f_px=f_px,
                     progress=micro_bar,
                     progress_label=seq_dir.name,
                 )
@@ -451,6 +497,7 @@ def main() -> None:
     if args.rgb_dir is not None:
         if args.out_dir is None:
             raise ValueError("--out-dir is required with --rgb-dir.")
+        f_px = _resolve_f_px(args.intrinsics_npy, args.f_px)
         with (
             tqdm(
                 total=1,
@@ -480,6 +527,7 @@ def main() -> None:
                 model=model,
                 autocast_dtype=autocast_dtype,
                 device=device,
+                f_px=f_px,
                 progress=micro_bar,
                 progress_label=args.rgb_dir.name,
             )

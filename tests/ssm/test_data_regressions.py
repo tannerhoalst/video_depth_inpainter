@@ -139,10 +139,11 @@ def test_non_precomputed_r_warp_feature_low_matches_raw_gate(tmp_path: Path) -> 
     )
     sample = SSMClipDataset(seq, cfg)[0]
 
-    conf_covis = sample["conf_covis"]
+    conf_covis_sharp = sample["conf_covis_sharp"]
     low_size = sample["r_warp_raw_low"].shape[-2:]
-    covis_low = F.interpolate(
-        conf_covis.unsqueeze(1), size=low_size, mode="bilinear", align_corners=False
+    covis_low = -F.adaptive_max_pool2d(
+        -conf_covis_sharp.unsqueeze(1),
+        output_size=low_size,
     ).squeeze(1)
     covis_prev_low = torch.zeros_like(covis_low)
     covis_prev_low[1:] = covis_low[:-1]
@@ -673,7 +674,7 @@ def test_pred_runtime_calibration_recalibrates_probs_and_keeps_eu_by_default(
         sample["conf_depth"][0], expected["c_depth"][0, 0], rtol=0.0, atol=1e-6
     )
     torch.testing.assert_close(
-        sample["conf_covis"][0], expected["c_covis"][0, 0], rtol=0.0, atol=1e-6
+        sample["conf_covis_sharp"][0], expected["c_covis"][0, 0], rtol=0.0, atol=1e-6
     )
     torch.testing.assert_close(sample["err_u"][0], torch.from_numpy(e_u), rtol=0.0, atol=0.0)
 
@@ -753,6 +754,109 @@ def test_pred_runtime_calibration_can_recalibrate_eu_when_enabled(tmp_path: Path
         sample["conf_depth"][0], expected["c_depth"][0, 0], rtol=0.0, atol=1e-6
     )
     torch.testing.assert_close(
-        sample["conf_covis"][0], expected["c_covis"][0, 0], rtol=0.0, atol=1e-6
+        sample["conf_covis_sharp"][0], expected["c_covis"][0, 0], rtol=0.0, atol=1e-6
     )
     torch.testing.assert_close(sample["err_u"][0], expected["e_u"][0, 0], rtol=0.0, atol=1e-6)
+
+
+def test_sample_exposes_only_conf_covis_sharp_for_ssm_gating(tmp_path: Path) -> None:
+    (tmp_path / "image").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "depthpro" / "invdepth").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "confidence" / "pred").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "confidence" / "meta").mkdir(parents=True, exist_ok=True)
+
+    Image.fromarray(np.zeros((4, 4, 3), dtype=np.uint8)).save(tmp_path / "image" / "000000.png")
+    np.save(
+        tmp_path / "depthpro" / "invdepth" / "mono_invdepth_000000.npy",
+        np.ones((4, 4), np.float32),
+    )
+    np.save(
+        tmp_path / "confidence" / "pred" / "mono_c_depth_000000.npy",
+        np.full((4, 4), 0.9, np.float32),
+    )
+    np.save(
+        tmp_path / "confidence" / "pred" / "mono_c_covis_000000.npy",
+        np.full((4, 4), 0.5, np.float32),
+    )
+    np.save(
+        tmp_path / "confidence" / "pred" / "mono_b_covis_000000.npy",
+        np.full((4, 4), 0.2, np.float32),
+    )
+    np.save(
+        tmp_path / "confidence" / "pred" / "mono_e_u_000000.npy",
+        np.full((4, 4), 0.1, np.float32),
+    )
+    np.save(
+        tmp_path / "confidence" / "meta" / "mono_u_scale.npy",
+        np.array([1.0], dtype=np.float32),
+    )
+
+    seq = SSMSequence(
+        name="seq0",
+        rgb_dir=tmp_path / "image",
+        depthpro_dir=tmp_path / "depthpro",
+        confidence_dir=tmp_path / "confidence",
+        prefix="mono",
+    )
+    cfg = SSMClipDatasetConfig(
+        clip_len=1,
+        stride=1,
+        random_start=False,
+        confidence_subdir="pred",
+        include_depth_gt=False,
+        include_masks=False,
+        compute_r_warp=False,
+        compute_f_flicker=False,
+    )
+
+    sample = SSMClipDataset(seq, cfg)[0]
+    conf_keys = {key for key in sample if key.startswith("conf_")}
+    assert conf_keys == {"conf_depth", "conf_covis_sharp"}
+
+
+@pytest.mark.parametrize("missing_name", ["c_depth", "c_covis", "b_covis", "e_u"])
+def test_pred_confidence_schema_requires_core_artifacts(tmp_path: Path, missing_name: str) -> None:
+    (tmp_path / "image").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "depthpro" / "invdepth").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "confidence" / "pred").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "confidence" / "meta").mkdir(parents=True, exist_ok=True)
+
+    Image.fromarray(np.zeros((4, 4, 3), dtype=np.uint8)).save(tmp_path / "image" / "000000.png")
+    np.save(
+        tmp_path / "depthpro" / "invdepth" / "mono_invdepth_000000.npy",
+        np.ones((4, 4), np.float32),
+    )
+    for name, value in {
+        "c_depth": np.full((4, 4), 0.5, dtype=np.float32),
+        "c_covis": np.full((4, 4), 0.6, dtype=np.float32),
+        "b_covis": np.full((4, 4), 0.1, dtype=np.float32),
+        "e_u": np.full((4, 4), 0.2, dtype=np.float32),
+    }.items():
+        if name == missing_name:
+            continue
+        np.save(tmp_path / "confidence" / "pred" / f"mono_{name}_000000.npy", value)
+    np.save(
+        tmp_path / "confidence" / "meta" / "mono_u_scale.npy",
+        np.array([1.0], dtype=np.float32),
+    )
+
+    seq = SSMSequence(
+        name="seq0",
+        rgb_dir=tmp_path / "image",
+        depthpro_dir=tmp_path / "depthpro",
+        confidence_dir=tmp_path / "confidence",
+        prefix="mono",
+    )
+    cfg = SSMClipDatasetConfig(
+        clip_len=1,
+        stride=1,
+        random_start=False,
+        confidence_subdir="pred",
+        include_depth_gt=False,
+        include_masks=False,
+        compute_r_warp=False,
+        compute_f_flicker=False,
+    )
+    expected_suffix = f"mono_{missing_name}_000000.npy"
+    with pytest.raises(FileNotFoundError, match=expected_suffix):
+        _ = SSMClipDataset(seq, cfg)[0]

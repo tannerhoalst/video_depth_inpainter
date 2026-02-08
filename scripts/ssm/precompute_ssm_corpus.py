@@ -13,7 +13,7 @@ from tqdm import tqdm
 _DEFAULTS = {
     "root": "",
     "prefix": "mono",
-    "confidence_subdir": "labels",
+    "confidence_subdir": "pred",
     "rho_diff_scale": 0.1,
     "compute_r_warp": False,
     "compute_f_flicker": False,

@@ -6,8 +6,11 @@ streaming: true
 streaming_chunk_len: 64
 keyframe_interval: 120
 keyframe_weight: 0.8
+state_reset_on_keyframe: false
 state_decay: 0.05
 state_decay_interval: 256
+scene_cut_rho_threshold: 0.0
+scene_cut_luma_threshold: 0.0
 c_final_floor: 0.0
 confidence_subdir: pred
 # Runtime calibration on `pred` now safely recalibrates c_depth/c_covis only (e_u unchanged).

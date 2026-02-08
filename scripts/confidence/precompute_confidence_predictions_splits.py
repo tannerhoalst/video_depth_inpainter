@@ -6,7 +6,7 @@ import argparse
 import subprocess
 import sys
 from pathlib import Path
-from typing import Iterable, List
+from typing import Iterable, List, Optional
 
 from confidence.config_io import load_config
 from tqdm import tqdm
@@ -42,6 +42,17 @@ def _ensure_path(value: object) -> Path:
     return Path(value)
 
 
+def _ensure_optional_path(value: object) -> Optional[Path]:
+    if value is None:
+        return None
+    if isinstance(value, Path):
+        return value
+    text = str(value).strip()
+    if not text:
+        return None
+    return Path(text)
+
+
 def _split_list(value: object) -> List[str]:
     if value is None:
         return []
@@ -57,6 +68,7 @@ def _manifest_path(template: str, split: str) -> Path:
 
 
 def _build_command(manifest: Path, script_path: Path, args: argparse.Namespace) -> List[str]:
+    calibration_arg = str(args.calibration) if args.calibration is not None else ""
     return [
         sys.executable,
         str(script_path),
@@ -67,7 +79,7 @@ def _build_command(manifest: Path, script_path: Path, args: argparse.Namespace) 
         "--ckpt",
         str(args.ckpt),
         "--calibration",
-        str(args.calibration),
+        calibration_arg,
         "--device",
         str(args.device),
         "--precision",
@@ -105,7 +117,12 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--splits", default="train,val,test", help="Comma-separated split names.")
     p.add_argument("--out-subdir", default=_DEFAULT_OUT_SUBDIR)
     p.add_argument("--ckpt", type=Path, default=_DEFAULT_CKPT)
-    p.add_argument("--calibration", type=Path, default=_DEFAULT_CALIBRATION)
+    p.add_argument(
+        "--calibration",
+        type=str,
+        default=str(_DEFAULT_CALIBRATION),
+        help="Calibration JSON path; set to empty to disable calibration.",
+    )
     p.add_argument("--device", default=_DEFAULT_DEVICE)
     p.add_argument("--precision", default=_DEFAULT_PRECISION)
     p.add_argument("--rho-scale", type=float, default=_DEFAULT_RHO_SCALE)
@@ -128,7 +145,7 @@ def _iter_splits(splits: str) -> Iterable[str]:
 def main() -> None:
     args = parse_args()
     args.ckpt = _ensure_path(args.ckpt)
-    args.calibration = _ensure_path(args.calibration)
+    args.calibration = _ensure_optional_path(args.calibration)
     repo_root = Path(__file__).resolve().parents[2]
     script_path = repo_root / "scripts" / "confidence" / "precompute_confidence_predictions.py"
 

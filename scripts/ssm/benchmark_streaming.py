@@ -6,6 +6,7 @@ import argparse
 import csv
 import json
 import time
+from dataclasses import replace
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
 
@@ -22,7 +23,7 @@ from ssm.metrics import (
 )
 from ssm.runtime import SSMRuntimeConfig, refine_sequence, refine_sequence_streaming
 from ssm.streaming_common import apply_state_decay, keyframe_mix_weight, next_boundary
-from ssm.training import build_inputs_from_batch
+from ssm.training import build_inputs_from_batch, resolve_conf_covis_sharp_for_gating
 
 from ssm import (
     SSMClipDataset,
@@ -37,13 +38,22 @@ def _safe_load_checkpoint(path: Path) -> dict:
     return safe_load_checkpoint(path, trusted_types=[SSMRefinerConfig])
 
 
+def _model_config_from_checkpoint(ckpt: dict) -> SSMRefinerConfig:
+    cfg_obj = ckpt.get("config")
+    if isinstance(cfg_obj, SSMRefinerConfig):
+        return replace(cfg_obj)
+    if isinstance(cfg_obj, dict):
+        return SSMRefinerConfig(**cfg_obj)
+    return SSMRefinerConfig()
+
+
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Benchmark SSM streaming determinism and throughput.")
     p.add_argument("--checkpoint", type=Path, required=True)
     p.add_argument("--manifest", type=Path, help="JSON manifest with sequences.")
     p.add_argument("--seq-dirs", type=Path, nargs="*", help="Sequence directories.")
     p.add_argument("--device", type=str, default="cuda" if torch.cuda.is_available() else "cpu")
-    p.add_argument("--confidence-subdir", default="labels")
+    p.add_argument("--confidence-subdir", default="pred")
     p.add_argument("--confidence-prefix", default="mono")
     p.add_argument("--use-precomputed-ssm", action="store_true")
     p.add_argument(
@@ -65,9 +75,12 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--keyframe-interval", type=int, default=120)
     p.add_argument("--keyframe-weight", type=float, default=0.8)
     p.add_argument("--use-keyframe-weight-floor", action="store_true")
+    p.add_argument("--state-reset-on-keyframe", action="store_true")
     p.add_argument("--state-decay", type=float, default=0.05)
     p.add_argument("--state-decay-interval", type=int, default=256)
     p.add_argument("--state-reset-interval", type=int, default=0)
+    p.add_argument("--scene-cut-rho-threshold", type=float, default=0.0)
+    p.add_argument("--scene-cut-luma-threshold", type=float, default=0.0)
     p.add_argument("--state-hygiene-window", type=int, default=8)
     p.add_argument("--output-dir", type=Path, default=Path("reports/ssm/benchmarks"))
     p.add_argument("--curves-out-dir", type=Path, help="Write per-sequence curves NPZ here.")
@@ -224,6 +237,39 @@ def _run_streaming_manual(
         c_final = c_final[:, :, 0]
     time_len = rho_pro.shape[1]
     state = _init_streaming_state(model, inputs)
+    scene_cut_boundaries: list[int] = []
+    rho_threshold = float(cfg.scene_cut_rho_threshold)
+    luma_threshold = float(cfg.scene_cut_luma_threshold)
+    if rho_threshold < 0.0:
+        raise ValueError(f"scene_cut_rho_threshold must be >= 0, got {rho_threshold}.")
+    if luma_threshold < 0.0:
+        raise ValueError(f"scene_cut_luma_threshold must be >= 0, got {luma_threshold}.")
+    if time_len > 1 and (rho_threshold > 0.0 or luma_threshold > 0.0):
+        cut_mask = torch.zeros((time_len - 1,), dtype=torch.bool, device=rho_pro.device)
+        if rho_threshold > 0.0:
+            rho_delta = (rho_pro[:, 1:] - rho_pro[:, :-1]).abs().mean(dim=(0, 2, 3))
+            cut_mask |= rho_delta > rho_threshold
+        if luma_threshold > 0.0:
+            luma = inputs.luma
+            if luma is None and inputs.rgb is not None:
+                rgb = inputs.rgb
+                if rgb.dim() == 5 and rgb.shape[2] == 3:
+                    rgb = rgb.to(dtype=torch.float32)
+                    luma = 0.2989 * rgb[:, :, 0] + 0.5870 * rgb[:, :, 1] + 0.1140 * rgb[:, :, 2]
+            if luma is None:
+                raise ValueError(
+                    "scene_cut_luma_threshold > 0 requires luma or rgb in SSMInputs; "
+                    "received neither."
+                )
+            if luma.dim() == 5:
+                luma = luma[:, :, 0]
+            luma_delta = (luma[:, 1:] - luma[:, :-1]).abs().mean(dim=(0, 2, 3))
+            cut_mask |= luma_delta > luma_threshold
+        if bool(cut_mask.any()):
+            scene_cut_boundaries = (
+                torch.nonzero(cut_mask, as_tuple=False).flatten().add(1).to("cpu").tolist()
+            )
+    scene_cut_ptr = 0
     outputs = []
     chunk_len = cfg.streaming_chunk_len if cfg.streaming_chunk_len > 0 else time_len
     frame_idx = 0
@@ -233,6 +279,15 @@ def _run_streaming_manual(
             end_idx = next_boundary(frame_idx, end_idx, cfg.state_decay_interval)
             end_idx = next_boundary(frame_idx, end_idx, cfg.state_reset_interval)
             end_idx = next_boundary(frame_idx, end_idx, cfg.keyframe_interval)
+            while (
+                scene_cut_ptr < len(scene_cut_boundaries)
+                and scene_cut_boundaries[scene_cut_ptr] <= frame_idx
+            ):
+                scene_cut_ptr += 1
+            if scene_cut_ptr < len(scene_cut_boundaries):
+                cut_boundary = int(scene_cut_boundaries[scene_cut_ptr])
+                if cut_boundary < end_idx:
+                    end_idx = cut_boundary
             chunk_inputs = inputs.slice_time(frame_idx, end_idx)
             out, state = model.forward_streaming(chunk_inputs, state)
             rho_chunk = out.rho_final
@@ -258,8 +313,14 @@ def _run_streaming_manual(
                 and cfg.keyframe_interval > 0
                 and frame_idx % cfg.keyframe_interval == 0
             )
-            if hit_reset or hit_keyframe:
+            hit_scene_cut = (
+                scene_cut_ptr < len(scene_cut_boundaries)
+                and frame_idx == scene_cut_boundaries[scene_cut_ptr]
+            )
+            if hit_reset or hit_keyframe or hit_scene_cut:
                 state = _init_streaming_state(model, inputs)
+                if hit_scene_cut:
+                    scene_cut_ptr += 1
             elif cfg.state_decay_interval > 0 and frame_idx % cfg.state_decay_interval == 0:
                 apply_state_decay(state, 1.0 - cfg.state_decay)
     model.train(prev_mode)
@@ -318,10 +379,16 @@ def main() -> None:
     output_dir.mkdir(parents=True, exist_ok=True)
 
     sequences = _load_sequences(args)
-    model_cfg = SSMRefinerConfig()
-    model = SSMRefiner(model_cfg).to(device)
     ckpt = _safe_load_checkpoint(args.checkpoint)
-    model.load_state_dict(ckpt["model"], strict=False)
+    model_cfg = _model_config_from_checkpoint(ckpt)
+    model = SSMRefiner(model_cfg).to(device)
+    load_result = model.load_state_dict(ckpt["model"], strict=False)
+    if load_result.missing_keys or load_result.unexpected_keys:
+        raise RuntimeError(
+            "Checkpoint/model parameter mismatch for benchmark run: "
+            f"missing={load_result.missing_keys[:8]}, "
+            f"unexpected={load_result.unexpected_keys[:8]}"
+        )
     model.eval()
 
     results: Dict[str, object] = {"checkpoint": str(args.checkpoint), "device": str(device)}
@@ -361,6 +428,9 @@ def main() -> None:
                 keyframe_interval=args.keyframe_interval,
                 keyframe_weight=args.keyframe_weight,
                 use_keyframe_weight_floor=args.use_keyframe_weight_floor,
+                state_reset_on_keyframe=bool(args.state_reset_on_keyframe),
+                scene_cut_rho_threshold=args.scene_cut_rho_threshold,
+                scene_cut_luma_threshold=args.scene_cut_luma_threshold,
             )
             with torch.no_grad():
                 rho_full, _ = refine_sequence(model, inputs, runtime_cfg)
@@ -392,6 +462,9 @@ def main() -> None:
                 keyframe_interval=args.keyframe_interval,
                 keyframe_weight=args.keyframe_weight,
                 use_keyframe_weight_floor=args.use_keyframe_weight_floor,
+                state_reset_on_keyframe=bool(args.state_reset_on_keyframe),
+                scene_cut_rho_threshold=args.scene_cut_rho_threshold,
+                scene_cut_luma_threshold=args.scene_cut_luma_threshold,
             )
 
             def run_full():
@@ -446,6 +519,9 @@ def main() -> None:
                 keyframe_interval=args.keyframe_interval,
                 keyframe_weight=args.keyframe_weight,
                 use_keyframe_weight_floor=args.use_keyframe_weight_floor,
+                state_reset_on_keyframe=bool(args.state_reset_on_keyframe),
+                scene_cut_rho_threshold=args.scene_cut_rho_threshold,
+                scene_cut_luma_threshold=args.scene_cut_luma_threshold,
             )
             torch.cuda.reset_peak_memory_stats(device)
             with torch.no_grad():
@@ -484,14 +560,17 @@ def main() -> None:
             keyframe_interval=args.keyframe_interval,
             keyframe_weight=args.keyframe_weight,
             use_keyframe_weight_floor=args.use_keyframe_weight_floor,
+            state_reset_on_keyframe=bool(args.state_reset_on_keyframe),
             state_decay=args.state_decay,
             state_decay_interval=args.state_decay_interval,
             state_reset_interval=args.state_reset_interval,
+            scene_cut_rho_threshold=args.scene_cut_rho_threshold,
+            scene_cut_luma_threshold=args.scene_cut_luma_threshold,
             streaming_chunk_len=0,
         )
         for seq, batch in batches:
             inputs = build_inputs_from_batch(batch)
-            c_final = batch["conf_depth"] * batch["conf_covis"]
+            c_final = batch["conf_depth"] * resolve_conf_covis_sharp_for_gating(batch)
             with torch.no_grad():
                 rho_stream, _ = refine_sequence_streaming(
                     model, inputs, runtime_cfg, c_final=c_final
@@ -583,20 +662,26 @@ def main() -> None:
         hygiene = []
         for seq, batch in bench_batches:
             inputs = build_inputs_from_batch(batch)
-            c_final = batch["conf_depth"] * batch["conf_covis"]
+            c_final = batch["conf_depth"] * resolve_conf_covis_sharp_for_gating(batch)
             base_cfg = SSMRuntimeConfig(
                 keyframe_interval=args.keyframe_interval,
                 keyframe_weight=args.keyframe_weight,
                 use_keyframe_weight_floor=args.use_keyframe_weight_floor,
+                state_reset_on_keyframe=bool(args.state_reset_on_keyframe),
+                scene_cut_rho_threshold=args.scene_cut_rho_threshold,
+                scene_cut_luma_threshold=args.scene_cut_luma_threshold,
                 streaming_chunk_len=0,
             )
             test_cfg = SSMRuntimeConfig(
                 keyframe_interval=args.keyframe_interval,
                 keyframe_weight=args.keyframe_weight,
                 use_keyframe_weight_floor=args.use_keyframe_weight_floor,
+                state_reset_on_keyframe=bool(args.state_reset_on_keyframe),
                 state_decay=args.state_decay,
                 state_decay_interval=args.state_decay_interval,
                 state_reset_interval=args.state_reset_interval,
+                scene_cut_rho_threshold=args.scene_cut_rho_threshold,
+                scene_cut_luma_threshold=args.scene_cut_luma_threshold,
                 streaming_chunk_len=0,
             )
             with torch.no_grad():
@@ -650,11 +735,14 @@ def main() -> None:
         parity = []
         for seq, batch in bench_batches:
             inputs = build_inputs_from_batch(batch)
-            c_final = batch["conf_depth"] * batch["conf_covis"]
+            c_final = batch["conf_depth"] * resolve_conf_covis_sharp_for_gating(batch)
             runtime_cfg = SSMRuntimeConfig(
                 keyframe_interval=args.keyframe_interval,
                 keyframe_weight=args.keyframe_weight,
                 use_keyframe_weight_floor=args.use_keyframe_weight_floor,
+                state_reset_on_keyframe=bool(args.state_reset_on_keyframe),
+                scene_cut_rho_threshold=args.scene_cut_rho_threshold,
+                scene_cut_luma_threshold=args.scene_cut_luma_threshold,
                 streaming_chunk_len=16,
             )
             torch.manual_seed(0)

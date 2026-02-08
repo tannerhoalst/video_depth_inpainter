@@ -172,6 +172,26 @@ def test_decay_streaming_state_applies_recursively() -> None:
             ),
             "keyframe_interval must be >= 0",
         ),
+        (
+            dict(
+                state_decay=0.1,
+                state_decay_interval=10,
+                state_reset_interval=0,
+                keyframe_interval=1,
+                scene_cut_rho_threshold=-0.1,
+            ),
+            "scene_cut_rho_threshold must be >= 0",
+        ),
+        (
+            dict(
+                state_decay=0.1,
+                state_decay_interval=10,
+                state_reset_interval=0,
+                keyframe_interval=1,
+                scene_cut_luma_threshold=-0.1,
+            ),
+            "scene_cut_luma_threshold must be >= 0",
+        ),
     ],
 )
 def test_validate_state_controls_rejects_invalid_inputs(kwargs: dict, message: str) -> None:
@@ -185,4 +205,6 @@ def test_validate_state_controls_accepts_valid_inputs() -> None:
         state_decay_interval=0,
         state_reset_interval=64,
         keyframe_interval=0,
+        scene_cut_rho_threshold=0.0,
+        scene_cut_luma_threshold=0.0,
     )

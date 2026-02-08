@@ -34,7 +34,7 @@ else:
 class SSMInputs:
     rho_pro: torch.Tensor
     conf_depth: torch.Tensor
-    conf_covis: torch.Tensor
+    conf_covis_sharp: torch.Tensor
     err_u: torch.Tensor
     f_flicker: torch.Tensor
     b_covis: Optional[torch.Tensor] = None
@@ -56,7 +56,7 @@ class SSMInputs:
         return SSMInputs(
             rho_pro=_slice(self.rho_pro),
             conf_depth=_slice(self.conf_depth),
-            conf_covis=_slice(self.conf_covis),
+            conf_covis_sharp=_slice(self.conf_covis_sharp),
             b_covis=_slice(self.b_covis),
             err_u=_slice(self.err_u),
             f_flicker=_slice(self.f_flicker),
@@ -523,8 +523,8 @@ class SSMRefiner(nn.Module):
         if rho_source.dim() == 5:
             rho_source = rho_source[:, :, 0]
         conf_depth_full = self._ensure_5d(inputs.conf_depth)
-        conf_covis_full = self._ensure_5d(inputs.conf_covis)
-        c_final = torch.clamp(conf_depth_full * conf_covis_full, 0.0, 1.0)
+        conf_covis_sharp_full = self._ensure_5d(inputs.conf_covis_sharp)
+        c_final = torch.clamp(conf_depth_full * conf_covis_sharp_full, 0.0, 1.0)
         if self.config.c_final_floor > 0.0:
             c_floor = max(0.0, min(1.0, float(self.config.c_final_floor)))
             c_final = torch.clamp(c_final, min=c_floor, max=1.0)
@@ -549,7 +549,7 @@ class SSMRefiner(nn.Module):
     def _pack_inputs(self, inputs: SSMInputs) -> Tuple[torch.Tensor, dict]:
         rho_pro = self._ensure_5d(inputs.rho_pro)
         conf_depth = self._ensure_5d(inputs.conf_depth)
-        conf_covis = self._ensure_5d(inputs.conf_covis)
+        conf_covis_sharp = self._ensure_5d(inputs.conf_covis_sharp)
         b_covis = self._ensure_5d(inputs.b_covis) if inputs.b_covis is not None else None
         err_u = self._ensure_5d(inputs.err_u)
         f_flicker = self._ensure_5d(inputs.f_flicker)
@@ -560,7 +560,9 @@ class SSMRefiner(nn.Module):
 
         rho_low = self._resize_tensor(rho_pro, (height_low, width_low))
         conf_depth_low = self._pool_tensor(conf_depth, (height_low, width_low), mode="avg")
-        conf_covis_low = self._pool_tensor(conf_covis, (height_low, width_low), mode="min")
+        conf_covis_sharp_low = self._pool_tensor(
+            conf_covis_sharp, (height_low, width_low), mode="min"
+        )
         err_u_low = self._resize_tensor(err_u, (height_low, width_low))
         f_flicker_low = self._resize_tensor(f_flicker, (height_low, width_low))
 
@@ -607,7 +609,7 @@ class SSMRefiner(nn.Module):
             [
                 rho_low,
                 conf_depth_low,
-                conf_covis_low,
+                conf_covis_sharp_low,
                 err_u_low,
                 r_warp_low,
                 luma_low,

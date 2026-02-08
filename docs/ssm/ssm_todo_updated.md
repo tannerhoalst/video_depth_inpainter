@@ -18,7 +18,7 @@ Goals:
 1) Reduce flicker without ghosting.
 2) Correct errors where temporal evidence supports it.
 3) Preserve metric scale and avoid low-frequency drift (breathing).
-4) Streaming inference on long videos with continuous state carry (frame-by-frame or fixed chunk sizes), no overlap or mid-sequence resets in the core path.
+4) Streaming inference on long videos with continuous state carry (frame-by-frame or fixed chunk sizes), no overlap or automatic mid-sequence hard resets in the core path.
 5) Improve VR warping quality downstream (fewer artifacts, less edge boiling).
 
 Constraints:
@@ -77,7 +77,10 @@ Per frame:
 
 Precompute:
 - ρ_pro_t (Depth Pro)
-- confidence maps ĉ_depth_t, ĉ_covis_t, b̂_covis_t, ê_u_t, f_flicker_t, c_covis_sharp_t, c_final_t
+- confidence predictions ĉ_depth_t, ĉ_covis_t, b̂_covis_t, ê_u_t, c_covis_sharp_t (from ConfidenceNet, typically under `pred/`)
+- derived SSM inputs:
+  - f_flicker_t from temporal Depth Pro diffs gated by c_covis_sharp (computed by SSM data/precompute)
+  - c_final_t = ĉ_depth_t * c_covis_sharp_t (computed by SSM runtime/model)
 - m_gt_t: valid GT depth mask (1 where GT depth is valid, 0 otherwise)
 - m_covis_{t-1→t} masks
 - M_prev_t maps (u_prev, v_prev, vflag)
@@ -85,7 +88,12 @@ Precompute:
 Scripts:
 - scripts/confidence/precompute_dataset_depthpro.py (Depth Pro)
 - scripts/confidence/precompute_dataset_geometry.py (M_prev + m_covis)
-- scripts/confidence/precompute_dataset_confidence_labels.py (confidence labels)
+- scripts/confidence/precompute_dataset_confidence_labels.py (confidence training labels under `labels/`)
+- scripts/confidence/precompute_confidence_predictions_splits.py (ConfidenceNet predictions for SSM under `pred/`)
+- scripts/ssm/precompute_ssm_corpus.py (optional precompute of SSM-derived inputs like f_flicker/r_warp)
+Mode note:
+- this pipeline assumes offline precomputed confidence predictions (ConfidenceNet uses t-1/t/t+1 context)
+- SSM refinement itself is streaming with continuous causal state carry once inputs are prepared
 
 ---
 
@@ -96,8 +104,9 @@ True streaming (Stage 1; required)
 - process frame-by-frame or in fixed chunk sizes for throughput; carry state across boundaries without overlap or mid-sequence reset
 - maintain per-trajectory state dict:
   state[trajectory_id] = ssm_state
-- detach state only at trajectory boundaries
-- reset state on trajectory boundary (cut/discontinuity reset is a future extension)
+- detach state only at trajectory boundaries or TBPTT boundaries (do not hard-reset on chunk boundaries)
+- reset state on trajectory boundary
+- optional hard reset triggers inside a trajectory: scene cut/discontinuity/manual override (not default)
 - load M_prev and m_covis_prev for every frame; these are required for L_flicker_mc and L_edge_static
 - use r_warp_low_t for flicker/edge weighting in training
 - implementation: `SSMStreamingDataset` + `scripts/ssm/train_ssm_refiner_streaming.py` (auto-sized windows)
@@ -346,7 +355,12 @@ Suggested start:
 
 ### 7.1 Streaming inference with state carry (inference)
 Process long videos by carrying state frame-by-frame or in fixed chunk sizes for throughput:
-- state is continuous across the full sequence (no overlap or mid-sequence reset in the core path)
+- state is continuous across the full sequence by default (no overlap or automatic hard reset in the core path)
+- chunking is a throughput detail only; it must not change state semantics
+- default runtime posture:
+  - `state_reset_on_keyframe = false`
+  - `state_reset_interval = 0`
+  - rely on keyframe anchoring + soft decay for drift control
 
 ### 7.2 Keyframe re-anchoring (prevents state drift)
 Every K frames (e.g., K=120), apply a keyframe anchor:
@@ -414,10 +428,11 @@ Compared to Stage 1:
 - apply mild pose noise when computing r_warp to harden against SLAM jitter
 Precompute per frame:
 - Depth Pro ρ_pro
-- confidence maps ĉ_depth, ĉ_covis, b̂_covis, ê_u, f_flicker, c_covis_sharp, c_final (via ConfidenceNet)
+- confidence predictions ĉ_depth, ĉ_covis, b̂_covis, ê_u, c_covis_sharp (via ConfidenceNet)
+- SSM-derived inputs f_flicker and c_final (computed from Depth Pro diffs + confidence outputs)
 - m_covis_{t-1→t} masks, M_prev maps, and any warp inputs needed for r_warp/L_temp/L_flicker_mc
 L_temp + L_flicker_mc enforce motion-compensated temporal consistency; emphasize stability losses to suppress flicker/edge boil without smearing real motion.
-f_flicker is predicted by ConfidenceNet and treated as a soft cue; it is not assumed to be perfectly accurate and is always combined with anchor and residual gating.
+f_flicker is a derived soft cue (not a ConfidenceNet head output) and is always combined with anchor and residual gating.
 
 Stage 3: qualitative evaluation (no training)
 Intent: visually verify stability/generalization on held-out simulated sequences.
@@ -426,7 +441,7 @@ Stage 2 losses (poses available):
 - L_gt = mean( m_gt · |ρ_final − ρ_gt| )
 - L_flicker_mc as in Stage 1
 - L_temp (motion-compensated) as in Stage 1
-- L_anchor = mean( stopgrad(c_final) · |ρ_final − ρ_pro| )
+- L_anchor = mean( stopgrad(c_final) · |blur(ρ_final) − blur(ρ_pro)| )
 - L_res_gate = mean( stopgrad(c_final) · |Δρ_up| )
 - L_edge_static (visibility-aware edges) as in Section 6
 - L_drift (trusted mean stability)
@@ -452,7 +467,8 @@ Goal:
 Per frame:
 - RGB_t
 - Depth Pro output ρ_pro_t
-- confidence maps ĉ_depth_t, ĉ_covis_t, b̂_covis_t, ê_u_t, f_flicker_t, c_covis_sharp_t, c_final_t
+- confidence predictions ĉ_depth_t, ĉ_covis_t, b̂_covis_t, ê_u_t, c_covis_sharp_t
+- derived inputs f_flicker_t and c_final_t
 
 Loop:
 - process in fixed chunk sizes with continuous state carry (no per-frame Python loops)
@@ -463,10 +479,14 @@ State hygiene:
   ssm_state ← (1−β)·ssm_state
   β ~ 0.05, R ~ 256–512
 
-Reset state on (future extension):
-- scene cut
-- discontinuity
-- manual resets if needed
+Hard reset policy (enabled only when needed):
+- always reset at sequence boundaries
+- allow resets on detected scene cut/discontinuity/manual override
+- optional safety reset by interval for unstable deployments
+- keep `state_reset_on_keyframe=false` by default; keyframes are for anchoring, not state flush
+  - optional runtime scene-cut detectors:
+    - `scene_cut_rho_threshold`: reset when mean |Δρ_pro| between consecutive frames exceeds threshold
+    - `scene_cut_luma_threshold`: reset when mean |ΔY| exceeds threshold
 
 ---
 
@@ -478,10 +498,10 @@ Goal:
 
 Steps:
 1) pass explicit state=(conv_state, ssm_state) through wrapper blocks
-3) ensure state shape matches token batching:
+2) ensure state shape matches token batching:
    - if using (B*N_patches, T, C) tokens, state is per token stream
-4) detach state at trajectory boundaries during training; if memory forces chunking, use the Future extensions plan
-5) determinism test:
+3) detach state at trajectory boundaries during training; if memory forces chunking, use the Future extensions plan
+4) determinism test:
    - run a sequence in one shot
    - run same sequence streamed with chunked state carry
    - outputs match within tolerance
@@ -528,7 +548,8 @@ Confidence alignment:
 
 Data
 - [ ] Precompute Depth Pro outputs (ρ_pro)
-- [ ] Precompute confidence maps (ĉ_depth, ĉ_covis, b̂_covis, ê_u, f_flicker, c_covis_sharp, c_final)
+- [ ] Precompute confidence predictions (ĉ_depth, ĉ_covis, b̂_covis, ê_u, c_covis_sharp)
+- [ ] Compute SSM-derived inputs (f_flicker, c_final) from Depth Pro + confidence outputs
 - [ ] Compute m_gt and m_covis masks
 - [ ] Precompute M_prev maps (u_prev, v_prev, vflag)
 
@@ -557,7 +578,7 @@ Training
 
 Runtime
 - [x] streaming state carry (chunked, continuous state)
-- [ ] keyframe re-anchoring every K frames
+- [x] keyframe re-anchoring every K frames
 - [x] periodic state decay + interval-based resets
 
 Evaluation

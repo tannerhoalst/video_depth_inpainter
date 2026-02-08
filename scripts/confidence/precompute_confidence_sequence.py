@@ -189,7 +189,14 @@ def precompute_sequence(
     geometry_out = seq_dir / "geometry"
     mcovis_dir = geometry_out / "masks"
     labels_out = seq_dir / "confidence"
-    K: Optional[np.ndarray] = None
+    if hasattr(label_precompute, "load_intrinsics_file"):
+        K = label_precompute.load_intrinsics_file(intrinsics)
+    else:
+        K = np.load(intrinsics).astype(np.float32)
+        if K.ndim == 3 and K.shape[0] == 1:
+            K = K[0]
+        if K.shape != (3, 3):
+            raise ValueError(f"Expected intrinsics 3x3, got {K.shape}")
     baseline = _resolve_sequence_baseline(seq_dir, cfg.baseline_default)
 
     owns_progress = False
@@ -233,14 +240,13 @@ def precompute_sequence(
                 model=model,
                 autocast_dtype=autocast_dtype,
                 device=device,
+                f_px=float(K[0, 0]),
                 progress=progress,
                 progress_label=f"{seq_dir.name}: depthpro",
             )
 
         if not poses_path.exists():
             raise SystemExit(f"Missing poses.npy for covisibility masks: {poses_path}")
-        if K is None:
-            K = np.load(intrinsics).astype(np.float32)
         poses = np.load(poses_path).astype(np.float32)
         geometry_precompute.precompute_geometry(
             depth_dir=gt_depth_dir,
@@ -258,8 +264,6 @@ def precompute_sequence(
             raise SystemExit(
                 f"Missing covisibility masks in {mcovis_dir} (run geometry precompute first)."
             )
-        if K is None:
-            K = np.load(intrinsics).astype(np.float32)
         label_precompute.precompute_labels(
             rgb_dir=rgb_dir,
             depth_pro_dir=depthpro_dir,

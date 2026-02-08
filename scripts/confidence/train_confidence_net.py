@@ -36,6 +36,8 @@ from tqdm import tqdm
 
 def masked_l1(pred: torch.Tensor, target: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
     mask = mask.float()
+    if target.dim() == 3:
+        target = target.unsqueeze(1)
     if mask.dim() == 3:
         mask = mask.unsqueeze(1)
     denom = mask.sum().clamp_min(1.0)
@@ -93,6 +95,8 @@ def masked_huber(
     pred: torch.Tensor, target: torch.Tensor, mask: torch.Tensor, delta: float = 1.0
 ) -> torch.Tensor:
     mask = mask.float()
+    if target.dim() == 3:
+        target = target.unsqueeze(1)
     if mask.dim() == 3:
         mask = mask.unsqueeze(1)
     diff = pred - target

@@ -9,11 +9,19 @@ from torch import Tensor
 from .model import SSMInputs, SSMRefiner
 
 
+def resolve_conf_covis_sharp_for_gating(batch: Dict[str, Tensor]) -> Tensor:
+    covis_sharp = batch.get("conf_covis_sharp")
+    if isinstance(covis_sharp, torch.Tensor):
+        return covis_sharp
+    raise KeyError("Batch is missing 'conf_covis_sharp' required for SSM.")
+
+
 def build_inputs_from_batch(batch: Dict[str, Tensor]) -> SSMInputs:
+    conf_covis_sharp = resolve_conf_covis_sharp_for_gating(batch)
     return SSMInputs(
         rho_pro=batch["rho_pro"],
         conf_depth=batch["conf_depth"],
-        conf_covis=batch["conf_covis"],
+        conf_covis_sharp=conf_covis_sharp,
         err_u=batch["err_u"],
         f_flicker=batch["f_flicker"],
         b_covis=batch.get("b_covis"),

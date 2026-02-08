@@ -304,9 +304,21 @@ def _load_confidence_model(
         ckpt_path,
         [ConfidenceNetConfig, pathlib.PosixPath, pathlib.WindowsPath],
     )
-    cfg = ckpt.get("config", ConfidenceNetConfig())
+    cfg_obj = ckpt.get("config")
+    if isinstance(cfg_obj, ConfidenceNetConfig):
+        cfg = cfg_obj
+    elif isinstance(cfg_obj, dict):
+        cfg = ConfidenceNetConfig(**cfg_obj)
+    else:
+        cfg = ConfidenceNetConfig()
     model = ConfidenceNet(cfg).to(device)
-    model.load_state_dict(ckpt["model"], strict=False)
+    load_result = model.load_state_dict(ckpt["model"], strict=False)
+    if load_result.missing_keys or load_result.unexpected_keys:
+        raise RuntimeError(
+            "Confidence checkpoint/model mismatch: "
+            f"missing={load_result.missing_keys[:8]}, "
+            f"unexpected={load_result.unexpected_keys[:8]}"
+        )
     model.eval()
     return model, cfg
 
@@ -316,9 +328,21 @@ def _load_ssm_model(device: torch.device, ckpt_path: Path) -> tuple[SSMRefiner, 
         ckpt_path,
         [SSMRefinerConfig, pathlib.PosixPath, pathlib.WindowsPath],
     )
-    cfg = ckpt.get("config", SSMRefinerConfig())
+    cfg_obj = ckpt.get("config")
+    if isinstance(cfg_obj, SSMRefinerConfig):
+        cfg = cfg_obj
+    elif isinstance(cfg_obj, dict):
+        cfg = SSMRefinerConfig(**cfg_obj)
+    else:
+        cfg = SSMRefinerConfig()
     model = SSMRefiner(cfg).to(device)
-    model.load_state_dict(ckpt["model"], strict=False)
+    load_result = model.load_state_dict(ckpt["model"], strict=False)
+    if load_result.missing_keys or load_result.unexpected_keys:
+        raise RuntimeError(
+            "SSM checkpoint/model mismatch: "
+            f"missing={load_result.missing_keys[:8]}, "
+            f"unexpected={load_result.unexpected_keys[:8]}"
+        )
     model.eval()
     return model, cfg
 
@@ -327,8 +351,7 @@ def _load_calibration(path: Optional[Path], eu_log_eps: float) -> dict:
     if path is None:
         return {"eu_log_eps": eu_log_eps}
     if not path.exists():
-        print(f"Calibration not found: {path}. Using default EU conversion.")
-        return {"eu_log_eps": eu_log_eps}
+        raise FileNotFoundError(f"Calibration file not found: {path}")
     calib = json.loads(path.read_text())
     if "eu_log_eps" not in calib:
         calib["eu_log_eps"] = eu_log_eps
@@ -406,7 +429,7 @@ def _infer_ssm(
     model: SSMRefiner,
     rho_pro: torch.Tensor,
     conf_depth: torch.Tensor,
-    conf_covis: torch.Tensor,
+    conf_covis_sharp: torch.Tensor,
     b_covis: Optional[torch.Tensor],
     err_u: torch.Tensor,
     f_flicker: torch.Tensor,
@@ -421,7 +444,7 @@ def _infer_ssm(
     inputs = SSMInputs(
         rho_pro=rho_pro,
         conf_depth=conf_depth,
-        conf_covis=conf_covis,
+        conf_covis_sharp=conf_covis_sharp,
         err_u=err_u,
         f_flicker=f_flicker,
         b_covis=b_covis,
@@ -431,7 +454,7 @@ def _infer_ssm(
     out, state = model.forward_streaming(inputs, state)
     rho_final = out.rho_final
     if keyframe_interval > 0:
-        c_final = torch.clamp(conf_depth * conf_covis, 0.0, 1.0)
+        c_final = torch.clamp(conf_depth * conf_covis_sharp, 0.0, 1.0)
         if model.config.c_final_floor > 0.0:
             c_floor = max(0.0, min(1.0, float(model.config.c_final_floor)))
             c_final = torch.clamp(c_final, min=c_floor, max=1.0)
@@ -640,21 +663,21 @@ def main() -> None:
             b_covis = conf.get("b_covis")
             if b_covis is None:
                 raise ValueError("b_covis is required to compute c_covis_sharp.")
-            c_covis = compute_c_covis_sharp(c_covis, b_covis, beta=args.covis_sharp_beta)
+            c_covis_sharp = compute_c_covis_sharp(c_covis, b_covis, beta=args.covis_sharp_beta)
             e_u = conf["e_u"]
 
             rho = curr.invdepth
             if prev_rho is None:
-                flicker = torch.zeros_like(c_covis[:, 0])
+                flicker = torch.zeros_like(c_covis_sharp[:, 0])
             else:
                 diff = (rho - prev_rho).abs()
                 diff = diff.unsqueeze(0)
                 flicker = torch.clamp(diff / max(args.rho_diff_scale, 1e-6), 0.0, 1.0)
-                flicker = flicker * c_covis[:, 0]
+                flicker = flicker * c_covis_sharp[:, 0]
 
             rho_pro = rho.unsqueeze(0).unsqueeze(0)
             conf_depth = c_depth[:, 0].unsqueeze(1)
-            conf_covis = c_covis[:, 0].unsqueeze(1)
+            conf_covis_sharp = c_covis_sharp[:, 0].unsqueeze(1)
             b_covis_frame = b_covis[:, 0].unsqueeze(1) if b_covis is not None else None
             err_u = e_u[:, 0].unsqueeze(1)
             f_flicker = flicker.unsqueeze(1)
@@ -664,7 +687,7 @@ def main() -> None:
                 ssm_model,
                 rho_pro=rho_pro,
                 conf_depth=conf_depth,
-                conf_covis=conf_covis,
+                conf_covis_sharp=conf_covis_sharp,
                 b_covis=b_covis_frame,
                 err_u=err_u,
                 f_flicker=f_flicker,

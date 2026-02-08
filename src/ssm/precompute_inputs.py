@@ -14,7 +14,7 @@ from .io_common import apply_camera_convention, list_rgb_frames, load_depth_arra
 @dataclass(frozen=True)
 class PrecomputeSSMInputsConfig:
     prefix: str = "mono"
-    confidence_subdir: str = "labels"
+    confidence_subdir: str = "pred"
     out_dir: Optional[Path] = None
     rho_diff_scale: float = 0.1
     compute_r_warp: bool = False
