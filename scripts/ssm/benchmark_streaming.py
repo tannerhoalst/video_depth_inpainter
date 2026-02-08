@@ -21,7 +21,7 @@ from ssm.metrics import (
     per_frame_temporal_stability,
 )
 from ssm.runtime import SSMRuntimeConfig, refine_sequence, refine_sequence_streaming
-from ssm.streaming_common import apply_state_decay, keyframe_mix_weight
+from ssm.streaming_common import apply_state_decay, keyframe_mix_weight, next_boundary
 from ssm.training import build_inputs_from_batch
 
 from ssm import (
@@ -230,6 +230,9 @@ def _run_streaming_manual(
     with torch.no_grad():
         while frame_idx < time_len:
             end_idx = min(frame_idx + chunk_len, time_len)
+            end_idx = next_boundary(frame_idx, end_idx, cfg.state_decay_interval)
+            end_idx = next_boundary(frame_idx, end_idx, cfg.state_reset_interval)
+            end_idx = next_boundary(frame_idx, end_idx, cfg.keyframe_interval)
             chunk_inputs = inputs.slice_time(frame_idx, end_idx)
             out, state = model.forward_streaming(chunk_inputs, state)
             rho_chunk = out.rho_final
@@ -249,7 +252,13 @@ def _run_streaming_manual(
                     rho_chunk[:, rel] = rho_chunk[:, rel] * (1.0 - w) + rho_pro[:, k] * w
             outputs.append(rho_chunk)
             frame_idx = end_idx
-            if cfg.state_reset_interval > 0 and frame_idx % cfg.state_reset_interval == 0:
+            hit_reset = cfg.state_reset_interval > 0 and frame_idx % cfg.state_reset_interval == 0
+            hit_keyframe = (
+                cfg.state_reset_on_keyframe
+                and cfg.keyframe_interval > 0
+                and frame_idx % cfg.keyframe_interval == 0
+            )
+            if hit_reset or hit_keyframe:
                 state = _init_streaming_state(model, inputs)
             elif cfg.state_decay_interval > 0 and frame_idx % cfg.state_decay_interval == 0:
                 apply_state_decay(state, 1.0 - cfg.state_decay)
@@ -600,6 +609,10 @@ def main() -> None:
             if args.state_reset_interval > 0:
                 boundaries.extend(
                     range(args.state_reset_interval, diff.shape[0], args.state_reset_interval)
+                )
+            if args.keyframe_interval > 0:
+                boundaries.extend(
+                    range(args.keyframe_interval, diff.shape[0], args.keyframe_interval)
                 )
             if args.state_decay_interval > 0:
                 boundaries.extend(

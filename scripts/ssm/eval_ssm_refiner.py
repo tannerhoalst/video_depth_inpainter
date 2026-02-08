@@ -835,6 +835,7 @@ def _evaluate_sequence_streaming(
                 end_idx = min(frame_idx + chunk_len, dataset.n_frames)
                 end_idx = next_boundary(frame_idx, end_idx, runtime_cfg.state_decay_interval)
                 end_idx = next_boundary(frame_idx, end_idx, runtime_cfg.state_reset_interval)
+                end_idx = next_boundary(frame_idx, end_idx, runtime_cfg.keyframe_interval)
 
                 batch = _load_chunk(dataset, start=frame_idx, end=end_idx)
                 batch = {
@@ -935,10 +936,16 @@ def _evaluate_sequence_streaming(
 
                 frame_idx = end_idx
                 micro_pbar.update(frame_idx - start_idx)
-                if (
+                hit_reset = (
                     runtime_cfg.state_reset_interval > 0
                     and frame_idx % runtime_cfg.state_reset_interval == 0
-                ):
+                )
+                hit_keyframe = (
+                    runtime_cfg.state_reset_on_keyframe
+                    and runtime_cfg.keyframe_interval > 0
+                    and frame_idx % runtime_cfg.keyframe_interval == 0
+                )
+                if hit_reset or hit_keyframe:
                     state = _init_streaming_state(model, inputs_gpu)
                 elif (
                     runtime_cfg.state_decay_interval > 0

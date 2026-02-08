@@ -25,6 +25,7 @@ from confidence.utils.conf_calibration import apply_calibration
 from confidence.utils.conf_features import build_confidence_feature_stack, grad_mag
 from confidence.utils.runtime_gating import compute_c_covis_sharp
 from confidence.utils.u_scale import resolve_u_scale_value
+from ssm.streaming_common import apply_keyframe_anchoring
 from torch.utils import dlpack as torch_dlpack
 
 from ssm import SSMInputs, SSMRefiner, SSMRefinerConfig
@@ -429,22 +430,23 @@ def _infer_ssm(
     )
     out, state = model.forward_streaming(inputs, state)
     rho_final = out.rho_final
-    if keyframe_interval > 0 and frame_idx % keyframe_interval == 0:
-        base = max(0.0, min(1.0, float(keyframe_weight)))
+    if keyframe_interval > 0:
         c_final = torch.clamp(conf_depth * conf_covis, 0.0, 1.0)
         if model.config.c_final_floor > 0.0:
             c_floor = max(0.0, min(1.0, float(model.config.c_final_floor)))
             c_final = torch.clamp(c_final, min=c_floor, max=1.0)
-        w = c_final * base
-        if use_keyframe_weight_floor:
-            w = torch.clamp(w, min=base, max=1.0)
-        if w.dim() == 5:
-            w = w[:, 0, 0]
-        elif w.dim() == 4:
-            w = w[:, 0]
-        if w.numel() == 0:
-            w = torch.full_like(rho_final[:, 0], base)
-        rho_final[:, 0] = rho_final[:, 0] * (1.0 - w) + rho_pro[:, 0] * w
+        if c_final.dim() == 5:
+            c_final = c_final[:, :, 0]
+        rho_ref = rho_pro[:, :, 0] if rho_pro.dim() == 5 else rho_pro
+        rho_final = apply_keyframe_anchoring(
+            rho_pred=rho_final,
+            rho_ref=rho_ref,
+            c_final=c_final,
+            chunk_start_idx=int(frame_idx),
+            keyframe_interval=int(keyframe_interval),
+            keyframe_weight=float(keyframe_weight),
+            use_keyframe_weight_floor=bool(use_keyframe_weight_floor),
+        )
     return rho_final, state
 
 

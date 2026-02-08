@@ -103,3 +103,16 @@ Please do a deep bug audit of the SSM refiner pipeline in this repo, focused on 
   - Do not modify files unless I explicitly ask after review.
   - Be skeptical and verify with targeted commands/tests instead of speculation.
   - If unsure, say so and provide the smallest experiment to disambiguate.
+
+
+
+
+
+
+› can you please review the ssm refiner module and all its related code and its implementation in the codebase
+
+  please ensure that all confidence related code is elegent , effective , beautiful , and efficient .
+
+  please ensure that training the confidence module will work properly, and that the implementation is logically correct , and that the plan makes sense , and that the pipeline will work .
+
+  feel free to read agents.md for more context

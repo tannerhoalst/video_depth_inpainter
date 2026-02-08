@@ -21,6 +21,7 @@ class SSMRuntimeConfig:
     keyframe_interval: int = 120
     keyframe_weight: float = 0.8
     use_keyframe_weight_floor: bool = False
+    state_reset_on_keyframe: bool = True
     state_decay: float = 0.05
     state_decay_interval: int = 256
     state_reset_interval: int = 0
@@ -133,6 +134,7 @@ def refine_sequence_streaming(
                 chunk_len=chunk_len,
                 state_decay_interval=cfg.state_decay_interval,
                 state_reset_interval=cfg.state_reset_interval,
+                keyframe_interval=cfg.keyframe_interval,
             ):
                 global_start = base_frame_idx + cursor
                 chunk_inputs = inputs.slice_time(cursor, end_idx)
@@ -150,7 +152,16 @@ def refine_sequence_streaming(
                         use_keyframe_weight_floor=cfg.use_keyframe_weight_floor,
                     )
                 outputs.append(rho_chunk)
-                if cfg.state_reset_interval > 0 and global_end % cfg.state_reset_interval == 0:
+                hit_reset = (
+                    cfg.state_reset_interval > 0
+                    and global_end % cfg.state_reset_interval == 0
+                )
+                hit_keyframe = (
+                    cfg.state_reset_on_keyframe
+                    and cfg.keyframe_interval > 0
+                    and global_end % cfg.keyframe_interval == 0
+                )
+                if hit_reset or hit_keyframe:
                     ssm_state = _init_streaming_state(
                         model, inputs, device=rho_pro.device, dtype=rho_pro.dtype
                     )

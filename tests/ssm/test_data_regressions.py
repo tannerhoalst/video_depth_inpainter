@@ -9,7 +9,13 @@ from PIL import Image
 from ssm.data import _to_tensor
 from torch.nn import functional as F
 
-from ssm import SSMClipDataset, SSMClipDatasetConfig, SSMSequence
+from ssm import (
+    SSMClipDataset,
+    SSMClipDatasetConfig,
+    SSMSequence,
+    SSMStreamingDataset,
+    SSMStreamingDatasetConfig,
+)
 
 
 def _write_minimal_frame_tree(root: Path) -> None:
@@ -415,6 +421,137 @@ def test_precomputed_f_flicker_shape_mismatch_raises(tmp_path: Path) -> None:
         _ = SSMClipDataset(seq, cfg)[0]
 
 
+def test_precomputed_f_flicker_is_recomputed_from_runtime_covis(tmp_path: Path) -> None:
+    (tmp_path / "image").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "depthpro" / "invdepth").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "confidence" / "labels").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "confidence" / "meta").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "ssm").mkdir(parents=True, exist_ok=True)
+
+    for idx, rho in enumerate((1.0, 2.0)):
+        Image.fromarray(np.zeros((4, 4, 3), dtype=np.uint8)).save(
+            tmp_path / "image" / f"{idx:06d}.png"
+        )
+        np.save(
+            tmp_path / "depthpro" / "invdepth" / f"mono_invdepth_{idx:06d}.npy",
+            np.full((4, 4), rho, dtype=np.float32),
+        )
+        np.save(
+            tmp_path / "confidence" / "labels" / f"mono_c_depth_{idx:06d}.npy",
+            np.ones((4, 4), dtype=np.float32),
+        )
+        np.save(
+            tmp_path / "confidence" / "labels" / f"mono_c_covis_{idx:06d}.npy",
+            np.full((4, 4), 0.6, dtype=np.float32),
+        )
+        np.save(
+            tmp_path / "confidence" / "labels" / f"mono_b_covis_{idx:06d}.npy",
+            np.zeros((4, 4), dtype=np.float32),
+        )
+        np.save(
+            tmp_path / "confidence" / "labels" / f"mono_e_u_{idx:06d}.npy",
+            np.zeros((4, 4), dtype=np.float32),
+        )
+        np.save(
+            tmp_path / "ssm" / f"mono_f_flicker_{idx:06d}.npy",
+            np.zeros((4, 4), dtype=np.float32),
+        )
+
+    np.save(
+        tmp_path / "confidence" / "meta" / "mono_u_scale.npy", np.array([1.0], dtype=np.float32)
+    )
+
+    seq = SSMSequence(
+        name="seq0",
+        rgb_dir=tmp_path / "image",
+        depthpro_dir=tmp_path / "depthpro",
+        confidence_dir=tmp_path / "confidence",
+        ssm_dir=tmp_path / "ssm",
+        prefix="mono",
+    )
+    cfg = SSMClipDatasetConfig(
+        clip_len=1,
+        stride=1,
+        random_start=False,
+        include_depth_gt=False,
+        include_masks=False,
+        compute_f_flicker=True,
+        compute_r_warp=False,
+        use_precomputed_ssm=True,
+        rho_diff_scale=1.0,
+    )
+    dataset = SSMClipDataset(seq, cfg)
+
+    sample = dataset[1]
+    expected = torch.full((4, 4), 0.6, dtype=torch.float32)
+    torch.testing.assert_close(sample["f_flicker"][0], expected, rtol=0.0, atol=0.0)
+
+
+def test_streaming_precomputed_mode_does_not_require_f_flicker_files_when_recomputed(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "image").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "depthpro" / "invdepth").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "confidence" / "labels").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "confidence" / "meta").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "ssm").mkdir(parents=True, exist_ok=True)
+
+    for idx in range(2):
+        Image.fromarray(np.zeros((4, 4, 3), dtype=np.uint8)).save(
+            tmp_path / "image" / f"{idx:06d}.png"
+        )
+        np.save(
+            tmp_path / "depthpro" / "invdepth" / f"mono_invdepth_{idx:06d}.npy",
+            np.ones((4, 4), dtype=np.float32),
+        )
+        np.save(
+            tmp_path / "confidence" / "labels" / f"mono_c_depth_{idx:06d}.npy",
+            np.ones((4, 4), dtype=np.float32),
+        )
+        np.save(
+            tmp_path / "confidence" / "labels" / f"mono_c_covis_{idx:06d}.npy",
+            np.ones((4, 4), dtype=np.float32),
+        )
+        np.save(
+            tmp_path / "confidence" / "labels" / f"mono_b_covis_{idx:06d}.npy",
+            np.zeros((4, 4), dtype=np.float32),
+        )
+        np.save(
+            tmp_path / "confidence" / "labels" / f"mono_e_u_{idx:06d}.npy",
+            np.zeros((4, 4), dtype=np.float32),
+        )
+        np.save(
+            tmp_path / "ssm" / f"mono_r_warp_raw_{idx:06d}.npy",
+            np.zeros((4, 4), dtype=np.float32),
+        )
+        # Intentionally do not write mono_f_flicker_{idx:06d}.npy.
+
+    np.save(
+        tmp_path / "confidence" / "meta" / "mono_u_scale.npy", np.array([1.0], dtype=np.float32)
+    )
+
+    seq = SSMSequence(
+        name="seq0",
+        rgb_dir=tmp_path / "image",
+        depthpro_dir=tmp_path / "depthpro",
+        confidence_dir=tmp_path / "confidence",
+        ssm_dir=tmp_path / "ssm",
+        prefix="mono",
+    )
+    cfg = SSMStreamingDatasetConfig(
+        window_len=1,
+        stride=1,
+        include_depth_gt=False,
+        include_masks=False,
+        compute_f_flicker=True,
+        compute_r_warp=True,
+        use_precomputed_ssm=True,
+    )
+    dataset = SSMStreamingDataset(seq, cfg)
+    sample = dataset[0]
+    assert "f_flicker" in sample
+
+
 def test_precomputed_r_warp_raw_shape_mismatch_raises(tmp_path: Path) -> None:
     _write_minimal_frame_tree(tmp_path)
     np.save(tmp_path / "ssm" / "mono_r_warp_raw_000000.npy", np.ones((4, 1), dtype=np.float32))
@@ -461,7 +598,9 @@ def test_to_tensor_handles_non_contiguous_color_arrays() -> None:
     assert torch.equal(tensor, expected)
 
 
-def test_pred_runtime_calibration_recalibrates_probs_and_keeps_eu_by_default(tmp_path: Path) -> None:
+def test_pred_runtime_calibration_recalibrates_probs_and_keeps_eu_by_default(
+    tmp_path: Path,
+) -> None:
     (tmp_path / "image").mkdir(parents=True, exist_ok=True)
     (tmp_path / "depthpro" / "invdepth").mkdir(parents=True, exist_ok=True)
     (tmp_path / "confidence" / "pred").mkdir(parents=True, exist_ok=True)
@@ -482,7 +621,10 @@ def test_pred_runtime_calibration_recalibrates_probs_and_keeps_eu_by_default(tmp
         np.zeros((4, 4), dtype=np.float32),
     )
     np.save(tmp_path / "confidence" / "pred" / "mono_e_u_000000.npy", e_u)
-    np.save(tmp_path / "confidence" / "meta" / "mono_u_scale.npy", np.array([1.0], dtype=np.float32))
+    np.save(
+        tmp_path / "confidence" / "meta" / "mono_u_scale.npy",
+        np.array([1.0], dtype=np.float32),
+    )
 
     calib_path = tmp_path / "confidence_calib.json"
     calib = {
@@ -527,8 +669,12 @@ def test_pred_runtime_calibration_recalibrates_probs_and_keeps_eu_by_default(tmp
         },
         calib,
     )
-    torch.testing.assert_close(sample["conf_depth"][0], expected["c_depth"][0, 0], rtol=0.0, atol=1e-6)
-    torch.testing.assert_close(sample["conf_covis"][0], expected["c_covis"][0, 0], rtol=0.0, atol=1e-6)
+    torch.testing.assert_close(
+        sample["conf_depth"][0], expected["c_depth"][0, 0], rtol=0.0, atol=1e-6
+    )
+    torch.testing.assert_close(
+        sample["conf_covis"][0], expected["c_covis"][0, 0], rtol=0.0, atol=1e-6
+    )
     torch.testing.assert_close(sample["err_u"][0], torch.from_numpy(e_u), rtol=0.0, atol=0.0)
 
 
@@ -553,7 +699,10 @@ def test_pred_runtime_calibration_can_recalibrate_eu_when_enabled(tmp_path: Path
         np.zeros((4, 4), dtype=np.float32),
     )
     np.save(tmp_path / "confidence" / "pred" / "mono_e_u_000000.npy", e_u)
-    np.save(tmp_path / "confidence" / "meta" / "mono_u_scale.npy", np.array([1.0], dtype=np.float32))
+    np.save(
+        tmp_path / "confidence" / "meta" / "mono_u_scale.npy",
+        np.array([1.0], dtype=np.float32),
+    )
 
     calib_path = tmp_path / "confidence_calib.json"
     calib = {
@@ -600,6 +749,10 @@ def test_pred_runtime_calibration_can_recalibrate_eu_when_enabled(tmp_path: Path
         },
         calib,
     )
-    torch.testing.assert_close(sample["conf_depth"][0], expected["c_depth"][0, 0], rtol=0.0, atol=1e-6)
-    torch.testing.assert_close(sample["conf_covis"][0], expected["c_covis"][0, 0], rtol=0.0, atol=1e-6)
+    torch.testing.assert_close(
+        sample["conf_depth"][0], expected["c_depth"][0, 0], rtol=0.0, atol=1e-6
+    )
+    torch.testing.assert_close(
+        sample["conf_covis"][0], expected["c_covis"][0, 0], rtol=0.0, atol=1e-6
+    )
     torch.testing.assert_close(sample["err_u"][0], expected["e_u"][0, 0], rtol=0.0, atol=1e-6)

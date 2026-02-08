@@ -170,11 +170,15 @@ def _create_multi_dataset(args: argparse.Namespace) -> MultiSequenceConfidenceDa
     for s in sequences:
         dataset_key = str(s.get("dataset", "dataset"))
         sequence_key = str(s.get("name") or s.get("env") or s.get("sequence") or "seq")
+        prefix = str(s.get("prefix", "mono"))
         if override_u_scale_value is not None or override_u_scale_path is not None:
             u_scale_value, u_scale_path = override_u_scale_value, override_u_scale_path
         else:
             u_scale_value, u_scale_path = parse_u_scale_spec(s.get("u_scale"))
             u_scale_value, u_scale_path = resolve_u_scale(u_scale_value, u_scale_path)
+        sigma_rho_path = Path(s["sigma_rho"]) if s.get("sigma_rho") else None
+        if sigma_rho_path is None:
+            sigma_rho_path = Path(s["labels_dir"]).parent / "meta" / f"{prefix}_sigma_rho.npy"
         cfg = ConfidenceDatasetConfig(
             rgb_dir=Path(s["rgb_dir"]),
             depthpro_dir=Path(s["depthpro_dir"]),
@@ -185,9 +189,11 @@ def _create_multi_dataset(args: argparse.Namespace) -> MultiSequenceConfidenceDa
             invdepth_dir=Path(s["invdepth_dir"]) if s.get("invdepth_dir") else None,
             mgt_dir=Path(s["mgt_dir"]) if s.get("mgt_dir") else None,
             mcovis_dir=Path(s["mcovis_dir"]) if s.get("mcovis_dir") else None,
-            prefix=str(s.get("prefix", "mono")),
+            prefix=prefix,
             rho_scale=float(s.get("rho_scale", args.rho_scale)),
             lowres_factor=float(s.get("lowres_factor", 1.0)),
+            sigma_rho_path=sigma_rho_path,
+            delta_u_tol=float(s["delta_u_tol"]) if s.get("delta_u_tol") is not None else None,
             u_scale_path=u_scale_path,
             u_scale_value=u_scale_value,
             include_rgb_seq=True,

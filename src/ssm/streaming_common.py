@@ -112,6 +112,7 @@ def iter_time_segments(
     chunk_len: int,
     state_decay_interval: int,
     state_reset_interval: int,
+    keyframe_interval: int = 0,
 ) -> Iterator[tuple[int, int, int]]:
     cursor = 0
     base_chunk = max(1, int(chunk_len))
@@ -121,6 +122,7 @@ def iter_time_segments(
         global_end = start_idx + end
         global_end = next_boundary(global_start, global_end, state_decay_interval)
         global_end = next_boundary(global_start, global_end, state_reset_interval)
+        global_end = next_boundary(global_start, global_end, keyframe_interval)
         end = global_end - start_idx
         yield cursor, end, global_end
         cursor = end

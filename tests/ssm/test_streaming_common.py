@@ -102,6 +102,24 @@ def test_iter_time_segments_splits_on_decay_and_reset_boundaries() -> None:
     ]
 
 
+def test_iter_time_segments_splits_on_keyframe_boundaries() -> None:
+    segments = list(
+        iter_time_segments(
+            start_idx=0,
+            time=7,
+            chunk_len=7,
+            state_decay_interval=0,
+            state_reset_interval=0,
+            keyframe_interval=3,
+        )
+    )
+    assert segments == [
+        (0, 3, 3),
+        (3, 6, 6),
+        (6, 7, 7),
+    ]
+
+
 def test_decay_streaming_state_applies_recursively() -> None:
     a = torch.tensor([1.0, 2.0])
     b = torch.tensor([3.0])

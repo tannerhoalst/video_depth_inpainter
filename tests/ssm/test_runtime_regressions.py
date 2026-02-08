@@ -101,3 +101,74 @@ def test_runtime_rejects_confidence_time_mismatch_when_building_c_final() -> Non
 
     assert model.forward_calls == 0
     assert model.training is True
+
+
+class _StateAccumulatorModel:
+    def __init__(self) -> None:
+        self.config = SimpleNamespace(low_res_factor=1, c_final_floor=0.0)
+        self.training = True
+
+    def eval(self) -> "_StateAccumulatorModel":
+        self.training = False
+        return self
+
+    def train(self) -> "_StateAccumulatorModel":
+        self.training = True
+        return self
+
+    def init_ssm_state(
+        self,
+        batch_size: int,
+        low_res_shape: tuple[int, int],
+        *,
+        device: torch.device,
+        dtype: torch.dtype,
+    ) -> list[torch.Tensor]:
+        h, w = low_res_shape
+        return [torch.zeros((batch_size, 1, h, w), device=device, dtype=dtype)]
+
+    def forward_streaming(
+        self,
+        inputs: SSMInputs,
+        ssm_state: list[torch.Tensor],
+    ) -> tuple[SimpleNamespace, list[torch.Tensor]]:
+        state = ssm_state[0]
+        outs = []
+        for _ in range(inputs.rho_pro.shape[1]):
+            state = state + 1.0
+            outs.append(state.squeeze(1))
+        return SimpleNamespace(rho_final=torch.stack(outs, dim=1)), [state]
+
+
+def test_runtime_keyframe_state_reset_changes_future_state_trajectory() -> None:
+    model = _StateAccumulatorModel()
+    inputs = _make_inputs(time=4, height=2, width=2)
+
+    cfg_no_reset = SSMRuntimeConfig(
+        keyframe_interval=2,
+        keyframe_weight=0.0,
+        use_keyframe_weight_floor=False,
+        state_reset_on_keyframe=False,
+        state_decay=0.0,
+        state_decay_interval=0,
+        state_reset_interval=0,
+        streaming_chunk_len=0,
+    )
+    cfg_reset = SSMRuntimeConfig(
+        keyframe_interval=2,
+        keyframe_weight=0.0,
+        use_keyframe_weight_floor=False,
+        state_reset_on_keyframe=True,
+        state_decay=0.0,
+        state_decay_interval=0,
+        state_reset_interval=0,
+        streaming_chunk_len=0,
+    )
+
+    rho_no_reset, _ = refine_sequence_streaming(model, inputs, cfg_no_reset)
+    rho_reset, _ = refine_sequence_streaming(model, inputs, cfg_reset)
+
+    expected_no_reset = torch.tensor([1.0, 2.0, 3.0, 4.0]).view(1, 4, 1, 1).expand_as(rho_no_reset)
+    expected_reset = torch.tensor([1.0, 2.0, 1.0, 2.0]).view(1, 4, 1, 1).expand_as(rho_reset)
+    torch.testing.assert_close(rho_no_reset, expected_no_reset, rtol=0.0, atol=0.0)
+    torch.testing.assert_close(rho_reset, expected_reset, rtol=0.0, atol=0.0)

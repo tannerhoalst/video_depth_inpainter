@@ -56,6 +56,7 @@ class SSMClipDatasetConfig:
     include_masks: bool = True
     compute_r_warp: bool = True
     compute_f_flicker: bool = True
+    recompute_f_flicker_with_runtime_covis: bool = True
     r_warp_lowres_factor: Optional[int] = None
     r_warp_downsample: str = "bilinear"
     r_warp_pool_percentile: float = 0.9
@@ -85,6 +86,7 @@ class SSMStreamingDatasetConfig:
     include_masks: bool = True
     compute_r_warp: bool = True
     compute_f_flicker: bool = True
+    recompute_f_flicker_with_runtime_covis: bool = True
     r_warp_lowres_factor: Optional[int] = None
     r_warp_downsample: str = "bilinear"
     r_warp_pool_percentile: float = 0.9
@@ -509,6 +511,8 @@ class SSMClipDataset(Dataset):
         if not self.cfg.compute_f_flicker:
             return torch.zeros_like(rho_seq)
         self._validate_precomputed_shape("f_flicker", ids, precomputed, rho_seq.shape[-2:])
+        if self.cfg.recompute_f_flicker_with_runtime_covis:
+            return self._compute_f_flicker_with_runtime_covis(ids, rho_seq, c_covis)
         needs_compute = any(v is None for v in precomputed)
         if self.cfg.use_precomputed_ssm and needs_compute:
             missing = [ids[i] for i, v in enumerate(precomputed) if v is None]
@@ -526,6 +530,36 @@ class SSMClipDataset(Dataset):
             else:
                 out.append(computed[i])
         return torch.stack(out, dim=0)
+
+    def _compute_f_flicker_with_runtime_covis(
+        self,
+        ids: List[int],
+        rho_seq: torch.Tensor,
+        c_covis: torch.Tensor,
+    ) -> torch.Tensor:
+        if rho_seq.numel() == 0:
+            return torch.zeros_like(rho_seq)
+
+        diffs = torch.zeros_like(rho_seq)
+        if rho_seq.shape[0] > 1:
+            diffs[1:] = (rho_seq[1:] - rho_seq[:-1]).abs()
+
+        first_idx = int(ids[0])
+        if first_idx > 0:
+            prev_rho = self._load_invdepth(first_idx - 1).to(
+                dtype=rho_seq.dtype,
+                device=rho_seq.device,
+            )
+            if prev_rho.shape != rho_seq[0].shape:
+                raise ValueError(
+                    "Previous-frame invdepth shape mismatch while recomputing f_flicker: "
+                    f"got {tuple(prev_rho.shape)}, expected {tuple(rho_seq[0].shape)}."
+                )
+            diffs[0] = (rho_seq[0] - prev_rho).abs()
+
+        scale = max(float(self.cfg.rho_diff_scale), 1e-6)
+        flicker = torch.clamp(diffs / scale, 0.0, 1.0)
+        return flicker * c_covis
 
     @staticmethod
     def _validate_precomputed_shape(
@@ -785,6 +819,7 @@ class SSMStreamingDataset(SSMClipDataset):
             include_masks=cfg.include_masks,
             compute_r_warp=cfg.compute_r_warp,
             compute_f_flicker=cfg.compute_f_flicker,
+            recompute_f_flicker_with_runtime_covis=cfg.recompute_f_flicker_with_runtime_covis,
             r_warp_lowres_factor=cfg.r_warp_lowres_factor,
             r_warp_downsample=cfg.r_warp_downsample,
             r_warp_pool_percentile=cfg.r_warp_pool_percentile,
@@ -815,7 +850,7 @@ class SSMStreamingDataset(SSMClipDataset):
         missing: List[str] = []
         prefix = self.seq.prefix
         for idx in range(self.n_frames):
-            if cfg.compute_f_flicker:
+            if cfg.compute_f_flicker and not cfg.recompute_f_flicker_with_runtime_covis:
                 f_path = self.ssm_dir / f"{prefix}_f_flicker_{idx:06d}.npy"
                 if not f_path.exists():
                     missing.append(str(f_path))

@@ -64,11 +64,28 @@ def _sequence_entry(
 
     depthpro_dir = seq_dir / "depthpro"
     labels_dir = seq_dir / "confidence" / "labels"
+    meta_dir = seq_dir / "confidence" / "meta"
+    sigma_rho = meta_dir / "mono_sigma_rho.npy"
+    u_scale = meta_dir / "mono_u_scale.npy"
     if not include_incomplete:
         if not depthpro_dir.exists():
             return None
         if not labels_dir.exists():
             return None
+        if not sigma_rho.exists():
+            return None
+        if not u_scale.exists():
+            return None
+    baseline_path = seq_dir / "baseline.txt"
+    baseline = float(baseline_default)
+    if baseline_path.exists():
+        raw = baseline_path.read_text().strip().split()
+        if not raw:
+            raise SystemExit(f"Baseline file is empty: {baseline_path}")
+        try:
+            baseline = float(raw[0])
+        except ValueError as exc:
+            raise SystemExit(f"Invalid baseline in {baseline_path}: {raw[0]!r}") from exc
 
     return {
         "dataset": "tartanairv2",
@@ -80,7 +97,9 @@ def _sequence_entry(
         "labels_dir": str(labels_dir),
         "mcovis_dir": str(seq_dir / "geometry" / "masks"),
         "intrinsics_npy": str(intr),
-        "baseline": float(baseline_default),
+        "baseline": baseline,
+        "sigma_rho": str(sigma_rho),
+        "u_scale": str(u_scale),
         "prefix": "mono",
     }
 

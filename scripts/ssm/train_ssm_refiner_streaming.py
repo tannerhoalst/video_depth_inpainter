@@ -636,6 +636,7 @@ def _evaluate_temporal_stability_mc(
                     chunk_len=chunk_len,
                     state_decay_interval=int(runtime_cfg.state_decay_interval),
                     state_reset_interval=int(runtime_cfg.state_reset_interval),
+                    keyframe_interval=int(runtime_cfg.keyframe_interval),
                 ):
                     chunk = _slice_batch_time(batch, chunk_start, chunk_end)
                     chunk_start_idx = start_idx + chunk_start
@@ -727,10 +728,16 @@ def _evaluate_temporal_stability_mc(
                         prev_depth = depth_gt[:, -1]
                         prev_pose = poses[:, -1]
 
-                    if (
+                    hit_reset = (
                         runtime_cfg.state_reset_interval > 0
                         and global_end % runtime_cfg.state_reset_interval == 0
-                    ):
+                    )
+                    hit_keyframe = (
+                        runtime_cfg.state_reset_on_keyframe
+                        and runtime_cfg.keyframe_interval > 0
+                        and global_end % runtime_cfg.keyframe_interval == 0
+                    )
+                    if hit_reset or hit_keyframe:
                         state = None
                     elif (
                         runtime_cfg.state_decay_interval > 0
@@ -999,6 +1006,7 @@ def _forward_streaming_train_chunks(
         chunk_len=chunk_len,
         state_decay_interval=state_decay_interval,
         state_reset_interval=state_reset_interval,
+        keyframe_interval=int(runtime_cfg.keyframe_interval),
     ):
         chunk = _slice_batch_time(batch, start, end)
         with autocast_ctx:
@@ -1028,11 +1036,16 @@ def _forward_streaming_train_chunks(
             delta_chunks.append(out.delta_rho_up)
 
         hit_reset = state_reset_interval > 0 and global_end % state_reset_interval == 0
+        hit_keyframe = (
+            runtime_cfg.state_reset_on_keyframe
+            and runtime_cfg.keyframe_interval > 0
+            and global_end % runtime_cfg.keyframe_interval == 0
+        )
         hit_decay = state_decay_interval > 0 and global_end % state_decay_interval == 0
-        should_detach = detach_state_between_chunks or hit_reset or hit_decay
+        should_detach = detach_state_between_chunks or hit_reset or hit_keyframe or hit_decay
         if should_detach:
             state = _detach_state(state)
-        if hit_reset:
+        if hit_reset or hit_keyframe:
             state = None
         elif hit_decay:
             decay_streaming_state(state, state_decay)

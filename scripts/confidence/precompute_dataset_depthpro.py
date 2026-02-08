@@ -126,12 +126,20 @@ def load_rgb_image(path: Path, device: torch.device) -> torch.Tensor:
     return arr.permute(2, 0, 1).contiguous()
 
 
-def find_matching_gt(stem: str, gt_dir: Path) -> Optional[Path]:
+def find_matching_gt(stem: str, gt_dir: Path, prefix: Optional[str] = None) -> Optional[Path]:
     exts: Sequence[str] = (".npy", ".npz", ".png")
-    for ext in exts:
-        cand = gt_dir / f"{stem}{ext}"
-        if cand.exists():
-            return cand
+    names: List[str] = [stem]
+    if prefix:
+        names.append(f"{prefix}_depth_{stem}")
+    dedup_names: List[str] = []
+    for name in names:
+        if name not in dedup_names:
+            dedup_names.append(name)
+    for name in dedup_names:
+        for ext in exts:
+            cand = gt_dir / f"{name}{ext}"
+            if cand.exists():
+                return cand
     return None
 
 
@@ -289,7 +297,7 @@ def process_dataset_dir(
         np.save(depth_dir / f"{prefix}_g_invdepth_{idx:06d}.npy", g_inv)
 
         if has_gt:
-            gt_path = find_matching_gt(rgb_path.stem, gt_dir)
+            gt_path = find_matching_gt(rgb_path.stem, gt_dir, prefix=prefix)
             if gt_path is None:
                 print(f"[warn] No GT depth for {rgb_path.name}; skipping mask.")
             else:

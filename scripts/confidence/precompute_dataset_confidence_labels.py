@@ -29,6 +29,8 @@ from PIL import Image
 from scipy import ndimage as ndi
 from tqdm import tqdm
 
+_DEPTH_EXTS: Tuple[str, ...] = (".npy", ".npz", ".png")
+
 
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Precompute confidence supervision labels.")
@@ -208,15 +210,23 @@ class ScalarReservoir:
 
 
 def _resolve_gt_depth_path(gt_depth_dir: Path, rgb_path: Path, idx: int, prefix: str) -> Path:
-    candidates = [
-        gt_depth_dir / rgb_path.with_suffix(".npy").name,
-        gt_depth_dir / f"{idx:06d}.npy",
-        gt_depth_dir / f"{prefix}_depth_{idx:06d}.npy",
+    stem = rgb_path.stem
+    base_names = [
+        stem,
+        f"{idx:06d}",
+        f"{prefix}_depth_{idx:06d}",
+        f"{prefix}_depth_{stem}",
     ]
+    dedup_names: List[str] = []
+    for name in base_names:
+        if name not in dedup_names:
+            dedup_names.append(name)
+    candidates = [gt_depth_dir / f"{name}{ext}" for name in dedup_names for ext in _DEPTH_EXTS]
     for cand in candidates:
         if cand.exists():
             return cand
-    return candidates[0]
+    tried = ", ".join(str(p.name) for p in candidates)
+    raise FileNotFoundError(f"Missing GT depth for frame {idx} in {gt_depth_dir}. Tried: {tried}")
 
 
 def _load_depth_pair(
@@ -230,8 +240,6 @@ def _load_depth_pair(
     if not depth_pro_path.exists():
         raise FileNotFoundError(f"Missing DepthPro depth: {depth_pro_path}")
     gt_depth_path = _resolve_gt_depth_path(gt_depth_dir, rgb_path, idx, prefix)
-    if not gt_depth_path.exists():
-        raise FileNotFoundError(f"Missing GT depth for frame {idx}: looked for {gt_depth_path}")
     depth_pro = load_depth(depth_pro_path)
     depth_gt = load_depth(gt_depth_path)
     return depth_pro, depth_gt
@@ -383,8 +391,12 @@ def compute_covis_targets(
     eps: float,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
     mask_bool = mask > 0.5
-    boundary = mask_bool ^ ndi.binary_erosion(mask_bool)
-    if depth is not None and depth_edge_quantile > 0:
+    has_mask_transition = bool(np.any(mask_bool) and np.any(~mask_bool))
+    if has_mask_transition:
+        boundary = mask_bool ^ ndi.binary_erosion(mask_bool)
+    else:
+        boundary = np.zeros_like(mask_bool, dtype=bool)
+    if depth is not None and depth_edge_quantile > 0 and has_mask_transition:
         boundary |= _depth_edge_mask(depth, m_gt, depth_edge_quantile, eps)
 
     if np.any(boundary):
@@ -620,10 +632,17 @@ def main() -> None:
     roots = [Path(r) for r in args.roots]
 
     for root in roots:
-        seq_dirs = [p for p in sorted(root.iterdir()) if p.is_dir()]
+        if not root.exists():
+            failures.append((str(root), f"Root not found: {root}"))
+            print(f"[error] Root not found: {root}")
+            continue
+        if (root / "image").is_dir():
+            seq_dirs = [root]
+        else:
+            seq_dirs = [p for p in sorted(root.iterdir()) if p.is_dir() and (p / "image").is_dir()]
         if not seq_dirs:
-            failures.append((str(root), f"No sequence dirs under {root}"))
-            print(f"[error] No sequence dirs under {root}")
+            failures.append((str(root), f"No sequence dirs with image/ under {root}"))
+            print(f"[error] No sequence dirs with image/ under {root}")
             continue
 
         seq_iter = tqdm(

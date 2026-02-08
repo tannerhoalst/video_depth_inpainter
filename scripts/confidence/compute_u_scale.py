@@ -103,16 +103,26 @@ def _iter_sequence_dirs(
 
 
 def _gt_path_for_frame(rgb_path: Path, gt_dir: Path, prefix: str, idx: int) -> Path:
-    gt_path = gt_dir / rgb_path.with_suffix(".npy").name
-    if gt_path.exists():
-        return gt_path
-    alt = gt_dir / f"{idx:06d}.npy"
-    if alt.exists():
-        return alt
-    pref = gt_dir / f"{prefix}_depth_{idx:06d}.npy"
-    if pref.exists():
-        return pref
-    raise FileNotFoundError(f"Missing GT depth for frame {idx}: looked for {gt_path}")
+    exts = (".npy", ".npz", ".png")
+    stems = [
+        rgb_path.stem,
+        f"{idx:06d}",
+        f"{prefix}_depth_{idx:06d}",
+        f"{prefix}_depth_{rgb_path.stem}",
+    ]
+    dedup_stems: List[str] = []
+    for stem in stems:
+        if stem not in dedup_stems:
+            dedup_stems.append(stem)
+    tried: List[Path] = []
+    for stem in dedup_stems:
+        for ext in exts:
+            cand = gt_dir / f"{stem}{ext}"
+            tried.append(cand)
+            if cand.exists():
+                return cand
+    tried_txt = ", ".join(str(p.name) for p in tried)
+    raise FileNotFoundError(f"Missing GT depth for frame {idx} in {gt_dir}. Tried: {tried_txt}")
 
 
 def _sample_values(

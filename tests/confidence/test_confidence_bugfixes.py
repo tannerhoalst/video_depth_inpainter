@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 import sys
 from pathlib import Path
 from types import ModuleType
@@ -266,3 +267,313 @@ def test_precompute_geometry_error_message_mentions_valid_modes(
 
     with pytest.raises(SystemExit, match="outputs are written to each sequence's geometry"):
         module.main()
+
+
+def test_label_gt_path_resolution_supports_png_and_npz(tmp_path: Path) -> None:
+    module = _load_script_module(
+        "scripts/confidence/precompute_dataset_confidence_labels.py",
+        "precompute_dataset_confidence_labels_script_for_tests",
+    )
+
+    gt_dir = tmp_path / "depth"
+    gt_dir.mkdir(parents=True, exist_ok=True)
+    rgb_path = tmp_path / "image" / "000000.png"
+    rgb_path.parent.mkdir(parents=True, exist_ok=True)
+    rgb_path.write_bytes(b"x")
+
+    gt_png = gt_dir / "000000.png"
+    gt_png.write_bytes(b"x")
+    resolved_png = module._resolve_gt_depth_path(gt_dir, rgb_path, 0, "mono")
+    assert resolved_png == gt_png
+
+    gt_png.unlink()
+    gt_npz = gt_dir / "mono_depth_000000.npz"
+    np.savez(gt_npz, depth=np.ones((2, 2), dtype=np.float32))
+    resolved_npz = module._resolve_gt_depth_path(gt_dir, rgb_path, 0, "mono")
+    assert resolved_npz == gt_npz
+
+
+def test_depthpro_gt_match_supports_prefixed_depth_names(tmp_path: Path) -> None:
+    depth_pro_mod = ModuleType("depth_pro")
+    depth_pro_mod.DepthPro = type("DepthPro", (), {})  # type: ignore[attr-defined]
+    module = _load_script_module(
+        "scripts/confidence/precompute_dataset_depthpro.py",
+        "precompute_dataset_depthpro_script_for_tests",
+        injected_modules={"depth_pro": depth_pro_mod},
+    )
+
+    gt_dir = tmp_path / "depth"
+    gt_dir.mkdir(parents=True, exist_ok=True)
+    prefixed = gt_dir / "mono_depth_000123.npy"
+    np.save(prefixed, np.ones((2, 2), dtype=np.float32))
+    matched = module.find_matching_gt("000123", gt_dir, prefix="mono")
+    assert matched == prefixed
+
+
+def test_covis_targets_do_not_inject_positive_mass_when_mask_is_all_zero() -> None:
+    module = _load_script_module(
+        "scripts/confidence/precompute_dataset_confidence_labels.py",
+        "precompute_dataset_confidence_labels_script_for_covis_tests",
+    )
+
+    h, w = 8, 8
+    mask = np.zeros((h, w), dtype=np.float32)
+    depth = np.ones((h, w), dtype=np.float32)
+    depth[:, w // 2 :] = 2.0
+    m_gt = np.ones((h, w), dtype=np.float32)
+    c_covis, b_covis, _ = module.compute_covis_targets(
+        mask=mask,
+        band_px=2.0,
+        smooth_eps=0.02,
+        depth=depth,
+        m_gt=m_gt,
+        depth_edge_quantile=0.9,
+        eps=1e-8,
+    )
+    assert float(c_covis.max()) == pytest.approx(0.0)
+    assert float(b_covis.max()) == pytest.approx(0.0)
+
+
+def test_geometry_root_mode_accepts_sequence_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    module = _load_script_module(
+        "scripts/confidence/precompute_dataset_geometry.py",
+        "precompute_dataset_geometry_script_for_root_tests",
+    )
+
+    seq = tmp_path / "seq"
+    (seq / "image").mkdir(parents=True, exist_ok=True)
+    (seq / "depth").mkdir(parents=True, exist_ok=True)
+    np.save(seq / "depth" / "000000.npy", np.ones((2, 2), dtype=np.float32))
+    np.save(seq / "K.npy", np.eye(3, dtype=np.float32))
+    np.save(seq / "poses.npy", np.repeat(np.eye(4, dtype=np.float32)[None], 1, axis=0))
+
+    calls: list[dict[str, object]] = []
+
+    def _fake_precompute_geometry(**kwargs: object) -> None:
+        calls.append(kwargs)
+
+    monkeypatch.setattr(module, "precompute_geometry", _fake_precompute_geometry)
+
+    args = ModuleType("args")
+    args.depth_dir = None
+    args.roots = [seq]
+    args.out_dir = None
+    args.poses_npz = None
+    args.poses_txt = None
+    args.poses_dir = None
+    args.intrinsics_npy = None
+    args.fx = None
+    args.fy = None
+    args.cx = None
+    args.cy = None
+    args.prefix = "mono"
+    args.occlusion_tol = 0.0
+    args.min_depth = 1e-4
+    monkeypatch.setattr(module, "parse_args", lambda: args)
+
+    module.main()
+    assert len(calls) == 1
+    assert Path(calls[0]["depth_dir"]) == seq / "depth"
+
+
+def test_labels_root_mode_accepts_sequence_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    module = _load_script_module(
+        "scripts/confidence/precompute_dataset_confidence_labels.py",
+        "precompute_dataset_confidence_labels_script_for_root_tests",
+    )
+
+    seq = tmp_path / "seq"
+    (seq / "image").mkdir(parents=True, exist_ok=True)
+    (seq / "depth").mkdir(parents=True, exist_ok=True)
+    (seq / "depthpro").mkdir(parents=True, exist_ok=True)
+    (seq / "geometry" / "masks").mkdir(parents=True, exist_ok=True)
+    (seq / "geometry" / "maps").mkdir(parents=True, exist_ok=True)
+    np.save(seq / "K.npy", np.eye(3, dtype=np.float32))
+
+    calls: list[dict[str, object]] = []
+
+    def _fake_precompute_labels(**kwargs: object) -> None:
+        calls.append(kwargs)
+
+    monkeypatch.setattr(module, "precompute_labels", _fake_precompute_labels)
+    monkeypatch.setattr(module, "load_intrinsics_file", lambda path: np.eye(3, dtype=np.float32))
+    monkeypatch.setattr(module, "load_baseline", lambda path, default: float(default))
+
+    args = ModuleType("args")
+    args.roots = [seq]
+    args.prefix = "mono"
+    args.baseline_default = 0.065
+    args.delta_u_tol = 1.5
+    args.lowres_factor = 1.0
+    args.strictness_scale = 1.0
+    args.eps = 1e-8
+    args.covis_band_px = -1.0
+    args.covis_smooth_eps = 0.02
+    args.covis_depth_edge_quantile = 0.9
+    args.u_scale = 1.0
+    args.u_scale_path = None
+    args.eu_clip_pct = None
+    args.eu_clip_max_samples = 1000
+    monkeypatch.setattr(module, "parse_args", lambda: args)
+
+    module.main()
+    assert len(calls) == 1
+    assert Path(calls[0]["rgb_dir"]) == seq / "image"
+    assert Path(calls[0]["out_dir"]) == seq / "confidence"
+
+
+def test_manifest_entry_uses_baseline_file_value(tmp_path: Path) -> None:
+    module = _load_script_module(
+        "scripts/confidence/build_confidence_manifest.py",
+        "build_confidence_manifest_script_for_tests",
+    )
+
+    seq = tmp_path / "seq"
+    (seq / "image").mkdir(parents=True, exist_ok=True)
+    (seq / "depthpro").mkdir(parents=True, exist_ok=True)
+    (seq / "confidence" / "labels").mkdir(parents=True, exist_ok=True)
+    (seq / "confidence" / "meta").mkdir(parents=True, exist_ok=True)
+    np.save(seq / "K.npy", np.eye(3, dtype=np.float32))
+    np.save(seq / "confidence" / "meta" / "mono_sigma_rho.npy", np.array([0.1], dtype=np.float32))
+    np.save(seq / "confidence" / "meta" / "mono_u_scale.npy", np.array([1.0], dtype=np.float32))
+    (seq / "baseline.txt").write_text("0.123\n")
+
+    entry = module._sequence_entry(seq, baseline_default=0.065, include_incomplete=False)
+    assert entry is not None
+    assert float(entry["baseline"]) == pytest.approx(0.123)
+    assert entry["sigma_rho"] == str(seq / "confidence" / "meta" / "mono_sigma_rho.npy")
+    assert entry["u_scale"] == str(seq / "confidence" / "meta" / "mono_u_scale.npy")
+
+
+def test_train_multi_dataset_falls_back_to_labels_meta_sigma_rho(tmp_path: Path) -> None:
+    module = _load_script_module(
+        "scripts/confidence/train_confidence_net.py",
+        "train_confidence_net_script_for_sigma_fallback_tests",
+    )
+
+    labels_dir = tmp_path / "confidence" / "labels"
+    labels_dir.mkdir(parents=True, exist_ok=True)
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text(
+        json.dumps(
+            {
+                "sequences": [
+                    {
+                        "dataset": "toy",
+                        "name": "seq",
+                        "rgb_dir": str(tmp_path / "image"),
+                        "depthpro_dir": str(tmp_path / "depthpro"),
+                        "labels_dir": str(labels_dir),
+                        "baseline": 0.065,
+                        "intrinsics": [320.0, 320.0, 320.0, 320.0],
+                        "prefix": "mono",
+                    }
+                ]
+            }
+        )
+    )
+
+    captured_cfgs: list[object] = []
+
+    class _DummyDataset:
+        def __init__(self, cfg: object) -> None:
+            captured_cfgs.append(cfg)
+
+        def __len__(self) -> int:
+            return 4
+
+        def __getitem__(self, idx: int) -> dict[str, int]:
+            return {"index": idx}
+
+    module.ConfidenceDataset = _DummyDataset  # type: ignore[attr-defined]
+
+    args = ModuleType("args")
+    args.manifest = manifest
+    args.augment = False
+    args.augment_config = None
+    args.u_scale = None
+    args.u_scale_path = None
+    args.rho_scale = 2.0
+    args.batch_size = 2
+    args.batches_per_epoch = 1
+    args.dataset_weights = None
+    args.seed = 0
+
+    module.create_multi_dataset_and_sampler(args)
+    assert len(captured_cfgs) == 1
+    cfg = captured_cfgs[0]
+    assert cfg.sigma_rho_path == labels_dir.parent / "meta" / "mono_sigma_rho.npy"
+    assert cfg.delta_u_tol is None
+
+
+@pytest.mark.parametrize(
+    ("script_path", "module_name"),
+    [
+        (
+            "scripts/confidence/calibrate_confidence_net.py",
+            "calibrate_confidence_net_script_for_sigma_fallback_tests",
+        ),
+        (
+            "scripts/confidence/eval_confidence_net.py",
+            "eval_confidence_net_script_for_sigma_fallback_tests",
+        ),
+    ],
+)
+def test_calib_eval_multi_dataset_falls_back_to_labels_meta_sigma_rho(
+    tmp_path: Path,
+    script_path: str,
+    module_name: str,
+) -> None:
+    module = _load_script_module(script_path, module_name)
+
+    labels_dir = tmp_path / "confidence" / "labels"
+    labels_dir.mkdir(parents=True, exist_ok=True)
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text(
+        json.dumps(
+            {
+                "sequences": [
+                    {
+                        "dataset": "toy",
+                        "name": "seq",
+                        "rgb_dir": str(tmp_path / "image"),
+                        "depthpro_dir": str(tmp_path / "depthpro"),
+                        "labels_dir": str(labels_dir),
+                        "baseline": 0.065,
+                        "intrinsics": [320.0, 320.0, 320.0, 320.0],
+                        "prefix": "mono",
+                    }
+                ]
+            }
+        )
+    )
+
+    captured_cfgs: list[object] = []
+
+    class _DummyDataset:
+        def __init__(self, cfg: object) -> None:
+            captured_cfgs.append(cfg)
+
+        def __len__(self) -> int:
+            return 4
+
+        def __getitem__(self, idx: int) -> dict[str, int]:
+            return {"index": idx}
+
+    module.ConfidenceDataset = _DummyDataset  # type: ignore[attr-defined]
+
+    args = ModuleType("args")
+    args.manifest = manifest
+    args.u_scale = None
+    args.u_scale_path = None
+    args.rho_scale = 2.0
+
+    module._create_multi_dataset(args)  # noqa: SLF001
+    assert len(captured_cfgs) == 1
+    cfg = captured_cfgs[0]
+    assert cfg.sigma_rho_path == labels_dir.parent / "meta" / "mono_sigma_rho.npy"
+    assert cfg.delta_u_tol is None

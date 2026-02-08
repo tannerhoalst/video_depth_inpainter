@@ -428,10 +428,17 @@ def main() -> None:
     roots = [Path(r) for r in args.roots]
 
     for root in roots:
-        seq_dirs = [p for p in sorted(root.iterdir()) if p.is_dir()]
+        if not root.exists():
+            failures.append((str(root), f"Root not found: {root}"))
+            print(f"[error] Root not found: {root}")
+            continue
+        if (root / "image").is_dir():
+            seq_dirs = [root]
+        else:
+            seq_dirs = [p for p in sorted(root.iterdir()) if p.is_dir() and (p / "image").is_dir()]
         if not seq_dirs:
-            failures.append((str(root), f"No sequence dirs under {root}"))
-            print(f"[error] No sequence dirs under {root}")
+            failures.append((str(root), f"No sequence dirs with image/ under {root}"))
+            print(f"[error] No sequence dirs with image/ under {root}")
             continue
 
         seq_iter = tqdm(
