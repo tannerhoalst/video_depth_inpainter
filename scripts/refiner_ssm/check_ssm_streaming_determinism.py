@@ -26,7 +26,7 @@ def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Check streaming vs full-sequence determinism.")
     p.add_argument("--seq-dir", type=Path, required=True)
     p.add_argument("--checkpoint", type=Path, required=True)
-    p.add_argument("--device", type=str, default="cuda" if torch.cuda.is_available() else "cpu")
+    p.add_argument("--device", type=str, default="cuda")
     p.add_argument("--confidence-subdir", default="pred")
     p.add_argument(
         "--use-precomputed-ssm",
@@ -69,6 +69,18 @@ def parse_args() -> argparse.Namespace:
         help="Directory to write determinism.json when --out is not set.",
     )
     return p.parse_args()
+
+
+def _resolve_cuda_device(device_arg: str) -> torch.device:
+    device = torch.device(device_arg)
+    if device.type != "cuda":
+        raise SystemExit(
+            "SSM determinism checks require CUDA for production performance. "
+            f"Got --device={device_arg!r}."
+        )
+    if not torch.cuda.is_available():
+        raise SystemExit("CUDA is required but not available in this environment.")
+    return device
 
 
 def _load_batch(
@@ -161,7 +173,7 @@ def _model_config_from_checkpoint(ckpt: dict) -> SSMRefinerConfig:
 
 def main() -> None:
     args = parse_args()
-    device = torch.device(args.device)
+    device = _resolve_cuda_device(args.device)
 
     ckpt = _safe_load_checkpoint(args.checkpoint)
     model_cfg = _model_config_from_checkpoint(ckpt)

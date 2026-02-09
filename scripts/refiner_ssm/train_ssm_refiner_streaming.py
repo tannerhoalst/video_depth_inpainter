@@ -66,7 +66,7 @@ _DEFAULTS = {
     "amp": False,
     "amp_dtype": "bf16",
     "save_dir": Path("checkpoints/refiner_ssm"),
-    "device": "cuda" if torch.cuda.is_available() else "cpu",
+    "device": "cuda",
     "no_checkpoint_temporal": False,
     "low_res_factor": _MODEL_DEFAULTS.low_res_factor,
     "c_final_floor": _MODEL_DEFAULTS.c_final_floor,
@@ -168,6 +168,18 @@ def _parse_epoch(pattern: re.Pattern[str], name: str) -> Optional[int]:
     if not match:
         return None
     return int(match.group(1))
+
+
+def _resolve_cuda_device(device_arg: str) -> torch.device:
+    device = torch.device(device_arg)
+    if device.type != "cuda":
+        raise SystemExit(
+            "SSM refiner training requires CUDA for production performance. "
+            f"Got --device={device_arg!r}."
+        )
+    if not torch.cuda.is_available():
+        raise SystemExit("CUDA is required but not available in this environment.")
+    return device
 
 
 def _find_latest_checkpoint(save_dir: Path) -> Optional[Path]:
@@ -1646,7 +1658,7 @@ def main() -> None:
     torch.manual_seed(args.seed)
     if torch.cuda.is_available():
         torch.cuda.manual_seed_all(args.seed)
-    device = torch.device(args.device)
+    device = _resolve_cuda_device(args.device)
 
     sequences = _build_sequences(args)
     val_sequences: List[SSMSequence] = []

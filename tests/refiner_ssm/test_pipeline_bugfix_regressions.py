@@ -278,6 +278,11 @@ def test_train_raises_when_val_manifest_path_is_missing(
         "_build_sequences",
         lambda _args: [SimpleNamespace(name="seq0")],
     )
+    monkeypatch.setattr(
+        _TRAIN_SCRIPT,
+        "_resolve_cuda_device",
+        lambda _device_arg: torch.device("cpu"),
+    )
 
     with pytest.raises(SystemExit, match="Validation manifest not found"):
         _TRAIN_SCRIPT.main()

@@ -85,7 +85,7 @@ def create_model_and_transforms(
     Args:
     ----
         config: The configuration for the DPT model architecture.
-        device: Torch device to load the model onto. If None, pick CUDA when available.
+        device: Torch device to load the model onto. If None, default to CUDA.
         precision: Optional model parameter precision. If None, keep weights in FP32.
         autocast_dtype: Optional dtype for autocast during inference (default: BF16 on CUDA).
         enable_flash_attention: Toggle fused/scaled-dot-product attention where available.
@@ -98,9 +98,16 @@ def create_model_and_transforms(
 
     """
     if device is None:
-        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        device = torch.device("cuda")
     elif isinstance(device, str):
         device = torch.device(device)
+    if device.type != "cuda":
+        raise RuntimeError(
+            "DepthPro production runtime requires CUDA execution. "
+            f"Got device={device.type!r}."
+        )
+    if not torch.cuda.is_available():
+        raise RuntimeError("CUDA is required but not available in this environment.")
 
     if autocast_dtype is None:
         autocast_dtype = torch.bfloat16 if device.type == "cuda" else torch.float32

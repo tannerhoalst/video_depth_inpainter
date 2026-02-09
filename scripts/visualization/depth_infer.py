@@ -67,11 +67,17 @@ def main() -> None:
     image_path = args.image
     out_path = args.out or image_path.with_suffix(".depth.npy")
 
-    device = (
-        torch.device("cuda")
-        if args.device == "auto" and torch.cuda.is_available()
-        else torch.device(args.device)
-    )
+    if args.device == "auto":
+        device = torch.device("cuda")
+    else:
+        device = torch.device(args.device)
+    if device.type != "cuda":
+        raise SystemExit(
+            "DepthPro inference CLI requires CUDA for production performance. "
+            f"Got --device={args.device!r}."
+        )
+    if not torch.cuda.is_available():
+        raise SystemExit("CUDA is required but not available in this environment.")
 
     prec_map = {
         "float32": torch.float32,

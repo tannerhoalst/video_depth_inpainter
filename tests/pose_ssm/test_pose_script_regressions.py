@@ -104,6 +104,11 @@ def test_train_script_writes_strict_checkpoint_contract(tmp_path: Path, monkeypa
     manifest = tmp_path / "pose_manifest.json"
     _write_pose_manifest(manifest, seq_entry)
     monkeypatch.setattr(train_mod, "MambaRGBDPose", _DummyPoseModel)
+    monkeypatch.setattr(
+        train_mod,
+        "_resolve_cuda_device",
+        lambda _device_arg: torch.device("cpu"),
+    )
 
     save_dir = tmp_path / "ckpts"
     monkeypatch.setattr(
@@ -160,6 +165,11 @@ def test_precompute_script_emits_pose_artifacts(tmp_path: Path, monkeypatch) -> 
         "_load_pose_model",
         lambda _path, _device: _DummyPoseModel().to(_device).eval(),
     )
+    monkeypatch.setattr(
+        precompute_mod,
+        "_resolve_cuda_device",
+        lambda _device_arg: torch.device("cpu"),
+    )
 
     monkeypatch.setattr(
         sys,
@@ -199,6 +209,11 @@ def test_eval_script_writes_expected_metrics_schema(tmp_path: Path, monkeypatch)
         eval_mod,
         "_load_model",
         lambda _path, _device: _DummyPoseModel().to(_device).eval(),
+    )
+    monkeypatch.setattr(
+        eval_mod,
+        "_resolve_cuda_device",
+        lambda _device_arg: torch.device("cpu"),
     )
     out_path = tmp_path / "eval_pose_ssm.json"
 

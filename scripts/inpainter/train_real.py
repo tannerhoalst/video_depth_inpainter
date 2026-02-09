@@ -170,7 +170,9 @@ def main() -> None:
     if args.seed is not None:
         _set_seed(args.seed)
 
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    if not torch.cuda.is_available():
+        raise SystemExit("Real inpainter training requires CUDA for production performance.")
+    device = torch.device("cuda")
     seqs = _build_sequences(args)
     loader = _build_dataloader(seqs, args)
 

@@ -60,7 +60,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--checkpoint", type=Path, required=True)
     p.add_argument("--manifest", type=Path, help="JSON manifest with sequences.")
     p.add_argument("--seq-dirs", type=Path, nargs="*", help="Sequence directories.")
-    p.add_argument("--device", type=str, default="cuda" if torch.cuda.is_available() else "cpu")
+    p.add_argument("--device", type=str, default="cuda")
     p.add_argument("--confidence-subdir", default="pred")
     p.add_argument("--confidence-prefix", default="mono")
     p.add_argument("--use-precomputed-ssm", action="store_true")
@@ -97,6 +97,18 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--skip-train-infer", action="store_true")
     p.add_argument("--benchmark-all", action="store_true")
     return p.parse_args()
+
+
+def _resolve_cuda_device(device_arg: str) -> torch.device:
+    device = torch.device(device_arg)
+    if device.type != "cuda":
+        raise SystemExit(
+            "SSM benchmarks require CUDA for production performance. "
+            f"Got --device={device_arg!r}."
+        )
+    if not torch.cuda.is_available():
+        raise SystemExit("CUDA is required but not available in this environment.")
+    return device
 
 
 def _load_manifest(path: Path) -> List[Dict[str, str]]:
@@ -410,7 +422,7 @@ def _maybe_plot_series(
 
 def main() -> None:
     args = parse_args()
-    device = torch.device(args.device)
+    device = _resolve_cuda_device(args.device)
     output_dir = args.output_dir
     output_dir.mkdir(parents=True, exist_ok=True)
 

@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Dict, List
 
 import numpy as np
+import torch
 
 
 def _parse_csv_list(value: str) -> List[str]:
@@ -132,7 +133,7 @@ def parse_args() -> argparse.Namespace:
         "--modality", type=str, default="image,depth", help="Comma-separated modalities."
     )
     p.add_argument("--num-workers", type=int, default=4)
-    p.add_argument("--device", type=str, default="cpu")
+    p.add_argument("--device", type=str, default="cuda")
 
     p.add_argument("--model-json", type=Path, help="JSON list of camera model dicts.")
     p.add_argument(
@@ -159,6 +160,13 @@ def parse_args() -> argparse.Namespace:
 def main() -> None:
     args = parse_args()
     args.root.mkdir(parents=True, exist_ok=True)
+    if str(args.device).lower() != "cuda":
+        raise SystemExit(
+            "TartanAir customize requires CUDA for production performance. "
+            f"Got --device={args.device!r}."
+        )
+    if not torch.cuda.is_available():
+        raise SystemExit("CUDA is required but not available in this environment.")
 
     try:
         import tartanair as ta  # type: ignore

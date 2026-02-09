@@ -396,7 +396,7 @@ def parse_args() -> argparse.Namespace:
         default="calibrations/confidence.json",
         help="Calibration JSON (set to empty to disable).",
     )
-    p.add_argument("--device", type=str, default="cuda" if torch.cuda.is_available() else "cpu")
+    p.add_argument("--device", type=str, default="cuda")
     p.add_argument(
         "--precision",
         default="auto",
@@ -425,11 +425,23 @@ def parse_args() -> argparse.Namespace:
     return p.parse_args()
 
 
+def _resolve_cuda_device(device_arg: str) -> torch.device:
+    device = torch.device(device_arg)
+    if device.type != "cuda":
+        raise SystemExit(
+            "Confidence precompute requires CUDA for production performance. "
+            f"Got --device={device_arg!r}."
+        )
+    if not torch.cuda.is_available():
+        raise SystemExit("CUDA is required but not available in this environment.")
+    return device
+
+
 def main() -> None:
     args = parse_args()
     if args.manifest is not None and args.out_dir is not None:
         raise SystemExit("--out-dir cannot be used with --manifest.")
-    device = torch.device(args.device)
+    device = _resolve_cuda_device(args.device)
     prec_map = {
         "float32": torch.float32,
         "bfloat16": torch.bfloat16,

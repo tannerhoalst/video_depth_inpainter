@@ -104,7 +104,9 @@ def _load_ssm_model(checkpoint: Path, device: torch.device) -> SSMRefiner:
 def _run_ssm(seq_dir: Path, args: argparse.Namespace) -> None:
     if args.ssm_checkpoint is None:
         raise SystemExit("--run-ssm requires --ssm-checkpoint")
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    if not torch.cuda.is_available():
+        raise SystemExit("SSM preprocessing requires CUDA for production performance.")
+    device = torch.device("cuda")
     model = _load_ssm_model(args.ssm_checkpoint, device)
 
     seq = SSMSequence(

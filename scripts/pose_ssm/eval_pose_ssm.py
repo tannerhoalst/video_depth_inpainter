@@ -20,9 +20,21 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--ckpt", type=Path, required=True)
     p.add_argument("--batch-size", type=int, default=16)
     p.add_argument("--num-workers", type=int, default=4)
-    p.add_argument("--device", type=str, default="cuda" if torch.cuda.is_available() else "cpu")
+    p.add_argument("--device", type=str, default="cuda")
     p.add_argument("--out", type=Path, default=Path("reports/pose_ssm/eval_pose_ssm.json"))
     return p.parse_args()
+
+
+def _resolve_cuda_device(device_arg: str) -> torch.device:
+    device = torch.device(device_arg)
+    if device.type != "cuda":
+        raise SystemExit(
+            "PoseSSM evaluation requires CUDA for production performance. "
+            f"Got --device={device_arg!r}."
+        )
+    if not torch.cuda.is_available():
+        raise SystemExit("CUDA is required but not available in this environment.")
+    return device
 
 
 def _load_model(path: Path, device: torch.device) -> MambaRGBDPose:
@@ -42,7 +54,7 @@ def _load_model(path: Path, device: torch.device) -> MambaRGBDPose:
 
 def main() -> None:
     args = parse_args()
-    device = torch.device(args.device)
+    device = _resolve_cuda_device(args.device)
 
     ds = PosePairDataset(PosePairDatasetConfig(manifest=args.manifest, require_warp_teacher=False))
     loader = torch.utils.data.DataLoader(

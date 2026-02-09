@@ -602,6 +602,18 @@ class PerSequenceMetricEntry(TypedDict):
     pixels: int
 
 
+def _resolve_cuda_device(device_arg: str) -> torch.device:
+    device = torch.device(device_arg)
+    if device.type != "cuda":
+        raise SystemExit(
+            "Confidence evaluation requires CUDA for production performance. "
+            f"Got --device={device_arg!r}."
+        )
+    if not torch.cuda.is_available():
+        raise SystemExit("CUDA is required but not available in this environment.")
+    return device
+
+
 def main() -> None:
     args = parse_args()
     if args.ckpt is None:
@@ -614,7 +626,7 @@ def main() -> None:
             f"Checkpoint not found: {ckpt_path}. "
             "Checkpoints are saved with 0-based epoch indices (epoch000..epochNNN)."
         )
-    device = torch.device(args.device if torch.cuda.is_available() else "cpu")
+    device = _resolve_cuda_device(args.device)
     dtype_map = {"fp32": torch.float32, "bf16": torch.bfloat16, "fp16": torch.float16}
     amp_dtype = dtype_map[args.precision]
 

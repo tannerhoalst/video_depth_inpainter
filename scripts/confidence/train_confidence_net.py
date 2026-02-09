@@ -506,9 +506,21 @@ def create_multi_dataset_and_sampler(
     return multi_ds, sampler
 
 
+def _resolve_cuda_device(device_arg: str) -> torch.device:
+    device = torch.device(device_arg)
+    if device.type != "cuda":
+        raise SystemExit(
+            "Confidence training requires CUDA for production performance. "
+            f"Got --device={device_arg!r}."
+        )
+    if not torch.cuda.is_available():
+        raise SystemExit("CUDA is required but not available in this environment.")
+    return device
+
+
 def main() -> None:
     args = parse_args()
-    device = torch.device(args.device if torch.cuda.is_available() else "cpu")
+    device = _resolve_cuda_device(args.device)
     if args.prior_anneal_epochs is None:
         args.prior_anneal_epochs = int(args.epochs)
 

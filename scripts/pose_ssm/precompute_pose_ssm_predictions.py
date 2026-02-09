@@ -33,12 +33,24 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--manifest", type=Path, required=True)
     p.add_argument("--ckpt", type=Path, required=True)
     p.add_argument("--out-subdir", type=str, default="pred")
-    p.add_argument("--device", type=str, default="cuda" if torch.cuda.is_available() else "cpu")
+    p.add_argument("--device", type=str, default="cuda")
     p.add_argument("--precision", choices=["auto", "fp32", "bf16", "fp16"], default="auto")
     p.add_argument("--max-frames", type=int, default=0)
     p.add_argument("--occlusion-tol", type=float, default=0.01)
     p.add_argument("--min-depth", type=float, default=1e-4)
     return p.parse_args()
+
+
+def _resolve_cuda_device(device_arg: str) -> torch.device:
+    device = torch.device(device_arg)
+    if device.type != "cuda":
+        raise SystemExit(
+            "PoseSSM precompute requires CUDA for production performance. "
+            f"Got --device={device_arg!r}."
+        )
+    if not torch.cuda.is_available():
+        raise SystemExit("CUDA is required but not available in this environment.")
+    return device
 
 
 def _load_pose_model(ckpt_path: Path, device: torch.device) -> MambaRGBDPose:
@@ -139,7 +151,7 @@ def _process_sequence(
 
 def main() -> None:
     args = parse_args()
-    device = torch.device(args.device)
+    device = _resolve_cuda_device(args.device)
     _ = args.precision  # reserved for parity with other precompute scripts
 
     sequences = load_pose_manifest(args.manifest)

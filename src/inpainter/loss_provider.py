@@ -20,8 +20,10 @@ class DepthProLossProvider(nn.Module):
     def __init__(self, cfg: DepthProLossConfig) -> None:
         super().__init__()
         self.cfg = cfg
+        if not torch.cuda.is_available():
+            raise RuntimeError("DepthProLossProvider requires CUDA for production execution.")
         model, _ = create_model_and_transforms(
-            device=torch.device("cuda" if torch.cuda.is_available() else "cpu"),
+            device=torch.device("cuda"),
             precision=cfg.precision,
             autocast_dtype=cfg.autocast_dtype,
             channels_last=cfg.channels_last,

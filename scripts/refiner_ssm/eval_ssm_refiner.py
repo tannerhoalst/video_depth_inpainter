@@ -51,7 +51,7 @@ from refiner_ssm import (
 _DEFAULTS = {
     "manifest": None,
     "checkpoint": None,
-    "device": "cuda" if torch.cuda.is_available() else "cpu",
+    "device": "cuda",
     "confidence_subdir": "pred",
     "confidence_prefix": "mono",
     "covis_sharp_beta": 0.5,
@@ -111,6 +111,18 @@ def _merge_strict_defaults(overrides: Dict[str, Any]) -> Dict[str, Any]:
     merged = dict(_DEFAULTS)
     merged.update(overrides)
     return merged
+
+
+def _resolve_cuda_device(device_arg: str) -> torch.device:
+    device = torch.device(device_arg)
+    if device.type != "cuda":
+        raise SystemExit(
+            "SSM refiner evaluation requires CUDA for production performance. "
+            f"Got --device={device_arg!r}."
+        )
+    if not torch.cuda.is_available():
+        raise SystemExit("CUDA is required but not available in this environment.")
+    return device
 
 
 def parse_args() -> argparse.Namespace:
@@ -1334,7 +1346,7 @@ def main() -> None:
         if len(preview) != 1:
             raise SystemExit("--curves-out requires a manifest with exactly one sequence.")
 
-    device = torch.device(args.device)
+    device = _resolve_cuda_device(args.device)
     ckpt = _safe_load_checkpoint(args.checkpoint)
     model_cfg = _model_config_from_checkpoint(
         ckpt,

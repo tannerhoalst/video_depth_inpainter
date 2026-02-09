@@ -22,12 +22,9 @@ LOGGER = logging.getLogger(__name__)
 
 def get_torch_device() -> torch.device:
     """Get the Torch device."""
-    device = torch.device("cpu")
-    if torch.cuda.is_available():
-        device = torch.device("cuda:0")
-    elif torch.backends.mps.is_available():
-        device = torch.device("mps")
-    return device
+    if not torch.cuda.is_available():
+        raise RuntimeError("DepthPro CLI requires CUDA for production execution.")
+    return torch.device("cuda:0")
 
 
 def run(args):

@@ -43,15 +43,14 @@ def test_compute_r_warp_hat_shape_and_non_negative() -> None:
     assert torch.all(r_warp_hat >= 0)
 
 
-def test_pose_model_output_shape() -> None:
+def test_pose_model_fails_fast_without_cuda() -> None:
     model = MambaRGBDPose(MambaRGBDPoseConfig(d_model=32, d_state=8, d_conv=4, expand=2))
     rgb_prev = torch.rand((2, 3, 32, 32), dtype=torch.float32)
     rgb_curr = torch.rand((2, 3, 32, 32), dtype=torch.float32)
     inv_prev = torch.rand((2, 1, 32, 32), dtype=torch.float32)
     inv_curr = torch.rand((2, 1, 32, 32), dtype=torch.float32)
-    out = model(rgb_prev, inv_prev, rgb_curr, inv_curr)
-    assert tuple(out.shape) == (2, 6)
-    assert torch.isfinite(out).all()
+    with pytest.raises(RuntimeError, match="requires CUDA execution"):
+        _ = model(rgb_prev, inv_prev, rgb_curr, inv_curr)
 
 
 def test_pose_model_output_shape_cuda() -> None:

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import warnings
 from dataclasses import dataclass
 
 import torch
@@ -28,8 +27,6 @@ class MambaRGBDPose(nn.Module):
         super().__init__()
         self.cfg = cfg or MambaRGBDPoseConfig()
         cfg = self.cfg
-        self._cpu_mamba_supported: bool | None = None
-        self._cpu_fallback_warned = False
 
         in_ch = 8 + (2 if cfg.use_coord_channels else 0)
         self.encoder = nn.Sequential(
@@ -71,31 +68,6 @@ class MambaRGBDPose(nn.Module):
         grid = torch.stack([xx, yy], dim=0).unsqueeze(0)
         return grid.expand(batch, -1, -1, -1)
 
-    def _apply_pose_mamba(self, seq: torch.Tensor) -> torch.Tensor:
-        """Run Mamba when supported; fall back gracefully on non-CUDA kernels."""
-        if seq.device.type == "cuda":
-            return self.pose_mamba(seq)
-        if self._cpu_mamba_supported is False:
-            return seq
-        try:
-            out = self.pose_mamba(seq)
-        except RuntimeError as exc:
-            msg = str(exc)
-            if "x.is_cuda" not in msg:
-                raise
-            self._cpu_mamba_supported = False
-            if not self._cpu_fallback_warned:
-                warnings.warn(
-                    "pose_ssm Mamba CUDA kernels are unavailable on this device; "
-                    "falling back to identity sequence mixer.",
-                    RuntimeWarning,
-                    stacklevel=2,
-                )
-                self._cpu_fallback_warned = True
-            return seq
-        self._cpu_mamba_supported = True
-        return out
-
     def forward(
         self,
         rgb_prev: torch.Tensor,
@@ -103,6 +75,12 @@ class MambaRGBDPose(nn.Module):
         rgb_curr: torch.Tensor,
         invdepth_curr: torch.Tensor,
     ) -> torch.Tensor:
+        if rgb_prev.device.type != "cuda":
+            raise RuntimeError(
+                "MambaRGBDPose requires CUDA execution; got "
+                f"device={rgb_prev.device.type!r}. "
+                "Set --device cuda and ensure CUDA Mamba kernels are available."
+            )
         if rgb_prev.dim() != 4 or rgb_prev.shape[1] != 3:
             raise ValueError(f"rgb_prev must be (B,3,H,W), got {tuple(rgb_prev.shape)}.")
         if rgb_curr.shape != rgb_prev.shape:
@@ -136,7 +114,7 @@ class MambaRGBDPose(nn.Module):
 
         feat = self.encoder(x).flatten(1)  # (B, d_model)
         seq = feat.unsqueeze(1)  # (B, 1, d_model)
-        seq_out = self._apply_pose_mamba(seq)
+        seq_out = self.pose_mamba(seq)
         return self.head(seq_out[:, -1, :])  # (B, 6)
 
 

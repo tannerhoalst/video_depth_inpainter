@@ -618,9 +618,14 @@ def main() -> None:
     output_dir = args.output_dir
     output_dir.mkdir(parents=True, exist_ok=True)
 
-    device = torch.device(
-        args.device if args.device == "cpu" or torch.cuda.is_available() else "cpu"
-    )
+    device = torch.device(args.device)
+    if device.type != "cuda":
+        raise SystemExit(
+            "warp_video requires CUDA for production performance. "
+            f"Got --device={args.device!r}."
+        )
+    if not torch.cuda.is_available():
+        raise SystemExit("CUDA is required but not available in this environment.")
 
     if bool(args.right_video) == bool(args.left_video):
         raise ValueError("Specify exactly one of --right-video or --left-video.")
