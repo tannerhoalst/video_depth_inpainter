@@ -10,6 +10,12 @@ from torch import nn
 from torch.nn import functional as F
 from torch.utils import checkpoint as ckpt
 
+from .confidence_contract import (
+    compute_c_final,
+    require_non_negative,
+    require_positive_scale,
+    require_prob_map,
+)
 from .config import SSMRefinerConfig
 from .guided_upsample import (
     BilinearUpsampler,
@@ -537,13 +543,12 @@ class SSMRefiner(nn.Module):
         rho_source = inputs.rho_pro
         if rho_source.dim() == 5:
             rho_source = rho_source[:, :, 0]
-        conf_depth_full = self._ensure_5d(inputs.conf_depth, name="conf_depth")
-        conf_covis_sharp_full = self._ensure_5d(inputs.conf_covis_sharp, name="conf_covis_sharp")
-        c_final = torch.clamp(conf_depth_full * conf_covis_sharp_full, 0.0, 1.0)
-        if self.config.c_final_floor > 0.0:
-            c_floor = max(0.0, min(1.0, float(self.config.c_final_floor)))
-            c_final = torch.clamp(c_final, min=c_floor, max=1.0)
-        rho_final = rho_source + (1.0 - c_final[:, :, 0]) * delta_up[:, :, 0]
+        c_final = compute_c_final(
+            inputs.conf_depth,
+            inputs.conf_covis_sharp,
+            floor=float(self.config.c_final_floor),
+        )
+        rho_final = rho_source + (1.0 - c_final) * delta_up[:, :, 0]
 
         output = SSMRefinerOutput(
             rho_final=rho_final,
@@ -573,6 +578,11 @@ class SSMRefiner(nn.Module):
         )
         err_u = self._ensure_5d(inputs.err_u, name="err_u")
         f_flicker = self._ensure_5d(inputs.f_flicker, name="f_flicker")
+        require_prob_map("conf_depth", conf_depth[:, :, 0])
+        require_prob_map("conf_covis_sharp", conf_covis_sharp[:, :, 0])
+        if b_covis is not None:
+            require_prob_map("b_covis", b_covis[:, :, 0])
+        require_non_negative("err_u", err_u[:, :, 0])
 
         bsz, time, _, height, width = rho_pro.shape
         height_low = max(1, math.ceil(height / self.config.low_res_factor))
@@ -597,6 +607,7 @@ class SSMRefiner(nn.Module):
             scale = scale.view(-1, 1, 1, 1, 1)
         elif scale.dim() == 2 and scale.shape[1] == 1:
             scale = scale.view(-1, 1, 1, 1, 1)
+        require_positive_scale("u_scale", scale)
         err_u_low = torch.clamp(err_u_low / (scale + 1e-8), 0.0, 1.0)
         f_flicker_low = self._normalize_clip(f_flicker_low, self.config.flicker_clip)
 

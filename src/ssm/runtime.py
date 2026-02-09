@@ -7,6 +7,7 @@ from typing import Any, Optional, Sequence, Tuple
 import torch
 from torch import Tensor
 
+from .confidence_contract import compute_c_final, require_prob_map
 from .model import SSMInputs
 from .streaming_common import (
     apply_keyframe_anchoring,
@@ -98,11 +99,11 @@ def _compute_c_final_from_inputs(model: Any, inputs: SSMInputs, time: int) -> Te
     conf_covis_sharp = _resolve_conf_covis_sharp_for_gating(inputs)
     _validate_time_axis("conf_depth", conf_depth, time)
     _validate_time_axis("conf_covis_sharp", conf_covis_sharp, time)
-    c_final = torch.clamp(conf_depth * conf_covis_sharp, 0.0, 1.0)
-    if model.config.c_final_floor > 0.0:
-        c_floor = max(0.0, min(1.0, float(model.config.c_final_floor)))
-        c_final = torch.clamp(c_final, min=c_floor, max=1.0)
-    return c_final
+    return compute_c_final(
+        conf_depth,
+        conf_covis_sharp,
+        floor=float(model.config.c_final_floor),
+    )
 
 
 def _resolve_luma_for_scene_cut(inputs: SSMInputs) -> Optional[Tensor]:
@@ -156,12 +157,12 @@ def refine_sequence_streaming(
         else:
             c_final = _flatten_temporal_input("c_final", c_final)
             _validate_time_axis("c_final", c_final, time)
-            c_final = torch.clamp(c_final, 0.0, 1.0)
+            require_prob_map("c_final", c_final)
             max_abs = float((c_final - c_final_expected).abs().max().item())
             if max_abs > 1e-5:
                 raise ValueError(
                     "Provided c_final does not match conf_depth*conf_covis_sharp "
-                    f"after runtime clamps (max_abs_diff={max_abs:.3e})."
+                    f"(max_abs_diff={max_abs:.3e})."
                 )
             c_final = c_final_expected
 

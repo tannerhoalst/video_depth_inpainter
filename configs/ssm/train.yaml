@@ -25,10 +25,6 @@ resume: false
 seed: 0
 confidence_subdir: pred
 confidence_prefix: mono
-# Runtime calibration is intentionally forbidden for `pred`.
-# Regenerate confidence/pred offline with the desired calibration instead.
-confidence_calibration: null
-calibrate_pred_eu: false
 covis_sharp_beta: 0.2
 prefer_precomputed_covis_sharp: false
 # stride/low_res_factor: default 4 to match confidence low-res pack

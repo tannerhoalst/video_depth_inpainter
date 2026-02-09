@@ -16,6 +16,7 @@ import torch
 from torch.nn import functional as F
 from ssm.checkpoint_io import safe_load_checkpoint
 from ssm.config_io import load_config
+from ssm.confidence_contract import validate_c_final_floor
 from ssm.corruption import SSMCorruptionConfig
 from ssm.geometry import forward_warp, relative_transform
 from ssm.losses import compute_supervised_losses, loss_edge_static, loss_flicker_mc, loss_temp
@@ -30,6 +31,7 @@ from ssm.streaming_common import (
 from ssm.training import (
     _detach_state,
     build_inputs_from_batch,
+    compute_c_final_for_gating,
     resolve_conf_covis_sharp_for_gating,
 )
 from torch.utils.data import ConcatDataset, DataLoader
@@ -64,8 +66,6 @@ _DEFAULTS = {
     "c_final_floor_max_clamp_fraction": 0.5,
     "confidence_subdir": "pred",
     "confidence_prefix": "mono",
-    "confidence_calibration": None,
-    "calibrate_pred_eu": False,
     "covis_sharp_beta": 0.5,
     "prefer_precomputed_covis_sharp": False,
     "use_precomputed_ssm": True,
@@ -147,10 +147,6 @@ def parse_args() -> argparse.Namespace:
         cfg["save_dir"] = Path(cfg["save_dir"])
     if cfg.get("resume_checkpoint") is not None:
         cfg["resume_checkpoint"] = Path(cfg["resume_checkpoint"])
-    if cfg.get("confidence_calibration") is not None and str(cfg["confidence_calibration"]) != "":
-        cfg["confidence_calibration"] = Path(cfg["confidence_calibration"])
-    elif cfg.get("confidence_calibration") in {"", None}:
-        cfg["confidence_calibration"] = None
     return argparse.Namespace(**cfg)
 
 
@@ -319,8 +315,6 @@ def _make_streaming_cfg(
         include_depth_gt=True,
         confidence_subdir=args.confidence_subdir,
         confidence_prefix=args.confidence_prefix,
-        confidence_calibration=args.confidence_calibration,
-        calibrate_pred_eu=bool(args.calibrate_pred_eu),
         covis_sharp_beta=float(args.covis_sharp_beta),
         prefer_precomputed_covis_sharp=bool(args.prefer_precomputed_covis_sharp),
         use_precomputed_ssm=args.use_precomputed_ssm,
@@ -472,11 +466,11 @@ def _build_c_final(
     *,
     floor: float,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
-    c_pre = torch.clamp(conf_depth * conf_covis_sharp, 0.0, 1.0)
-    if floor <= 0.0:
+    c_pre = compute_c_final_for_gating(conf_depth, conf_covis_sharp, floor=0.0)
+    floor = validate_c_final_floor(floor)
+    if floor == 0.0:
         return c_pre, c_pre
-    c_floor = max(0.0, min(1.0, float(floor)))
-    c_post = torch.clamp(c_pre, min=c_floor, max=1.0)
+    c_post = torch.clamp(c_pre, min=floor, max=1.0)
     return c_pre, c_post
 
 
@@ -772,16 +766,11 @@ def _evaluate_temporal_stability_mc(
                         rho_pro = rho_pro[:, :, 0]
 
                     if runtime_cfg.keyframe_interval > 0:
-                        c_final = torch.clamp(
-                            chunk["conf_depth"] * resolve_conf_covis_sharp_for_gating(chunk),
-                            0.0,
-                            1.0,
+                        c_final = compute_c_final_for_gating(
+                            chunk["conf_depth"],
+                            resolve_conf_covis_sharp_for_gating(chunk),
+                            floor=float(model.config.c_final_floor),
                         )
-                        if model.config.c_final_floor > 0.0:
-                            c_floor = max(0.0, min(1.0, float(model.config.c_final_floor)))
-                            c_final = torch.clamp(c_final, min=c_floor, max=1.0)
-                        if c_final.dim() == 5:
-                            c_final = c_final[:, :, 0]
                         rho_pred = apply_keyframe_anchoring(
                             rho_pred=rho_pred,
                             rho_ref=rho_pro,
@@ -1038,17 +1027,21 @@ def _resolve_c_final_floor(
     requested_floor: float,
     max_clamp_fraction: float,
 ) -> Tuple[float, Dict[str, float]]:
-    floor = max(0.0, min(1.0, float(requested_floor)))
+    floor = validate_c_final_floor(requested_floor)
     stats = _collect_cfinal_stats(conf_depth, conf_covis_sharp, floor=floor)
     if floor <= 0.0:
         return 0.0, stats
 
-    clamp_threshold = max(0.0, min(1.0, float(max_clamp_fraction)))
+    clamp_threshold = float(max_clamp_fraction)
+    if clamp_threshold < 0.0 or clamp_threshold > 1.0:
+        raise ValueError(
+            f"c_final_floor_max_clamp_fraction must be in [0,1], got {clamp_threshold}."
+        )
     floor_frac = float(stats["c_final_floor_fraction"])
     if floor_frac <= clamp_threshold:
         return floor, stats
 
-    c_pre = torch.clamp(conf_depth * conf_covis_sharp, 0.0, 1.0)
+    c_pre = compute_c_final_for_gating(conf_depth, conf_covis_sharp, floor=0.0)
     flat_pre = c_pre.detach().reshape(-1).float()
     relaxed_floor = _quantiles_linear_safe(flat_pre, (clamp_threshold,))[0]
     if not np.isfinite(relaxed_floor):
@@ -1323,16 +1316,11 @@ def _forward_streaming_train_chunks(
                 rho_pro = chunk["rho_pro"]
                 if rho_pro.dim() == 5:
                     rho_pro = rho_pro[:, :, 0]
-                c_final = torch.clamp(
-                    chunk["conf_depth"] * resolve_conf_covis_sharp_for_gating(chunk),
-                    0.0,
-                    1.0,
+                c_final = compute_c_final_for_gating(
+                    chunk["conf_depth"],
+                    resolve_conf_covis_sharp_for_gating(chunk),
+                    floor=float(model.config.c_final_floor),
                 )
-                if model.config.c_final_floor > 0.0:
-                    c_floor = max(0.0, min(1.0, float(model.config.c_final_floor)))
-                    c_final = torch.clamp(c_final, min=c_floor, max=1.0)
-                if c_final.dim() == 5:
-                    c_final = c_final[:, :, 0]
                 rho_chunk = apply_keyframe_anchoring(
                     rho_pred=rho_chunk,
                     rho_ref=rho_pro,

@@ -279,6 +279,7 @@ Notes:
   - `<prefix>_b_covis_<frame>.npy`
   - `<prefix>_c_covis_sharp_<frame>.npy`
   - `<prefix>_e_u_<frame>.npy`
+- Any confidence/e_u calibration must be applied before writing these artifacts; SSM runtime does not recalibrate them.
 
 ---
 

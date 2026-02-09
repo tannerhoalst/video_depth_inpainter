@@ -23,7 +23,11 @@ from ssm.metrics import (
 )
 from ssm.runtime import SSMRuntimeConfig, refine_sequence, refine_sequence_streaming
 from ssm.streaming_common import apply_state_decay, keyframe_mix_weight, next_boundary
-from ssm.training import build_inputs_from_batch, resolve_conf_covis_sharp_for_gating
+from ssm.training import (
+    build_inputs_from_batch,
+    compute_c_final_for_gating,
+    resolve_conf_covis_sharp_for_gating,
+)
 
 from ssm import (
     SSMClipDataset,
@@ -254,15 +258,11 @@ def _compute_c_final_for_gating(
     *,
     floor: float,
 ) -> torch.Tensor:
-    c_final = torch.clamp(
-        batch["conf_depth"] * resolve_conf_covis_sharp_for_gating(batch),
-        0.0,
-        1.0,
+    return compute_c_final_for_gating(
+        batch["conf_depth"],
+        resolve_conf_covis_sharp_for_gating(batch),
+        floor=floor,
     )
-    c_floor = max(0.0, min(1.0, float(floor)))
-    if c_floor > 0.0:
-        c_final = torch.clamp(c_final, min=c_floor, max=1.0)
-    return c_final
 
 
 def _run_streaming_manual(

@@ -50,7 +50,24 @@ def load_conf(conf_dir: Path, prefix: str, name: str, idx: int) -> np.ndarray:
                 "Generate c_covis_sharp outputs to avoid raw c_covis."
             )
         raise FileNotFoundError(f"Missing confidence map {name} at {path}")
-    return np.load(path).astype(np.float32)
+    arr = np.load(path).astype(np.float32)
+    if arr.ndim != 2:
+        raise ValueError(f"Confidence map {name} must be 2D (H,W), got {arr.shape} at {path}.")
+    if not np.isfinite(arr).all():
+        raise ValueError(f"Confidence map {name} contains non-finite values at {path}.")
+    if name in {"c_depth", "c_covis", "b_covis", "c_covis_sharp"}:
+        arr_min = float(arr.min())
+        arr_max = float(arr.max())
+        if arr_min < 0.0 or arr_max > 1.0:
+            raise ValueError(
+                f"Confidence map {name} must be in [0,1], got min={arr_min:.6g}, "
+                f"max={arr_max:.6g} at {path}."
+            )
+    if name == "e_u":
+        arr_min = float(arr.min())
+        if arr_min < 0.0:
+            raise ValueError(f"Confidence map {name} must be >= 0, got min={arr_min:.6g} at {path}.")
+    return arr
 
 
 def load_poses(path: Path) -> np.ndarray:

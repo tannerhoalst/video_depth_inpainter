@@ -9,10 +9,12 @@ from types import ModuleType, SimpleNamespace
 import numpy as np
 import pytest
 import torch
+from confidence.manifest_schema import CONFIDENCE_MANIFEST_SCHEMA_VERSION
 from PIL import Image
 from ssm.losses import SSMLossConfig
 from ssm.manifest import SSM_MANIFEST_SCHEMA_VERSION, load_manifest_entries, load_train_sequences
 from ssm.metrics import compute_metrics, drift_metric
+from ssm.precompute_inputs import load_conf
 from ssm.runtime import SSMRuntimeConfig
 from ssm.streaming_common import keyframe_mix_weight
 from ssm.training import build_inputs_from_batch
@@ -35,6 +37,7 @@ def _load_script_module(rel_path: str, module_name: str) -> ModuleType:
     if spec is None or spec.loader is None:
         raise RuntimeError(f"Unable to import module from {path}")
     module = importlib.util.module_from_spec(spec)
+    sys.modules[module_name] = module
     spec.loader.exec_module(module)
     return module
 
@@ -51,6 +54,10 @@ _DETERMINISM_SCRIPT = _load_script_module(
 )
 _BENCHMARK_SCRIPT = _load_script_module(
     "scripts/ssm/benchmark_streaming.py", "benchmark_streaming_bugfix_script"
+)
+_CONF_PRECOMP_SCRIPT = _load_script_module(
+    "scripts/confidence/precompute_confidence_predictions.py",
+    "precompute_confidence_predictions_bugfix_script",
 )
 
 
@@ -94,6 +101,57 @@ def test_train_defaults_include_checkpoint_regression_guardrails() -> None:
     assert _TRAIN_SCRIPT._DEFAULTS["checkpoint_max_mae_regression"] == pytest.approx(0.02)  # noqa: SLF001
     assert _TRAIN_SCRIPT._DEFAULTS["checkpoint_max_edge_boiling_regression"] == pytest.approx(0.05)  # noqa: SLF001
     assert _TRAIN_SCRIPT._DEFAULTS["checkpoint_max_drift_regression"] == pytest.approx(0.10)  # noqa: SLF001
+
+
+def test_confidence_precompute_manifest_requires_confidence_dir(tmp_path: Path) -> None:
+    manifest = tmp_path / "confidence_manifest.json"
+    manifest.write_text(
+        json.dumps(
+            {
+                "meta": {"schema_version": CONFIDENCE_MANIFEST_SCHEMA_VERSION},
+                "sequences": [
+                    {
+                        "name": "seq0",
+                        "rgb_dir": "/tmp/seq0/image",
+                        "depthpro_dir": "/tmp/seq0/depthpro",
+                        "prefix": "mono",
+                    }
+                ],
+            }
+        )
+    )
+    with pytest.raises(ValueError, match="confidence_dir"):
+        _CONF_PRECOMP_SCRIPT._parse_manifest(manifest)  # noqa: SLF001
+
+
+def test_confidence_precompute_manifest_uses_explicit_confidence_dir(tmp_path: Path) -> None:
+    manifest = tmp_path / "confidence_manifest.json"
+    expected_conf_dir = tmp_path / "seq0" / "confidence"
+    manifest.write_text(
+        json.dumps(
+            {
+                "meta": {"schema_version": CONFIDENCE_MANIFEST_SCHEMA_VERSION},
+                "sequences": [
+                    {
+                        "name": "seq0",
+                        "rgb_dir": "/tmp/seq0/image",
+                        "depthpro_dir": "/tmp/seq0/depthpro",
+                        "confidence_dir": str(expected_conf_dir),
+                        "prefix": "mono",
+                    }
+                ],
+            }
+        )
+    )
+    specs = _CONF_PRECOMP_SCRIPT._parse_manifest(manifest)  # noqa: SLF001
+    assert len(specs) == 1
+    assert specs[0].confidence_dir == expected_conf_dir
+
+
+def test_precompute_inputs_load_conf_rejects_invalid_probability_map(tmp_path: Path) -> None:
+    np.save(tmp_path / "mono_c_depth_000000.npy", np.full((4, 4), 1.2, dtype=np.float32))
+    with pytest.raises(ValueError, match="must be in \\[0,1\\]"):
+        _ = load_conf(tmp_path, "mono", "c_depth", 0)
 
 
 def test_guardrail_with_baseline_handles_missing_metrics() -> None:
@@ -140,6 +198,31 @@ def test_ssm_config_parsers_reject_unknown_keys(
 ) -> None:
     cfg_path = tmp_path / "unknown_keys.json"
     cfg_path.write_text('{"unknown_key": 1}')
+    monkeypatch.setattr(sys, "argv", [script_name, "--config", str(cfg_path)])
+    parser = getattr(module, parser_name)
+    with pytest.raises(SystemExit, match="Unknown config keys"):
+        parser()
+
+
+@pytest.mark.parametrize(
+    ("module", "parser_name", "script_name", "legacy_key"),
+    [
+        (_TRAIN_SCRIPT, "parse_args", "train_ssm_refiner_streaming.py", "confidence_calibration"),
+        (_TRAIN_SCRIPT, "parse_args", "train_ssm_refiner_streaming.py", "calibrate_pred_eu"),
+        (_EVAL_SCRIPT, "parse_args", "eval_ssm_refiner.py", "confidence_calibration"),
+        (_EVAL_SCRIPT, "parse_args", "eval_ssm_refiner.py", "calibrate_pred_eu"),
+    ],
+)
+def test_ssm_config_parsers_reject_removed_calibration_keys(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    module: ModuleType,
+    parser_name: str,
+    script_name: str,
+    legacy_key: str,
+) -> None:
+    cfg_path = tmp_path / f"legacy_{legacy_key}.json"
+    cfg_path.write_text(json.dumps({legacy_key: None}))
     monkeypatch.setattr(sys, "argv", [script_name, "--config", str(cfg_path)])
     parser = getattr(module, parser_name)
     with pytest.raises(SystemExit, match="Unknown config keys"):
@@ -252,6 +335,60 @@ def test_model_pack_inputs_requires_r_warp_features() -> None:
         u_scale=torch.tensor(1.0, dtype=torch.float32),
     )
     with pytest.raises(ValueError, match="requires r_warp features"):
+        _ = model._pack_inputs(inputs)  # noqa: SLF001
+
+
+def test_model_pack_inputs_rejects_out_of_range_confidence() -> None:
+    model = SSMRefiner(
+        SSMRefinerConfig(
+            spatial_channels=8,
+            spatial_layers=1,
+            temporal_embed_dim=8,
+            temporal_depth=1,
+            patch_size=2,
+            ssm_cfg={"d_state": 4, "d_conv": 2, "expand": 1},
+            guided_upsample_mode="bilinear",
+        )
+    )
+    zeros = torch.zeros((1, 2, 4, 4), dtype=torch.float32)
+    inputs = SSMInputs(
+        rho_pro=zeros,
+        conf_depth=torch.full_like(zeros, 1.1),
+        conf_covis_sharp=zeros,
+        err_u=zeros,
+        f_flicker=zeros,
+        rgb=torch.zeros((1, 2, 3, 4, 4), dtype=torch.float32),
+        r_warp_feat=torch.zeros((1, 2, 4, 4), dtype=torch.float32),
+        u_scale=torch.tensor(1.0, dtype=torch.float32),
+    )
+    with pytest.raises(ValueError, match="conf_depth must be in \\[0,1\\]"):
+        _ = model._pack_inputs(inputs)  # noqa: SLF001
+
+
+def test_model_pack_inputs_requires_positive_u_scale() -> None:
+    model = SSMRefiner(
+        SSMRefinerConfig(
+            spatial_channels=8,
+            spatial_layers=1,
+            temporal_embed_dim=8,
+            temporal_depth=1,
+            patch_size=2,
+            ssm_cfg={"d_state": 4, "d_conv": 2, "expand": 1},
+            guided_upsample_mode="bilinear",
+        )
+    )
+    zeros = torch.zeros((1, 2, 4, 4), dtype=torch.float32)
+    inputs = SSMInputs(
+        rho_pro=zeros,
+        conf_depth=zeros,
+        conf_covis_sharp=zeros,
+        err_u=zeros,
+        f_flicker=zeros,
+        rgb=torch.zeros((1, 2, 3, 4, 4), dtype=torch.float32),
+        r_warp_feat=torch.zeros((1, 2, 4, 4), dtype=torch.float32),
+        u_scale=torch.tensor(0.0, dtype=torch.float32),
+    )
+    with pytest.raises(ValueError, match="u_scale must be > 0"):
         _ = model._pack_inputs(inputs)  # noqa: SLF001
 
 
@@ -763,8 +900,6 @@ def test_eval_streaming_resets_state_on_scene_cut_threshold(tmp_path: Path) -> N
         use_precomputed_ssm=False,
         confidence_subdir="labels",
         confidence_prefix="mono",
-        confidence_calibration=None,
-        calibrate_pred_eu=False,
         covis_sharp_beta=0.5,
         prefer_precomputed_covis_sharp=False,
         r_warp_downsample="bilinear",

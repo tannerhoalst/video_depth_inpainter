@@ -336,3 +336,23 @@ def test_runtime_rejects_inconsistent_provided_c_final() -> None:
 
     with pytest.raises(ValueError, match="Provided c_final does not match"):
         _ = refine_sequence_streaming(model, inputs, cfg, c_final=bad_c_final)
+
+
+def test_runtime_rejects_out_of_range_provided_c_final() -> None:
+    model = _DummyStreamingModel()
+    rho = torch.rand((1, 3, 2, 2), dtype=torch.float32)
+    ones = torch.ones_like(rho)
+    zeros = torch.zeros_like(rho)
+    inputs = SSMInputs(
+        rho_pro=rho,
+        conf_depth=ones,
+        conf_covis_sharp=ones,
+        err_u=zeros,
+        f_flicker=zeros,
+        u_scale=torch.tensor(1.0),
+    )
+    bad_c_final = torch.full_like(rho, 1.1)
+    cfg = SSMRuntimeConfig()
+
+    with pytest.raises(ValueError, match="c_final must be in \\[0,1\\]"):
+        _ = refine_sequence_streaming(model, inputs, cfg, c_final=bad_c_final)

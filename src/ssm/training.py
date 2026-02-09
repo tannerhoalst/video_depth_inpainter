@@ -6,6 +6,7 @@ from typing import Any, Dict, Optional, Protocol, Sequence, Tuple, cast
 import torch
 from torch import Tensor
 
+from .confidence_contract import compute_c_final, require_prob_map
 from .model import SSMInputs, SSMRefiner
 
 
@@ -22,15 +23,27 @@ class GradScalerLike(Protocol):
 def resolve_conf_covis_sharp_for_gating(batch: Dict[str, Tensor]) -> Tensor:
     covis_sharp = batch.get("conf_covis_sharp")
     if isinstance(covis_sharp, torch.Tensor):
+        require_prob_map("conf_covis_sharp", covis_sharp[:, :, 0] if covis_sharp.dim() == 5 else covis_sharp)
         return covis_sharp
     raise KeyError("Batch is missing 'conf_covis_sharp' required for SSM.")
 
 
+def compute_c_final_for_gating(
+    conf_depth: Tensor,
+    conf_covis_sharp: Tensor,
+    *,
+    floor: float,
+) -> Tensor:
+    return compute_c_final(conf_depth, conf_covis_sharp, floor=floor)
+
+
 def build_inputs_from_batch(batch: Dict[str, Tensor]) -> SSMInputs:
+    conf_depth = batch["conf_depth"]
+    require_prob_map("conf_depth", conf_depth[:, :, 0] if conf_depth.dim() == 5 else conf_depth)
     conf_covis_sharp = resolve_conf_covis_sharp_for_gating(batch)
     return SSMInputs(
         rho_pro=batch["rho_pro"],
-        conf_depth=batch["conf_depth"],
+        conf_depth=conf_depth,
         conf_covis_sharp=conf_covis_sharp,
         err_u=batch["err_u"],
         f_flicker=batch["f_flicker"],
@@ -208,6 +221,7 @@ def eval_step(
 
 
 __all__ = [
+    "compute_c_final_for_gating",
     "build_inputs_from_batch",
     "run_full",
     "train_step",

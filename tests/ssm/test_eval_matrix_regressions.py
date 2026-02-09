@@ -245,6 +245,24 @@ def test_benchmark_c_final_helper_applies_floor() -> None:
     torch.testing.assert_close(c_final, torch.full_like(c_final, 0.25), rtol=0.0, atol=0.0)
 
 
+def test_eval_c_final_helper_rejects_out_of_range_confidence() -> None:
+    batch = {
+        "conf_depth": torch.full((1, 2, 2, 2), 1.2, dtype=torch.float32),
+        "conf_covis_sharp": torch.full((1, 2, 2, 2), 0.2, dtype=torch.float32),
+    }
+    with pytest.raises(ValueError, match="conf_depth must be in \\[0,1\\]"):
+        _ = _EVAL_SCRIPT._compute_c_final_for_gating(batch, floor=0.0)  # noqa: SLF001
+
+
+def test_benchmark_c_final_helper_rejects_out_of_range_confidence() -> None:
+    batch = {
+        "conf_depth": torch.full((1, 2, 2, 2), 0.2, dtype=torch.float32),
+        "conf_covis_sharp": torch.full((1, 2, 2, 2), -0.1, dtype=torch.float32),
+    }
+    with pytest.raises(ValueError, match="conf_covis_sharp must be in \\[0,1\\]"):
+        _ = _BENCHMARK_SCRIPT._compute_c_final_for_gating(batch, floor=0.0)  # noqa: SLF001
+
+
 def test_legacy_hypersim_manifest_builder_is_disabled(tmp_path: Path) -> None:
     seq_dir = tmp_path / "seq0"
     (seq_dir / "image").mkdir(parents=True, exist_ok=True)

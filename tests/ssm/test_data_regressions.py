@@ -1,4 +1,3 @@
-import json
 from pathlib import Path
 
 import numpy as np
@@ -598,70 +597,6 @@ def test_to_tensor_handles_non_contiguous_color_arrays() -> None:
     assert torch.equal(tensor, expected)
 
 
-def test_pred_runtime_calibration_is_forbidden(tmp_path: Path) -> None:
-    (tmp_path / "image").mkdir(parents=True, exist_ok=True)
-    (tmp_path / "depthpro" / "invdepth").mkdir(parents=True, exist_ok=True)
-    (tmp_path / "confidence" / "pred").mkdir(parents=True, exist_ok=True)
-    (tmp_path / "confidence" / "meta").mkdir(parents=True, exist_ok=True)
-
-    Image.fromarray(np.zeros((4, 4, 3), dtype=np.uint8)).save(tmp_path / "image" / "000000.png")
-    np.save(
-        tmp_path / "depthpro" / "invdepth" / "mono_invdepth_000000.npy",
-        np.ones((4, 4), dtype=np.float32),
-    )
-    c_depth = np.full((4, 4), 0.10, dtype=np.float32)
-    c_covis = np.full((4, 4), 0.20, dtype=np.float32)
-    e_u = np.full((4, 4), 0.30, dtype=np.float32)
-    np.save(tmp_path / "confidence" / "pred" / "mono_c_depth_000000.npy", c_depth)
-    np.save(tmp_path / "confidence" / "pred" / "mono_c_covis_000000.npy", c_covis)
-    np.save(
-        tmp_path / "confidence" / "pred" / "mono_b_covis_000000.npy",
-        np.zeros((4, 4), dtype=np.float32),
-    )
-    np.save(tmp_path / "confidence" / "pred" / "mono_e_u_000000.npy", e_u)
-    np.save(
-        tmp_path / "confidence" / "meta" / "mono_u_scale.npy",
-        np.array([1.0], dtype=np.float32),
-    )
-
-    calib_path = tmp_path / "confidence_calib.json"
-    calib = {
-        "temperature": {
-            "c_depth": 2.0,
-            "c_covis": 2.0,
-        },
-        "eu_scale": 3.0,
-        "eu_bias": 2.0,
-        "eu_log_eps": 1e-3,
-        "eu_log_min": -10.0,
-        "eu_log_max": 12.0,
-    }
-    calib_path.write_text(json.dumps(calib))
-
-    seq = SSMSequence(
-        name="seq0",
-        rgb_dir=tmp_path / "image",
-        depthpro_dir=tmp_path / "depthpro",
-        confidence_dir=tmp_path / "confidence",
-        prefix="mono",
-    )
-    cfg = SSMClipDatasetConfig(
-        clip_len=1,
-        stride=1,
-        random_start=False,
-        confidence_subdir="pred",
-        confidence_prefix="mono",
-        confidence_calibration=calib_path,
-        include_depth_gt=False,
-        include_masks=False,
-        compute_r_warp=False,
-        compute_f_flicker=False,
-        use_precomputed_ssm=False,
-    )
-    with pytest.raises(ValueError, match="forbidden for confidence_subdir='pred'"):
-        _ = SSMClipDataset(seq, cfg)
-
-
 def test_sample_exposes_only_conf_covis_sharp_for_ssm_gating(tmp_path: Path) -> None:
     (tmp_path / "image").mkdir(parents=True, exist_ok=True)
     (tmp_path / "depthpro" / "invdepth").mkdir(parents=True, exist_ok=True)
@@ -790,3 +725,109 @@ def test_precomputed_mode_requires_explicit_ssm_dir(tmp_path: Path) -> None:
     )
     with pytest.raises(FileNotFoundError, match="explicit sequence ssm_dir"):
         _ = SSMClipDataset(seq, cfg)[0]
+
+
+def test_confidence_contract_rejects_out_of_range_probability_map(tmp_path: Path) -> None:
+    _write_minimal_frame_tree(tmp_path)
+    np.save(
+        tmp_path / "confidence" / "labels" / "mono_c_depth_000000.npy",
+        np.full((4, 4), 1.2, dtype=np.float32),
+    )
+    seq = SSMSequence(
+        name="seq0",
+        rgb_dir=tmp_path / "image",
+        depthpro_dir=tmp_path / "depthpro",
+        confidence_dir=tmp_path / "confidence",
+        prefix="mono",
+    )
+    cfg = SSMClipDatasetConfig(
+        clip_len=1,
+        stride=1,
+        random_start=False,
+        include_depth_gt=False,
+        include_masks=False,
+        compute_r_warp=False,
+        compute_f_flicker=False,
+    )
+    with pytest.raises(ValueError, match="c_depth must be in \\[0,1\\]"):
+        _ = SSMClipDataset(seq, cfg)[0]
+
+
+def test_confidence_contract_rejects_negative_e_u(tmp_path: Path) -> None:
+    _write_minimal_frame_tree(tmp_path)
+    np.save(
+        tmp_path / "confidence" / "labels" / "mono_e_u_000000.npy",
+        np.full((4, 4), -0.1, dtype=np.float32),
+    )
+    seq = SSMSequence(
+        name="seq0",
+        rgb_dir=tmp_path / "image",
+        depthpro_dir=tmp_path / "depthpro",
+        confidence_dir=tmp_path / "confidence",
+        prefix="mono",
+    )
+    cfg = SSMClipDatasetConfig(
+        clip_len=1,
+        stride=1,
+        random_start=False,
+        include_depth_gt=False,
+        include_masks=False,
+        compute_r_warp=False,
+        compute_f_flicker=False,
+    )
+    with pytest.raises(ValueError, match="e_u must be >= 0"):
+        _ = SSMClipDataset(seq, cfg)[0]
+
+
+def test_u_scale_uses_confidence_prefix_contract(tmp_path: Path) -> None:
+    _write_minimal_frame_tree(tmp_path)
+    for name, value in {
+        "c_depth": np.full((4, 4), 0.8, dtype=np.float32),
+        "c_covis": np.full((4, 4), 0.7, dtype=np.float32),
+        "b_covis": np.full((4, 4), 0.2, dtype=np.float32),
+        "e_u": np.full((4, 4), 0.1, dtype=np.float32),
+    }.items():
+        np.save(tmp_path / "confidence" / "labels" / f"alt_{name}_000000.npy", value)
+    np.save(tmp_path / "confidence" / "meta" / "alt_u_scale.npy", np.array([2.0], dtype=np.float32))
+    seq = SSMSequence(
+        name="seq0",
+        rgb_dir=tmp_path / "image",
+        depthpro_dir=tmp_path / "depthpro",
+        confidence_dir=tmp_path / "confidence",
+        prefix="mono",
+    )
+    cfg = SSMClipDatasetConfig(
+        clip_len=1,
+        stride=1,
+        random_start=False,
+        confidence_prefix="alt",
+        include_depth_gt=False,
+        include_masks=False,
+        compute_r_warp=False,
+        compute_f_flicker=False,
+    )
+    sample = SSMClipDataset(seq, cfg)[0]
+    assert float(sample["u_scale"].item()) == pytest.approx(2.0)
+
+
+def test_u_scale_must_be_positive(tmp_path: Path) -> None:
+    _write_minimal_frame_tree(tmp_path)
+    np.save(tmp_path / "confidence" / "meta" / "mono_u_scale.npy", np.array([0.0], dtype=np.float32))
+    seq = SSMSequence(
+        name="seq0",
+        rgb_dir=tmp_path / "image",
+        depthpro_dir=tmp_path / "depthpro",
+        confidence_dir=tmp_path / "confidence",
+        prefix="mono",
+    )
+    cfg = SSMClipDatasetConfig(
+        clip_len=1,
+        stride=1,
+        random_start=False,
+        include_depth_gt=False,
+        include_masks=False,
+        compute_r_warp=False,
+        compute_f_flicker=False,
+    )
+    with pytest.raises(ValueError, match="u_scale must be finite and > 0"):
+        _ = SSMClipDataset(seq, cfg)

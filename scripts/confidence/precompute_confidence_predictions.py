@@ -97,21 +97,9 @@ def _parse_manifest(path: Path) -> List[SequenceSpec]:
                 )
             return Path(raw.strip())
 
-        def _optional_path(key: str) -> Optional[Path]:
-            raw = entry.get(key)
-            if not isinstance(raw, str) or not raw.strip():
-                return None
-            return Path(raw.strip())
-
         rgb_dir = _required_path("rgb_dir")
         depthpro_dir = _required_path("depthpro_dir")
-        confidence_dir = _optional_path("confidence_dir")
-        if confidence_dir is None:
-            labels_dir = _optional_path("labels_dir")
-            if labels_dir is not None:
-                confidence_dir = labels_dir.parent
-            else:
-                confidence_dir = rgb_dir.parent / "confidence"
+        confidence_dir = _required_path("confidence_dir")
         prefix = str(entry["prefix"]).strip()
         specs.append(
             SequenceSpec(

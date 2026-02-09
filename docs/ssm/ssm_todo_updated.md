@@ -99,6 +99,7 @@ Recommended precompute order (must be consistent with manifest contracts):
 Mode note:
 - this pipeline assumes offline precomputed confidence predictions (ConfidenceNet uses t-1/t/t+1 context)
 - SSM refinement itself is streaming with continuous causal state carry once inputs are prepared
+- Calibration is offline-only: SSM does not apply runtime confidence/e_u calibration and consumes `confidence/pred/` artifacts as-is.
 
 ---
 

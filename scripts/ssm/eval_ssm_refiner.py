@@ -32,7 +32,11 @@ from ssm.streaming_common import (
     next_boundary,
     validate_state_controls,
 )
-from ssm.training import build_inputs_from_batch, resolve_conf_covis_sharp_for_gating
+from ssm.training import (
+    build_inputs_from_batch,
+    compute_c_final_for_gating,
+    resolve_conf_covis_sharp_for_gating,
+)
 from tqdm import tqdm
 
 from ssm import (
@@ -50,8 +54,6 @@ _DEFAULTS = {
     "device": "cuda" if torch.cuda.is_available() else "cpu",
     "confidence_subdir": "pred",
     "confidence_prefix": "mono",
-    "confidence_calibration": None,
-    "calibrate_pred_eu": False,
     "covis_sharp_beta": 0.5,
     "prefer_precomputed_covis_sharp": False,
     "use_precomputed_ssm": False,
@@ -117,10 +119,6 @@ def parse_args() -> argparse.Namespace:
         cfg["manifest"] = Path(cfg["manifest"])
     if cfg.get("checkpoint") is not None:
         cfg["checkpoint"] = Path(cfg["checkpoint"])
-    if cfg.get("confidence_calibration") is not None and str(cfg["confidence_calibration"]) != "":
-        cfg["confidence_calibration"] = Path(cfg["confidence_calibration"])
-    elif cfg.get("confidence_calibration") in {"", None}:
-        cfg["confidence_calibration"] = None
     if cfg.get("out") is not None:
         cfg["out"] = Path(cfg["out"])
     if cfg.get("out_dir") is not None:
@@ -324,17 +322,11 @@ def _compute_c_final_for_gating(
     *,
     floor: float,
 ) -> torch.Tensor:
-    c_final = torch.clamp(
-        batch["conf_depth"] * resolve_conf_covis_sharp_for_gating(batch),
-        0.0,
-        1.0,
+    return compute_c_final_for_gating(
+        batch["conf_depth"],
+        resolve_conf_covis_sharp_for_gating(batch),
+        floor=floor,
     )
-    c_floor = max(0.0, min(1.0, float(floor)))
-    if c_floor > 0.0:
-        c_final = torch.clamp(c_final, min=c_floor, max=1.0)
-    if c_final.dim() == 5:
-        c_final = c_final[:, :, 0]
-    return c_final
 
 
 def _load_chunk(
@@ -855,8 +847,6 @@ def _evaluate_sequence_streaming(
         random_start=False,
         confidence_subdir=args.confidence_subdir,
         confidence_prefix=args.confidence_prefix,
-        confidence_calibration=args.confidence_calibration,
-        calibrate_pred_eu=bool(args.calibrate_pred_eu),
         covis_sharp_beta=float(args.covis_sharp_beta),
         prefer_precomputed_covis_sharp=bool(args.prefer_precomputed_covis_sharp),
         use_precomputed_ssm=args.use_precomputed_ssm,
@@ -1128,8 +1118,6 @@ def _evaluate_sequence(
         random_start=False,
         confidence_subdir=args.confidence_subdir,
         confidence_prefix=args.confidence_prefix,
-        confidence_calibration=args.confidence_calibration,
-        calibrate_pred_eu=bool(args.calibrate_pred_eu),
         covis_sharp_beta=float(args.covis_sharp_beta),
         prefer_precomputed_covis_sharp=bool(args.prefer_precomputed_covis_sharp),
         use_precomputed_ssm=args.use_precomputed_ssm,
@@ -1404,9 +1392,6 @@ def main() -> None:
         "manifest": str(args.manifest) if args.manifest else None,
         "use_precomputed_ssm": bool(args.use_precomputed_ssm),
         "confidence_subdir": str(args.confidence_subdir),
-        "confidence_calibration": str(args.confidence_calibration)
-        if args.confidence_calibration
-        else None,
         "covis_sharp_beta": float(args.covis_sharp_beta),
         "prefer_precomputed_covis_sharp": bool(args.prefer_precomputed_covis_sharp),
         "streaming": bool(args.streaming),

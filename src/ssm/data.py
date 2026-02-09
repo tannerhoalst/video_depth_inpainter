@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import json
 import math
 from dataclasses import dataclass
 from pathlib import Path
@@ -8,12 +7,12 @@ from typing import Any, Dict, List, Optional, Tuple, cast
 
 import numpy as np
 import torch
-from confidence.utils.conf_calibration import apply_calibration
 from confidence.utils.runtime_gating import compute_c_covis_sharp
 from PIL import Image
 from torch.nn import functional as F
 from torch.utils.data import Dataset
 
+from .confidence_contract import require_finite, require_non_negative, require_prob_map
 from .corruption import SSMCorruptionConfig, apply_corruption
 from .geometry import compute_r_warp, relative_transform, scale_intrinsics
 from .io_common import apply_camera_convention, list_rgb_frames, load_depth_array, load_pose_array
@@ -44,8 +43,6 @@ class SSMClipDatasetConfig:
     max_samples: Optional[int] = None
     confidence_subdir: str = "labels"
     confidence_prefix: str = "mono"
-    confidence_calibration: Optional[Path] = None
-    calibrate_pred_eu: bool = False
     covis_sharp_beta: float = 0.5
     prefer_precomputed_covis_sharp: bool = False
     rho_diff_scale: float = 0.1
@@ -74,8 +71,6 @@ class SSMStreamingDatasetConfig:
     max_samples: Optional[int] = None
     confidence_subdir: str = "labels"
     confidence_prefix: str = "mono"
-    confidence_calibration: Optional[Path] = None
-    calibrate_pred_eu: bool = False
     covis_sharp_beta: float = 0.5
     prefer_precomputed_covis_sharp: bool = False
     rho_diff_scale: float = 0.1
@@ -133,16 +128,7 @@ class SSMClipDataset(Dataset):
 
         self.depthpro_dir = seq.depthpro_dir
         self.conf_dir = seq.confidence_dir / cfg.confidence_subdir
-        self.conf_calibration = self._load_conf_calibration(cfg.confidence_calibration)
-        self.runtime_conf_calibration = self._resolve_runtime_conf_calibration()
         self._is_pred_conf_subdir = str(cfg.confidence_subdir).strip().lower().startswith("pred")
-        if self._is_pred_conf_subdir and self.runtime_conf_calibration is not None:
-            raise ValueError(
-                "Runtime confidence calibration is forbidden for confidence_subdir='pred'. "
-                "Pred artifacts are an offline-calibrated contract for SSM "
-                "(c_depth/c_covis/b_covis/c_covis_sharp/e_u). "
-                "Regenerate confidence/pred with the desired calibration instead."
-            )
         self.geometry_dir = seq.geometry_dir
         self.ssm_dir = self._resolve_ssm_dir(seq) if cfg.use_precomputed_ssm else None
         self.u_scale = self._load_u_scale()
@@ -324,43 +310,6 @@ class SSMClipDataset(Dataset):
             raise FileNotFoundError(f"Missing confidence map {name} for frame {idx}.")
         return _to_tensor(arr)
 
-    def _load_conf_calibration(self, path: Optional[Path]) -> Optional[Dict[str, object]]:
-        if path is None:
-            return None
-        if not isinstance(path, Path):
-            path = Path(path)
-        if not path.exists():
-            raise FileNotFoundError(f"Confidence calibration file not found: {path}")
-        payload = json.loads(path.read_text())
-        if "eu_log_eps" not in payload:
-            payload["eu_log_eps"] = 1e-3
-        return payload
-
-    def _resolve_runtime_conf_calibration(self) -> Optional[Dict[str, object]]:
-        return self.conf_calibration
-
-    def _apply_runtime_conf_calibration(
-        self,
-        c_depth_t: torch.Tensor,
-        c_covis_t: torch.Tensor,
-        e_u_t: torch.Tensor,
-    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        calib = self.runtime_conf_calibration
-        if calib is None:
-            return c_depth_t, c_covis_t, e_u_t
-
-        outputs = {
-            "c_depth": c_depth_t.unsqueeze(0).unsqueeze(0),
-            "c_covis": c_covis_t.unsqueeze(0).unsqueeze(0),
-            "e_u": e_u_t.unsqueeze(0).unsqueeze(0),
-        }
-        outputs = apply_calibration(outputs, calib)
-        return (
-            outputs["c_depth"][0, 0].detach().to(dtype=torch.float32),
-            outputs["c_covis"][0, 0].detach().to(dtype=torch.float32),
-            outputs["e_u"][0, 0].detach().to(dtype=torch.float32),
-        )
-
     def _load_conf_array(
         self,
         name: str,
@@ -370,7 +319,12 @@ class SSMClipDataset(Dataset):
     ) -> Optional[np.ndarray]:
         path = self.conf_dir / f"{self.cfg.confidence_prefix}_{name}_{idx:06d}.npy"
         if path.exists():
-            return np.load(path).astype(np.float32)
+            arr = np.load(path).astype(np.float32)
+            if arr.ndim != 2:
+                raise ValueError(
+                    f"Confidence map {name} must be 2D (H,W), got shape {tuple(arr.shape)} at {path}."
+                )
+            return arr
         if required:
             raise FileNotFoundError(f"Missing confidence map: {path}")
         return None
@@ -391,16 +345,26 @@ class SSMClipDataset(Dataset):
         c_covis_t = _to_tensor(c_covis).float()
         b_covis_t = _to_tensor(b_covis).float()
         e_u_t = _to_tensor(e_u).float()
-
-        c_depth_t, c_covis_t, e_u_t = self._apply_runtime_conf_calibration(
-            c_depth_t,
-            c_covis_t,
-            e_u_t,
-        )
+        if c_depth_t.shape != c_covis_t.shape or c_depth_t.shape != b_covis_t.shape:
+            raise ValueError(
+                "Confidence map shape mismatch: "
+                f"c_depth={tuple(c_depth_t.shape)}, "
+                f"c_covis={tuple(c_covis_t.shape)}, "
+                f"b_covis={tuple(b_covis_t.shape)}."
+            )
+        if c_depth_t.shape != e_u_t.shape:
+            raise ValueError(
+                "Confidence map shape mismatch: "
+                f"c_depth={tuple(c_depth_t.shape)} vs e_u={tuple(e_u_t.shape)}."
+            )
+        require_prob_map("c_depth", c_depth_t)
+        require_prob_map("c_covis", c_covis_t)
+        require_prob_map("b_covis", b_covis_t)
+        require_non_negative("e_u", e_u_t)
 
         # Strict `pred` contract: consume precomputed c_covis_sharp directly to avoid
-        # train/eval/runtime beta drift unless we intentionally recalibrate at runtime.
-        if self._is_pred_conf_subdir and self.runtime_conf_calibration is None:
+        # train/eval/runtime beta drift.
+        if self._is_pred_conf_subdir:
             if c_covis_sharp_pre is None:
                 expected = (
                     self.conf_dir / f"{self.cfg.confidence_prefix}_c_covis_sharp_{idx:06d}.npy"
@@ -410,11 +374,7 @@ class SSMClipDataset(Dataset):
                     f"{expected}"
                 )
             c_covis_sharp_t = _to_tensor(c_covis_sharp_pre).float()
-        elif (
-            self.cfg.prefer_precomputed_covis_sharp
-            and c_covis_sharp_pre is not None
-            and self.runtime_conf_calibration is None
-        ):
+        elif self.cfg.prefer_precomputed_covis_sharp and c_covis_sharp_pre is not None:
             c_covis_sharp_t = _to_tensor(c_covis_sharp_pre).float()
         else:
             c_covis_sharp_t = compute_c_covis_sharp(
@@ -422,6 +382,13 @@ class SSMClipDataset(Dataset):
                 b_covis_t,
                 beta=float(self.cfg.covis_sharp_beta),
             ).to(dtype=torch.float32)
+        if c_covis_sharp_t.shape != c_depth_t.shape:
+            raise ValueError(
+                "Confidence map shape mismatch: "
+                f"c_depth={tuple(c_depth_t.shape)} vs c_covis_sharp={tuple(c_covis_sharp_t.shape)}."
+            )
+        require_prob_map("c_covis_sharp", c_covis_sharp_t)
+        require_finite("c_covis_sharp", c_covis_sharp_t)
 
         return c_depth_t, c_covis_sharp_t, b_covis_t, e_u_t
 
@@ -501,10 +468,15 @@ class SSMClipDataset(Dataset):
 
     def _load_u_scale(self) -> Optional[float]:
         meta_dir = self.seq.confidence_dir / "meta"
-        path = meta_dir / f"{self.seq.prefix}_u_scale.npy"
+        path = meta_dir / f"{self.cfg.confidence_prefix}_u_scale.npy"
         if path.exists():
             arr = np.load(path)
-            return float(arr.reshape(-1)[0])
+            if arr.size == 0:
+                raise ValueError(f"u_scale file is empty: {path}")
+            value = float(arr.reshape(-1)[0])
+            if not np.isfinite(value) or value <= 0.0:
+                raise ValueError(f"u_scale must be finite and > 0 at {path}, got {value}.")
+            return value
         raise FileNotFoundError(f"Missing u_scale at {path}")
 
     def _resolve_f_flicker(
@@ -841,8 +813,6 @@ class SSMStreamingDataset(SSMClipDataset):
             max_samples=cfg.max_samples,
             confidence_subdir=cfg.confidence_subdir,
             confidence_prefix=cfg.confidence_prefix,
-            confidence_calibration=cfg.confidence_calibration,
-            calibrate_pred_eu=cfg.calibrate_pred_eu,
             covis_sharp_beta=cfg.covis_sharp_beta,
             prefer_precomputed_covis_sharp=cfg.prefer_precomputed_covis_sharp,
             rho_diff_scale=cfg.rho_diff_scale,
