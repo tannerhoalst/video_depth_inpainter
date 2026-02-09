@@ -42,3 +42,7 @@ class SSMRefinerConfig:
     static_window: int = 7
     luma_weights: Tuple[float, float, float] = (0.2989, 0.5870, 0.1140)
     temporal_checkpoint: bool = False
+    pose_conditioning_enabled: bool = False
+    pose_conditioning_dim: int = 6
+    pose_conditioning_hidden: int = 64
+    pose_conditioning_gain: float = 0.1

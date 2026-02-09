@@ -9,5 +9,6 @@ compute_f_flicker: true
 compute_c_final: false
 save_r_warp_raw: true
 allow_r_warp_hat_fallback: false
+require_pose_rel_on_fallback: true
 occlusion_tol: 0.01
 min_depth: 0.0001

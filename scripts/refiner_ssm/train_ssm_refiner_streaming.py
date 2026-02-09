@@ -13,6 +13,9 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple, cast
 
 import numpy as np
 import torch
+from pose_ssm.checkpoint_io import load_pose_checkpoint, resolve_pose_model_config
+from pose_ssm.geometry import compute_r_warp_hat
+from pose_ssm.model import MambaRGBDPose
 from refiner_ssm.checkpoint_io import safe_load_checkpoint
 from refiner_ssm.confidence_contract import validate_c_final_floor
 from refiner_ssm.config_io import load_config
@@ -89,6 +92,13 @@ _DEFAULTS = {
     "scene_cut_rho_threshold": 0.5,
     "scene_cut_luma_threshold": 0.0,
     "detach_state_between_chunks": False,
+    "pose_conditioning_enabled": False,
+    "pose_conditioning_dim": _MODEL_DEFAULTS.pose_conditioning_dim,
+    "pose_conditioning_hidden": _MODEL_DEFAULTS.pose_conditioning_hidden,
+    "pose_conditioning_gain": _MODEL_DEFAULTS.pose_conditioning_gain,
+    "stage2b_enable": False,
+    "stage2b_teacher_prob": 0.5,
+    "stage2b_pose_ckpt": None,
     "seed": 0,
     "lambda_temp": _LOSS_DEFAULTS.lambda_temp,
     "lambda_anchor": _LOSS_DEFAULTS.lambda_anchor,
@@ -148,6 +158,8 @@ def parse_args() -> argparse.Namespace:
         cfg["save_dir"] = Path(cfg["save_dir"])
     if cfg.get("resume_checkpoint") is not None:
         cfg["resume_checkpoint"] = Path(cfg["resume_checkpoint"])
+    if cfg.get("stage2b_pose_ckpt") is not None:
+        cfg["stage2b_pose_ckpt"] = Path(cfg["stage2b_pose_ckpt"])
     return argparse.Namespace(**cfg)
 
 
@@ -312,6 +324,72 @@ def _maybe_state_dropout(state, prob: float):
     return state
 
 
+def _load_stage2b_pose_model(
+    ckpt_path: Path,
+    *,
+    device: torch.device,
+) -> MambaRGBDPose:
+    ckpt = load_pose_checkpoint(ckpt_path, require_optimizer=False)
+    pose_cfg = resolve_pose_model_config(ckpt)
+    pose_model = MambaRGBDPose(pose_cfg).to(device)
+    load_result = pose_model.load_state_dict(ckpt["model"], strict=True)
+    if load_result.missing_keys or load_result.unexpected_keys:
+        raise RuntimeError(
+            "Stage2b pose checkpoint/model mismatch: "
+            f"missing={load_result.missing_keys[:8]}, "
+            f"unexpected={load_result.unexpected_keys[:8]}"
+        )
+    pose_model.eval()
+    for param in pose_model.parameters():
+        param.requires_grad_(False)
+    return pose_model
+
+
+def _infer_stage2b_pose_branch(
+    *,
+    pose_model: MambaRGBDPose,
+    batch: Dict[str, torch.Tensor],
+) -> tuple[torch.Tensor, torch.Tensor]:
+    rgb = batch.get("rgb")
+    rho_pro = batch.get("rho_pro")
+    K = batch.get("K")
+    if rgb is None or rho_pro is None or K is None:
+        raise ValueError("Stage2b online pose branch requires rgb, rho_pro, and K in each batch.")
+    if rgb.dim() != 5 or rgb.shape[2] != 3:
+        raise ValueError(f"rgb must be shaped (B,T,3,H,W), got {tuple(rgb.shape)}.")
+    if rho_pro.dim() == 5 and rho_pro.shape[2] == 1:
+        rho_pro = rho_pro[:, :, 0]
+    if rho_pro.dim() != 4:
+        raise ValueError(f"rho_pro must be shaped (B,T,H,W), got {tuple(rho_pro.shape)}.")
+    if K.dim() == 2:
+        K = K.unsqueeze(0).expand(rgb.shape[0], -1, -1)
+    if K.dim() != 3 or K.shape[1:] != (3, 3):
+        raise ValueError(f"K must be shaped (B,3,3), got {tuple(K.shape)}.")
+
+    bsz, time = rgb.shape[:2]
+    pose_rel = rho_pro.new_zeros((bsz, time, 6))
+    r_warp_hat = rho_pro.new_zeros((bsz, time, rho_pro.shape[-2], rho_pro.shape[-1]))
+    if time <= 1:
+        return pose_rel, r_warp_hat
+    with torch.inference_mode():
+        for t in range(1, time):
+            pose_step = pose_model(
+                rgb[:, t - 1],
+                rho_pro[:, t - 1].unsqueeze(1),
+                rgb[:, t],
+                rho_pro[:, t].unsqueeze(1),
+            )
+            r_step, _ = compute_r_warp_hat(
+                rho_prev=rho_pro[:, t - 1].unsqueeze(1),
+                rho_curr=rho_pro[:, t].unsqueeze(1),
+                pose_rel=pose_step,
+                K=K,
+            )
+            pose_rel[:, t] = pose_step
+            r_warp_hat[:, t] = r_step
+    return pose_rel, r_warp_hat
+
+
 def _make_streaming_cfg(
     args: argparse.Namespace,
     *,
@@ -341,6 +419,9 @@ def _make_streaming_cfg(
         r_warp_pool_percentile=args.r_warp_percentile,
         r_warp_multiscale_pool=args.r_warp_multiscale_pool,
         allow_r_warp_hat_fallback=False,
+        use_pose_rel=bool(getattr(args, "pose_conditioning_enabled", False))
+        or bool(getattr(args, "stage2b_enable", False)),
+        require_pose_rel_on_fallback=bool(getattr(args, "stage2b_enable", False)),
     )
 
 
@@ -1174,6 +1255,155 @@ def _pair_with_dummy_prev(curr: torch.Tensor) -> torch.Tensor:
     return _pair_from_prev_curr(torch.zeros_like(curr), curr)
 
 
+def _rotation_matrix_to_axis_angle_batch(R: torch.Tensor) -> torch.Tensor:
+    if R.dim() != 3 or R.shape[1:] != (3, 3):
+        raise ValueError(f"Expected rotations shaped (B,3,3), got {tuple(R.shape)}.")
+    trace = R[:, 0, 0] + R[:, 1, 1] + R[:, 2, 2]
+    cos_theta = ((trace - 1.0) * 0.5).clamp(-1.0, 1.0)
+    theta = torch.acos(cos_theta)
+    skew = torch.stack(
+        [R[:, 2, 1] - R[:, 1, 2], R[:, 0, 2] - R[:, 2, 0], R[:, 1, 0] - R[:, 0, 1]],
+        dim=1,
+    )
+    sin_theta = torch.sin(theta).unsqueeze(1)
+    axis = skew / (2.0 * sin_theta + 1e-8)
+    aa = axis * theta.unsqueeze(1)
+    aa = torch.where(theta.unsqueeze(1) < 1e-6, torch.zeros_like(aa), aa)
+    return aa
+
+
+def _pose_rel_from_poses(poses: torch.Tensor) -> torch.Tensor:
+    if poses.dim() == 3:
+        poses = poses.unsqueeze(0)
+    if poses.dim() != 4 or poses.shape[-2:] != (4, 4):
+        raise ValueError(f"poses must be shaped (T,4,4) or (B,T,4,4), got {tuple(poses.shape)}.")
+    bsz, time = poses.shape[:2]
+    out = poses.new_zeros((bsz, time, 6))
+    if time <= 1:
+        return out
+    for t in range(1, time):
+        T_rel = relative_transform(poses[:, t - 1], poses[:, t])
+        out[:, t, :3] = T_rel[:, :3, 3]
+        out[:, t, 3:] = _rotation_matrix_to_axis_angle_batch(T_rel[:, :3, :3])
+    return out
+
+
+def _shift_prev_map(x: torch.Tensor) -> torch.Tensor:
+    prev = torch.zeros_like(x)
+    prev[:, 1:] = x[:, :-1]
+    return prev
+
+
+def _resize_bt_hw(x: torch.Tensor, size: Tuple[int, int]) -> torch.Tensor:
+    if x.dim() != 4:
+        raise ValueError(f"Expected tensor shaped (B,T,H,W), got {tuple(x.shape)}.")
+    if tuple(x.shape[-2:]) == tuple(size):
+        return x
+    bsz, time, height, width = x.shape
+    x_4d = x.reshape(bsz * time, 1, height, width)
+    x_4d = F.interpolate(x_4d, size=size, mode="bilinear", align_corners=False)
+    return x_4d.reshape(bsz, time, size[0], size[1])
+
+
+def _min_pool_bt_hw(x: torch.Tensor, size: Tuple[int, int]) -> torch.Tensor:
+    if x.dim() != 4:
+        raise ValueError(f"Expected tensor shaped (B,T,H,W), got {tuple(x.shape)}.")
+    if tuple(x.shape[-2:]) == tuple(size):
+        return x
+    bsz, time, height, width = x.shape
+    x_4d = x.reshape(bsz * time, 1, height, width)
+    x_4d = -F.adaptive_max_pool2d(-x_4d, output_size=size)
+    return x_4d.reshape(bsz, time, size[0], size[1])
+
+
+def _refresh_stage2b_temporal_features(
+    batch: Dict[str, torch.Tensor],
+    *,
+    r_warp_raw: torch.Tensor,
+    covis_prev: torch.Tensor,
+) -> None:
+    if r_warp_raw.shape != covis_prev.shape:
+        raise ValueError(
+            "stage2b fallback expects r_warp_raw and covis_prev to match, "
+            f"got {tuple(r_warp_raw.shape)} vs {tuple(covis_prev.shape)}."
+        )
+    batch["r_warp_raw"] = r_warp_raw
+    batch["r_warp_feat"] = r_warp_raw * covis_prev
+
+    target_hw: Optional[Tuple[int, int]] = None
+    for key in ("r_warp_raw_low", "r_warp_feat_low"):
+        value = batch.get(key)
+        if value is None:
+            continue
+        value_bt = _as_bt_hw(value, name=key)
+        if value_bt is None:
+            continue
+        target_hw = (int(value_bt.shape[-2]), int(value_bt.shape[-1]))
+        break
+    if target_hw is None:
+        batch.pop("r_warp_raw_low", None)
+        batch.pop("r_warp_feat_low", None)
+        return
+
+    r_warp_raw_low = _resize_bt_hw(r_warp_raw, target_hw)
+    covis_prev_low = _min_pool_bt_hw(covis_prev, target_hw)
+    batch["r_warp_raw_low"] = r_warp_raw_low
+    batch["r_warp_feat_low"] = r_warp_raw_low * covis_prev_low
+
+
+def _apply_stage2b_batch_mix(
+    batch: Dict[str, torch.Tensor],
+    *,
+    args: argparse.Namespace,
+    pose_model: Optional[MambaRGBDPose] = None,
+) -> tuple[Dict[str, torch.Tensor], str]:
+    if not bool(args.stage2b_enable):
+        return batch, "teacher"
+    teacher_prob = float(args.stage2b_teacher_prob)
+    use_teacher = torch.rand(1).item() < teacher_prob
+    if use_teacher:
+        if bool(args.pose_conditioning_enabled):
+            poses = batch.get("poses")
+            if poses is None:
+                raise ValueError("stage2b teacher branch requires poses to synthesize pose_rel.")
+            batch["pose_rel"] = _pose_rel_from_poses(poses)
+        return batch, "teacher"
+
+    if pose_model is not None:
+        pose_rel_pred, r_warp_hat_pred = _infer_stage2b_pose_branch(
+            pose_model=pose_model,
+            batch=batch,
+        )
+        batch["pose_rel"] = pose_rel_pred
+        r_warp_hat = r_warp_hat_pred
+    else:
+        r_warp_hat = batch.get("r_warp_hat")
+        if r_warp_hat is None:
+            raise ValueError(
+                "stage2b fallback branch requires r_warp_hat artifacts in confidence/pred, "
+                "or stage2b_pose_ckpt for online pose generation."
+            )
+    if r_warp_hat.dim() == 5 and r_warp_hat.shape[2] == 1:
+        r_warp_hat = r_warp_hat[:, :, 0]
+    if r_warp_hat.dim() != 4:
+        raise ValueError(
+            f"stage2b fallback expects r_warp_hat shaped (B,T,H,W), got {tuple(r_warp_hat.shape)}."
+    )
+    conf_covis = resolve_conf_covis_sharp_for_gating(batch)
+    covis_prev = _shift_prev_map(conf_covis)
+    _refresh_stage2b_temporal_features(
+        batch,
+        r_warp_raw=r_warp_hat,
+        covis_prev=covis_prev,
+    )
+    if bool(args.pose_conditioning_enabled) and batch.get("pose_rel") is None:
+        raise ValueError(
+            "stage2b fallback with pose conditioning requires pose_rel artifacts "
+            "in confidence/pred."
+        )
+    return batch, "fallback"
+
+
 def _blend_pairwise_loss(
     base_loss: torch.Tensor,
     *,
@@ -1433,8 +1663,15 @@ def main() -> None:
         temporal_checkpoint=not args.no_checkpoint_temporal,
         low_res_factor=args.low_res_factor,
         c_final_floor=args.c_final_floor,
+        pose_conditioning_enabled=bool(args.pose_conditioning_enabled),
+        pose_conditioning_dim=int(args.pose_conditioning_dim),
+        pose_conditioning_hidden=int(args.pose_conditioning_hidden),
+        pose_conditioning_gain=float(args.pose_conditioning_gain),
     )
     model = SSMRefiner(model_cfg).to(device)
+    stage2b_pose_model: Optional[MambaRGBDPose] = None
+    if bool(args.stage2b_enable) and args.stage2b_pose_ckpt is not None:
+        stage2b_pose_model = _load_stage2b_pose_model(args.stage2b_pose_ckpt, device=device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr)
     base_loss_cfg = SSMLossConfig(
         lambda_temp=args.lambda_temp,
@@ -1653,6 +1890,11 @@ def main() -> None:
         state = _maybe_state_dropout(state, args.state_dropout_prob)
         allow_prev_ctx_boundary = state is not None
         batch = _move_batch_to_device(batch, device)
+        batch, stage2b_branch = _apply_stage2b_batch_mix(
+            batch,
+            args=args,
+            pose_model=stage2b_pose_model,
+        )
         time = int(batch["rho_pro"].shape[1])
         start_idx = int(batch["index_start"].view(-1)[0].item())
         chunk_len = int(args.chunk_len) if args.chunk_len and args.chunk_len > 0 else time
@@ -1724,7 +1966,7 @@ def main() -> None:
         if _plan_ends_with_state_reset(chunk_plan, time=time):
             next_ctx = None
         state = _detach_state(state)
-        return {k: v.detach() for k, v in losses.items()}, state, next_ctx
+        return {k: v.detach() for k, v in losses.items()}, state, next_ctx, stage2b_branch
 
     def train_window(
         batch: Dict[str, torch.Tensor],
@@ -1764,6 +2006,8 @@ def main() -> None:
             resume_epoch=last_completed_epoch,
         )
         running: Dict[str, float] = {}
+        branch_running: Dict[str, Dict[str, float]] = {"teacher": {}, "fallback": {}}
+        branch_count: Dict[str, int] = {"teacher": 0, "fallback": 0}
         state = None
         prev_ctx = None
         last_seq_id = None
@@ -1780,15 +2024,35 @@ def main() -> None:
                 prev_ctx = None
             last_seq_id = seq_id
 
-            losses, state, prev_ctx = train_window(batch, state, prev_ctx, epoch_loss_cfg)
+            losses, state, prev_ctx, stage2b_branch = train_window(
+                batch, state, prev_ctx, epoch_loss_cfg
+            )
             for k, v in losses.items():
-                running[k] = running.get(k, 0.0) + float(v.detach().cpu())
+                scalar = float(v.detach().cpu())
+                running[k] = running.get(k, 0.0) + scalar
+                branch_map = branch_running.setdefault(stage2b_branch, {})
+                branch_map[k] = branch_map.get(k, 0.0) + scalar
+            branch_count[stage2b_branch] = branch_count.get(stage2b_branch, 0) + 1
             if step % 5 == 0 or step == len(loader):
                 denom = max(1, step)
                 summary = {k: v / denom for k, v in running.items()}
+                if bool(args.stage2b_enable):
+                    t_denom = max(1, branch_count.get("teacher", 0))
+                    f_denom = max(1, branch_count.get("fallback", 0))
+                    t_total = branch_running.get("teacher", {}).get("total", 0.0) / t_denom
+                    f_total = branch_running.get("fallback", {}).get("total", 0.0) / f_denom
+                    summary["stage2b_delta_total"] = f_total - t_total
                 loader_iter.set_postfix({k: f"{v:.4f}" for k, v in summary.items()})
         denom = max(1, len(loader))
         summary = {k: v / denom for k, v in running.items()}
+        if bool(args.stage2b_enable):
+            t_denom = max(1, branch_count.get("teacher", 0))
+            f_denom = max(1, branch_count.get("fallback", 0))
+            t_total = branch_running.get("teacher", {}).get("total", 0.0) / t_denom
+            f_total = branch_running.get("fallback", {}).get("total", 0.0) / f_denom
+            summary["stage2b_teacher_total"] = t_total
+            summary["stage2b_fallback_total"] = f_total
+            summary["stage2b_delta_total"] = f_total - t_total
         print(f"Epoch {epoch + 1}/{args.epochs} ({stage_name}): {summary}")
 
         val_metrics: Dict[str, float] = {}

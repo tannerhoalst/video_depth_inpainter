@@ -18,7 +18,6 @@ from confidence.data.multi_sampler import MultiSequenceConfidenceDataset, Sequen
 from confidence.dataset_confidence import ConfidenceDataset, ConfidenceDatasetConfig
 from confidence.manifest_schema import load_manifest_sequences
 from confidence.network.confidence_net import ConfidenceNet, ConfidenceNetConfig
-from confidence.network.mamba_rgbd_pose import MambaRGBDPoseConfig
 from confidence.utils.conf_calibration import apply_calibration
 from confidence.utils.conf_metrics import ause, sparsification_curve
 from confidence.utils.runtime_gating import compute_c_covis_sharp
@@ -633,9 +632,21 @@ def main() -> None:
     except TypeError:
         total_batches = None
 
-    with torch.serialization.safe_globals([ConfidenceNetConfig, MambaRGBDPoseConfig]):
+    with torch.serialization.safe_globals([ConfidenceNetConfig]):
         ckpt = torch.load(ckpt_path, map_location=device, weights_only=False)
-    conf_cfg = ckpt.get("config", ConfidenceNetConfig(in_channels=10))
+    conf_cfg_obj = ckpt.get("config")
+    if isinstance(conf_cfg_obj, ConfidenceNetConfig):
+        conf_cfg = conf_cfg_obj
+    elif isinstance(conf_cfg_obj, dict):
+        conf_cfg = ConfidenceNetConfig(
+            **{
+                k: v
+                for k, v in conf_cfg_obj.items()
+                if k in ConfidenceNetConfig.__dataclass_fields__
+            }
+        )
+    else:
+        conf_cfg = ConfidenceNetConfig(in_channels=10)
     model = ConfidenceNet(conf_cfg).to(device)
     model.load_state_dict(ckpt["model"])
     model.eval()

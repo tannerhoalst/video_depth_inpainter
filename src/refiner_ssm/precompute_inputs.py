@@ -31,6 +31,7 @@ class PrecomputeSSMInputsConfig:
     compute_c_final: bool = False
     save_r_warp_raw: bool = True
     allow_r_warp_hat_fallback: bool = True
+    require_pose_rel_on_fallback: bool = False
     occlusion_tol: float = 0.01
     min_depth: float = 1e-4
     camera_forward_neg_z: bool = False
@@ -61,6 +62,12 @@ def load_conf(conf_dir: Path, prefix: str, name: str, idx: int) -> np.ndarray:
             )
         raise FileNotFoundError(f"Missing confidence map {name} at {path}")
     arr = np.load(path).astype(np.float32)
+    if name == "pose_rel":
+        if arr.ndim not in {1, 2}:
+            raise ValueError(
+                f"Confidence map {name} must be 1D/2D, got {arr.shape} at {path}."
+            )
+        return arr
     if arr.ndim != 2:
         raise ValueError(f"Confidence map {name} must be 2D (H,W), got {arr.shape} at {path}.")
     if not np.isfinite(arr).all():
@@ -235,6 +242,13 @@ def precompute_sequence(seq_dir: Path, cfg: PrecomputeSSMInputsConfig) -> Path:
                     )
                 # Pose-estimated inference path: consume MambaPose warp disagreement output.
                 r_warp_raw = load_conf(conf_dir, cfg.prefix, "r_warp_hat", idx)
+                if cfg.require_pose_rel_on_fallback:
+                    pose_rel = load_conf(conf_dir, cfg.prefix, "pose_rel", idx)
+                    if pose_rel.reshape(-1).shape[0] != 6:
+                        raise ValueError(
+                            "pose_rel fallback contract requires 6-DoF vectors; "
+                            f"got shape {tuple(pose_rel.shape)} at frame {idx}."
+                        )
 
             if cfg.save_r_warp_raw:
                 np.save(

@@ -248,6 +248,58 @@ ConfidenceNet pipeline scripts used:
 - scripts/confidence/eval_confidence_net.py
 
 
+PoseSSM pipeline commands:
+
+Build PoseSSM manifests (strict schema + pose fields):
+```shell
+source .venv/bin/activate
+
+python scripts/pose_ssm/build_pose_ssm_manifest.py \
+  --config configs/pose_ssm/build_manifest.yaml
+```
+
+Train PoseSSM:
+```shell
+source .venv/bin/activate
+
+python scripts/pose_ssm/train_pose_ssm.py \
+  --config configs/pose_ssm/train.yaml
+```
+
+Precompute PoseSSM artifacts (`pose_rel`, `r_warp_hat`) for split manifests:
+```shell
+source .venv/bin/activate
+
+python scripts/pose_ssm/precompute_pose_ssm_predictions_splits.py \
+  --config configs/pose_ssm/precompute.yaml
+```
+
+Evaluate PoseSSM:
+```shell
+source .venv/bin/activate
+
+python scripts/pose_ssm/eval_pose_ssm.py \
+  --config configs/pose_ssm/eval.yaml
+```
+
+Long-run trajectory jitter benchmark:
+```shell
+source .venv/bin/activate
+
+python scripts/pose_ssm/benchmark_pose_jitter.py \
+  --manifest manifests/pose_ssm/tartanairv2_pose_ssm_val.json \
+  --ckpt checkpoints/pose_ssm/pose_ssm_epoch019.pt \
+  --out reports/pose_ssm/pose_jitter.json
+```
+
+PoseSSM pipeline scripts used:
+- scripts/pose_ssm/build_pose_ssm_manifest.py
+- scripts/pose_ssm/train_pose_ssm.py
+- scripts/pose_ssm/precompute_pose_ssm_predictions.py
+- scripts/pose_ssm/precompute_pose_ssm_predictions_splits.py
+- scripts/pose_ssm/eval_pose_ssm.py
+- scripts/pose_ssm/benchmark_pose_jitter.py
+
 
 SSM refiner pipeline commands:
 
@@ -265,10 +317,18 @@ Precompute ConfidenceNet predictions (SSM inputs):
 source .venv/bin/activate
 
 # Writes confidence/pred for train/val/test confidence manifests
-# (includes b_covis + c_covis_sharp + r_warp_hat).
+# (includes c_depth/c_covis/b_covis/c_covis_sharp/e_u).
 # Edit configs/confidence/precompute_confidence_predictions_splits.yaml for ckpt/calibration/gpu/manifests.
 python scripts/confidence/precompute_confidence_predictions_splits.py \
   --config configs/confidence/precompute_confidence_predictions_splits.yaml
+```
+
+Precompute PoseSSM predictions (required when using r_warp_hat fallback and/or pose conditioning):
+```shell
+source .venv/bin/activate
+
+python scripts/pose_ssm/precompute_pose_ssm_predictions_splits.py \
+  --config configs/pose_ssm/precompute.yaml
 ```
 
 Build SSM manifests (TartanAir v2 only):
@@ -305,6 +365,15 @@ source .venv/bin/activate
 # stride/low_res_factor defaults to 4.
 # Streaming training requires precomputed SSM temporal inputs (r_warp_raw/f_flicker coverage in <seq>/refiner_ssm).
 # Keep use_precomputed_ssm: true in configs/refiner_ssm/train.yaml.
+# Stage 2b knobs:
+# - stage2b_enable
+# - stage2b_teacher_prob
+# - stage2b_pose_ckpt (optional online predicted branch source)
+# Pose conditioning knobs:
+# - pose_conditioning_enabled
+# - pose_conditioning_dim
+# - pose_conditioning_hidden
+# - pose_conditioning_gain
 # Best-checkpoint selection includes an MAE guardrail:
 # checkpoint_max_mae_regression limits allowed refined MAE drift vs DepthPro on val.
 # Edit configs/refiner_ssm/train.yaml if you change manifest paths or training hyperparameters.

@@ -21,11 +21,12 @@ import PyNvVideoCodec as nvc
 import torch
 from confidence.config_io import load_config
 from confidence.network.confidence_net import ConfidenceNet, ConfidenceNetConfig
-from confidence.network.mamba_rgbd_pose import MambaRGBDPoseConfig
 from confidence.utils.conf_calibration import apply_calibration
 from confidence.utils.conf_features import build_confidence_feature_stack, grad_mag
 from confidence.utils.runtime_gating import compute_c_covis_sharp
 from confidence.utils.u_scale import resolve_u_scale_value
+from pose_ssm.checkpoint_io import load_pose_checkpoint, resolve_pose_model_config
+from pose_ssm.model import MambaRGBDPose
 from refiner_ssm.precompute_inputs import forward_warp_rho
 from refiner_ssm.streaming_common import (
     resolve_interval_frames,
@@ -162,6 +163,12 @@ def parse_args() -> argparse.Namespace:
         type=Path,
         default=Path("checkpoints/refiner_ssm/ssm_refiner_epoch_005.pt"),
         help="SSM refiner checkpoint.",
+    )
+    parser.add_argument(
+        "--pose-ckpt",
+        type=Path,
+        default=Path("checkpoints/pose_ssm/pose_ssm_epoch019.pt"),
+        help="PoseSSM checkpoint used for pose_rel/r_warp_hat generation.",
     )
     parser.add_argument(
         "--rho-scale",
@@ -368,13 +375,15 @@ def _load_confidence_model(
 ) -> tuple[ConfidenceNet, ConfidenceNetConfig]:
     ckpt = _safe_load_checkpoint(
         ckpt_path,
-        [ConfidenceNetConfig, MambaRGBDPoseConfig, pathlib.PosixPath, pathlib.WindowsPath],
+        [ConfidenceNetConfig, pathlib.PosixPath, pathlib.WindowsPath],
     )
     cfg_obj = ckpt.get("config")
     if isinstance(cfg_obj, ConfidenceNetConfig):
         cfg = cfg_obj
     elif isinstance(cfg_obj, dict):
-        cfg = ConfidenceNetConfig(**cfg_obj)
+        cfg = ConfidenceNetConfig(
+            **{k: v for k, v in cfg_obj.items() if k in ConfidenceNetConfig.__dataclass_fields__}
+        )
     else:
         cfg = ConfidenceNetConfig()
     model = ConfidenceNet(cfg).to(device)
@@ -387,6 +396,21 @@ def _load_confidence_model(
         )
     model.eval()
     return model, cfg
+
+
+def _load_pose_model(device: torch.device, ckpt_path: Path) -> MambaRGBDPose:
+    ckpt = load_pose_checkpoint(ckpt_path, require_optimizer=False)
+    cfg = resolve_pose_model_config(ckpt)
+    model = MambaRGBDPose(cfg).to(device)
+    load_result = model.load_state_dict(ckpt["model"], strict=True)
+    if load_result.unexpected_keys or load_result.missing_keys:
+        raise RuntimeError(
+            "Pose checkpoint/model mismatch: "
+            f"missing={load_result.missing_keys[:8]}, "
+            f"unexpected={load_result.unexpected_keys[:8]}"
+        )
+    model.eval()
+    return model
 
 
 def _load_ssm_model(device: torch.device, ckpt_path: Path) -> tuple[SSMRefiner, SSMRefinerConfig]:
@@ -625,6 +649,7 @@ def main() -> None:
         depth_model = depth_model.to(device).eval()
 
         conf_model, conf_cfg = _load_confidence_model(device, args.conf_ckpt)
+        pose_model = _load_pose_model(device, args.pose_ckpt)
 
         ssm_model, ssm_cfg = _load_ssm_model(device, args.ssm_ckpt)
         low_res_shape = (
@@ -745,7 +770,7 @@ def main() -> None:
                 raise ValueError("b_covis is required to compute c_covis_sharp.")
             c_covis_sharp = compute_c_covis_sharp(c_covis, b_covis, beta=args.covis_sharp_beta)
             e_u = conf["e_u"]
-            pose_rel = conf_model.predict_pose(
+            pose_rel = pose_model(
                 prev.rgb_float.unsqueeze(0),
                 prev.invdepth.unsqueeze(0).unsqueeze(0),
                 curr.rgb_float.unsqueeze(0),

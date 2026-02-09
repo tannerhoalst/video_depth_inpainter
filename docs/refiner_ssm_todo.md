@@ -578,7 +578,7 @@ Model
 - [ ] Patchify + temporal VideoMamba core (stateful)
 - [ ] Residual head with clamp
 - [ ] Learned convex upsampling (RAFT-style)
-- [ ] Geometry correction gate with pose conditioning token (Section 4.6)
+- [x] Geometry correction gate with pose conditioning token (Section 4.6)
 
 Losses
 - [ ] L_gt (ρ-space)
@@ -593,7 +593,7 @@ Losses
 
 Training
 - [ ] Stage 1 supervised (streaming, continuous state carry)
-- [ ] Stage 2 long-sequence stability + predicted-pose adaptation (TartanAir v2; freeze MambaPose for adaptation pass)
+- [x] Stage 2 long-sequence stability + predicted-pose adaptation (TartanAir v2; mixed teacher/fallback branch with optional frozen pose checkpoint)
 - [ ] Add state dropout during training to harden state recovery
 
 Runtime

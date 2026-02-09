@@ -14,11 +14,13 @@ import numpy as np
 import torch
 from confidence.manifest_schema import load_manifest_sequences
 from confidence.network.confidence_net import ConfidenceNet, ConfidenceNetConfig
-from confidence.network.mamba_rgbd_pose import MambaRGBDPoseConfig
 from confidence.utils.conf_calibration import apply_calibration
 from confidence.utils.conf_features import build_confidence_feature_stack
 from confidence.utils.runtime_gating import compute_c_covis_sharp
 from PIL import Image
+from pose_ssm.checkpoint_io import load_pose_checkpoint, resolve_pose_model_config
+from pose_ssm.geometry import pose_vec_to_matrix_np
+from pose_ssm.model import MambaRGBDPose
 from refiner_ssm.precompute_inputs import forward_warp_rho
 from tqdm import tqdm
 
@@ -38,29 +40,6 @@ class FrameData:
     rgb: torch.Tensor
     invdepth: torch.Tensor
     g_invdepth: torch.Tensor
-
-
-def _axis_angle_to_matrix(axis_angle: np.ndarray) -> np.ndarray:
-    theta = float(np.linalg.norm(axis_angle))
-    if theta < 1e-8:
-        return np.eye(3, dtype=np.float32)
-    axis = axis_angle / theta
-    x, y, z = axis.astype(np.float32)
-    K = np.array(
-        [[0.0, -z, y], [z, 0.0, -x], [-y, x, 0.0]],
-        dtype=np.float32,
-    )
-    eye3 = np.eye(3, dtype=np.float32)
-    return eye3 + np.sin(theta) * K + (1.0 - np.cos(theta)) * (K @ K)
-
-
-def _pose_vec_to_matrix(pose_vec: np.ndarray) -> np.ndarray:
-    if pose_vec.shape != (6,):
-        raise ValueError(f"Expected pose vector shape (6,), got {pose_vec.shape}.")
-    T = np.eye(4, dtype=np.float32)
-    T[:3, :3] = _axis_angle_to_matrix(pose_vec[3:])
-    T[:3, 3] = pose_vec[:3]
-    return T
 
 
 def _list_rgb(rgb_dir: Path) -> List[Path]:
@@ -186,6 +165,8 @@ def _save_outputs(
     prefix: str,
     frame_idx: int,
     outputs: Dict[str, torch.Tensor],
+    *,
+    include_pose_artifacts: bool,
 ) -> None:
     paths = {
         "c_depth": out_dir / f"{prefix}_c_depth_{frame_idx:06d}.npy",
@@ -193,9 +174,10 @@ def _save_outputs(
         "b_covis": out_dir / f"{prefix}_b_covis_{frame_idx:06d}.npy",
         "c_covis_sharp": out_dir / f"{prefix}_c_covis_sharp_{frame_idx:06d}.npy",
         "e_u": out_dir / f"{prefix}_e_u_{frame_idx:06d}.npy",
-        "pose_rel": out_dir / f"{prefix}_pose_rel_{frame_idx:06d}.npy",
-        "r_warp_hat": out_dir / f"{prefix}_r_warp_hat_{frame_idx:06d}.npy",
     }
+    if include_pose_artifacts:
+        paths["pose_rel"] = out_dir / f"{prefix}_pose_rel_{frame_idx:06d}.npy"
+        paths["r_warp_hat"] = out_dir / f"{prefix}_r_warp_hat_{frame_idx:06d}.npy"
     for key, path in paths.items():
         value = outputs[key].float().detach().cpu().numpy().astype(np.float32)
         np.save(path, value)
@@ -256,6 +238,7 @@ def _process_sequence(
     spec: SequenceSpec,
     *,
     model: ConfidenceNet,
+    pose_model: Optional[MambaRGBDPose],
     calib: Dict[str, object],
     device: torch.device,
     autocast_dtype: Optional[torch.dtype],
@@ -306,48 +289,54 @@ def _process_sequence(
         with torch.inference_mode():
             with autocast_ctx:
                 out = model(feats)
-                pose_rel = model.predict_pose(rgb_prev, inv_prev, rgb_curr, inv_curr)
+                pose_rel = None
+                if pose_model is not None:
+                    pose_rel = pose_model(rgb_prev, inv_prev, rgb_curr, inv_curr)
         out = apply_calibration(out, calib)
         for b, frame_idx in enumerate(pending_ids):
             c_covis = out["c_covis"][b, 0]
             b_covis = out["b_covis"][b, 0]
             c_covis_sharp = compute_c_covis_sharp(c_covis, b_covis, beta=args.covis_sharp_beta)
-            pose_vec = pose_rel[b].detach().float().cpu().numpy().astype(np.float32)
-            if frame_idx == 0:
-                r_warp_hat = np.zeros_like(
-                    inv_curr[b, 0].detach().cpu().numpy().astype(np.float32)
-                )
-            else:
-                rho_prev = inv_prev[b, 0].detach().cpu().numpy().astype(np.float32)
-                rho_curr = inv_curr[b, 0].detach().cpu().numpy().astype(np.float32)
-                depth_prev = np.zeros_like(rho_prev, dtype=np.float32)
-                valid = rho_prev > 1e-8
-                depth_prev[valid] = 1.0 / (rho_prev[valid] + 1e-8)
-                T_prev_to_curr = _pose_vec_to_matrix(pose_vec)
-                rho_prev_warp, warp_mask = forward_warp_rho(
-                    rho_prev=rho_prev,
-                    depth_prev=depth_prev,
-                    T_prev_to_curr=T_prev_to_curr,
-                    K=spec.K,
-                    occlusion_tol=float(args.occlusion_tol),
-                    min_depth=float(args.min_depth),
-                )
-                r_warp_hat = np.abs(rho_curr - rho_prev_warp).astype(np.float32)
-                r_warp_hat = np.where(warp_mask > 0, r_warp_hat, 0.0).astype(np.float32)
             outputs = {
                 "c_depth": out["c_depth"][b, 0],
                 "c_covis": c_covis,
                 "b_covis": b_covis,
                 "c_covis_sharp": c_covis_sharp,
                 "e_u": out["e_u"][b, 0],
-                "pose_rel": torch.from_numpy(pose_vec),
-                "r_warp_hat": torch.from_numpy(r_warp_hat),
             }
+            if args.emit_pose_artifacts:
+                if pose_rel is None:
+                    raise RuntimeError("emit_pose_artifacts=True requires a loaded pose model.")
+                pose_vec = pose_rel[b].detach().float().cpu().numpy().astype(np.float32)
+                if frame_idx == 0:
+                    r_warp_hat = np.zeros_like(
+                        inv_curr[b, 0].detach().cpu().numpy().astype(np.float32)
+                    )
+                else:
+                    rho_prev = inv_prev[b, 0].detach().cpu().numpy().astype(np.float32)
+                    rho_curr = inv_curr[b, 0].detach().cpu().numpy().astype(np.float32)
+                    depth_prev = np.zeros_like(rho_prev, dtype=np.float32)
+                    valid = rho_prev > 1e-8
+                    depth_prev[valid] = 1.0 / (rho_prev[valid] + 1e-8)
+                    T_prev_to_curr = pose_vec_to_matrix_np(pose_vec)
+                    rho_prev_warp, warp_mask = forward_warp_rho(
+                        rho_prev=rho_prev,
+                        depth_prev=depth_prev,
+                        T_prev_to_curr=T_prev_to_curr,
+                        K=spec.K,
+                        occlusion_tol=float(args.occlusion_tol),
+                        min_depth=float(args.min_depth),
+                    )
+                    r_warp_hat = np.abs(rho_curr - rho_prev_warp).astype(np.float32)
+                    r_warp_hat = np.where(warp_mask > 0, r_warp_hat, 0.0).astype(np.float32)
+                outputs["pose_rel"] = torch.from_numpy(pose_vec)
+                outputs["r_warp_hat"] = torch.from_numpy(r_warp_hat)
             _save_outputs(
                 out_dir,
                 spec.prefix,
                 frame_idx,
                 outputs,
+                include_pose_artifacts=bool(args.emit_pose_artifacts),
             )
         pending_feats.clear()
         pending_ids.clear()
@@ -418,6 +407,17 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--local-norm-ksize", type=int, default=5)
     p.add_argument("--batch-size", type=int, default=1)
     p.add_argument("--max-frames", type=int, default=0)
+    p.add_argument(
+        "--emit-pose-artifacts",
+        action="store_true",
+        help="Also emit pose_rel and r_warp_hat using a PoseSSM checkpoint.",
+    )
+    p.add_argument(
+        "--pose-ckpt",
+        type=Path,
+        default=Path("checkpoints/pose_ssm/pose_ssm_epoch019.pt"),
+        help="PoseSSM checkpoint used when --emit-pose-artifacts is enabled.",
+    )
     p.add_argument("--eu-log-eps", type=float, default=1e-3)
     p.add_argument("--covis-sharp-beta", type=float, default=0.5)
     p.add_argument("--occlusion-tol", type=float, default=0.01)
@@ -443,15 +443,28 @@ def main() -> None:
         autocast_dtype = prec_map[args.precision]
     if device.type != "cuda" and autocast_dtype == torch.float16:
         raise SystemExit("float16 autocast is only supported on CUDA devices.")
+    if args.emit_pose_artifacts and not args.pose_ckpt.exists():
+        raise SystemExit(f"--pose-ckpt does not exist: {args.pose_ckpt}")
 
     if hasattr(torch.serialization, "safe_globals"):
-        with torch.serialization.safe_globals(
-            [ConfidenceNetConfig, MambaRGBDPoseConfig, pathlib.PosixPath, pathlib.WindowsPath]
-        ):
+        safe_types = [ConfidenceNetConfig, pathlib.PosixPath, pathlib.WindowsPath]
+        with torch.serialization.safe_globals(safe_types):
             ckpt = torch.load(args.ckpt, map_location="cpu", weights_only=False)
     else:
         ckpt = torch.load(args.ckpt, map_location="cpu")
-    conf_cfg = ckpt.get("config", ConfidenceNetConfig())
+    conf_cfg_obj = ckpt.get("config")
+    if isinstance(conf_cfg_obj, ConfidenceNetConfig):
+        conf_cfg = conf_cfg_obj
+    elif isinstance(conf_cfg_obj, dict):
+        conf_cfg = ConfidenceNetConfig(
+            **{
+                k: v
+                for k, v in conf_cfg_obj.items()
+                if k in ConfidenceNetConfig.__dataclass_fields__
+            }
+        )
+    else:
+        conf_cfg = ConfidenceNetConfig()
     model = ConfidenceNet(conf_cfg).to(device)
     load_result = model.load_state_dict(ckpt["model"], strict=True)
     if load_result.missing_keys or load_result.unexpected_keys:
@@ -462,6 +475,20 @@ def main() -> None:
         )
     model.eval()
 
+    pose_model: Optional[MambaRGBDPose] = None
+    if args.emit_pose_artifacts:
+        pose_ckpt = load_pose_checkpoint(args.pose_ckpt, require_optimizer=False)
+        pose_cfg = resolve_pose_model_config(pose_ckpt)
+        pose_model = MambaRGBDPose(pose_cfg).to(device)
+        load_result = pose_model.load_state_dict(pose_ckpt["model"], strict=True)
+        if load_result.missing_keys or load_result.unexpected_keys:
+            raise RuntimeError(
+                "Pose checkpoint/model mismatch: "
+                f"missing={load_result.missing_keys[:8]}, "
+                f"unexpected={load_result.unexpected_keys[:8]}"
+            )
+        pose_model.eval()
+
     calib_raw = str(args.calibration).strip() if args.calibration is not None else ""
     calib_path = Path(calib_raw) if calib_raw else None
     calib = _load_calibration(calib_path, args.eu_log_eps)
@@ -471,6 +498,7 @@ def main() -> None:
         _process_sequence(
             spec,
             model=model,
+            pose_model=pose_model,
             calib=calib,
             device=device,
             autocast_dtype=autocast_dtype,

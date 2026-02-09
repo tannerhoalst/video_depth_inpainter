@@ -51,6 +51,7 @@ class SSMInputs:
     r_warp_feat_low: Optional[torch.Tensor] = None
     r_warp_raw: Optional[torch.Tensor] = None
     r_warp_raw_low: Optional[torch.Tensor] = None
+    pose_rel: Optional[torch.Tensor] = None
     u_scale: Optional[torch.Tensor] = None
 
     def slice_time(self, start: int, end: int) -> "SSMInputs":
@@ -76,6 +77,7 @@ class SSMInputs:
             r_warp_feat_low=_slice_optional(self.r_warp_feat_low),
             r_warp_raw=_slice_optional(self.r_warp_raw),
             r_warp_raw_low=_slice_optional(self.r_warp_raw_low),
+            pose_rel=_slice_optional(self.pose_rel),
             u_scale=self.u_scale,
         )
 
@@ -392,6 +394,24 @@ class ResidualHead(nn.Module):
         return delta, mask
 
 
+class PoseConditioning(nn.Module):
+    def __init__(self, pose_dim: int, feat_dim: int, hidden_dim: int, gain: float) -> None:
+        super().__init__()
+        self.gain = float(gain)
+        self.mlp = nn.Sequential(
+            nn.Linear(pose_dim, hidden_dim),
+            nn.SiLU(),
+            nn.Linear(hidden_dim, feat_dim * 2),
+        )
+
+    def forward(self, pose: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+        fused = self.mlp(pose)
+        gamma, beta = torch.chunk(fused, 2, dim=-1)
+        gamma = torch.tanh(gamma) * self.gain
+        beta = torch.tanh(beta) * self.gain
+        return gamma, beta
+
+
 class SSMRefiner(nn.Module):
     def __init__(self, config: SSMRefinerConfig) -> None:
         super().__init__()
@@ -439,6 +459,16 @@ class SSMRefiner(nn.Module):
             self.guided_upsampler = GuidedFilterUpsampler(gf_cfg)
         else:
             self.guided_upsampler = BilinearUpsampler(mode=upsample_mode)
+        self.pose_conditioning = (
+            PoseConditioning(
+                pose_dim=int(config.pose_conditioning_dim),
+                feat_dim=int(config.spatial_channels),
+                hidden_dim=int(config.pose_conditioning_hidden),
+                gain=float(config.pose_conditioning_gain),
+            )
+            if bool(config.pose_conditioning_enabled)
+            else None
+        )
 
     @staticmethod
     def _checkpoint(fn: Callable[[torch.Tensor], torch.Tensor], x: torch.Tensor) -> torch.Tensor:
@@ -511,6 +541,14 @@ class SSMRefiner(nn.Module):
         features = self.patchify.unpatchify(tokens, meta)
 
         features = features.reshape(bsz * time, features.shape[2], height_low, width_low)
+        pose_rel = pack.get("pose_rel")
+        if pose_rel is not None and self.pose_conditioning is not None:
+            pose_flat = pose_rel.reshape(bsz * time, -1)
+            gamma, beta = self.pose_conditioning(pose_flat)
+            features = (
+                features * (1.0 + gamma.unsqueeze(-1).unsqueeze(-1))
+                + beta.unsqueeze(-1).unsqueeze(-1)
+            )
         flicker_low = pack["f_flicker_low"].reshape(bsz * time, 1, height_low, width_low)
         mask_guidance = pack.get("b_covis_low")
         if mask_guidance is not None:
@@ -578,6 +616,7 @@ class SSMRefiner(nn.Module):
         )
         err_u = self._ensure_5d(inputs.err_u, name="err_u")
         f_flicker = self._ensure_5d(inputs.f_flicker, name="f_flicker")
+        pose_rel_t: Optional[torch.Tensor] = None
         require_prob_map("conf_depth", conf_depth[:, :, 0])
         require_prob_map("conf_covis_sharp", conf_covis_sharp[:, :, 0])
         if b_covis is not None:
@@ -587,6 +626,25 @@ class SSMRefiner(nn.Module):
         bsz, time, _, height, width = rho_pro.shape
         height_low = max(1, math.ceil(height / self.config.low_res_factor))
         width_low = max(1, math.ceil(width / self.config.low_res_factor))
+        if inputs.pose_rel is not None:
+            if inputs.pose_rel.dim() != 3:
+                raise ValueError(
+                    "pose_rel must be shaped (B,T,D), "
+                    f"got {tuple(inputs.pose_rel.shape)}."
+                )
+            expected_dim = int(self.config.pose_conditioning_dim)
+            if inputs.pose_rel.shape[2] != expected_dim:
+                raise ValueError(
+                    f"pose_rel last dim must be {expected_dim}, got {inputs.pose_rel.shape[2]}."
+                )
+            if inputs.pose_rel.shape[0] != bsz or inputs.pose_rel.shape[1] != time:
+                raise ValueError(
+                    "pose_rel batch/time mismatch: "
+                    f"expected {(bsz, time)}, got {tuple(inputs.pose_rel.shape[:2])}."
+                )
+            pose_rel_t = inputs.pose_rel
+        elif self.config.pose_conditioning_enabled:
+            raise ValueError("pose_conditioning_enabled=True requires pose_rel in SSMInputs.")
 
         rho_low = self._resize_tensor(rho_pro, (height_low, width_low))
         conf_depth_low = self._pool_tensor(conf_depth, (height_low, width_low), mode="avg")
@@ -658,6 +716,7 @@ class SSMRefiner(nn.Module):
             "f_flicker_low": f_flicker_low,
             "b_covis_full": b_covis_full,
             "b_covis_low": b_covis_low,
+            "pose_rel": pose_rel_t,
         }
         return x_low, pack
 

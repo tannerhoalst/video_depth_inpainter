@@ -66,6 +66,8 @@ class SSMClipDatasetConfig:
     r_warp_pool_percentile: float = 0.9
     r_warp_multiscale_pool: str = "max_pool"
     allow_r_warp_hat_fallback: bool = True
+    use_pose_rel: bool = False
+    require_pose_rel_on_fallback: bool = False
     use_precomputed_ssm: bool = False
     device: Optional[torch.device] = None
 
@@ -95,6 +97,8 @@ class SSMStreamingDatasetConfig:
     r_warp_pool_percentile: float = 0.9
     r_warp_multiscale_pool: str = "max_pool"
     allow_r_warp_hat_fallback: bool = True
+    use_pose_rel: bool = False
+    require_pose_rel_on_fallback: bool = False
     use_precomputed_ssm: bool = False
     device: Optional[torch.device] = None
 
@@ -215,6 +219,7 @@ class SSMClipDataset(Dataset):
         b_covis = []
         err_u = []
         r_warp_hat = []
+        pose_rel = []
         rgb = []
         depth_gt = []
         m_gt = []
@@ -232,12 +237,14 @@ class SSMClipDataset(Dataset):
                 b_covis_i,
                 err_u_i,
                 r_warp_hat_i,
+                pose_rel_i,
             ) = self._load_confidence_bundle(frame_idx)
             conf_depth.append(conf_depth_i)
             conf_covis_sharp.append(conf_covis_sharp_i)
             b_covis.append(b_covis_i)
             err_u.append(err_u_i)
             r_warp_hat.append(r_warp_hat_i)
+            pose_rel.append(pose_rel_i)
 
             if self.cfg.include_rgb:
                 rgb.append(self._load_rgb(frame_idx))
@@ -268,6 +275,7 @@ class SSMClipDataset(Dataset):
             rho_pro_t,
             conf_covis_sharp_t,
             r_warp_hat,
+            pose_rel,
             r_warp_feat,
             r_warp_raw,
         )
@@ -285,6 +293,32 @@ class SSMClipDataset(Dataset):
             "r_warp_feat_low": r_warp_feat_low_t,
             "index_start": torch.tensor(start, dtype=torch.int32),
         }
+        if any(v is not None for v in r_warp_hat):
+            if any(v is None for v in r_warp_hat):
+                missing = [ids[i] for i, v in enumerate(r_warp_hat) if v is None]
+                preview = ", ".join(str(i) for i in missing[:8])
+                suffix = " ..." if len(missing) > 8 else ""
+                raise FileNotFoundError(
+                    "Incomplete r_warp_hat coverage in confidence maps; "
+                    f"missing frame indices: {preview}{suffix}"
+                )
+            sample["r_warp_hat"] = torch.stack(
+                [cast(torch.Tensor, v) for v in r_warp_hat],
+                dim=0,
+            )
+        if any(v is not None for v in pose_rel):
+            if any(v is None for v in pose_rel):
+                missing = [ids[i] for i, v in enumerate(pose_rel) if v is None]
+                preview = ", ".join(str(i) for i in missing[:8])
+                suffix = " ..." if len(missing) > 8 else ""
+                raise FileNotFoundError(
+                    "Incomplete pose_rel coverage in confidence maps; "
+                    f"missing frame indices: {preview}{suffix}"
+                )
+            sample["pose_rel"] = torch.stack(
+                [cast(torch.Tensor, v) for v in pose_rel],
+                dim=0,
+            )
         if self.u_scale is not None:
             sample["u_scale"] = torch.tensor(self.u_scale, dtype=torch.float32)
 
@@ -338,6 +372,13 @@ class SSMClipDataset(Dataset):
         path = self.conf_dir / f"{self.cfg.confidence_prefix}_{name}_{idx:06d}.npy"
         if path.exists():
             arr = np.load(path).astype(np.float32)
+            if name == "pose_rel":
+                if arr.ndim not in {1, 2}:
+                    raise ValueError(
+                        "Confidence map "
+                        f"{name} must be 1D/2D, got shape {tuple(arr.shape)} at {path}."
+                    )
+                return arr
             if arr.ndim != 2:
                 raise ValueError(
                     "Confidence map "
@@ -351,13 +392,21 @@ class SSMClipDataset(Dataset):
     def _load_confidence_bundle(
         self,
         idx: int,
-    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
+    ) -> Tuple[
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        Optional[torch.Tensor],
+        Optional[torch.Tensor],
+    ]:
         c_depth = self._load_conf_array("c_depth", idx, required=True)
         c_covis = self._load_conf_array("c_covis", idx, required=True)
         b_covis = self._load_conf_array("b_covis", idx, required=True)
         c_covis_sharp_pre = self._load_conf_array("c_covis_sharp", idx, required=False)
         e_u = self._load_conf_array("e_u", idx, required=True)
         r_warp_hat = self._load_conf_array("r_warp_hat", idx, required=False)
+        pose_rel = self._load_conf_array("pose_rel", idx, required=False)
         if c_depth is None or c_covis is None or b_covis is None or e_u is None:
             raise FileNotFoundError(f"Missing required confidence maps for frame {idx}.")
 
@@ -391,6 +440,18 @@ class SSMClipDataset(Dataset):
                     f"{tuple(c_depth_t.shape)} vs r_warp_hat={tuple(r_warp_hat_t.shape)}."
                 )
             require_non_negative("r_warp_hat", r_warp_hat_t)
+        pose_rel_t: Optional[torch.Tensor] = None
+        if pose_rel is not None:
+            if pose_rel.ndim not in {1, 2}:
+                raise ValueError(
+                    f"pose_rel must be 1D/2D, got shape {tuple(pose_rel.shape)}."
+                )
+            pose_flat = pose_rel.reshape(-1).astype(np.float32)
+            if pose_flat.shape[0] != 6:
+                raise ValueError(
+                    f"pose_rel must have 6 values, got shape {tuple(pose_rel.shape)}."
+                )
+            pose_rel_t = torch.from_numpy(pose_flat)
 
         # Strict `pred` contract: consume precomputed c_covis_sharp directly to avoid
         # train/eval/runtime beta drift.
@@ -420,7 +481,13 @@ class SSMClipDataset(Dataset):
         require_prob_map("c_covis_sharp", c_covis_sharp_t)
         require_finite("c_covis_sharp", c_covis_sharp_t)
 
-        return c_depth_t, c_covis_sharp_t, b_covis_t, e_u_t, r_warp_hat_t
+        if self.cfg.use_pose_rel and pose_rel_t is None:
+            expected = self.conf_dir / f"{self.cfg.confidence_prefix}_pose_rel_{idx:06d}.npy"
+            raise FileNotFoundError(
+                f"use_pose_rel=True requires pose_rel artifact for frame {idx}: {expected}"
+            )
+
+        return c_depth_t, c_covis_sharp_t, b_covis_t, e_u_t, r_warp_hat_t, pose_rel_t
 
     def _load_depth_gt(self, idx: int) -> torch.Tensor:
         if self.seq.depth_gt_dir is None:
@@ -615,6 +682,7 @@ class SSMClipDataset(Dataset):
         rho_seq: torch.Tensor,
         c_covis: torch.Tensor,
         proxy_raw: List[Optional[torch.Tensor]],
+        pose_rel: List[Optional[torch.Tensor]],
         precomputed_feat: List[Optional[torch.Tensor]],
         precomputed_raw: List[Optional[torch.Tensor]],
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -673,6 +741,15 @@ class SSMClipDataset(Dataset):
                         f"{preview}{suffix}"
                     )
                 proxy_frames = [cast(torch.Tensor, frame) for frame in proxy_raw]
+                if self.cfg.require_pose_rel_on_fallback:
+                    missing_pose = [ids[i] for i, v in enumerate(pose_rel) if v is None]
+                    if missing_pose:
+                        preview = ", ".join(str(idx) for idx in missing_pose[:8])
+                        suffix = " ..." if len(missing_pose) > 8 else ""
+                        raise FileNotFoundError(
+                            "r_warp fallback requires pose_rel artifacts in confidence/pred; "
+                            f"missing frame indices: {preview}{suffix}"
+                        )
                 r_warp_raw_full = torch.stack(proxy_frames, dim=0)
                 r_warp_raw_low = None
 
@@ -991,6 +1068,8 @@ class SSMStreamingDataset(SSMClipDataset):
             r_warp_pool_percentile=cfg.r_warp_pool_percentile,
             r_warp_multiscale_pool=cfg.r_warp_multiscale_pool,
             allow_r_warp_hat_fallback=cfg.allow_r_warp_hat_fallback,
+            use_pose_rel=cfg.use_pose_rel,
+            require_pose_rel_on_fallback=cfg.require_pose_rel_on_fallback,
             use_precomputed_ssm=cfg.use_precomputed_ssm,
             device=cfg.device,
         )

@@ -94,6 +94,7 @@ _TIME_MAJOR_KEYS = {
     "r_warp_raw_low",
     "r_warp_feat",
     "r_warp_feat_low",
+    "pose_rel",
     "rgb",
     "depth_gt",
     "m_gt",
@@ -227,6 +228,7 @@ def _move_inputs_to_device(inputs: SSMInputs, device: torch.device) -> SSMInputs
         r_warp_feat_low=_move_optional(inputs.r_warp_feat_low),
         r_warp_raw=_move_optional(inputs.r_warp_raw),
         r_warp_raw_low=_move_optional(inputs.r_warp_raw_low),
+        pose_rel=_move_optional(inputs.pose_rel),
         u_scale=_move_optional(inputs.u_scale),
     )
 
@@ -349,6 +351,7 @@ def _load_chunk(
     b_covis = []
     err_u = []
     r_warp_hat = []
+    pose_rel = []
     rgb = []
     depth_gt = []
     m_gt = []
@@ -365,12 +368,14 @@ def _load_chunk(
             b_covis_i,
             err_u_i,
             r_warp_hat_i,
+            pose_rel_i,
         ) = dataset._load_confidence_bundle(frame_idx)
         conf_depth.append(conf_depth_i)
         conf_covis_sharp.append(conf_covis_sharp_i)
         b_covis.append(b_covis_i)
         err_u.append(err_u_i)
         r_warp_hat.append(r_warp_hat_i)
+        pose_rel.append(pose_rel_i)
 
         if dataset.cfg.include_rgb:
             rgb.append(dataset._load_rgb(frame_idx))
@@ -400,6 +405,7 @@ def _load_chunk(
         rho_pro_t,
         conf_covis_sharp_t,
         r_warp_hat,
+        pose_rel,
         r_warp_feat,
         r_warp_raw,
     )
@@ -417,6 +423,10 @@ def _load_chunk(
         "r_warp_feat_low": r_warp_feat_low_t,
         "index_start": torch.tensor(start, dtype=torch.int32),
     }
+    if any(v is not None for v in pose_rel):
+        if any(v is None for v in pose_rel):
+            raise FileNotFoundError("Incomplete pose_rel coverage for eval chunk.")
+        sample["pose_rel"] = torch.stack([cast(torch.Tensor, v) for v in pose_rel], dim=0)
     if dataset.u_scale is not None:
         sample["u_scale"] = torch.tensor(dataset.u_scale, dtype=torch.float32)
 
@@ -871,6 +881,8 @@ def _evaluate_sequence_streaming(
         r_warp_pool_percentile=args.r_warp_percentile,
         r_warp_multiscale_pool=args.r_warp_multiscale_pool,
         allow_r_warp_hat_fallback=True,
+        use_pose_rel=bool(model_cfg.pose_conditioning_enabled),
+        require_pose_rel_on_fallback=bool(model_cfg.pose_conditioning_enabled),
     )
     dataset = SSMClipDataset(seq, cfg)
     runtime_cfg = SSMRuntimeConfig(
@@ -1127,6 +1139,8 @@ def _evaluate_sequence(
         r_warp_pool_percentile=args.r_warp_percentile,
         r_warp_multiscale_pool=args.r_warp_multiscale_pool,
         allow_r_warp_hat_fallback=True,
+        use_pose_rel=bool(model_cfg.pose_conditioning_enabled),
+        require_pose_rel_on_fallback=bool(model_cfg.pose_conditioning_enabled),
     )
     dataset = SSMClipDataset(seq, cfg)
     micro_steps = 5 + int(args.curves_out is not None)

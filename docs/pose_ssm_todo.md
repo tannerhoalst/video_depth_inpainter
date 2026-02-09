@@ -156,26 +156,27 @@ Behavior checks:
 ## TODO checklist
 
 Data
-- [ ] Add/validate `poses.npy` + `K.npy` requirements in all pose-training manifests
-- [ ] Precompute/verify Depth Pro inverse depth coverage for pose branch
-- [ ] Add relative-pose target utility in dataset path
+- [x] Add/validate `poses.npy` + `K.npy` requirements in pose-training manifests
+- [x] Precompute/verify Depth Pro inverse depth coverage for pose branch
+- [x] Add relative-pose target utility in dataset path
 
 Model
 - [x] Implement `MambaRGBDPose` (RGB + inverse depth + optional coordinates)
-- [x] Integrate pose estimator into `ConfidenceNet` as dedicated branch
+- [x] Split pose ownership into standalone `src/pose_ssm` module
 - [ ] Add explicit streaming state API for long-run pose inference if needed
 
 Losses
-- [x] Add supervised translation + rotation loss in confidence training
-- [ ] Add explicit warp-consistency loss term in confidence training loop
-- [ ] Add optional photometric reprojection auxiliary term
+- [x] Add supervised translation + rotation losses in PoseSSM training
+- [x] Add explicit warp-consistency loss term in PoseSSM training loop
+- [x] Add optional photometric reprojection auxiliary term
 
 Pipeline
-- [x] Emit `pose_rel` and `r_warp_hat` in confidence precompute outputs
+- [x] Add dedicated PoseSSM manifest builder + schema
+- [x] Emit `pose_rel` and `r_warp_hat` in pose_ssm precompute outputs
 - [x] Migrate SSM fallback contract from `r_warp_proxy` to `r_warp_hat`
-- [ ] Add strict checks for missing `pose_rel`/`r_warp_hat` artifacts in precompute validation
+- [x] Add strict checks for missing `pose_rel`/`r_warp_hat` artifacts in precompute validation
 
 Evaluation
-- [ ] Add pose-specific evaluation script/report
-- [ ] Add long-sequence jitter benchmark for pose branch
-- [ ] Add regression tests for pose artifact schema and shape contracts
+- [x] Add pose-specific evaluation script/report
+- [x] Add long-sequence jitter benchmark for pose branch
+- [x] Add regression tests for pose artifact schema and shape contracts
