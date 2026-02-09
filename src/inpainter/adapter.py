@@ -4,7 +4,7 @@ from dataclasses import dataclass, field
 from typing import Optional, Sequence, Tuple
 
 import torch
-from ssm.model import Patchify, SpatialEncoder, TemporalMambaCore
+from refiner_ssm.model import Patchify, SpatialEncoder, TemporalMambaCore
 from torch import nn
 
 

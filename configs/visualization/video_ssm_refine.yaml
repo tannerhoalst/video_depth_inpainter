@@ -1,6 +1,6 @@
 conf_ckpt: checkpoints/confidence/confnet_epoch019.pt
 conf_calibration: calibrations/confidence.json
-ssm_ckpt: checkpoints/ssm/ssm_refiner_epoch_005.pt
+ssm_ckpt: checkpoints/refiner_ssm/ssm_refiner_epoch_005.pt
 u_scale_path: /mnt/vrdata/depth_ground_truth/tartanairv2_prepared/u_scale.json
 rho_scale: 2.0
 local_norm_ksize: 5

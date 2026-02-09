@@ -41,7 +41,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--intrinsics", type=Path, help="K.npy intrinsics (for fx).")
     p.add_argument("--focal-length-px", type=float, help="Override focal length.")
     p.add_argument("--prefix", default="mono")
-    p.add_argument("--depth-source", choices=["ssm", "depthpro"], default="ssm")
+    p.add_argument("--depth-source", choices=["refiner_ssm", "depthpro"], default="refiner_ssm")
     p.add_argument("--clip-len", type=int, default=8)
     p.add_argument("--stride", type=int, default=1)
     p.add_argument("--no-random-start", action="store_true")
@@ -148,7 +148,7 @@ def _build_dataloader(seqs: List[StereoSequence], args: argparse.Namespace) -> D
         stride=args.stride,
         random_start=not args.no_random_start,
         depth_source=args.depth_source,
-        depth_subdir="ssm",
+        depth_subdir="refiner_ssm",
         depthpro_subdir="depthpro",
         confidence_subdir="confidence/labels",
         confidence_prefix=args.prefix,

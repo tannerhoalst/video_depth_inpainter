@@ -29,8 +29,8 @@ class RealStereoDatasetConfig:
     stride: int = 1
     random_start: bool = True
     max_samples: Optional[int] = None
-    depth_source: str = "ssm"
-    depth_subdir: str = "ssm"
+    depth_source: str = "refiner_ssm"
+    depth_subdir: str = "refiner_ssm"
     depthpro_subdir: str = "depthpro"
     confidence_subdir: str = "confidence/labels"
     confidence_prefix: str = "mono"
@@ -191,7 +191,9 @@ class RealStereoClipDataset(Dataset):
 
     def _load_depth(self, seq_dir: Path, idx: int) -> torch.Tensor:
         subdir = (
-            self.cfg.depth_subdir if self.cfg.depth_source == "ssm" else self.cfg.depthpro_subdir
+            self.cfg.depth_subdir
+            if self.cfg.depth_source == "refiner_ssm"
+            else self.cfg.depthpro_subdir
         )
         fname = f"{self.cfg.confidence_prefix}_depth_{idx:06d}.npy"
         path = seq_dir / subdir / fname

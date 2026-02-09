@@ -26,14 +26,14 @@ from confidence.utils.conf_calibration import apply_calibration
 from confidence.utils.conf_features import build_confidence_feature_stack, grad_mag
 from confidence.utils.runtime_gating import compute_c_covis_sharp
 from confidence.utils.u_scale import resolve_u_scale_value
-from ssm.precompute_inputs import forward_warp_rho
-from ssm.streaming_common import (
+from refiner_ssm.precompute_inputs import forward_warp_rho
+from refiner_ssm.streaming_common import (
     resolve_interval_frames,
     resolve_per_frame_scale,
 )
 from torch.utils import dlpack as torch_dlpack
 
-from ssm import SSMInputs, SSMRefiner, SSMRefinerConfig
+from refiner_ssm import SSMInputs, SSMRefiner, SSMRefinerConfig
 
 
 class _StreamMetadata(Protocol):
@@ -160,7 +160,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--ssm-ckpt",
         type=Path,
-        default=Path("checkpoints/ssm/ssm_refiner_epoch_005.pt"),
+        default=Path("checkpoints/refiner_ssm/ssm_refiner_epoch_005.pt"),
         help="SSM refiner checkpoint.",
     )
     parser.add_argument(

@@ -1,0 +1,1051 @@
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple, cast
+
+import numpy as np
+import torch
+from confidence.utils.runtime_gating import compute_c_covis_sharp
+from PIL import Image
+from torch.nn import functional as F
+from torch.utils.data import Dataset
+
+from .confidence_contract import require_finite, require_non_negative, require_prob_map
+from .geometry import compute_r_warp, relative_transform, scale_intrinsics
+from .io_common import (
+    apply_camera_convention,
+    list_rgb_frames,
+    load_depth_array,
+    load_pose_array,
+)
+from .streaming_common import resolve_per_frame_scale
+
+
+@dataclass
+class SSMSequence:
+    name: str
+    rgb_dir: Path
+    depthpro_dir: Path
+    confidence_dir: Path
+    dataset: Optional[str] = None
+    camera_forward_neg_z: Optional[bool] = None
+    depth_is_euclidean: Optional[bool] = None
+    ssm_dir: Optional[Path] = None
+    geometry_dir: Optional[Path] = None
+    depth_gt_dir: Optional[Path] = None
+    K_path: Optional[Path] = None
+    poses_path: Optional[Path] = None
+    prefix: str = "mono"
+
+
+@dataclass
+class SSMClipDatasetConfig:
+    clip_len: int = 8
+    stride: int = 1
+    random_start: bool = True
+    max_samples: Optional[int] = None
+    confidence_subdir: str = "labels"
+    confidence_prefix: str = "mono"
+    covis_sharp_beta: float = 0.5
+    prefer_precomputed_covis_sharp: bool = False
+    rho_diff_scale: float = 0.1
+    rho_diff_scale_per_second: Optional[float] = None
+    input_fps: Optional[float] = None
+    occlusion_tol: float = 0.01
+    min_depth: float = 1e-4
+    include_rgb: bool = True
+    include_depth_gt: bool = True
+    include_masks: bool = True
+    compute_r_warp: bool = True
+    compute_f_flicker: bool = True
+    recompute_f_flicker_with_runtime_covis: bool = True
+    r_warp_lowres_factor: Optional[int] = None
+    r_warp_downsample: str = "bilinear"
+    r_warp_pool_percentile: float = 0.9
+    r_warp_multiscale_pool: str = "max_pool"
+    allow_r_warp_hat_fallback: bool = True
+    use_precomputed_ssm: bool = False
+    device: Optional[torch.device] = None
+
+
+@dataclass
+class SSMStreamingDatasetConfig:
+    window_len: int = 16
+    stride: int = 1
+    max_samples: Optional[int] = None
+    confidence_subdir: str = "labels"
+    confidence_prefix: str = "mono"
+    covis_sharp_beta: float = 0.5
+    prefer_precomputed_covis_sharp: bool = False
+    rho_diff_scale: float = 0.1
+    rho_diff_scale_per_second: Optional[float] = None
+    input_fps: Optional[float] = None
+    occlusion_tol: float = 0.01
+    min_depth: float = 1e-4
+    include_rgb: bool = True
+    include_depth_gt: bool = True
+    include_masks: bool = True
+    compute_r_warp: bool = True
+    compute_f_flicker: bool = True
+    recompute_f_flicker_with_runtime_covis: bool = True
+    r_warp_lowres_factor: Optional[int] = None
+    r_warp_downsample: str = "bilinear"
+    r_warp_pool_percentile: float = 0.9
+    r_warp_multiscale_pool: str = "max_pool"
+    allow_r_warp_hat_fallback: bool = True
+    use_precomputed_ssm: bool = False
+    device: Optional[torch.device] = None
+
+def _ray_norm_map(K_inv: np.ndarray, height: int, width: int) -> np.ndarray:
+    u, v = np.meshgrid(np.arange(width, dtype=np.float32), np.arange(height, dtype=np.float32))
+    ones = np.ones_like(u)
+    pixels = np.stack([u, v, ones], axis=0).reshape(3, -1)
+    dirs = K_inv @ pixels
+    norms = np.linalg.norm(dirs, axis=0).reshape(height, width).astype(np.float32)
+    return norms
+
+
+def _euclidean_to_planar(depth: np.ndarray, ray_norm: np.ndarray, min_depth: float) -> np.ndarray:
+    valid = np.isfinite(depth) & (depth > min_depth)
+    planar = np.full_like(depth, np.nan, dtype=np.float32)
+    planar[valid] = depth[valid] / ray_norm[valid]
+    return planar
+
+
+def _to_tensor(arr: np.ndarray) -> torch.Tensor:
+    arr = np.ascontiguousarray(arr)
+    if arr.ndim == 2:
+        return torch.from_numpy(arr)
+    if arr.ndim == 3:
+        return torch.from_numpy(arr).permute(2, 0, 1)
+    raise ValueError(f"Unexpected array shape {arr.shape}")
+
+
+class SSMClipDataset(Dataset):
+    """Returns clips of consecutive frames with DepthPro + confidence inputs."""
+
+    def __init__(self, seq: SSMSequence, cfg: SSMClipDatasetConfig) -> None:
+        self.seq = seq
+        self.cfg = cfg
+        if (
+            cfg.use_precomputed_ssm
+            and cfg.compute_f_flicker
+            and cfg.recompute_f_flicker_with_runtime_covis
+        ):
+            raise ValueError(
+                "use_precomputed_ssm=True forbids runtime f_flicker recomputation; "
+                "set recompute_f_flicker_with_runtime_covis=False."
+            )
+        self.rgb_paths = list_rgb_frames(seq.rgb_dir)
+        self.n_frames = len(self.rgb_paths)
+        self.clip_len = min(cfg.clip_len, self.n_frames)
+
+        self.depthpro_dir = seq.depthpro_dir
+        self.conf_dir = seq.confidence_dir / cfg.confidence_subdir
+        self._is_pred_conf_subdir = str(cfg.confidence_subdir).strip().lower().startswith("pred")
+        self.geometry_dir = seq.geometry_dir
+        self.ssm_dir = self._resolve_ssm_dir(seq) if cfg.use_precomputed_ssm else None
+        self.u_scale = self._load_u_scale()
+
+        self.K = None
+        if seq.K_path and seq.K_path.exists():
+            self.K = np.load(seq.K_path).astype(np.float32)
+        self.poses = (
+            load_pose_array(seq.poses_path)
+            if (seq.poses_path and seq.poses_path.exists())
+            else None
+        )
+
+        dataset_name = (seq.dataset or "").lower()
+        if dataset_name and dataset_name not in {"tartanair", "tartanairv2"}:
+            raise ValueError(f"SSM sequences must be TartanAir-only; got dataset='{seq.dataset}'.")
+        self.camera_forward_neg_z = (
+            bool(seq.camera_forward_neg_z) if seq.camera_forward_neg_z is not None else False
+        )
+        self.depth_is_euclidean = (
+            bool(seq.depth_is_euclidean) if seq.depth_is_euclidean is not None else False
+        )
+
+        if self.camera_forward_neg_z and self.poses is not None:
+            self.poses = apply_camera_convention(self.poses)
+
+        self._K_torch = torch.from_numpy(self.K.copy()).float() if self.K is not None else None
+        self._poses_torch = (
+            torch.from_numpy(self.poses.copy()).float() if self.poses is not None else None
+        )
+
+        self._ray_norm = None
+        self._K_inv = None
+        if self.depth_is_euclidean:
+            if self.K is None:
+                raise ValueError(
+                    "depth_is_euclidean requires intrinsics (K.npy) for planar conversion."
+                )
+            self._K_inv = np.linalg.inv(self.K).astype(np.float32)
+
+        if not cfg.random_start:
+            self.starts = list(range(0, self.n_frames - self.clip_len + 1, cfg.stride))
+        else:
+            self.starts = list(range(self.n_frames))
+
+        if cfg.max_samples is not None:
+            self.starts = self.starts[: cfg.max_samples]
+
+    def __len__(self) -> int:
+        return len(self.starts)
+
+    def __getitem__(self, idx: int) -> Dict[str, torch.Tensor]:
+        if self.cfg.device is not None and torch.utils.data.get_worker_info() is not None:
+            raise ValueError(
+                "SSMClipDataset cfg.device must be None when using DataLoader workers."
+            )
+        if self.cfg.random_start:
+            max_start = max(0, self.n_frames - self.clip_len)
+            start = int(torch.randint(0, max_start + 1, (1,)).item())
+        else:
+            start = int(self.starts[idx])
+        end = min(start + self.clip_len, self.n_frames)
+        ids = list(range(start, end))
+
+        rho_pro = []
+        conf_depth = []
+        conf_covis_sharp = []
+        b_covis = []
+        err_u = []
+        r_warp_hat = []
+        rgb = []
+        depth_gt = []
+        m_gt = []
+        m_covis_prev = []
+        m_prev = []
+        r_warp_feat = []
+        r_warp_raw = []
+        f_flicker = []
+
+        for i, frame_idx in enumerate(ids):
+            rho_pro.append(self._load_invdepth(frame_idx))
+            (
+                conf_depth_i,
+                conf_covis_sharp_i,
+                b_covis_i,
+                err_u_i,
+                r_warp_hat_i,
+            ) = self._load_confidence_bundle(frame_idx)
+            conf_depth.append(conf_depth_i)
+            conf_covis_sharp.append(conf_covis_sharp_i)
+            b_covis.append(b_covis_i)
+            err_u.append(err_u_i)
+            r_warp_hat.append(r_warp_hat_i)
+
+            if self.cfg.include_rgb:
+                rgb.append(self._load_rgb(frame_idx))
+
+            if self.cfg.include_depth_gt and self.seq.depth_gt_dir is not None:
+                depth_gt.append(self._load_depth_gt(frame_idx))
+                m_gt.append(self._load_m_gt(frame_idx, depth_gt[-1].shape[-2:]))
+
+            if self.cfg.include_masks:
+                m_covis_prev.append(self._load_m_covis_prev(frame_idx, rho_pro[-1].shape[-2:]))
+                m_prev.append(self._load_m_prev(frame_idx, rho_pro[-1].shape[-2:]))
+
+            if self.cfg.compute_r_warp:
+                r_warp_feat.append(self._load_ssm("r_warp", frame_idx))
+                r_warp_raw.append(self._load_ssm("r_warp_raw", frame_idx))
+            if self.cfg.compute_f_flicker:
+                f_flicker.append(self._load_ssm("f_flicker", frame_idx))
+
+        rho_pro_t = torch.stack(rho_pro, dim=0)  # TxHxW
+        conf_depth_t = torch.stack(conf_depth, dim=0)
+        conf_covis_sharp_t = torch.stack(conf_covis_sharp, dim=0)
+        b_covis_t = torch.stack(b_covis, dim=0)
+        err_u_t = torch.stack(err_u, dim=0)
+
+        f_flicker_t = self._resolve_f_flicker(ids, rho_pro_t, conf_covis_sharp_t, f_flicker)
+        r_warp_raw_t, r_warp_raw_low_t, r_warp_feat_t, r_warp_feat_low_t = self._resolve_r_warp(
+            ids,
+            rho_pro_t,
+            conf_covis_sharp_t,
+            r_warp_hat,
+            r_warp_feat,
+            r_warp_raw,
+        )
+
+        sample: Dict[str, torch.Tensor] = {
+            "rho_pro": rho_pro_t,
+            "conf_depth": conf_depth_t,
+            "conf_covis_sharp": conf_covis_sharp_t,
+            "b_covis": b_covis_t,
+            "err_u": err_u_t,
+            "f_flicker": f_flicker_t,
+            "r_warp_raw": r_warp_raw_t,
+            "r_warp_raw_low": r_warp_raw_low_t,
+            "r_warp_feat": r_warp_feat_t,
+            "r_warp_feat_low": r_warp_feat_low_t,
+            "index_start": torch.tensor(start, dtype=torch.int32),
+        }
+        if self.u_scale is not None:
+            sample["u_scale"] = torch.tensor(self.u_scale, dtype=torch.float32)
+
+        if self.cfg.include_rgb:
+            sample["rgb"] = torch.stack(rgb, dim=0)  # Tx3xHxW
+        if self.cfg.include_depth_gt and depth_gt:
+            sample["depth_gt"] = torch.stack(depth_gt, dim=0)
+            sample["m_gt"] = torch.stack(m_gt, dim=0)
+        if self.cfg.include_masks and m_covis_prev:
+            sample["m_covis_prev"] = torch.stack(m_covis_prev, dim=0)
+        if self.cfg.include_masks and m_prev:
+            sample["M_prev"] = torch.stack(m_prev, dim=0)
+
+        if self._K_torch is not None:
+            sample["K"] = self._K_torch.clone()
+        if self._poses_torch is not None:
+            sample["poses"] = self._poses_torch[ids]
+
+        if self.cfg.device is not None:
+            sample = {
+                k: (v.to(self.cfg.device) if isinstance(v, torch.Tensor) else v)
+                for k, v in sample.items()
+            }
+        return sample
+
+    def _load_rgb(self, idx: int) -> torch.Tensor:
+        rgb = np.array(Image.open(self.rgb_paths[idx]).convert("RGB"), dtype=np.uint8)
+        return _to_tensor(rgb).float() / 255.0
+
+    def _load_invdepth(self, idx: int) -> torch.Tensor:
+        fname = f"{self.seq.prefix}_invdepth_{idx:06d}.npy"
+        inv_path = self.depthpro_dir / "invdepth" / fname
+        if inv_path.exists():
+            inv = np.load(inv_path).astype(np.float32)
+            return _to_tensor(inv)
+        raise FileNotFoundError(f"Missing DepthPro invdepth: {inv_path}")
+
+    def _load_conf(self, name: str, idx: int) -> torch.Tensor:
+        arr = self._load_conf_array(name, idx, required=True)
+        if arr is None:
+            raise FileNotFoundError(f"Missing confidence map {name} for frame {idx}.")
+        return _to_tensor(arr)
+
+    def _load_conf_array(
+        self,
+        name: str,
+        idx: int,
+        *,
+        required: bool = True,
+    ) -> Optional[np.ndarray]:
+        path = self.conf_dir / f"{self.cfg.confidence_prefix}_{name}_{idx:06d}.npy"
+        if path.exists():
+            arr = np.load(path).astype(np.float32)
+            if arr.ndim != 2:
+                raise ValueError(
+                    "Confidence map "
+                    f"{name} must be 2D (H,W), got shape {tuple(arr.shape)} at {path}."
+                )
+            return arr
+        if required:
+            raise FileNotFoundError(f"Missing confidence map: {path}")
+        return None
+
+    def _load_confidence_bundle(
+        self,
+        idx: int,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
+        c_depth = self._load_conf_array("c_depth", idx, required=True)
+        c_covis = self._load_conf_array("c_covis", idx, required=True)
+        b_covis = self._load_conf_array("b_covis", idx, required=True)
+        c_covis_sharp_pre = self._load_conf_array("c_covis_sharp", idx, required=False)
+        e_u = self._load_conf_array("e_u", idx, required=True)
+        r_warp_hat = self._load_conf_array("r_warp_hat", idx, required=False)
+        if c_depth is None or c_covis is None or b_covis is None or e_u is None:
+            raise FileNotFoundError(f"Missing required confidence maps for frame {idx}.")
+
+        c_depth_t = _to_tensor(c_depth).float()
+        c_covis_t = _to_tensor(c_covis).float()
+        b_covis_t = _to_tensor(b_covis).float()
+        e_u_t = _to_tensor(e_u).float()
+        if c_depth_t.shape != c_covis_t.shape or c_depth_t.shape != b_covis_t.shape:
+            raise ValueError(
+                "Confidence map shape mismatch: "
+                f"c_depth={tuple(c_depth_t.shape)}, "
+                f"c_covis={tuple(c_covis_t.shape)}, "
+                f"b_covis={tuple(b_covis_t.shape)}."
+            )
+        if c_depth_t.shape != e_u_t.shape:
+            raise ValueError(
+                "Confidence map shape mismatch: "
+                f"c_depth={tuple(c_depth_t.shape)} vs e_u={tuple(e_u_t.shape)}."
+            )
+        require_prob_map("c_depth", c_depth_t)
+        require_prob_map("c_covis", c_covis_t)
+        require_prob_map("b_covis", b_covis_t)
+        require_non_negative("e_u", e_u_t)
+        r_warp_hat_t: Optional[torch.Tensor] = None
+        if r_warp_hat is not None:
+            r_warp_hat_t = _to_tensor(r_warp_hat).float()
+            if r_warp_hat_t.shape != c_depth_t.shape:
+                raise ValueError(
+                    "Confidence map shape mismatch: "
+                    "c_depth="
+                    f"{tuple(c_depth_t.shape)} vs r_warp_hat={tuple(r_warp_hat_t.shape)}."
+                )
+            require_non_negative("r_warp_hat", r_warp_hat_t)
+
+        # Strict `pred` contract: consume precomputed c_covis_sharp directly to avoid
+        # train/eval/runtime beta drift.
+        if self._is_pred_conf_subdir:
+            if c_covis_sharp_pre is None:
+                expected = (
+                    self.conf_dir / f"{self.cfg.confidence_prefix}_c_covis_sharp_{idx:06d}.npy"
+                )
+                raise FileNotFoundError(
+                    "Missing confidence map required by strict SSM pred schema: "
+                    f"{expected}"
+                )
+            c_covis_sharp_t = _to_tensor(c_covis_sharp_pre).float()
+        elif self.cfg.prefer_precomputed_covis_sharp and c_covis_sharp_pre is not None:
+            c_covis_sharp_t = _to_tensor(c_covis_sharp_pre).float()
+        else:
+            c_covis_sharp_t = compute_c_covis_sharp(
+                c_covis_t,
+                b_covis_t,
+                beta=float(self.cfg.covis_sharp_beta),
+            ).to(dtype=torch.float32)
+        if c_covis_sharp_t.shape != c_depth_t.shape:
+            raise ValueError(
+                "Confidence map shape mismatch: "
+                f"c_depth={tuple(c_depth_t.shape)} vs c_covis_sharp={tuple(c_covis_sharp_t.shape)}."
+            )
+        require_prob_map("c_covis_sharp", c_covis_sharp_t)
+        require_finite("c_covis_sharp", c_covis_sharp_t)
+
+        return c_depth_t, c_covis_sharp_t, b_covis_t, e_u_t, r_warp_hat_t
+
+    def _load_depth_gt(self, idx: int) -> torch.Tensor:
+        if self.seq.depth_gt_dir is None:
+            raise FileNotFoundError("depth_gt_dir is not set.")
+        path = self.seq.depth_gt_dir / f"{idx:06d}.npy"
+        if not path.exists():
+            raise FileNotFoundError(f"Missing GT depth at {path}")
+        depth = load_depth_array(path)
+        if self.depth_is_euclidean:
+            depth = self._convert_depth(depth)
+        return _to_tensor(depth)
+
+    def _convert_depth(self, depth: np.ndarray) -> np.ndarray:
+        if self._K_inv is None:
+            raise ValueError("depth conversion requires intrinsics (K.npy).")
+        if self._ray_norm is None or self._ray_norm.shape != depth.shape:
+            self._ray_norm = _ray_norm_map(self._K_inv, depth.shape[0], depth.shape[1])
+        return _euclidean_to_planar(depth, self._ray_norm, self.cfg.min_depth)
+
+    def _load_m_gt(self, idx: int, shape: Tuple[int, int]) -> torch.Tensor:
+        if self.seq.depth_gt_dir is None:
+            raise FileNotFoundError("depth_gt_dir is required for m_gt.")
+        m_dir = self.depthpro_dir / "m_gt"
+        path = m_dir / f"{self.seq.prefix}_m_gt_{idx:06d}.npy"
+        if not path.exists():
+            raise FileNotFoundError(f"Missing m_gt at {path}")
+        arr = np.load(path).astype(np.float32)
+        if arr.ndim != 2 or arr.shape != shape:
+            raise ValueError(f"m_gt shape {arr.shape} does not match expected {shape}")
+        return _to_tensor(arr)
+
+    def _load_m_covis_prev(self, idx: int, shape: Tuple[int, int]) -> torch.Tensor:
+        if self.geometry_dir is None:
+            raise FileNotFoundError("geometry_dir is required for m_covis_prev.")
+        mask_dir = self.geometry_dir / "masks"
+        path = mask_dir / f"{self.seq.prefix}_m_covis_prev_{idx:06d}.npy"
+        if path.exists():
+            arr = np.load(path).astype(np.float32)
+            if arr.ndim != 2 or arr.shape != shape:
+                raise ValueError(f"m_covis_prev shape {arr.shape} does not match expected {shape}")
+            return _to_tensor(arr)
+        raise FileNotFoundError(f"Missing m_covis_prev at {path}")
+
+    def _load_m_prev(self, idx: int, shape: Tuple[int, int]) -> torch.Tensor:
+        if self.geometry_dir is None:
+            raise FileNotFoundError("geometry_dir is required for M_prev.")
+        maps_dir = self.geometry_dir / "maps"
+        path = maps_dir / f"{self.seq.prefix}_M_prev_{idx:06d}.npy"
+        if not path.exists():
+            raise FileNotFoundError(f"Missing M_prev map at {path}")
+        arr = np.load(path).astype(np.float32)
+        if arr.ndim != 3 or arr.shape[-1] != 3:
+            raise ValueError(f"Expected M_prev shaped (H,W,3) at {path}, got {arr.shape}")
+        if arr.shape[:2] != shape:
+            raise ValueError(f"M_prev shape {arr.shape[:2]} does not match expected {shape}")
+        return _to_tensor(arr)
+
+    def _resolve_ssm_dir(self, seq: SSMSequence) -> Optional[Path]:
+        if seq.ssm_dir is None:
+            raise FileNotFoundError(
+                "use_precomputed_ssm=True requires an explicit sequence ssm_dir; "
+                "implicit depthpro/../refiner_ssm inference is disabled."
+            )
+        if not seq.ssm_dir.exists():
+            raise FileNotFoundError(f"Configured ssm_dir does not exist: {seq.ssm_dir}")
+        return seq.ssm_dir
+
+    def _load_ssm(self, name: str, idx: int) -> Optional[torch.Tensor]:
+        if self.ssm_dir is None:
+            return None
+        path = self.ssm_dir / f"{self.seq.prefix}_{name}_{idx:06d}.npy"
+        if not path.exists():
+            return None
+        return _to_tensor(np.load(path).astype(np.float32))
+
+    def _load_u_scale(self) -> Optional[float]:
+        meta_dir = self.seq.confidence_dir / "meta"
+        path = meta_dir / f"{self.cfg.confidence_prefix}_u_scale.npy"
+        if path.exists():
+            arr = np.load(path)
+            if arr.size == 0:
+                raise ValueError(f"u_scale file is empty: {path}")
+            value = float(arr.reshape(-1)[0])
+            if not np.isfinite(value) or value <= 0.0:
+                raise ValueError(f"u_scale must be finite and > 0 at {path}, got {value}.")
+            return value
+        raise FileNotFoundError(f"Missing u_scale at {path}")
+
+    def _resolve_f_flicker(
+        self,
+        ids: List[int],
+        rho_seq: torch.Tensor,
+        c_covis: torch.Tensor,
+        precomputed: List[Optional[torch.Tensor]],
+    ) -> torch.Tensor:
+        if not self.cfg.compute_f_flicker:
+            return torch.zeros_like(rho_seq)
+        expected_hw = (int(rho_seq.shape[-2]), int(rho_seq.shape[-1]))
+        self._validate_precomputed_shape("f_flicker", ids, precomputed, expected_hw)
+        if self.cfg.recompute_f_flicker_with_runtime_covis:
+            return self._compute_f_flicker_with_runtime_covis(ids, rho_seq, c_covis)
+        needs_compute = any(v is None for v in precomputed)
+        if self.cfg.use_precomputed_ssm and needs_compute:
+            missing = [ids[i] for i, v in enumerate(precomputed) if v is None]
+            preview = ", ".join(str(idx) for idx in missing[:8])
+            suffix = " ..." if len(missing) > 8 else ""
+            raise FileNotFoundError(
+                "use_precomputed_ssm=True requires complete precomputed f_flicker coverage; "
+                f"missing frame indices: {preview}{suffix}"
+            )
+        computed = self._compute_f_flicker(ids, rho_seq, c_covis) if needs_compute else None
+        if needs_compute and computed is None:
+            raise RuntimeError("Failed to compute fallback f_flicker maps.")
+        out: List[torch.Tensor] = []
+        for i in range(len(ids)):
+            precomputed_i = precomputed[i]
+            if precomputed_i is not None:
+                out.append(precomputed_i)
+            else:
+                if computed is None:
+                    raise RuntimeError("Missing computed f_flicker tensor.")
+                out.append(computed[i])
+        return torch.stack(out, dim=0)
+
+    def _compute_f_flicker_with_runtime_covis(
+        self,
+        ids: List[int],
+        rho_seq: torch.Tensor,
+        c_covis: torch.Tensor,
+    ) -> torch.Tensor:
+        return self._compute_f_flicker(ids, rho_seq, c_covis)
+
+    def _compute_f_flicker(
+        self,
+        ids: List[int],
+        rho_seq: torch.Tensor,
+        c_covis: torch.Tensor,
+    ) -> torch.Tensor:
+        if rho_seq.numel() == 0:
+            return torch.zeros_like(rho_seq)
+
+        diffs = torch.zeros_like(rho_seq)
+        if rho_seq.shape[0] > 1:
+            diffs[1:] = (rho_seq[1:] - rho_seq[:-1]).abs()
+
+        first_idx = int(ids[0])
+        if first_idx > 0:
+            prev_rho = self._load_invdepth(first_idx - 1).to(
+                dtype=rho_seq.dtype,
+                device=rho_seq.device,
+            )
+            if prev_rho.shape != rho_seq[0].shape:
+                raise ValueError(
+                    "Previous-frame invdepth shape mismatch while recomputing f_flicker: "
+                    f"got {tuple(prev_rho.shape)}, expected {tuple(rho_seq[0].shape)}."
+                )
+            diffs[0] = (rho_seq[0] - prev_rho).abs()
+
+        scale = resolve_per_frame_scale(
+            scale_per_frame=float(self.cfg.rho_diff_scale),
+            scale_per_second=self.cfg.rho_diff_scale_per_second,
+            fps=self.cfg.input_fps,
+            name="rho_diff_scale",
+        )
+        flicker = torch.clamp(diffs / scale, 0.0, 1.0)
+        return flicker * c_covis
+
+    @staticmethod
+    def _validate_precomputed_shape(
+        name: str,
+        ids: List[int],
+        values: List[Optional[torch.Tensor]],
+        expected_hw: Tuple[int, int],
+    ) -> None:
+        mismatches: List[str] = []
+        expected = tuple(expected_hw)
+        for i, value in enumerate(values):
+            if value is None:
+                continue
+            got = tuple(int(dim) for dim in value.shape)
+            if value.ndim != 2 or got != expected:
+                mismatches.append(f"{name}[frame={ids[i]}]: got {got}, expected {expected}")
+            if len(mismatches) >= 4:
+                break
+        if mismatches:
+            details = "; ".join(mismatches)
+            raise ValueError(f"Shape mismatch for precomputed {name} maps: {details}")
+
+    def _resolve_r_warp(
+        self,
+        ids: List[int],
+        rho_seq: torch.Tensor,
+        c_covis: torch.Tensor,
+        proxy_raw: List[Optional[torch.Tensor]],
+        precomputed_feat: List[Optional[torch.Tensor]],
+        precomputed_raw: List[Optional[torch.Tensor]],
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        if not self.cfg.compute_r_warp:
+            height_low, width_low = self._lowres_size(rho_seq.shape[-2], rho_seq.shape[-1])
+            low = torch.zeros((rho_seq.shape[0], height_low, width_low), dtype=rho_seq.dtype)
+            zero = torch.zeros_like(rho_seq)
+            return zero, low, zero, low
+        expected_hw = (int(rho_seq.shape[-2]), int(rho_seq.shape[-1]))
+        self._validate_precomputed_shape("r_warp", ids, precomputed_feat, expected_hw)
+        self._validate_precomputed_shape("r_warp_raw", ids, precomputed_raw, expected_hw)
+        self._validate_precomputed_shape("r_warp_hat", ids, proxy_raw, expected_hw)
+        mode = str(self.cfg.r_warp_downsample).lower()
+        if self.cfg.use_precomputed_ssm:
+            missing_raw = [ids[i] for i in range(len(ids)) if precomputed_raw[i] is None]
+            if missing_raw:
+                missing = sorted(set(missing_raw))
+                preview = ", ".join(str(idx) for idx in missing[:8])
+                suffix = " ..." if len(missing) > 8 else ""
+                raise FileNotFoundError(
+                    "use_precomputed_ssm=True requires complete precomputed r_warp_raw coverage; "
+                    f"missing frame indices: {preview}{suffix}"
+                )
+            raw_frames = [precomputed_raw[i] for i in range(len(ids))]
+            if any(frame is None for frame in raw_frames):
+                raise RuntimeError(
+                    "Unexpected missing precomputed r_warp_raw frame after validation."
+                )
+            r_warp_raw_full = torch.stack(
+                [cast(torch.Tensor, frame) for frame in raw_frames],
+                dim=0,
+            )
+            r_warp_raw_low = None
+        else:
+            has_geometry = self.K is not None and self.poses is not None
+            height, width = rho_seq.shape[-2], rho_seq.shape[-1]
+            height_low, width_low = self._lowres_size(height, width)
+            if has_geometry:
+                # Keep runtime/precompute numerics aligned by always resolving from full-res
+                # geometry first, then deriving low-res features from the same tensor.
+                r_warp_raw_full = self._compute_r_warp_full(ids, rho_seq)
+                r_warp_raw_low = None
+            else:
+                if not self.cfg.allow_r_warp_hat_fallback:
+                    raise FileNotFoundError(
+                        "r_warp computation requires geometry (K.npy + poses.npy). "
+                        "Proxy fallback is disabled by configuration."
+                    )
+                missing_proxy = [ids[i] for i, v in enumerate(proxy_raw) if v is None]
+                if missing_proxy:
+                    preview = ", ".join(str(idx) for idx in missing_proxy[:8])
+                    suffix = " ..." if len(missing_proxy) > 8 else ""
+                    raise FileNotFoundError(
+                        "r_warp requires either geometry (K.npy + poses.npy) or "
+                        "confidence/pred r_warp_hat coverage; missing proxy frame indices: "
+                        f"{preview}{suffix}"
+                    )
+                proxy_frames = [cast(torch.Tensor, frame) for frame in proxy_raw]
+                r_warp_raw_full = torch.stack(proxy_frames, dim=0)
+                r_warp_raw_low = None
+
+        height, width = rho_seq.shape[-2], rho_seq.shape[-1]
+        height_low, width_low = self._lowres_size(height, width)
+        if r_warp_raw_low is None:
+            r_warp_raw_low = self._downsample_r_warp(r_warp_raw_full, height_low, width_low)
+        if mode == "multiscale" and not self.cfg.use_precomputed_ssm:
+            r_warp_low_alt = self._compute_r_warp_low(ids, rho_seq, height_low, width_low)
+            r_warp_raw_low = torch.maximum(r_warp_raw_low, r_warp_low_alt)
+            r_warp_raw_full = self._resize_hw(r_warp_raw_low, (height, width))
+
+        r_warp_feat_full = self._apply_covis_gate(r_warp_raw_full, c_covis, ids)
+        c_covis_low = self._pool_hw(c_covis, (height_low, width_low), mode="min")
+        r_warp_feat_low = self._apply_covis_gate(r_warp_raw_low, c_covis_low, ids)
+        if self.cfg.use_precomputed_ssm:
+            self._validate_precomputed_r_warp_feat_consistency(
+                ids,
+                precomputed_feat,
+                r_warp_feat_full,
+            )
+
+        return r_warp_raw_full, r_warp_raw_low, r_warp_feat_full, r_warp_feat_low
+
+    def _match_covis_shape(
+        self,
+        c_prev: torch.Tensor,
+        target_hw: Tuple[int, int],
+    ) -> torch.Tensor:
+        if c_prev.dim() != 2:
+            raise ValueError(
+                "Expected previous-frame c_covis_sharp shaped "
+                f"(H,W), got {c_prev.shape}."
+            )
+        source_hw = (int(c_prev.shape[-2]), int(c_prev.shape[-1]))
+        if source_hw == target_hw:
+            return c_prev
+        c_prev_3d = c_prev.unsqueeze(0)
+        if target_hw[0] <= source_hw[0] and target_hw[1] <= source_hw[1]:
+            # Preserve conservative occlusion semantics when reducing resolution.
+            return self._pool_hw(c_prev_3d, target_hw, mode="min")[0]
+        return self._resize_hw(c_prev_3d, target_hw)[0]
+
+    def _apply_covis_gate(
+        self, r_warp: torch.Tensor, c_covis: torch.Tensor, ids: List[int]
+    ) -> torch.Tensor:
+        if r_warp.shape != c_covis.shape:
+            raise ValueError(
+                "r_warp and c_covis must have matching shapes for gating, "
+                f"got {tuple(r_warp.shape)} vs {tuple(c_covis.shape)}."
+            )
+        c_covis_prev = torch.zeros_like(c_covis)
+        c_covis_prev[1:] = c_covis[:-1]
+        if c_covis.shape[0] > 0:
+            first_idx = int(ids[0])
+            if first_idx > 0:
+                c_prev = self._load_confidence_bundle(first_idx - 1)[1].to(
+                    dtype=c_covis.dtype,
+                    device=c_covis.device,
+                )
+                c_prev = self._match_covis_shape(
+                    c_prev,
+                    (int(c_covis.shape[-2]), int(c_covis.shape[-1])),
+                )
+                c_covis_prev[0] = c_prev
+        return r_warp * c_covis_prev
+
+    @staticmethod
+    def _validate_precomputed_r_warp_feat_consistency(
+        ids: List[int],
+        precomputed_feat: List[Optional[torch.Tensor]],
+        recomputed_feat: torch.Tensor,
+        *,
+        atol: float = 1e-5,
+    ) -> None:
+        mismatches: List[str] = []
+        for i, precomputed in enumerate(precomputed_feat):
+            if precomputed is None:
+                continue
+            diff = (
+                precomputed.to(device=recomputed_feat.device, dtype=recomputed_feat.dtype)
+                - recomputed_feat[i]
+            ).abs()
+            max_abs = float(diff.max().item()) if diff.numel() > 0 else 0.0
+            if max_abs > atol:
+                mismatches.append(f"frame={ids[i]} max_abs_diff={max_abs:.3e}")
+            if len(mismatches) >= 4:
+                break
+        if mismatches:
+            details = "; ".join(mismatches)
+            raise ValueError(
+                "Precomputed r_warp feature maps are inconsistent with "
+                "r_warp_raw * previous-frame c_covis_sharp: "
+                f"{details}"
+            )
+
+    def _compute_r_warp_full(
+        self,
+        ids: List[int],
+        rho_seq: torch.Tensor,
+    ) -> torch.Tensor:
+        r_warp = torch.zeros_like(rho_seq)
+
+        if self._K_torch is None or self._poses_torch is None:
+            raise FileNotFoundError("r_warp requires K.npy and poses.npy.")
+        K = self._K_torch
+        poses = self._poses_torch[ids]
+        if len(ids) > 0 and int(ids[0]) > 0:
+            prev_idx = int(ids[0]) - 1
+            rho_prev = self._load_invdepth(prev_idx).to(dtype=rho_seq.dtype, device=rho_seq.device)
+            if rho_prev.shape != rho_seq[0].shape:
+                raise ValueError(
+                    "Previous-frame invdepth shape mismatch while computing boundary r_warp: "
+                    f"got {tuple(rho_prev.shape)}, expected {tuple(rho_seq[0].shape)}."
+                )
+            T_prev_to_curr = relative_transform(self._poses_torch[prev_idx], poses[0])
+            r_warp[0] = (
+                compute_r_warp(
+                    rho_prev.unsqueeze(0),
+                    rho_seq[0].unsqueeze(0),
+                    T_prev_to_curr,
+                    K,
+                    occlusion_tol=self.cfg.occlusion_tol,
+                    min_depth=self.cfg.min_depth,
+                )
+                .squeeze(0)
+                .squeeze(0)
+            )
+        for t in range(1, len(ids)):
+            T_prev_to_curr = relative_transform(poses[t - 1], poses[t])
+            r_warp[t] = (
+                compute_r_warp(
+                    rho_seq[t - 1].unsqueeze(0),
+                    rho_seq[t].unsqueeze(0),
+                    T_prev_to_curr,
+                    K,
+                    occlusion_tol=self.cfg.occlusion_tol,
+                    min_depth=self.cfg.min_depth,
+                )
+                .squeeze(0)
+                .squeeze(0)
+            )
+        return r_warp
+
+    def _compute_r_warp_low(
+        self,
+        ids: List[int],
+        rho_seq: torch.Tensor,
+        height_low: int,
+        width_low: int,
+    ) -> torch.Tensor:
+        r_warp = torch.zeros((rho_seq.shape[0], height_low, width_low), dtype=rho_seq.dtype)
+        height, width = rho_seq.shape[-2], rho_seq.shape[-1]
+        rho_low = self._resize_hw(rho_seq, (height_low, width_low))
+
+        if self._K_torch is None or self._poses_torch is None:
+            raise FileNotFoundError("r_warp requires K.npy and poses.npy.")
+        K = self._K_torch
+        if (height_low, width_low) != (height, width):
+            scale_y = height_low / float(height)
+            scale_x = width_low / float(width)
+            K = scale_intrinsics(K, scale_y=scale_y, scale_x=scale_x, align_corners=False)
+        poses = self._poses_torch[ids]
+        if len(ids) > 0 and int(ids[0]) > 0:
+            prev_idx = int(ids[0]) - 1
+            rho_prev = self._load_invdepth(prev_idx).to(dtype=rho_seq.dtype, device=rho_seq.device)
+            if rho_prev.shape != rho_seq[0].shape:
+                raise ValueError(
+                    "Previous-frame invdepth shape mismatch while computing boundary r_warp_low: "
+                    f"got {tuple(rho_prev.shape)}, expected {tuple(rho_seq[0].shape)}."
+                )
+            rho_prev_low = self._resize_hw(rho_prev.unsqueeze(0), (height_low, width_low))[0]
+            T_prev_to_curr = relative_transform(self._poses_torch[prev_idx], poses[0])
+            r_warp[0] = (
+                compute_r_warp(
+                    rho_prev_low.unsqueeze(0),
+                    rho_low[0].unsqueeze(0),
+                    T_prev_to_curr,
+                    K,
+                    occlusion_tol=self.cfg.occlusion_tol,
+                    min_depth=self.cfg.min_depth,
+                )
+                .squeeze(0)
+                .squeeze(0)
+            )
+        for t in range(1, len(ids)):
+            T_prev_to_curr = relative_transform(poses[t - 1], poses[t])
+            r_warp[t] = (
+                compute_r_warp(
+                    rho_low[t - 1].unsqueeze(0),
+                    rho_low[t].unsqueeze(0),
+                    T_prev_to_curr,
+                    K,
+                    occlusion_tol=self.cfg.occlusion_tol,
+                    min_depth=self.cfg.min_depth,
+                )
+                .squeeze(0)
+                .squeeze(0)
+            )
+        return r_warp
+
+    def _downsample_r_warp(
+        self, r_warp_full: torch.Tensor, height_low: int, width_low: int
+    ) -> torch.Tensor:
+        mode = str(self.cfg.r_warp_downsample).lower()
+        if mode == "bilinear":
+            return self._resize_hw(r_warp_full, (height_low, width_low))
+        if mode in {"max_pool", "max"}:
+            return self._pool_r_warp(r_warp_full, (height_low, width_low), mode="max_pool")
+        if mode in {"percentile", "quantile"}:
+            return self._pool_r_warp(r_warp_full, (height_low, width_low), mode="percentile")
+        if mode == "multiscale":
+            pool_mode = str(self.cfg.r_warp_multiscale_pool).lower()
+            return self._pool_r_warp(r_warp_full, (height_low, width_low), mode=pool_mode)
+        raise ValueError(f"Unsupported r_warp_downsample mode: {self.cfg.r_warp_downsample}")
+
+    def _pool_r_warp(
+        self,
+        r_warp_full: torch.Tensor,
+        size: Tuple[int, int],
+        mode: str,
+    ) -> torch.Tensor:
+        x4d = r_warp_full.unsqueeze(1)
+        if mode == "max_pool":
+            pooled = F.adaptive_max_pool2d(x4d, output_size=size)
+            return pooled.squeeze(1)
+        if mode == "percentile":
+            return self._percentile_pool(x4d, size)
+        raise ValueError(f"Unsupported r_warp pool mode: {mode}")
+
+    def _percentile_pool(self, x4d: torch.Tensor, size: Tuple[int, int]) -> torch.Tensor:
+        factor = self.cfg.r_warp_lowres_factor or 1
+        if factor <= 1:
+            return x4d.squeeze(1)
+        height, width = x4d.shape[-2:]
+        pad_h = (factor - (height % factor)) % factor
+        pad_w = (factor - (width % factor)) % factor
+        if pad_h or pad_w:
+            x4d = F.pad(x4d, (0, pad_w, 0, pad_h), mode="replicate")
+        unfold = F.unfold(x4d, kernel_size=factor, stride=factor)
+        q = float(np.clip(self.cfg.r_warp_pool_percentile, 0.0, 1.0))
+        pooled = torch.quantile(unfold, q, dim=1)
+        out_h = int(math.ceil(height / float(factor)))
+        out_w = int(math.ceil(width / float(factor)))
+        pooled = pooled.view(x4d.shape[0], out_h, out_w)
+        if (out_h, out_w) != size:
+            pooled = F.interpolate(
+                pooled.unsqueeze(1), size=size, mode="bilinear", align_corners=False
+            ).squeeze(1)
+        return pooled
+
+    def _lowres_size(self, height: int, width: int) -> Tuple[int, int]:
+        factor = self.cfg.r_warp_lowres_factor
+        if factor is None or factor <= 1:
+            return height, width
+        return max(1, int(math.ceil(height / float(factor)))), max(
+            1, int(math.ceil(width / float(factor)))
+        )
+
+    @staticmethod
+    def _resize_hw(x: torch.Tensor, size: Tuple[int, int]) -> torch.Tensor:
+        if x.dim() != 3:
+            raise ValueError("Expected tensor shaped (T,H,W) for resize.")
+        x4d = x.unsqueeze(1)
+        x4d = F.interpolate(x4d, size=size, mode="bilinear", align_corners=False)
+        return x4d.squeeze(1)
+
+    @staticmethod
+    def _pool_hw(x: torch.Tensor, size: Tuple[int, int], mode: str) -> torch.Tensor:
+        if x.dim() != 3:
+            raise ValueError("Expected tensor shaped (T,H,W) for pooling.")
+        x4d = x.unsqueeze(1)
+        if mode == "avg":
+            pooled = F.adaptive_avg_pool2d(x4d, output_size=size)
+        elif mode == "min":
+            pooled = -F.adaptive_max_pool2d(-x4d, output_size=size)
+        else:
+            raise ValueError(f"Unsupported pool mode: {mode}")
+        return pooled.squeeze(1)
+
+class SSMStreamingDataset(SSMClipDataset):
+    """Returns sequential windows with sequence metadata for streaming training."""
+
+    def __init__(self, seq: SSMSequence, cfg: SSMStreamingDatasetConfig) -> None:
+        if cfg.stride != cfg.window_len:
+            raise ValueError("SSMStreamingDataset requires stride == window_len for state carry.")
+        if not cfg.use_precomputed_ssm and (cfg.compute_f_flicker or cfg.compute_r_warp):
+            raise ValueError(
+                "SSMStreamingDataset requires precomputed temporal features when "
+                "compute_f_flicker/compute_r_warp are enabled. Online computation in "
+                "windowed streaming mode is boundary-inconsistent."
+            )
+        self.streaming_cfg = cfg
+        clip_cfg = SSMClipDatasetConfig(
+            clip_len=cfg.window_len,
+            stride=cfg.stride,
+            random_start=False,
+            max_samples=cfg.max_samples,
+            confidence_subdir=cfg.confidence_subdir,
+            confidence_prefix=cfg.confidence_prefix,
+            covis_sharp_beta=cfg.covis_sharp_beta,
+            prefer_precomputed_covis_sharp=cfg.prefer_precomputed_covis_sharp,
+            rho_diff_scale=cfg.rho_diff_scale,
+            rho_diff_scale_per_second=cfg.rho_diff_scale_per_second,
+            input_fps=cfg.input_fps,
+            occlusion_tol=cfg.occlusion_tol,
+            min_depth=cfg.min_depth,
+            include_rgb=cfg.include_rgb,
+            include_depth_gt=cfg.include_depth_gt,
+            include_masks=cfg.include_masks,
+            compute_r_warp=cfg.compute_r_warp,
+            compute_f_flicker=cfg.compute_f_flicker,
+            recompute_f_flicker_with_runtime_covis=cfg.recompute_f_flicker_with_runtime_covis,
+            r_warp_lowres_factor=cfg.r_warp_lowres_factor,
+            r_warp_downsample=cfg.r_warp_downsample,
+            r_warp_pool_percentile=cfg.r_warp_pool_percentile,
+            r_warp_multiscale_pool=cfg.r_warp_multiscale_pool,
+            allow_r_warp_hat_fallback=cfg.allow_r_warp_hat_fallback,
+            use_precomputed_ssm=cfg.use_precomputed_ssm,
+            device=cfg.device,
+        )
+        super().__init__(seq, clip_cfg)
+        self._validate_streaming_precomputed_coverage()
+        self.sequence_id = seq.name
+        self.window_len = self.clip_len
+        # Cover full sequences in streaming mode, including tail frames.
+        self.starts = list(range(0, self.n_frames, self.window_len))
+        if cfg.max_samples is not None:
+            self.starts = self.starts[: cfg.max_samples]
+
+    def _validate_streaming_precomputed_coverage(self) -> None:
+        cfg = self.streaming_cfg
+        if not cfg.use_precomputed_ssm:
+            return
+        if self.ssm_dir is None:
+            raise FileNotFoundError(
+                "use_precomputed_ssm=True requires an existing SSM directory "
+                "with precomputed features."
+            )
+        missing: List[str] = []
+        prefix = self.seq.prefix
+        for idx in range(self.n_frames):
+            if cfg.compute_f_flicker:
+                f_path = self.ssm_dir / f"{prefix}_f_flicker_{idx:06d}.npy"
+                if not f_path.exists():
+                    missing.append(str(f_path))
+            if cfg.compute_r_warp:
+                raw_path = self.ssm_dir / f"{prefix}_r_warp_raw_{idx:06d}.npy"
+                if not raw_path.exists():
+                    missing.append(str(raw_path))
+            if len(missing) >= 8:
+                break
+        if missing:
+            details = "\n".join(missing)
+            raise FileNotFoundError(
+                "Streaming mode requires complete precomputed temporal SSM inputs "
+                "(missing paths shown below):\n"
+                f"{details}"
+            )
+
+    def __getitem__(self, idx: int) -> Dict[str, torch.Tensor]:
+        sample = super().__getitem__(idx)
+        start = int(sample["index_start"].item())
+        sample_with_meta: Dict[str, Any] = dict(sample)
+        sample_with_meta["sequence_id"] = self.sequence_id
+        sample_with_meta["is_start"] = torch.tensor(start == 0, dtype=torch.bool)
+        return cast(Dict[str, torch.Tensor], sample_with_meta)
+
+
+__all__ = [
+    "SSMSequence",
+    "SSMClipDataset",
+    "SSMClipDatasetConfig",
+    "SSMStreamingDataset",
+    "SSMStreamingDatasetConfig",
+]

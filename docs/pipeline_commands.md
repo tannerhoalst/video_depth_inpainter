@@ -15,7 +15,7 @@ pip install --force-reinstall --no-deps "video-mamba @ git+https://github.com/ta
 python -m pip install --no-build-isolation -e ".[dev]"
 
 # Fetch pretrained models.
-source get_pretrained_models.sh
+source scripts/get_pretrained_models.sh
 ```
 
 Visualization:
@@ -265,7 +265,7 @@ Precompute ConfidenceNet predictions (SSM inputs):
 source .venv/bin/activate
 
 # Writes confidence/pred for train/val/test confidence manifests
-# (includes b_covis + c_covis_sharp + r_warp_proxy).
+# (includes b_covis + c_covis_sharp + r_warp_hat).
 # Edit configs/confidence/precompute_confidence_predictions_splits.yaml for ckpt/calibration/gpu/manifests.
 python scripts/confidence/precompute_confidence_predictions_splits.py \
   --config configs/confidence/precompute_confidence_predictions_splits.yaml
@@ -280,22 +280,22 @@ source .venv/bin/activate
 # Use the same splits you generated for ConfidenceNet.
 # This step validates that confidence/pred is already present
 # (c_depth/c_covis/b_covis/c_covis_sharp/e_u).
-# Edit configs/ssm/build_joint_manifest.yaml for roots/splits/out path.
-python scripts/ssm/build_joint_ssm_manifest.py \
-  --config configs/ssm/build_joint_manifest.yaml
+# Edit configs/refiner_ssm/build_joint_manifest.yaml for roots/splits/out path.
+python scripts/refiner_ssm/build_joint_ssm_manifest.py \
+  --config configs/refiner_ssm/build_joint_manifest.yaml
 ```
 
 Precompute SSM inputs (corpus-level, required for streaming training):
 ```shell
 source .venv/bin/activate
 
-# Writes to <seq>/ssm/ (r_warp_raw, r_warp, f_flicker); consumed by streaming SSM training (use_precomputed_ssm=true).
+# Writes to <seq>/refiner_ssm/ (r_warp_raw, r_warp, f_flicker); consumed by streaming SSM training (use_precomputed_ssm=true).
 # Training policy: geometry-backed only (K.npy + poses.npy required for r_warp_raw).
 # Optional inference tooling can still enable proxy fallback separately.
-# Edit configs/ssm/precompute.yaml for root and precompute flags.
+# Edit configs/refiner_ssm/precompute.yaml for root and precompute flags.
 # confidence_subdir should be "pred" to consume ConfidenceNet predictions.
-python scripts/ssm/precompute_ssm_corpus.py \
-  --config configs/ssm/precompute.yaml
+python scripts/refiner_ssm/precompute_ssm_corpus.py \
+  --config configs/refiner_ssm/precompute.yaml
 ```
 
 Train (TartanAir v2, multi-sequence):
@@ -303,28 +303,28 @@ Train (TartanAir v2, multi-sequence):
 source .venv/bin/activate
 
 # stride/low_res_factor defaults to 4.
-# Streaming training requires precomputed SSM temporal inputs (r_warp_raw/f_flicker coverage in <seq>/ssm).
-# Keep use_precomputed_ssm: true in configs/ssm/train.yaml.
+# Streaming training requires precomputed SSM temporal inputs (r_warp_raw/f_flicker coverage in <seq>/refiner_ssm).
+# Keep use_precomputed_ssm: true in configs/refiner_ssm/train.yaml.
 # Best-checkpoint selection includes an MAE guardrail:
 # checkpoint_max_mae_regression limits allowed refined MAE drift vs DepthPro on val.
-# Edit configs/ssm/train.yaml if you change manifest paths or training hyperparameters.
-python scripts/ssm/train_ssm_refiner_streaming.py \
-  --config configs/ssm/train.yaml
+# Edit configs/refiner_ssm/train.yaml if you change manifest paths or training hyperparameters.
+python scripts/refiner_ssm/train_ssm_refiner_streaming.py \
+  --config configs/refiner_ssm/train.yaml
 ```
 
 Evaluate (manifest-driven):
 ```shell
 source .venv/bin/activate
 
-# Edit configs/ssm/eval.yaml to switch between val/test manifests or checkpoints.
-# If you skipped SSM precompute, set use_precomputed_ssm: false in configs/ssm/eval.yaml.
-python scripts/ssm/eval_ssm_refiner.py \
-  --config configs/ssm/eval.yaml
+# Edit configs/refiner_ssm/eval.yaml to switch between val/test manifests or checkpoints.
+# If you skipped SSM precompute, set use_precomputed_ssm: false in configs/refiner_ssm/eval.yaml.
+python scripts/refiner_ssm/eval_ssm_refiner.py \
+  --config configs/refiner_ssm/eval.yaml
 ```
 
 SSM refiner pipeline scripts used:
-- scripts/ssm/build_joint_ssm_manifest.py
+- scripts/refiner_ssm/build_joint_ssm_manifest.py
 - scripts/confidence/precompute_confidence_predictions_splits.py
-- scripts/ssm/precompute_ssm_corpus.py
-- scripts/ssm/train_ssm_refiner_streaming.py
-- scripts/ssm/eval_ssm_refiner.py
+- scripts/refiner_ssm/precompute_ssm_corpus.py
+- scripts/refiner_ssm/train_ssm_refiner_streaming.py
+- scripts/refiner_ssm/eval_ssm_refiner.py

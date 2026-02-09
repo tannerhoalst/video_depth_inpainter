@@ -178,7 +178,7 @@ can you help me implement these changes to the codebase (specifically the confid
   - scripts/confidence/eval_confidence_net.py:
       - Add boundary head eval (F1 / precision / recall vs b*_covis).
       - Evaluate c_covis_sharp for warp gating.
-  - src/ssm/precompute_inputs.py:
+  - src/refiner_ssm/precompute_inputs.py:
       - Load c_covis_sharp instead of c_covis.
 
   ———
@@ -196,16 +196,16 @@ ___________________________________________________________________________
 
 are there any other updates we should make to this document? would you say all the sections and the overall strategy flows well together now? are there any other changes / updates / upgrades you would recomend?
 
-can you basically analyze docs/ssm_todo_updated.md holistically and give me you analysis.
+can you basically analyze docs/refiner_ssm/refiner_ssm_todo_updated.md holistically and give me you analysis.
 
 just to ensure that it is now optimal with the new updates that we have made. and that there is no legacy strategies that are sub-optimal with these new changes we have made?
 
-basically ensuring that docs/ssm_todo_updated.md is optimal with the updates we have just made so that everything works well together. and ensuring that docs/ssm_todo_updated.md is optimal for the updates we have made to docs/confidence_todo_updated.md as well
+basically ensuring that docs/refiner_ssm/refiner_ssm_todo_updated.md is optimal with the updates we have just made so that everything works well together. and ensuring that docs/refiner_ssm/refiner_ssm_todo_updated.md is optimal for the updates we have made to docs/confidence_todo_updated.md as well
 
 
 ___________________________________________________________________________
 
-can you help me implement these changes to the codebase (specifically the ssm module) so that it is in alignment with my upgraded confidence docs: docs/ssm_todo_updated.md
+can you help me implement these changes to the codebase (specifically the ssm module) so that it is in alignment with my upgraded confidence docs: docs/refiner_ssm/refiner_ssm_todo_updated.md
 
 
 • Core logic changes
@@ -229,27 +229,27 @@ can you help me implement these changes to the codebase (specifically the ssm mo
 
   Configs / manifests
 
-  - configs/ssm/train.yaml: add lambda_flicker + flicker weight params (τ_warp, β, γ, w_max); ensure confidence_subdir points to sharpened covis outputs; add stride/
+  - configs/refiner_ssm/train.yaml: add lambda_flicker + flicker weight params (τ_warp, β, γ, w_max); ensure confidence_subdir points to sharpened covis outputs; add stride/
     low_res_factor notes.
-  - configs/ssm/eval.yaml: compute c_final from c_covis_sharp (eval uses sharpened covis in gating).
-  - manifests/ssm/*: prune to TartanAir‑only manifests.
+  - configs/refiner_ssm/eval.yaml: compute c_final from c_covis_sharp (eval uses sharpened covis in gating).
+  - manifests/refiner_ssm/*: prune to TartanAir‑only manifests.
 
   SSM data loading + inputs
 
-  - src/ssm/data.py:
+  - src/refiner_ssm/data.py:
       - load c_covis_sharp instead of c_covis.
       - load b_covis for loss weights + upsampler guidance.
       - load M_prev from geometry/maps.
       - include M_prev + b_covis in batch dict.
       - downsample ĉ_depth_low with avg‑pool; ĉ_covis_low with min‑pool.
-  - src/ssm/training.py: pass M_prev + b_covis into loss computation (no model input changes needed).
-  - src/ssm/precompute_inputs.py:
+  - src/refiner_ssm/training.py: pass M_prev + b_covis into loss computation (no model input changes needed).
+  - src/refiner_ssm/precompute_inputs.py:
       - ensure any flicker precompute uses c_covis_sharp.
       - keep r_warp_low as canonical weighting field.
 
   Losses
 
-  - src/ssm/losses.py:
+  - src/refiner_ssm/losses.py:
       - add L_flicker_mc (uses M_prev, vflag, r_warp_low, b_covis, ê_u).
       - replace edge stability with M_prev‑warped gρ.
       - replace L_edge_align mask with b̂_covis_full (or d_covis) instead of gY.
@@ -258,22 +258,22 @@ can you help me implement these changes to the codebase (specifically the ssm mo
 
   Model + upsampling
 
-  - src/ssm/model.py:
+  - src/refiner_ssm/model.py:
       - ensure conf_covis_sharp input reflects c_covis_sharp.
       - feed b̂_covis_full into upsampler guidance along with luma.
-  - src/ssm/guided_upsample.py (if needed):
+  - src/refiner_ssm/guided_upsample.py (if needed):
       - accept an extra guidance channel for b̂_covis.
 
   Runtime gating
 
-  - src/ssm/runtime.py: compute c_final using c_covis_sharp and keep state hygiene deterministic.
+  - src/refiner_ssm/runtime.py: compute c_final using c_covis_sharp and keep state hygiene deterministic.
 
   Evaluation
 
-  - scripts/ssm/eval_ssm_refiner.py:
+  - scripts/refiner_ssm/eval_ssm_refiner.py:
       - use c_covis_sharp in runtime gating for refined output.
       - keep metrics; optionally log flicker loss components for sanity.
-  - src/ssm/metrics.py: no change required unless you want a motion‑compensated flicker metric.
+  - src/refiner_ssm/metrics.py: no change required unless you want a motion‑compensated flicker metric.
 
   ———
 
@@ -281,28 +281,28 @@ can you help me implement these changes to the codebase (specifically the ssm mo
 
   1. Confidence integration in SSM
      Update SSM data loading to read c_covis_sharp + b_covis, and rewire c_final everywhere.
-     Files: src/ssm/data.py, src/ssm/runtime.py, scripts/ssm/eval_ssm_refiner.py.
+     Files: src/refiner_ssm/data.py, src/refiner_ssm/runtime.py, scripts/refiner_ssm/eval_ssm_refiner.py.
   2. Geometry dependencies
      Add M_prev loading to SSM datasets and pass through batch objects.
-     Files: src/ssm/data.py, src/ssm/training.py.
+     Files: src/refiner_ssm/data.py, src/refiner_ssm/training.py.
   3. New losses
      Implement L_flicker_mc, visibility‑aware L_edge_static, and b̂‑based L_edge_align; add config knobs.
-     Files: src/ssm/losses.py, scripts/ssm/train_ssm_refiner_streaming.py, configs/ssm/train*.yaml.
+     Files: src/refiner_ssm/losses.py, scripts/refiner_ssm/train_ssm_refiner_streaming.py, configs/refiner_ssm/train*.yaml.
   4. Upsampler guidance
      Feed b̂_covis_full into the upsampler guidance path.
-     Files: src/ssm/model.py, src/ssm/guided_upsample.py (if needed).
+     Files: src/refiner_ssm/model.py, src/refiner_ssm/guided_upsample.py (if needed).
   5. r_warp_low weighting convention
      Standardize weighting to low‑res r_warp and upsample for loss weighting.
-     Files: src/ssm/losses.py, src/ssm/data.py.
+     Files: src/refiner_ssm/losses.py, src/refiner_ssm/data.py.
   6. Pooling + stride discipline
      Enforce avg‑pool for ĉ_depth_low and min‑pool for ĉ_covis_low; lock stride strategy (8 default, 4 if upsample blur).
-     Files: src/ssm/data.py, configs/ssm/train*.yaml.
+     Files: src/refiner_ssm/data.py, configs/refiner_ssm/train*.yaml.
   7. Precompute updates
      Ensure SSM precompute uses c_covis_sharp and matches new inputs.
-     Files: src/ssm/precompute_inputs.py.
+     Files: src/refiner_ssm/precompute_inputs.py.
   8. Stage 1/2 training schedule
      Hard‑code state decay + reset/scene-cut defaults in configs.
-     Files: configs/ssm/train*.yaml, scripts/ssm/train_ssm_refiner_streaming.py.
+     Files: configs/refiner_ssm/train*.yaml, scripts/refiner_ssm/train_ssm_refiner_streaming.py.
 
 ___________________________________________________________________________
 

@@ -19,7 +19,7 @@ from confidence.utils.conf_calibration import apply_calibration
 from confidence.utils.conf_features import build_confidence_feature_stack
 from confidence.utils.runtime_gating import compute_c_covis_sharp
 from PIL import Image
-from ssm.precompute_inputs import forward_warp_rho
+from refiner_ssm.precompute_inputs import forward_warp_rho
 from tqdm import tqdm
 
 

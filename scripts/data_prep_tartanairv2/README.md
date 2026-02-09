@@ -97,4 +97,4 @@ After preparing sequences:
 1) `scripts/confidence/precompute_dataset_depthpro.py`
 2) `scripts/confidence/precompute_dataset_geometry.py`
 3) `scripts/confidence/precompute_dataset_confidence_labels.py`
-4) Train the SSM refiner with `scripts/ssm/train_ssm_refiner_streaming.py` (manifest or `--seq-dir`)
+4) Train the SSM refiner with `scripts/refiner_ssm/train_ssm_refiner_streaming.py` (manifest or `--seq-dir`)

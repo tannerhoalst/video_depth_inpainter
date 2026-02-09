@@ -72,7 +72,7 @@ cmake.args = [
 wheel.packages = [
     "src/depth_pro",
     "src/confidence",
-    "src/ssm",
+    "src/refiner_ssm",
     "src/warping",
     "src/inpainter",
 ]

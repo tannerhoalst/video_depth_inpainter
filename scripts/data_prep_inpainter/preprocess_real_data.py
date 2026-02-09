@@ -12,11 +12,11 @@ from typing import Dict, List
 
 import numpy as np
 import torch
-from ssm.training import build_inputs_from_batch
+from refiner_ssm.training import build_inputs_from_batch
 from torch.utils.data import DataLoader
 from tqdm import tqdm
 
-from ssm import (
+from refiner_ssm import (
     SSMRefiner,
     SSMRefinerConfig,
     SSMSequence,
@@ -139,7 +139,7 @@ def _run_ssm(seq_dir: Path, args: argparse.Namespace) -> None:
             dataset.starts.append(max(0, dataset.n_frames - cfg.window_len))
 
     loader = DataLoader(dataset, batch_size=1, shuffle=False)
-    out_dir = seq_dir / "ssm"
+    out_dir = seq_dir / "refiner_ssm"
     out_dir.mkdir(parents=True, exist_ok=True)
     state = None
     for batch in tqdm(loader, desc=f"SSM {seq_dir.name}"):
