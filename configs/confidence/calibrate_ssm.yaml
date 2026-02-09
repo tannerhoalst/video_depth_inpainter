@@ -1,6 +1,6 @@
 ckpt: checkpoints/confidence/confnet_epoch019.pt
 manifest: manifests/confidence/tartanairv2_val.json
-out: calibrations/confidence_ssm.json
+out: calibrations/confidence.json
 eu_log_eps: 0.001
 covis_calibration: temperature
 depth_calibration: temperature

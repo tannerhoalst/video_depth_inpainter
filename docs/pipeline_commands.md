@@ -215,7 +215,7 @@ source .venv/bin/activate
 # Keep eu_log_eps identical across train/calibrate/eval.
 # depth_calibration and covis_calibration are configured in configs/confidence/calibrate.yaml.
 # eu_log_min/max clamp log(E_u + eps) to avoid overflow in exp().
-# Writes calibrations/confidence.json by default (used in eval below).
+# Writes calibrations/confidence.json by default (used in eval + SSM prediction precompute below).
 python scripts/confidence/calibrate_confidence_net.py \
   --config configs/confidence/calibrate.yaml
 ```
@@ -254,6 +254,7 @@ Prereqs:
 ```shell
 # Train + calibrate ConfidenceNet, then precompute predictions for the same sequences SSM will use.
 # This writes confidence/pred, which SSM consumes when confidence_subdir=pred.
+# Use a single calibration artifact path across the pipeline (default: calibrations/confidence.json).
 # Ensure geometry/maps contains M_prev (and geometry/masks contains m_covis_prev).
 # Ensure confidence/meta/{prefix}_u_scale.npy matches the global u_scale.
 ```
@@ -281,11 +282,11 @@ python scripts/ssm/build_joint_ssm_manifest.py \
   --config configs/ssm/build_joint_manifest.yaml
 ```
 
-Precompute SSM inputs (corpus-level, optional but recommended):
+Precompute SSM inputs (corpus-level, required for streaming training):
 ```shell
 source .venv/bin/activate
 
-# Writes to <seq>/ssm/ (r_warp, f_flicker); only used when use_precomputed_ssm is true.
+# Writes to <seq>/ssm/ (r_warp, f_flicker); consumed by streaming SSM training (use_precomputed_ssm=true).
 # Edit configs/ssm/precompute.yaml for root and precompute flags.
 # confidence_subdir should be "pred" to consume ConfidenceNet predictions.
 python scripts/ssm/precompute_ssm_corpus.py \
@@ -297,7 +298,8 @@ Train (TartanAir v2, multi-sequence):
 source .venv/bin/activate
 
 # stride/low_res_factor defaults to 4.
-# If you skipped SSM precompute, set use_precomputed_ssm: false in configs/ssm/train.yaml.
+# Streaming training requires precomputed SSM temporal inputs (r_warp_raw/f_flicker coverage in <seq>/ssm).
+# Keep use_precomputed_ssm: true in configs/ssm/train.yaml.
 # Best-checkpoint selection includes an MAE guardrail:
 # checkpoint_max_mae_regression limits allowed refined MAE drift vs DepthPro on val.
 # Edit configs/ssm/train.yaml if you change manifest paths or training hyperparameters.

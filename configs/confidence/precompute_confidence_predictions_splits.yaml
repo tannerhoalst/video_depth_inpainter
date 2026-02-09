@@ -5,7 +5,7 @@ splits:
   - test
 out_subdir: pred
 ckpt: checkpoints/confidence/confnet_epoch019.pt
-calibration: calibrations/confidence_ssm.json
+calibration: calibrations/confidence.json
 device: cuda
 precision: auto
 rho_scale: 2.0

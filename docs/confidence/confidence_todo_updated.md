@@ -469,17 +469,17 @@ Data
 Labels
 - [x] Calibrate sigma_rho from δu_tol, f, B
 - [x] Generate c*_depth, c*_covis, E_u targets
-- [ ] Generate b*_covis boundary targets + d_covis distance maps
+- [x] Generate b*_covis boundary targets + d_covis distance maps
 
 Model
 - [x] Implement feature stack (C_in=10 base)
 - [x] Implement ConfidenceNet (+ ê_u)
-- [ ] Add occlusion boundary head (b̂_covis) + inference sharpening
+- [x] Add occlusion boundary head (b̂_covis) + inference sharpening
 
 Train/Eval
 - [x] Train with augmentations
 - [x] Temporal-consistent augmentations across 3-frame context
-- [ ] Boundary-weighted covisibility loss (class + edge weighting)
+- [x] Boundary-weighted covisibility loss (class + edge weighting)
 - [x] Evaluate AUSE + calibration + downstream VR proxy
 - [x] Reliability + sparsification plots (matplotlib)
 - [x] Temperature scaling calibration
