@@ -8,5 +8,6 @@ compute_r_warp: true
 compute_f_flicker: true
 compute_c_final: false
 save_r_warp_raw: true
+allow_r_warp_proxy_fallback: false
 occlusion_tol: 0.01
 min_depth: 0.0001

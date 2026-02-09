@@ -120,6 +120,7 @@ def test_train_streaming_cfg_disables_runtime_f_flicker_recompute() -> None:
         low_res_factor=4,
     )
     assert cfg.recompute_f_flicker_with_runtime_covis is False
+    assert cfg.allow_r_warp_proxy_fallback is False
 
 
 def test_confidence_precompute_manifest_infers_confidence_dir_from_rgb_parent(

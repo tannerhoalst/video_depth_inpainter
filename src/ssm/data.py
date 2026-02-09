@@ -60,6 +60,7 @@ class SSMClipDatasetConfig:
     r_warp_downsample: str = "bilinear"
     r_warp_pool_percentile: float = 0.9
     r_warp_multiscale_pool: str = "max_pool"
+    allow_r_warp_proxy_fallback: bool = True
     use_precomputed_ssm: bool = False
     device: Optional[torch.device] = None
 
@@ -88,6 +89,7 @@ class SSMStreamingDatasetConfig:
     r_warp_downsample: str = "bilinear"
     r_warp_pool_percentile: float = 0.9
     r_warp_multiscale_pool: str = "max_pool"
+    allow_r_warp_proxy_fallback: bool = True
     use_precomputed_ssm: bool = False
     device: Optional[torch.device] = None
 
@@ -396,14 +398,6 @@ class SSMClipDataset(Dataset):
                     "Missing confidence map required by strict SSM pred schema: "
                     f"{expected}"
                 )
-            if r_warp_proxy_t is None:
-                expected_proxy = (
-                    self.conf_dir / f"{self.cfg.confidence_prefix}_r_warp_proxy_{idx:06d}.npy"
-                )
-                raise FileNotFoundError(
-                    "Missing confidence map required by strict SSM pred schema: "
-                    f"{expected_proxy}"
-                )
             c_covis_sharp_t = _to_tensor(c_covis_sharp_pre).float()
         elif self.cfg.prefer_precomputed_covis_sharp and c_covis_sharp_pre is not None:
             c_covis_sharp_t = _to_tensor(c_covis_sharp_pre).float()
@@ -659,6 +653,11 @@ class SSMClipDataset(Dataset):
                 r_warp_raw_full = self._compute_r_warp_full(ids, rho_seq)
                 r_warp_raw_low = None
             else:
+                if not self.cfg.allow_r_warp_proxy_fallback:
+                    raise FileNotFoundError(
+                        "r_warp computation requires geometry (K.npy + poses.npy). "
+                        "Proxy fallback is disabled by configuration."
+                    )
                 missing_proxy = [ids[i] for i, v in enumerate(proxy_raw) if v is None]
                 if missing_proxy:
                     preview = ", ".join(str(idx) for idx in missing_proxy[:8])
@@ -986,6 +985,7 @@ class SSMStreamingDataset(SSMClipDataset):
             r_warp_downsample=cfg.r_warp_downsample,
             r_warp_pool_percentile=cfg.r_warp_pool_percentile,
             r_warp_multiscale_pool=cfg.r_warp_multiscale_pool,
+            allow_r_warp_proxy_fallback=cfg.allow_r_warp_proxy_fallback,
             use_precomputed_ssm=cfg.use_precomputed_ssm,
             device=cfg.device,
         )

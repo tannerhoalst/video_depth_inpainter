@@ -279,7 +279,7 @@ source .venv/bin/activate
 # Reuse the prepared TartanAir v2 data from the ConfidenceNet section.
 # Use the same splits you generated for ConfidenceNet.
 # This step validates that confidence/pred is already present
-# (including mono_r_warp_proxy_XXXXXX.npy).
+# (c_depth/c_covis/b_covis/c_covis_sharp/e_u).
 # Edit configs/ssm/build_joint_manifest.yaml for roots/splits/out path.
 python scripts/ssm/build_joint_ssm_manifest.py \
   --config configs/ssm/build_joint_manifest.yaml
@@ -290,9 +290,8 @@ Precompute SSM inputs (corpus-level, required for streaming training):
 source .venv/bin/activate
 
 # Writes to <seq>/ssm/ (r_warp_raw, r_warp, f_flicker); consumed by streaming SSM training (use_precomputed_ssm=true).
-# r_warp source policy:
-#   - if K.npy + poses.npy exist: geometry teacher r_warp_raw
-#   - otherwise: confidence/pred mono_r_warp_proxy_XXXXXX.npy
+# Training policy: geometry-backed only (K.npy + poses.npy required for r_warp_raw).
+# Optional inference tooling can still enable proxy fallback separately.
 # Edit configs/ssm/precompute.yaml for root and precompute flags.
 # confidence_subdir should be "pred" to consume ConfidenceNet predictions.
 python scripts/ssm/precompute_ssm_corpus.py \

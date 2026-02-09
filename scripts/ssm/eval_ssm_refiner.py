@@ -32,7 +32,11 @@ from ssm.streaming_common import (
     resolve_interval_frames,
     validate_state_controls,
 )
-from ssm.training import build_inputs_from_batch
+from ssm.training import (
+    build_inputs_from_batch,
+    compute_c_final_for_gating,
+    resolve_conf_covis_sharp_for_gating,
+)
 from tqdm import tqdm
 
 from ssm import (
@@ -313,6 +317,18 @@ def _batch_luma_for_scene_cut(batch: Dict[str, torch.Tensor]) -> Optional[torch.
         raise ValueError(f"rgb must be shaped (B,T,3,H,W), got {tuple(rgb.shape)}.")
     rgb_f = rgb.float()
     return 0.2989 * rgb_f[:, :, 0] + 0.5870 * rgb_f[:, :, 1] + 0.1140 * rgb_f[:, :, 2]
+
+
+def _compute_c_final_for_gating(
+    batch: Dict[str, torch.Tensor],
+    *,
+    floor: float,
+) -> torch.Tensor:
+    return compute_c_final_for_gating(
+        batch["conf_depth"],
+        resolve_conf_covis_sharp_for_gating(batch),
+        floor=floor,
+    )
 
 
 def _load_chunk(
@@ -854,6 +870,7 @@ def _evaluate_sequence_streaming(
         r_warp_downsample=args.r_warp_downsample,
         r_warp_pool_percentile=args.r_warp_percentile,
         r_warp_multiscale_pool=args.r_warp_multiscale_pool,
+        allow_r_warp_proxy_fallback=True,
     )
     dataset = SSMClipDataset(seq, cfg)
     runtime_cfg = SSMRuntimeConfig(
@@ -1109,6 +1126,7 @@ def _evaluate_sequence(
         r_warp_downsample=args.r_warp_downsample,
         r_warp_pool_percentile=args.r_warp_percentile,
         r_warp_multiscale_pool=args.r_warp_multiscale_pool,
+        allow_r_warp_proxy_fallback=True,
     )
     dataset = SSMClipDataset(seq, cfg)
     micro_steps = 5 + int(args.curves_out is not None)

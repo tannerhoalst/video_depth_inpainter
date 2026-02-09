@@ -236,6 +236,15 @@ def _build_sequences(args: argparse.Namespace) -> List[SSMSequence]:
     return _build_sequences_from_manifest(args.manifest)
 
 
+def _require_geometry_backed_sequences(sequences: Sequence[SSMSequence], *, stage: str) -> None:
+    for seq in sequences:
+        if getattr(seq, "K_path", None) is None or getattr(seq, "poses_path", None) is None:
+            raise SystemExit(
+                f"{stage} requires geometry-backed sequences (K_path + poses_path), "
+                f"but sequence '{getattr(seq, 'name', '<unknown>')}' is missing one or both."
+            )
+
+
 def _slice_batch_time(
     batch: Dict[str, torch.Tensor], start: int, end: int
 ) -> Dict[str, torch.Tensor]:
@@ -326,6 +335,7 @@ def _make_streaming_cfg(
         r_warp_downsample=args.r_warp_downsample,
         r_warp_pool_percentile=args.r_warp_percentile,
         r_warp_multiscale_pool=args.r_warp_multiscale_pool,
+        allow_r_warp_proxy_fallback=False,
     )
 
 
@@ -1410,6 +1420,9 @@ def main() -> None:
         if not val_manifest_path.exists():
             raise SystemExit(f"Validation manifest not found: {args.val_manifest}")
         val_sequences = _build_sequences_from_manifest(val_manifest_path)
+    _require_geometry_backed_sequences(sequences, stage="SSM training")
+    if val_sequences:
+        _require_geometry_backed_sequences(val_sequences, stage="SSM validation")
 
     model_cfg = SSMRefinerConfig(
         temporal_checkpoint=not args.no_checkpoint_temporal,

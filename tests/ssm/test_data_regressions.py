@@ -469,6 +469,76 @@ def test_non_precomputed_r_warp_uses_proxy_when_geometry_missing(tmp_path: Path)
     assert float(sample["r_warp_feat"][1, 0, 0]) == pytest.approx(0.24)
 
 
+def test_non_precomputed_r_warp_requires_geometry_when_proxy_fallback_disabled(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "image").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "depthpro" / "invdepth").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "confidence" / "pred").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "confidence" / "meta").mkdir(parents=True, exist_ok=True)
+
+    for idx in range(2):
+        Image.fromarray(np.zeros((6, 6, 3), dtype=np.uint8)).save(
+            tmp_path / "image" / f"{idx:06d}.png"
+        )
+        np.save(
+            tmp_path / "depthpro" / "invdepth" / f"mono_invdepth_{idx:06d}.npy",
+            np.full((6, 6), 1.0 + 0.05 * idx, dtype=np.float32),
+        )
+        np.save(
+            tmp_path / "confidence" / "pred" / f"mono_c_depth_{idx:06d}.npy",
+            np.ones((6, 6), dtype=np.float32),
+        )
+        np.save(
+            tmp_path / "confidence" / "pred" / f"mono_c_covis_{idx:06d}.npy",
+            np.ones((6, 6), dtype=np.float32),
+        )
+        np.save(
+            tmp_path / "confidence" / "pred" / f"mono_b_covis_{idx:06d}.npy",
+            np.zeros((6, 6), dtype=np.float32),
+        )
+        np.save(
+            tmp_path / "confidence" / "pred" / f"mono_c_covis_sharp_{idx:06d}.npy",
+            np.ones((6, 6), dtype=np.float32),
+        )
+        np.save(
+            tmp_path / "confidence" / "pred" / f"mono_e_u_{idx:06d}.npy",
+            np.zeros((6, 6), dtype=np.float32),
+        )
+        np.save(
+            tmp_path / "confidence" / "pred" / f"mono_r_warp_proxy_{idx:06d}.npy",
+            np.full((6, 6), 0.2 + 0.1 * idx, dtype=np.float32),
+        )
+
+    np.save(
+        tmp_path / "confidence" / "meta" / "mono_u_scale.npy",
+        np.array([1.0], dtype=np.float32),
+    )
+
+    seq = SSMSequence(
+        name="seq0",
+        rgb_dir=tmp_path / "image",
+        depthpro_dir=tmp_path / "depthpro",
+        confidence_dir=tmp_path / "confidence",
+        prefix="mono",
+    )
+    cfg = SSMClipDatasetConfig(
+        clip_len=2,
+        stride=1,
+        random_start=False,
+        confidence_subdir="pred",
+        include_depth_gt=False,
+        include_masks=False,
+        compute_r_warp=True,
+        compute_f_flicker=False,
+        use_precomputed_ssm=False,
+        allow_r_warp_proxy_fallback=False,
+    )
+
+    with pytest.raises(FileNotFoundError, match="Proxy fallback is disabled"):
+        _ = SSMClipDataset(seq, cfg)[0]
+
+
 def test_m_gt_shape_mismatch_raises(tmp_path: Path) -> None:
     (tmp_path / "image").mkdir(parents=True, exist_ok=True)
     (tmp_path / "depthpro" / "invdepth").mkdir(parents=True, exist_ok=True)
@@ -1113,7 +1183,7 @@ def test_sample_exposes_only_conf_covis_sharp_for_ssm_gating(tmp_path: Path) -> 
 
 @pytest.mark.parametrize(
     "missing_name",
-    ["c_depth", "c_covis", "b_covis", "c_covis_sharp", "e_u", "r_warp_proxy"],
+    ["c_depth", "c_covis", "b_covis", "c_covis_sharp", "e_u"],
 )
 def test_pred_confidence_schema_requires_core_artifacts(tmp_path: Path, missing_name: str) -> None:
     (tmp_path / "image").mkdir(parents=True, exist_ok=True)

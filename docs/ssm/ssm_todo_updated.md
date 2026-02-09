@@ -80,8 +80,8 @@ Precompute:
 - confidence predictions ĉ_depth_t, ĉ_covis_t, b̂_covis_t, ê_u_t, c_covis_sharp_t (from ConfidenceNet, typically under `pred/`)
 - derived SSM inputs:
   - r_temporal_t:
-    - true geometry branch: r_warp_t from poses+intrinsics
-    - pose-free branch: r_warp_proxy_t (predicted proxy)
+    - training/eval branch: r_warp_t from poses+intrinsics (required for TartanAir v2)
+    - inference-only fallback: r_warp_proxy_t (predicted proxy; only when poses are unavailable)
   - f_flicker_t from temporal Depth Pro diffs gated by c_covis_sharp (computed by SSM data/precompute)
   - c_final_t = ĉ_depth_t * c_covis_sharp_t (computed by SSM runtime/model)
 - m_gt_t: valid GT depth mask (1 where GT depth is valid, 0 otherwise)
@@ -161,11 +161,11 @@ Definitions:
 - Cap ê_u to a functionally relevant max (e.g., 10 px) before scaling so outliers do not skew inputs.
 - ê_u represents expected reprojection error severity and should bias the SSM toward conservative updates when large, even if covisible.
 - r_temporal_low_t:
-  - if poses+intrinsics are available: r_temporal_low_t = r_warp_low_t = |ρ_pro_low_t − W_{t-1→t}(ρ_pro_low_{t-1})|
-  - if poses are unavailable: r_temporal_low_t = r_warp_proxy_low_t (predicted pose-free proxy)
+  - training/eval: r_temporal_low_t = r_warp_low_t = |ρ_pro_low_t − W_{t-1→t}(ρ_pro_low_{t-1})|
+  - inference fallback (only when poses are unavailable): r_temporal_low_t = r_warp_proxy_low_t
 - use r_temporal_low_t for flicker/edge weighting to stay consistent with model inputs
 - f_flicker_low_t: normalize/clamp to [0,1] (flicker likelihood)
-- r_temporal_low_t: low-res temporal disagreement magnitude (geometry branch or learned proxy branch)
+- r_temporal_low_t: low-res temporal disagreement magnitude
 
 ### 4.2 Spatial encoder
 - small conv stack producing F_t (B, C_feat, H_low, W_low)
@@ -376,6 +376,7 @@ Process long videos by carrying state frame-by-frame or in fixed chunk sizes for
 
 Stage 1: Supervised streaming training (TBPTT)
 Intent: teach true streaming behavior on clean GT data using truncated backpropagation through time.
+Dataset assumption: TartanAir v2 only, with valid intrinsics + poses for every sequence (no proxy fallback in training).
 
 The TBPTT Loop:
 - Data Loading: load a long trajectory (e.g., 200 frames).
@@ -459,8 +460,8 @@ Per frame:
 - confidence predictions ĉ_depth_t, ĉ_covis_t, b̂_covis_t, ê_u_t, c_covis_sharp_t
 - derived inputs f_flicker_t and c_final_t
 - temporal disagreement input r_temporal_t:
-  - true r_warp_t if poses+K are available
-  - otherwise r_warp_proxy_t
+  - true r_warp_t when poses+K are available (default and preferred)
+  - otherwise r_warp_proxy_t (inference-only fallback for in-the-wild videos)
 
 Loop:
 - process in fixed chunk sizes with continuous state carry (no per-frame Python loops)
@@ -541,8 +542,8 @@ Data
 - [ ] Precompute confidence predictions (ĉ_depth, ĉ_covis, b̂_covis, ê_u, c_covis_sharp)
 - [ ] Compute SSM-derived inputs (f_flicker, c_final) from Depth Pro + confidence outputs
 - [ ] Produce temporal disagreement input (`r_temporal`):
-  - [ ] true r_warp branch (geometry)
-  - [ ] r_warp_proxy branch (pose-free)
+  - [ ] true r_warp branch (geometry; required for training/eval)
+  - [ ] r_warp_proxy branch (inference-only fallback)
 - [ ] Compute m_gt and m_covis masks
 - [ ] Precompute M_prev maps (u_prev, v_prev, vflag)
 

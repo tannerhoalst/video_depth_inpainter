@@ -452,6 +452,7 @@ def main() -> None:
         r_warp_downsample=args.r_warp_downsample,
         r_warp_pool_percentile=args.r_warp_percentile,
         r_warp_multiscale_pool=args.r_warp_multiscale_pool,
+        allow_r_warp_proxy_fallback=True,
     )
 
     batches = []

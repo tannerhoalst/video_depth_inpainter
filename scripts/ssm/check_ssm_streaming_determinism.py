@@ -119,6 +119,7 @@ def _load_batch(
         r_warp_downsample=r_warp_downsample,
         r_warp_pool_percentile=r_warp_percentile,
         r_warp_multiscale_pool=r_warp_multiscale_pool,
+        allow_r_warp_proxy_fallback=True,
     )
     dataset = SSMClipDataset(seq, cfg)
     batch = dataset[0]
