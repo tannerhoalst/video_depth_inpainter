@@ -1021,6 +1021,12 @@ def _evaluate_temporal_stability_mc(
                     )
                     if hit_reset or hit_scene_cut:
                         state = None
+                        prev_rho = None
+                        prev_depth = None
+                        prev_pose = None
+                        prev_g_y = None
+                        prev_g_rho_pred = None
+                        prev_g_rho_depthpro = None
                         if hit_scene_cut:
                             scene_cut_ptr += 1
                     elif (

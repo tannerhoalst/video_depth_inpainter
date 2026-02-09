@@ -1241,3 +1241,96 @@ def test_ssm_train_manifest_requires_existing_rgb_and_depthpro_paths(tmp_path: P
     )
     with pytest.raises(FileNotFoundError, match="Manifest path does not exist"):
         load_train_sequences(manifest)
+
+
+def test_train_eval_temporal_mc_skips_cross_reset_transition(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class _DummyStreamingDataset:
+        def __init__(self, _seq, _cfg) -> None:
+            self.n_frames = 3
+
+        def __len__(self) -> int:
+            return 2
+
+        def __getitem__(self, idx: int) -> dict[str, torch.Tensor]:
+            if idx == 0:
+                rho = torch.tensor([0.0, 0.0], dtype=torch.float32).view(2, 1, 1)
+                start = 0
+            else:
+                rho = torch.tensor([10.0], dtype=torch.float32).view(1, 1, 1)
+                start = 2
+            time = int(rho.shape[0])
+            ones = torch.ones_like(rho)
+            zeros = torch.zeros_like(rho)
+            poses = torch.eye(4, dtype=torch.float32).view(1, 4, 4).repeat(time, 1, 1)
+            return {
+                "rho_pro": rho,
+                "conf_depth": ones,
+                "conf_covis_sharp": ones,
+                "err_u": zeros,
+                "f_flicker": zeros,
+                "depth_gt": ones,
+                "m_covis_prev": ones,
+                "poses": poses,
+                "K": torch.eye(3, dtype=torch.float32),
+                "index_start": torch.tensor(start, dtype=torch.int32),
+            }
+
+    class _IdentityStreamingModel(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.config = SimpleNamespace(low_res_factor=1)
+
+        def forward_streaming(self, inputs, state):
+            return SimpleNamespace(rho_final=inputs.rho_pro), state
+
+    monkeypatch.setattr(_TRAIN_SCRIPT, "SSMStreamingDataset", _DummyStreamingDataset)
+    args = SimpleNamespace(
+        state_decay=0.0,
+        state_decay_interval=0,
+        state_reset_interval=2,
+        scene_cut_rho_threshold=0.0,
+        scene_cut_luma_threshold=0.0,
+        streaming_chunk_len=0,
+        confidence_subdir="pred",
+        confidence_prefix="mono",
+        covis_sharp_beta=0.5,
+        prefer_precomputed_covis_sharp=False,
+        rho_diff_scale=0.1,
+        rho_diff_scale_per_second=None,
+        input_fps=None,
+        use_precomputed_ssm=True,
+        r_warp_downsample="bilinear",
+        r_warp_percentile=0.9,
+        r_warp_multiscale_pool="max_pool",
+        pose_conditioning_enabled=False,
+        stage2b_enable=False,
+    )
+    metrics = _TRAIN_SCRIPT._evaluate_temporal_stability_mc(  # noqa: SLF001
+        model=_IdentityStreamingModel(),
+        sequences=[SimpleNamespace(name="seq0")],
+        args=args,
+        device=torch.device("cpu"),
+        window_len=2,
+    )
+    assert metrics is not None
+    assert metrics["temporal_stability_mc"] == pytest.approx(0.0, abs=1e-8)
+
+
+def test_eval_streaming_metrics_reset_clears_temporal_carry() -> None:
+    no_reset = _EVAL_SCRIPT._StreamingMetrics(track_curves=False)  # noqa: SLF001
+    with_reset = _EVAL_SCRIPT._StreamingMetrics(track_curves=False)  # noqa: SLF001
+
+    rho_prev = torch.zeros((1, 1, 1, 1), dtype=torch.float32)
+    rho_curr = torch.full((1, 1, 1, 1), 5.0, dtype=torch.float32)
+
+    no_reset.update(rho_prev)
+    no_reset.update(rho_curr)
+
+    with_reset.update(rho_prev)
+    with_reset.reset_temporal_context()
+    with_reset.update(rho_curr)
+
+    assert no_reset.finalize()["temporal_stability"] > 0.0
+    assert with_reset.finalize()["temporal_stability"] == pytest.approx(0.0, abs=1e-8)

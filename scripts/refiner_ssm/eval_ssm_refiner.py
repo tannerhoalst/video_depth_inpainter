@@ -513,6 +513,11 @@ class _StreamingMetrics:
         denom = weight.sum().clamp_min(1.0)
         return (values * weight).sum() / denom
 
+    def reset_temporal_context(self) -> None:
+        self.prev_rho = None
+        self.prev_g_rho = None
+        self.prev_depth_pred = None
+
     def update(
         self,
         rho_pred: torch.Tensor,
@@ -1057,6 +1062,14 @@ def _evaluate_sequence_streaming(
                 hit_scene_cut = chunk_hit_scene_cut
                 if hit_reset or hit_scene_cut:
                     state = _init_streaming_state(model, inputs_gpu)
+                    prev_pose = None
+                    prev_depth_ref = None
+                    prev_g_y = None
+                    refined_metrics.reset_temporal_context()
+                    depthpro_metrics.reset_temporal_context()
+                    if ema_metrics is not None:
+                        ema_metrics.reset_temporal_context()
+                        ema_prev = None
                 elif (
                     runtime_cfg.state_decay_interval > 0
                     and frame_idx % runtime_cfg.state_decay_interval == 0
