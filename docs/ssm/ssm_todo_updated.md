@@ -48,6 +48,8 @@ Confidence (from confidence_todo_updated.md):
 - ĉ_covis(x,t): covisibility confidence (warpable, not occluded/out-of-FOV)
 - b̂_covis(x,t): occlusion boundary probability (geometric edge prior)
 - ê_u(x,t): expected reprojection error in pixels (geometry reliability)
+- T̂_{t-1→t}: predicted relative camera pose (MambaPose, used when external poses are unavailable)
+- r_warp_hat(x,t): reprojection disagreement from warping with T̂_{t-1→t}
 - f_flicker(x,t): flicker likelihood proxy from Depth Pro temporal diffs
 - c_covis_sharp(x,t) = clamp( ĉ_covis − β · b̂_covis, 0, 1 ): sharpened covisibility mask
 - c_final(x,t) = ĉ_depth · c_covis_sharp: final confidence for gating/anchoring
@@ -81,7 +83,7 @@ Precompute:
 - derived SSM inputs:
   - r_temporal_t:
     - training/eval branch: r_warp_t from poses+intrinsics (required for TartanAir v2)
-    - inference-only fallback: r_warp_proxy_t (predicted proxy; only when poses are unavailable)
+    - inference-only fallback: r_warp_hat_t from MambaPose-predicted T̂_{t-1→t}
   - f_flicker_t from temporal Depth Pro diffs gated by c_covis_sharp (computed by SSM data/precompute)
   - c_final_t = ĉ_depth_t * c_covis_sharp_t (computed by SSM runtime/model)
 - m_gt_t: valid GT depth mask (1 where GT depth is valid, 0 otherwise)
@@ -162,7 +164,7 @@ Definitions:
 - ê_u represents expected reprojection error severity and should bias the SSM toward conservative updates when large, even if covisible.
 - r_temporal_low_t:
   - training/eval: r_temporal_low_t = r_warp_low_t = |ρ_pro_low_t − W_{t-1→t}(ρ_pro_low_{t-1})|
-  - inference fallback (only when poses are unavailable): r_temporal_low_t = r_warp_proxy_low_t
+  - inference fallback (only when poses are unavailable): r_temporal_low_t = r_warp_hat_low_t computed with T̂_{t-1→t}
 - use r_temporal_low_t for flicker/edge weighting to stay consistent with model inputs
 - f_flicker_low_t: normalize/clamp to [0,1] (flicker likelihood)
 - r_temporal_low_t: low-res temporal disagreement magnitude
@@ -221,6 +223,21 @@ Notes:
 - Sharp edges are possible by concentrating weight on a single neighbor.
 - Use `unfold` or a small custom CUDA kernel; unfold is fast enough for inference.
 - If thin structures (fences/wires) disappear after increasing stride, revert to stride 4 and re-check Δρ_up edge recall.
+
+### 4.6 Geometry correction gate (VGGSfM principle)
+Goal: let the refiner correct depth using explicit camera-motion context instead of treating temporal disagreement as texture-only noise.
+
+Inputs:
+- inject T̂_{t-1→t} into the VideoMamba refiner as a global conditioning token (or broadcasted conditioning channels at low-res).
+- keep r_temporal_low_t as the local disagreement map computed from warping (true r_warp when poses exist, otherwise r_warp_hat from T̂).
+
+Logic:
+- if r_temporal is high and T̂ indicates consistent global motion, bias updates toward geometry-consistent correction.
+- example intuition: if T̂ indicates leftward camera motion but local depth implies no expected shift, increase correction magnitude in low-confidence regions.
+
+Implementation notes:
+- start with FiLM-style conditioning from pose token to avoid destabilizing the temporal core.
+- keep conditioning residual (small gain) and clip pose-token magnitude to prevent outlier-driven updates.
 
 ---
 
@@ -403,24 +420,30 @@ Hyperparameters:
 - Dropout: randomly zero state (p = 0.1) to force robust recovery.
 - Gradient Clipping: clip gradients on SSM parameters (tighter than convs) to prevent exploding states.
 
-Stage 2: long-sequence stability training (long clips)
-Intent: long clips → learn long-run stability (flicker/edge-boil suppression, drift control).
-Dataset: TartanAir v2 long sequences with GT depth plus camera intrinsics and poses.
-Benefit: high-quality GT depth, reliable poses/intrinsics, and long sequences.
-Therefore:
-- true r_warp is computed from poses + intrinsics (no zero defaults) for teacher supervision
-- motion-compensated L_temp + L_flicker_mc are enabled
-- m_covis can be computed and used for temporal weighting
-Compared to Stage 1:
+Stage 2: long-sequence stability + in-the-wild adaptation
+Intent: learn long-run stability and then harden the model to realistic pose-estimation error.
+Dataset: TartanAir v2 long sequences with GT depth, intrinsics, and poses.
+
+Stage 2a (geometry-teacher long clips):
 - use much longer sequences (hundreds–thousands of frames)
+- true r_warp is computed from poses + intrinsics (teacher source)
 - increase λ_flicker/λ_edge_static/λ_drift relative to λ_gt
-- keep the temporal disagreement input sourced from geometry teacher `r_warp` for supervised training
+- keep motion-compensated L_temp + L_flicker_mc enabled with m_covis weighting
+
+Stage 2b (predicted-pose adaptation, frozen MambaPose):
+- freeze MambaPose from ConfidenceNet Phase 6c
+- replace temporal disagreement source with r_warp_hat derived from predicted T̂_{t-1→t}
+- feed T̂_{t-1→t} into the Geometry Correction Gate (Section 4.6)
+- optionally mix teacher/fallback branches per batch to avoid overfitting to either perfect or noisy geometry
+
 Precompute per frame:
 - Depth Pro ρ_pro
 - confidence predictions ĉ_depth, ĉ_covis, b̂_covis, ê_u, c_covis_sharp (via ConfidenceNet)
+- pose prediction T̂_{t-1→t} (MambaPose)
 - SSM-derived inputs f_flicker and c_final (computed from Depth Pro diffs + confidence outputs)
-- temporal disagreement input: true r_warp (teacher, from geometry)
-- m_covis_{t-1→t} masks, M_prev maps, and any warp inputs needed for r_warp/L_temp/L_flicker_mc
+- temporal disagreement input: true r_warp (teacher) and/or r_warp_hat (predicted pose branch)
+- m_covis_{t-1→t} masks, M_prev maps, and any warp inputs needed for r_warp/r_warp_hat/L_temp/L_flicker_mc
+
 L_temp + L_flicker_mc enforce motion-compensated temporal consistency; emphasize stability losses to suppress flicker/edge boil.
 f_flicker is a derived soft cue (not a ConfidenceNet head output) and is always combined with anchor and residual gating.
 
@@ -449,6 +472,7 @@ Goal:
 - stability over minutes with motion-compensated correction (but lower weight on per-frame L_gt)
 - reduce flicker and edge boil in covisible regions
 - limit long-run drift and over-corrections
+- maintain robustness when r_temporal is sourced from predicted poses instead of perfect geometry
 
 ---
 
@@ -458,10 +482,11 @@ Per frame:
 - RGB_t
 - Depth Pro output ρ_pro_t
 - confidence predictions ĉ_depth_t, ĉ_covis_t, b̂_covis_t, ê_u_t, c_covis_sharp_t
+- predicted pose T̂_{t-1→t} from MambaPose (only when external poses are unavailable)
 - derived inputs f_flicker_t and c_final_t
 - temporal disagreement input r_temporal_t:
   - true r_warp_t when poses+K are available (default and preferred)
-  - otherwise r_warp_proxy_t (inference-only fallback for in-the-wild videos)
+  - otherwise r_warp_hat_t computed with T̂_{t-1→t}
 
 Loop:
 - process in fixed chunk sizes with continuous state carry (no per-frame Python loops)
@@ -543,7 +568,7 @@ Data
 - [ ] Compute SSM-derived inputs (f_flicker, c_final) from Depth Pro + confidence outputs
 - [ ] Produce temporal disagreement input (`r_temporal`):
   - [ ] true r_warp branch (geometry; required for training/eval)
-  - [ ] r_warp_proxy branch (inference-only fallback)
+  - [ ] MambaPose + r_warp_hat branch (inference fallback from predicted T̂)
 - [ ] Compute m_gt and m_covis masks
 - [ ] Precompute M_prev maps (u_prev, v_prev, vflag)
 
@@ -553,6 +578,7 @@ Model
 - [ ] Patchify + temporal VideoMamba core (stateful)
 - [ ] Residual head with clamp
 - [ ] Learned convex upsampling (RAFT-style)
+- [ ] Geometry correction gate with pose conditioning token (Section 4.6)
 
 Losses
 - [ ] L_gt (ρ-space)
@@ -567,7 +593,7 @@ Losses
 
 Training
 - [ ] Stage 1 supervised (streaming, continuous state carry)
-- [ ] Stage 2 long-sequence stability training (TartanAir v2; poses+intrinsics available)
+- [ ] Stage 2 long-sequence stability + predicted-pose adaptation (TartanAir v2; freeze MambaPose for adaptation pass)
 - [ ] Add state dropout during training to harden state recovery
 
 Runtime

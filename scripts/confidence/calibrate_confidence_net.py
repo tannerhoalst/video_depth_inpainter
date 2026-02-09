@@ -15,6 +15,7 @@ from confidence.data.multi_sampler import MultiSequenceConfidenceDataset, Sequen
 from confidence.dataset_confidence import ConfidenceDataset, ConfidenceDatasetConfig
 from confidence.manifest_schema import load_manifest_sequences
 from confidence.network.confidence_net import ConfidenceNet, ConfidenceNetConfig
+from confidence.network.mamba_rgbd_pose import MambaRGBDPoseConfig
 from confidence.utils.conf_calibration import (
     fit_isotonic,
     fit_linear_scale,
@@ -317,7 +318,7 @@ def main() -> None:
         collate_fn=safe_collate,
     )
 
-    with torch.serialization.safe_globals([ConfidenceNetConfig]):
+    with torch.serialization.safe_globals([ConfidenceNetConfig, MambaRGBDPoseConfig]):
         ckpt = torch.load(ckpt_path, map_location=device, weights_only=False)
     conf_cfg = ckpt.get("config", ConfidenceNetConfig(in_channels=10))
     model = ConfidenceNet(conf_cfg).to(device)

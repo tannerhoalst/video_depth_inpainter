@@ -5,6 +5,7 @@ Requirements (run the precompute steps first):
 - Confidence labels (c_depth, c_covis, e_u)
 - m_gt masks (optional; derived from GT depth in preprocessing)
 - m_covis_prev masks (optional; defaults to ones)
+- poses.npy for relative pose supervision (RGB-D pose branch)
 
 See docs/confidence_todo.md (Phase 7) for loss definitions.
 """
@@ -28,6 +29,7 @@ from confidence.data.multi_sampler import (
 from confidence.dataset_confidence import ConfidenceDataset, ConfidenceDatasetConfig
 from confidence.manifest_schema import load_manifest_sequences
 from confidence.network.confidence_net import ConfidenceNet, ConfidenceNetConfig
+from confidence.network.mamba_rgbd_pose import MambaRGBDPoseConfig
 from confidence.utils.appearance_augment import AppearanceAugmentConfig, ConfidenceAppearanceAugment
 from confidence.utils.u_scale import parse_u_scale_spec, resolve_u_scale
 from torch.utils.data import DataLoader
@@ -217,16 +219,23 @@ def forward_loss(
     target_eu = torch.log(labels_eu + args.eu_log_eps)
     loss_eu = masked_huber(pred_eu, target_eu, m_gt, delta=1.0)
 
-    labels_r_warp_teacher = batch["labels_r_warp_teacher"]
-    pred_r_warp_proxy = out["r_warp_proxy"]
-    target_r_warp_proxy = torch.log(labels_r_warp_teacher + args.proxy_log_eps)
-    proxy_mask = m_gt.float() * (batch["m_covis_prev"] > 0.5).float()
-    loss_proxy = masked_huber(
-        pred_r_warp_proxy,
-        target_r_warp_proxy,
-        proxy_mask,
-        delta=args.proxy_huber_delta,
+    rgb_prev = batch["rgb_seq"][:, 0]
+    rgb_curr = batch["rgb_seq"][:, 1]
+    inv_prev = batch["invdepth_seq"][:, 0].unsqueeze(1)
+    inv_curr = batch["invdepth_seq"][:, 1].unsqueeze(1)
+    pred_pose = model.predict_pose(rgb_prev, inv_prev, rgb_curr, inv_curr)
+    target_pose = batch["pose_prev_to_curr"]
+    loss_pose_t = F.smooth_l1_loss(
+        pred_pose[:, :3],
+        target_pose[:, :3],
+        reduction="mean",
     )
+    loss_pose_r = F.smooth_l1_loss(
+        pred_pose[:, 3:],
+        target_pose[:, 3:],
+        reduction="mean",
+    )
+    loss_pose = loss_pose_t + float(args.pose_rot_weight) * loss_pose_r
 
     loss_smooth = edge_aware_smoothness(
         out["c_depth"], guide_g, alpha=args.alpha_smooth
@@ -239,7 +248,7 @@ def forward_loss(
         + args.lambda_covis * loss_covis
         + args.lambda_boundary * loss_boundary
         + args.lambda_eu * loss_eu
-        + args.lambda_proxy * loss_proxy
+        + args.lambda_pose * loss_pose
         + args.lambda_smooth * loss_smooth
         + (args.lambda_prior * prior_weight) * loss_prior
     )
@@ -251,7 +260,7 @@ def forward_loss(
         "depth": loss_depth,
         "covis": loss_covis,
         "eu": loss_eu,
-        "proxy": loss_proxy,
+        "pose": loss_pose,
         "boundary": loss_boundary,
         "smooth": loss_smooth,
         "prior": loss_prior,
@@ -279,6 +288,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--invdepth-dir", type=Path)
     p.add_argument("--mgt-dir", type=Path)
     p.add_argument("--mcovis-dir", type=Path)
+    p.add_argument("--poses-npy", type=Path)
     p.add_argument("--intrinsics-npy", type=Path)
     p.add_argument("--fx", type=float)
     p.add_argument("--fy", type=float)
@@ -322,21 +332,10 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--lambda-covis", type=float, default=1.0)
     p.add_argument("--lambda-boundary", type=float, default=0.25)
     p.add_argument("--lambda-eu", type=float, default=1.0)
-    p.add_argument("--lambda-proxy", type=float, default=1.0)
+    p.add_argument("--lambda-pose", type=float, default=1.0)
     p.add_argument("--lambda-smooth", type=float, default=0.02)
     p.add_argument("--lambda-prior", type=float, default=0.01)
-    p.add_argument(
-        "--proxy-log-eps",
-        type=float,
-        default=1e-4,
-        help="Epsilon for log(r_warp_teacher + eps) proxy supervision.",
-    )
-    p.add_argument(
-        "--proxy-huber-delta",
-        type=float,
-        default=1.0,
-        help="Huber delta for proxy regression in log-space.",
-    )
+    p.add_argument("--pose-rot-weight", type=float, default=2.0)
     p.add_argument("--w-pos", type=float, default=3.0)
     p.add_argument("--lambda-bnd", type=float, default=2.0)
     p.add_argument("--sigma-bnd", type=float, default=4.0)
@@ -366,19 +365,11 @@ def _load_confidence_state_dict(
     model: ConfidenceNet,
     state_dict: Dict[str, torch.Tensor],
 ) -> None:
-    result = model.load_state_dict(state_dict, strict=False)
-    allowed_missing = {"head_r_warp_proxy.weight", "head_r_warp_proxy.bias"}
-    missing = set(result.missing_keys)
-    unexpected = set(result.unexpected_keys)
-    if unexpected or (missing - allowed_missing):
+    result = model.load_state_dict(state_dict, strict=True)
+    if result.missing_keys or result.unexpected_keys:
         raise RuntimeError(
             "Confidence checkpoint/model mismatch: "
             f"missing={result.missing_keys[:8]}, unexpected={result.unexpected_keys[:8]}"
-        )
-    if missing:
-        print(
-            "Warning: checkpoint has no r_warp_proxy head; "
-            "initializing proxy head from scratch for resume."
         )
 
 
@@ -387,6 +378,10 @@ def _validate_single_dataset_args(args: argparse.Namespace) -> None:
     for name in ("rgb_dir", "depthpro_dir", "labels_dir", "baseline"):
         if getattr(args, name) is None:
             missing.append("--" + name.replace("_", "-"))
+    if args.poses_npy is None:
+        inferred = args.rgb_dir.parent / "poses.npy" if args.rgb_dir is not None else None
+        if inferred is None or not inferred.exists():
+            missing.append("--poses-npy (or <rgb-dir>/../poses.npy)")
     if missing:
         raise SystemExit(
             "Missing required args for single-dataset training: "
@@ -423,6 +418,8 @@ def create_dataset(args: argparse.Namespace) -> ConfidenceDataset:
         u_scale_path=u_scale_path,
         u_scale_value=u_scale_value,
         appearance_augment=appearance_augment,
+        poses_path=args.poses_npy,
+        include_pose_labels=True,
     )
     return ConfidenceDataset(cfg)
 
@@ -505,6 +502,12 @@ def create_multi_dataset_and_sampler(
             u_scale_path=u_scale_path,
             u_scale_value=u_scale_value,
             appearance_augment=appearance_augment,
+            poses_path=(
+                Path(s["poses_npy"])
+                if s.get("poses_npy")
+                else (Path(s["rgb_dir"]).parent / "poses.npy")
+            ),
+            include_pose_labels=True,
         )
         if cfg.intrinsics_path is None and cfg.intrinsics is None:
             raise ValueError(
@@ -574,7 +577,7 @@ def main() -> None:
     scaler = torch.cuda.amp.GradScaler(enabled=amp_enabled)
 
     if args.ckpt and args.ckpt.exists():
-        with torch.serialization.safe_globals([ConfidenceNetConfig]):
+        with torch.serialization.safe_globals([ConfidenceNetConfig, MambaRGBDPoseConfig]):
             ckpt = torch.load(args.ckpt, map_location=device, weights_only=False)
         _load_confidence_state_dict(model, ckpt["model"])
         optim.load_state_dict(ckpt["optim"])
@@ -620,7 +623,7 @@ def main() -> None:
                     c=f"{losses['covis'].item():.4f}",
                     b=f"{losses['boundary'].item():.4f}",
                     eu=f"{losses['eu'].item():.4f}",
-                    px=f"{losses['proxy'].item():.4f}",
+                    ps=f"{losses['pose'].item():.4f}",
                     sm=f"{losses['smooth'].item():.4f}",
                     pr=f"{losses['prior'].item():.4f}",
                     gn=f"{losses['grad_norm_depth'].item():.4f}",

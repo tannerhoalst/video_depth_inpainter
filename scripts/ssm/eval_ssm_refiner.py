@@ -348,7 +348,7 @@ def _load_chunk(
     conf_covis_sharp = []
     b_covis = []
     err_u = []
-    r_warp_proxy = []
+    r_warp_hat = []
     rgb = []
     depth_gt = []
     m_gt = []
@@ -364,13 +364,13 @@ def _load_chunk(
             conf_covis_sharp_i,
             b_covis_i,
             err_u_i,
-            r_warp_proxy_i,
+            r_warp_hat_i,
         ) = dataset._load_confidence_bundle(frame_idx)
         conf_depth.append(conf_depth_i)
         conf_covis_sharp.append(conf_covis_sharp_i)
         b_covis.append(b_covis_i)
         err_u.append(err_u_i)
-        r_warp_proxy.append(r_warp_proxy_i)
+        r_warp_hat.append(r_warp_hat_i)
 
         if dataset.cfg.include_rgb:
             rgb.append(dataset._load_rgb(frame_idx))
@@ -399,7 +399,7 @@ def _load_chunk(
         ids_ctx,
         rho_pro_t,
         conf_covis_sharp_t,
-        r_warp_proxy,
+        r_warp_hat,
         r_warp_feat,
         r_warp_raw,
     )
@@ -870,7 +870,7 @@ def _evaluate_sequence_streaming(
         r_warp_downsample=args.r_warp_downsample,
         r_warp_pool_percentile=args.r_warp_percentile,
         r_warp_multiscale_pool=args.r_warp_multiscale_pool,
-        allow_r_warp_proxy_fallback=True,
+        allow_r_warp_hat_fallback=True,
     )
     dataset = SSMClipDataset(seq, cfg)
     runtime_cfg = SSMRuntimeConfig(
@@ -1126,7 +1126,7 @@ def _evaluate_sequence(
         r_warp_downsample=args.r_warp_downsample,
         r_warp_pool_percentile=args.r_warp_percentile,
         r_warp_multiscale_pool=args.r_warp_multiscale_pool,
-        allow_r_warp_proxy_fallback=True,
+        allow_r_warp_hat_fallback=True,
     )
     dataset = SSMClipDataset(seq, cfg)
     micro_steps = 5 + int(args.curves_out is not None)

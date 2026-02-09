@@ -120,7 +120,7 @@ def test_train_streaming_cfg_disables_runtime_f_flicker_recompute() -> None:
         low_res_factor=4,
     )
     assert cfg.recompute_f_flicker_with_runtime_covis is False
-    assert cfg.allow_r_warp_proxy_fallback is False
+    assert cfg.allow_r_warp_hat_fallback is False
 
 
 def test_confidence_precompute_manifest_infers_confidence_dir_from_rgb_parent(
@@ -136,6 +136,7 @@ def test_confidence_precompute_manifest_infers_confidence_dir_from_rgb_parent(
                         "name": "seq0",
                         "rgb_dir": "/tmp/seq0/image",
                         "depthpro_dir": "/tmp/seq0/depthpro",
+                        "intrinsics": [320.0, 320.0, 320.0, 320.0],
                         "prefix": "mono",
                     }
                 ],
@@ -160,6 +161,7 @@ def test_confidence_precompute_manifest_uses_explicit_confidence_dir(tmp_path: P
                         "rgb_dir": "/tmp/seq0/image",
                         "depthpro_dir": "/tmp/seq0/depthpro",
                         "confidence_dir": str(expected_conf_dir),
+                        "intrinsics": [320.0, 320.0, 320.0, 320.0],
                         "prefix": "mono",
                     }
                 ],

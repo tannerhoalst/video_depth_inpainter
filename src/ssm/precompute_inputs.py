@@ -24,7 +24,7 @@ class PrecomputeSSMInputsConfig:
     compute_f_flicker: bool = False
     compute_c_final: bool = False
     save_r_warp_raw: bool = True
-    allow_r_warp_proxy_fallback: bool = True
+    allow_r_warp_hat_fallback: bool = True
     occlusion_tol: float = 0.01
     min_depth: float = 1e-4
     camera_forward_neg_z: bool = False
@@ -73,7 +73,7 @@ def load_conf(conf_dir: Path, prefix: str, name: str, idx: int) -> np.ndarray:
             raise ValueError(
                 f"Confidence map {name} must be >= 0, got min={arr_min:.6g} at {path}."
             )
-    if name == "r_warp_proxy":
+    if name == "r_warp_hat":
         arr_min = float(arr.min())
         if arr_min < 0.0:
             raise ValueError(
@@ -171,9 +171,9 @@ def precompute_sequence(seq_dir: Path, cfg: PrecomputeSSMInputsConfig) -> Path:
     poses_path = seq_dir / "poses.npy"
     K = np.load(K_path).astype(np.float32) if K_path.exists() else None
     poses = load_poses(poses_path) if poses_path.exists() else None
-    if cfg.compute_r_warp and not cfg.allow_r_warp_proxy_fallback and (K is None or poses is None):
+    if cfg.compute_r_warp and not cfg.allow_r_warp_hat_fallback and (K is None or poses is None):
         raise FileNotFoundError(
-            "compute_r_warp with allow_r_warp_proxy_fallback=False requires K.npy and poses.npy."
+            "compute_r_warp with allow_r_warp_hat_fallback=False requires K.npy and poses.npy."
         )
     if poses is not None and cfg.camera_forward_neg_z:
         poses = apply_camera_convention(poses)
@@ -222,13 +222,13 @@ def precompute_sequence(seq_dir: Path, cfg: PrecomputeSSMInputsConfig) -> Path:
                 r_warp_raw = np.abs(rho - rho_warp)
                 r_warp_raw = np.where(warp_mask > 0, r_warp_raw, 0.0)
             else:
-                if not cfg.allow_r_warp_proxy_fallback:
+                if not cfg.allow_r_warp_hat_fallback:
                     raise FileNotFoundError(
                         "Missing geometry for r_warp computation and "
-                        "allow_r_warp_proxy_fallback=False."
+                        "allow_r_warp_hat_fallback=False."
                     )
-                # Pose-free inference path: consume ConfidenceNet proxy output.
-                r_warp_raw = load_conf(conf_dir, cfg.prefix, "r_warp_proxy", idx)
+                # Pose-estimated inference path: consume MambaPose warp disagreement output.
+                r_warp_raw = load_conf(conf_dir, cfg.prefix, "r_warp_hat", idx)
 
             if cfg.save_r_warp_raw:
                 np.save(

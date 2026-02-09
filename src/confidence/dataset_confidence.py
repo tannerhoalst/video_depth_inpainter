@@ -73,6 +73,8 @@ class ConfidenceDatasetConfig:
     appearance_augment: Optional[Callable[[Sequence[torch.Tensor]], Sequence[torch.Tensor]]] = None
     transform: Optional[Callable[[Dict[str, torch.Tensor]], Dict[str, torch.Tensor]]] = None
     device: Optional[torch.device] = None  # if set, tensors moved here
+    poses_path: Optional[Path] = None
+    include_pose_labels: bool = False
 
 
 # ---------------------- dataset ---------------------- #
@@ -87,6 +89,7 @@ class ConfidenceDataset(Dataset):
         if len(self.rgb_paths) < 3:
             raise ValueError("Need at least 3 frames to form temporal triples.")
         self.K = self._load_intrinsics()
+        self.poses = self._load_poses() if cfg.include_pose_labels else None
         self.sigma_rho = self._load_sigma_rho()
         self.u_scale = self._load_u_scale()
         self.device = cfg.device
@@ -143,6 +146,9 @@ class ConfidenceDataset(Dataset):
             "u_scale": torch.tensor(self.u_scale, dtype=torch.float32),
             "index": torch.tensor(t, dtype=torch.int32),
         }
+
+        if self.poses is not None:
+            sample["pose_prev_to_curr"] = self._relative_pose_vector(t - 1, t)
 
         if self.cfg.include_rgb_seq:
             sample["rgb_seq"] = torch.stack(rgb_seq, dim=0)  # 3x3xHxW
@@ -265,6 +271,65 @@ class ConfidenceDataset(Dataset):
             arr = np.load(meta_path)
             return float(arr.reshape(-1)[0])
         raise FileNotFoundError("u_scale not found; provide u_scale_path or u_scale_value.")
+
+    def _load_poses(self) -> np.ndarray:
+        path = self.cfg.poses_path
+        if path is None:
+            inferred = self.cfg.rgb_dir.parent / "poses.npy"
+            path = inferred
+        if not path.exists():
+            raise FileNotFoundError(
+                "include_pose_labels=True requires poses.npy; missing at "
+                f"{path}"
+            )
+        poses = np.load(path).astype(np.float32)
+        if poses.ndim != 3 or poses.shape[1:] != (4, 4):
+            raise ValueError(f"Unexpected poses shape {poses.shape}; expected (N,4,4).")
+        if poses.shape[0] < len(self.rgb_paths):
+            raise ValueError(
+                f"Poses count {poses.shape[0]} < RGB frames {len(self.rgb_paths)}."
+            )
+        return poses
+
+    @staticmethod
+    def _rotation_matrix_to_axis_angle(R: np.ndarray) -> np.ndarray:
+        trace = float(np.trace(R))
+        cos_theta = np.clip((trace - 1.0) * 0.5, -1.0, 1.0)
+        theta = float(np.arccos(cos_theta))
+        if theta < 1e-7:
+            return np.zeros(3, dtype=np.float32)
+        if np.pi - theta < 1e-4:
+            diag = np.diagonal(R)
+            axis = np.sqrt(np.clip((diag + 1.0) * 0.5, 0.0, None))
+            axis = axis.astype(np.float32)
+            if axis[0] < 1e-5:
+                axis[0] = np.copysign(axis[0], R[2, 1] - R[1, 2])
+            if axis[1] < 1e-5:
+                axis[1] = np.copysign(axis[1], R[0, 2] - R[2, 0])
+            if axis[2] < 1e-5:
+                axis[2] = np.copysign(axis[2], R[1, 0] - R[0, 1])
+            norm = float(np.linalg.norm(axis))
+            if norm < 1e-8:
+                return np.zeros(3, dtype=np.float32)
+            axis = axis / norm
+            return axis.astype(np.float32) * np.float32(theta)
+        skew = np.array(
+            [R[2, 1] - R[1, 2], R[0, 2] - R[2, 0], R[1, 0] - R[0, 1]],
+            dtype=np.float32,
+        )
+        axis = skew / (2.0 * np.sin(theta))
+        return axis.astype(np.float32) * np.float32(theta)
+
+    def _relative_pose_vector(self, prev_idx: int, curr_idx: int) -> torch.Tensor:
+        if self.poses is None:
+            raise RuntimeError("Pose labels requested but poses were not loaded.")
+        T_prev_wc = self.poses[prev_idx]
+        T_curr_wc = self.poses[curr_idx]
+        T_prev_to_curr = np.linalg.inv(T_curr_wc) @ T_prev_wc
+        t = T_prev_to_curr[:3, 3].astype(np.float32)
+        aa = self._rotation_matrix_to_axis_angle(T_prev_to_curr[:3, :3])
+        vec = np.concatenate([t, aa], axis=0).astype(np.float32)
+        return torch.from_numpy(vec)
 
 
 __all__ = ["ConfidenceDataset", "ConfidenceDatasetConfig"]

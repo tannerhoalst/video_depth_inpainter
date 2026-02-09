@@ -666,6 +666,7 @@ def test_manifest_entry_uses_baseline_file_value(tmp_path: Path) -> None:
     (seq / "confidence" / "labels").mkdir(parents=True, exist_ok=True)
     (seq / "confidence" / "meta").mkdir(parents=True, exist_ok=True)
     np.save(seq / "K.npy", np.eye(3, dtype=np.float32))
+    np.save(seq / "poses.npy", np.repeat(np.eye(4, dtype=np.float32)[None], 1, axis=0))
     np.save(seq / "depthpro" / "mono_depth_000000.npy", np.ones((2, 2), dtype=np.float32))
     np.save(seq / "depthpro" / "mono_g_invdepth_000000.npy", np.ones((2, 2), dtype=np.float32))
     np.save(
@@ -762,13 +763,14 @@ def test_prediction_manifest_infers_confidence_dir_from_labels_dir(tmp_path: Pat
         json.dumps(
             _confidence_manifest_payload(
                 [
-                    {
-                        "name": "seq0",
-                        "rgb_dir": str(tmp_path / "seq0" / "image"),
-                        "depthpro_dir": str(tmp_path / "seq0" / "depthpro"),
-                        "labels_dir": str(tmp_path / "seq0" / "confidence" / "labels"),
-                        "prefix": "mono",
-                    }
+                        {
+                            "name": "seq0",
+                            "rgb_dir": str(tmp_path / "seq0" / "image"),
+                            "depthpro_dir": str(tmp_path / "seq0" / "depthpro"),
+                            "labels_dir": str(tmp_path / "seq0" / "confidence" / "labels"),
+                            "intrinsics": [320.0, 320.0, 320.0, 320.0],
+                            "prefix": "mono",
+                        }
                 ]
             )
         )
@@ -788,12 +790,13 @@ def test_prediction_manifest_infers_confidence_dir_from_rgb_parent(tmp_path: Pat
         json.dumps(
             _confidence_manifest_payload(
                 [
-                    {
-                        "name": "seq0",
-                        "rgb_dir": str(tmp_path / "seq0" / "image"),
-                        "depthpro_dir": str(tmp_path / "seq0" / "depthpro"),
-                        "prefix": "mono",
-                    }
+                        {
+                            "name": "seq0",
+                            "rgb_dir": str(tmp_path / "seq0" / "image"),
+                            "depthpro_dir": str(tmp_path / "seq0" / "depthpro"),
+                            "intrinsics": [320.0, 320.0, 320.0, 320.0],
+                            "prefix": "mono",
+                        }
                 ]
             )
         )
@@ -1109,8 +1112,9 @@ def test_precompute_predictions_splits_allows_disabled_calibration() -> None:
     args.batch_size = 1
     args.max_frames = 0
     args.eu_log_eps = 1e-3
-    args.proxy_log_eps = 1e-4
     args.covis_sharp_beta = 0.5
+    args.occlusion_tol = 0.01
+    args.min_depth = 1e-4
 
     cmd = module._build_command(Path("manifest.json"), Path("runner.py"), args)  # noqa: SLF001
     calib_idx = cmd.index("--calibration") + 1

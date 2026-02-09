@@ -71,6 +71,7 @@ def _sequence_entry(
     intr = seq_dir / "K.npy"
     if not intr.exists():
         raise SystemExit(f"Missing K.npy in {seq_dir}")
+    poses = seq_dir / "poses.npy"
 
     depthpro_dir = seq_dir / "depthpro"
     invdepth_dir = depthpro_dir / "invdepth"
@@ -95,6 +96,8 @@ def _sequence_entry(
         if not sigma_rho.exists():
             return None
         if not u_scale.exists():
+            return None
+        if not poses.exists():
             return None
         required_patterns = [
             (depthpro_dir, "mono_depth_*.npy"),
@@ -134,6 +137,7 @@ def _sequence_entry(
         "labels_dir": str(labels_dir),
         "mcovis_dir": str(mcovis_dir),
         "intrinsics_npy": str(intr),
+        "poses_npy": str(poses),
         "baseline": baseline,
         "sigma_rho": str(sigma_rho),
         "u_scale": str(u_scale),

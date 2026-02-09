@@ -147,7 +147,7 @@ def _require_existing_path(seq: SSMSequence, field: str) -> None:
 
 def _has_proxy_contract(seq: SSMSequence, confidence_subdir: str) -> bool:
     proxy_dir = seq.confidence_dir / confidence_subdir
-    proxy_glob = f"{seq.prefix}_r_warp_proxy_*.npy"
+    proxy_glob = f"{seq.prefix}_r_warp_hat_*.npy"
     return proxy_dir.exists() and any(proxy_dir.glob(proxy_glob))
 
 
@@ -167,7 +167,7 @@ def _validate_sequence_contract(
             _require_existing_path(seq, "poses_path")
         elif not _has_proxy_contract(seq, confidence_subdir):
             proxy_dir = seq.confidence_dir / confidence_subdir
-            proxy_glob = f"{seq.prefix}_r_warp_proxy_*.npy"
+            proxy_glob = f"{seq.prefix}_r_warp_hat_*.npy"
             raise SystemExit(
                 "Non-precomputed benchmark mode requires either geometry (K_path + poses_path) "
                 f"or confidence proxy maps ({proxy_dir / proxy_glob})."
@@ -452,7 +452,7 @@ def main() -> None:
         r_warp_downsample=args.r_warp_downsample,
         r_warp_pool_percentile=args.r_warp_percentile,
         r_warp_multiscale_pool=args.r_warp_multiscale_pool,
-        allow_r_warp_proxy_fallback=True,
+        allow_r_warp_hat_fallback=True,
     )
 
     batches = []

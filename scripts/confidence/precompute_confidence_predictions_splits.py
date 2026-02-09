@@ -21,8 +21,9 @@ _DEFAULT_LOCAL_NORM_KSIZE = 5
 _DEFAULT_BATCH_SIZE = 1
 _DEFAULT_MAX_FRAMES = 0
 _DEFAULT_EU_LOG_EPS = 1e-3
-_DEFAULT_PROXY_LOG_EPS = 1e-4
 _DEFAULT_COVIS_SHARP_BETA = 0.2
+_DEFAULT_OCCLUSION_TOL = 0.01
+_DEFAULT_MIN_DEPTH = 1e-4
 
 
 def _apply_config_defaults(parser: argparse.ArgumentParser, defaults: dict) -> None:
@@ -95,10 +96,12 @@ def _build_command(manifest: Path, script_path: Path, args: argparse.Namespace) 
         str(args.max_frames),
         "--eu-log-eps",
         str(args.eu_log_eps),
-        "--proxy-log-eps",
-        str(args.proxy_log_eps),
         "--covis-sharp-beta",
         str(args.covis_sharp_beta),
+        "--occlusion-tol",
+        str(args.occlusion_tol),
+        "--min-depth",
+        str(args.min_depth),
     ]
 
 
@@ -133,8 +136,9 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--batch-size", type=int, default=_DEFAULT_BATCH_SIZE)
     p.add_argument("--max-frames", type=int, default=_DEFAULT_MAX_FRAMES)
     p.add_argument("--eu-log-eps", type=float, default=_DEFAULT_EU_LOG_EPS)
-    p.add_argument("--proxy-log-eps", type=float, default=_DEFAULT_PROXY_LOG_EPS)
     p.add_argument("--covis-sharp-beta", type=float, default=_DEFAULT_COVIS_SHARP_BETA)
+    p.add_argument("--occlusion-tol", type=float, default=_DEFAULT_OCCLUSION_TOL)
+    p.add_argument("--min-depth", type=float, default=_DEFAULT_MIN_DEPTH)
     _apply_config_defaults(p, defaults)
     return p.parse_args()
 

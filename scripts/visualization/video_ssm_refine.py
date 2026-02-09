@@ -21,10 +21,12 @@ import PyNvVideoCodec as nvc
 import torch
 from confidence.config_io import load_config
 from confidence.network.confidence_net import ConfidenceNet, ConfidenceNetConfig
+from confidence.network.mamba_rgbd_pose import MambaRGBDPoseConfig
 from confidence.utils.conf_calibration import apply_calibration
 from confidence.utils.conf_features import build_confidence_feature_stack, grad_mag
 from confidence.utils.runtime_gating import compute_c_covis_sharp
 from confidence.utils.u_scale import resolve_u_scale_value
+from ssm.precompute_inputs import forward_warp_rho
 from ssm.streaming_common import (
     resolve_interval_frames,
     resolve_per_frame_scale,
@@ -60,6 +62,36 @@ class FrameData:
     depth: torch.Tensor  # HxW float
     invdepth: torch.Tensor  # HxW float
     g_invdepth: torch.Tensor  # HxW float
+
+
+def _axis_angle_to_matrix(axis_angle: np.ndarray) -> np.ndarray:
+    theta = float(np.linalg.norm(axis_angle))
+    if theta < 1e-8:
+        return np.eye(3, dtype=np.float32)
+    axis = axis_angle / theta
+    x, y, z = axis.astype(np.float32)
+    K = np.array(
+        [[0.0, -z, y], [z, 0.0, -x], [-y, x, 0.0]],
+        dtype=np.float32,
+    )
+    eye3 = np.eye(3, dtype=np.float32)
+    return eye3 + np.sin(theta) * K + (1.0 - np.cos(theta)) * (K @ K)
+
+
+def _pose_vec_to_matrix(pose_vec: np.ndarray) -> np.ndarray:
+    if pose_vec.shape != (6,):
+        raise ValueError(f"Expected pose vector shape (6,), got {pose_vec.shape}.")
+    T = np.eye(4, dtype=np.float32)
+    T[:3, :3] = _axis_angle_to_matrix(pose_vec[3:])
+    T[:3, 3] = pose_vec[:3]
+    return T
+
+
+def _default_intrinsics(height: int, width: int, focal_px: Optional[float] = None) -> np.ndarray:
+    focal = float(focal_px) if focal_px is not None and focal_px > 0 else float(max(height, width))
+    cx = 0.5 * float(width - 1)
+    cy = 0.5 * float(height - 1)
+    return np.array([[focal, 0.0, cx], [0.0, focal, cy], [0.0, 0.0, 1.0]], dtype=np.float32)
 
 
 def parse_args() -> argparse.Namespace:
@@ -195,11 +227,13 @@ def parse_args() -> argparse.Namespace:
         default=1e-3,
         help="Epsilon for log(E_u + eps) when converting ConfidenceNet outputs.",
     )
+    parser.add_argument("--occlusion-tol", type=float, default=0.01)
+    parser.add_argument("--min-depth", type=float, default=1e-4)
     parser.add_argument(
-        "--proxy-log-eps",
+        "--pose-focal-px",
         type=float,
-        default=1e-4,
-        help="Epsilon for converting log(r_warp_proxy + eps) outputs to linear space.",
+        default=0.0,
+        help="Optional focal length (pixels) for pose-based reprojection; default uses max(H,W).",
     )
     parser.add_argument(
         "--max-frames",
@@ -334,7 +368,7 @@ def _load_confidence_model(
 ) -> tuple[ConfidenceNet, ConfidenceNetConfig]:
     ckpt = _safe_load_checkpoint(
         ckpt_path,
-        [ConfidenceNetConfig, pathlib.PosixPath, pathlib.WindowsPath],
+        [ConfidenceNetConfig, MambaRGBDPoseConfig, pathlib.PosixPath, pathlib.WindowsPath],
     )
     cfg_obj = ckpt.get("config")
     if isinstance(cfg_obj, ConfidenceNetConfig):
@@ -344,10 +378,8 @@ def _load_confidence_model(
     else:
         cfg = ConfidenceNetConfig()
     model = ConfidenceNet(cfg).to(device)
-    load_result = model.load_state_dict(ckpt["model"], strict=False)
-    missing = set(load_result.missing_keys)
-    unexpected = set(load_result.unexpected_keys)
-    if unexpected or missing:
+    load_result = model.load_state_dict(ckpt["model"], strict=True)
+    if load_result.unexpected_keys or load_result.missing_keys:
         raise RuntimeError(
             "Confidence checkpoint/model mismatch: "
             f"missing={load_result.missing_keys[:8]}, "
@@ -453,19 +485,10 @@ def _infer_confidence(
     model: ConfidenceNet,
     feats: torch.Tensor,
     calib: dict,
-    *,
-    proxy_log_eps: float,
 ) -> dict:
     with torch.no_grad():
         out = model(feats)
     out = apply_calibration(out, calib)
-    if "r_warp_proxy" not in out:
-        raise KeyError(
-            "ConfidenceNet output is missing r_warp_proxy. "
-            "Use a checkpoint trained with the proxy head."
-        )
-    log_proxy = torch.clamp(out["r_warp_proxy"], min=-20.0, max=20.0)
-    out["r_warp_proxy"] = torch.clamp(torch.exp(log_proxy) - proxy_log_eps, min=0.0)
     return out
 
 
@@ -608,6 +631,11 @@ def main() -> None:
             max(1, int(math.ceil(out_height / float(ssm_cfg.low_res_factor)))),
             max(1, int(math.ceil(out_width / float(ssm_cfg.low_res_factor)))),
         )
+        pose_K = _default_intrinsics(
+            out_height,
+            out_width,
+            focal_px=(float(args.pose_focal_px) if float(args.pose_focal_px) > 0 else None),
+        )
 
         calib_path = (
             args.conf_calibration if args.conf_calibration and str(args.conf_calibration) else None
@@ -708,7 +736,6 @@ def main() -> None:
                 conf_model,
                 feats,
                 calib,
-                proxy_log_eps=float(args.proxy_log_eps),
             )
 
             c_depth = conf["c_depth"]
@@ -718,7 +745,12 @@ def main() -> None:
                 raise ValueError("b_covis is required to compute c_covis_sharp.")
             c_covis_sharp = compute_c_covis_sharp(c_covis, b_covis, beta=args.covis_sharp_beta)
             e_u = conf["e_u"]
-            r_warp_proxy = conf["r_warp_proxy"]
+            pose_rel = conf_model.predict_pose(
+                prev.rgb_float.unsqueeze(0),
+                prev.invdepth.unsqueeze(0).unsqueeze(0),
+                curr.rgb_float.unsqueeze(0),
+                curr.invdepth.unsqueeze(0).unsqueeze(0),
+            )
 
             rho = curr.invdepth
             if prev_rho is None:
@@ -730,7 +762,28 @@ def main() -> None:
                 diff = diff.unsqueeze(0)
                 flicker = torch.clamp(diff / rho_diff_scale, 0.0, 1.0)
                 flicker = flicker * c_covis_sharp[:, 0]
-                r_warp_raw = r_warp_proxy[:, 0]
+                pose_vec = pose_rel[0].detach().float().cpu().numpy().astype(np.float32)
+                T_prev_to_curr = _pose_vec_to_matrix(pose_vec)
+                rho_prev_np = prev_rho.detach().cpu().numpy().astype(np.float32)
+                rho_curr_np = rho.detach().cpu().numpy().astype(np.float32)
+                depth_prev = np.zeros_like(rho_prev_np, dtype=np.float32)
+                valid = rho_prev_np > 1e-8
+                depth_prev[valid] = 1.0 / (rho_prev_np[valid] + 1e-8)
+                rho_prev_warp, warp_mask = forward_warp_rho(
+                    rho_prev=rho_prev_np,
+                    depth_prev=depth_prev,
+                    T_prev_to_curr=T_prev_to_curr,
+                    K=pose_K,
+                    occlusion_tol=float(args.occlusion_tol),
+                    min_depth=float(args.min_depth),
+                )
+                r_warp_np = np.abs(rho_curr_np - rho_prev_warp).astype(np.float32)
+                r_warp_np = np.where(warp_mask > 0, r_warp_np, 0.0).astype(np.float32)
+                r_warp_raw = (
+                    torch.from_numpy(r_warp_np)
+                    .to(device=device, dtype=rho.dtype)
+                    .unsqueeze(0)
+                )
                 if prev_covis_sharp is None:
                     r_warp_feat = torch.zeros_like(r_warp_raw)
                 else:

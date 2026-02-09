@@ -336,7 +336,7 @@ def test_joint_manifest_builder_requires_complete_indexed_artifacts(tmp_path: Pa
             np.zeros((4, 4), dtype=np.float32),
         )
         np.save(
-            seq_dir / "confidence" / "pred" / f"mono_r_warp_proxy_{idx:06d}.npy",
+            seq_dir / "confidence" / "pred" / f"mono_r_warp_hat_{idx:06d}.npy",
             np.zeros((4, 4), dtype=np.float32),
         )
         np.save(

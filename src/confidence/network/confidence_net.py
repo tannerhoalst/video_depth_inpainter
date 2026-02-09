@@ -1,11 +1,12 @@
 """Lightweight multi-head ConfidenceNet (Phase 6).
 
-Shared encoder-decoder trunk with five heads:
+Shared encoder-decoder trunk with four heads:
  - c_depth   : sigmoid
  - c_covis   : sigmoid
  - b_covis   : sigmoid
  - e_u       : raw log-space output (log(E_u + eps))
- - r_warp_proxy : raw log-space output (log(r_warp_proxy + eps))
+
+The geometry-grounded relative pose branch is implemented by `MambaRGBDPose`.
 
 Architecture: small UNet with dilated residual blocks in the bottleneck.
 Defaults follow the recommendations in docs/confidence_todo.md.
@@ -13,12 +14,14 @@ Defaults follow the recommendations in docs/confidence_todo.md.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Dict, Iterable, Tuple
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+
+from .mamba_rgbd_pose import MambaRGBDPose, MambaRGBDPoseConfig
 
 # ------------------ building blocks ------------------ #
 
@@ -87,6 +90,7 @@ class ConfidenceNetConfig:
     dilations: Tuple[int, ...] = (1, 2, 4)  # applied in bottleneck
     norm: str = "gn"  # "bn" | "gn" | "identity"
     act: str = "relu"
+    pose_cfg: MambaRGBDPoseConfig = field(default_factory=MambaRGBDPoseConfig)
 
 
 # ------------------ main network ------------------ #
@@ -144,7 +148,7 @@ class ConfidenceNet(nn.Module):
         self.head_covis = nn.Conv2d(head_in, 1, kernel_size=1)
         self.head_boundary = nn.Conv2d(head_in, 1, kernel_size=1)
         self.head_eu = nn.Conv2d(head_in, 1, kernel_size=1)
-        self.head_r_warp_proxy = nn.Conv2d(head_in, 1, kernel_size=1)
+        self.pose_estimator = MambaRGBDPose(config.pose_cfg)
 
         self._init_weights()
 
@@ -182,16 +186,21 @@ class ConfidenceNet(nn.Module):
         b_covis = torch.sigmoid(self.head_boundary(x))
         # e_u is log(E_u + eps) in pixel-units; apply exp() downstream to recover E_u.
         e_u = self.head_eu(x)
-        # r_warp_proxy is log(proxy + eps); apply exp() downstream to recover the proxy.
-        r_warp_proxy = self.head_r_warp_proxy(x)
-
         return {
             "c_depth": c_depth,
             "c_covis": c_covis,
             "b_covis": b_covis,
             "e_u": e_u,
-            "r_warp_proxy": r_warp_proxy,
         }
+
+    def predict_pose(
+        self,
+        rgb_prev: torch.Tensor,
+        invdepth_prev: torch.Tensor,
+        rgb_curr: torch.Tensor,
+        invdepth_curr: torch.Tensor,
+    ) -> torch.Tensor:
+        return self.pose_estimator(rgb_prev, invdepth_prev, rgb_curr, invdepth_curr)
 
 
 __all__ = ["ConfidenceNet", "ConfidenceNetConfig"]

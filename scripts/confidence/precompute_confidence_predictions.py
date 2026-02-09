@@ -14,10 +14,12 @@ import numpy as np
 import torch
 from confidence.manifest_schema import load_manifest_sequences
 from confidence.network.confidence_net import ConfidenceNet, ConfidenceNetConfig
+from confidence.network.mamba_rgbd_pose import MambaRGBDPoseConfig
 from confidence.utils.conf_calibration import apply_calibration
 from confidence.utils.conf_features import build_confidence_feature_stack
 from confidence.utils.runtime_gating import compute_c_covis_sharp
 from PIL import Image
+from ssm.precompute_inputs import forward_warp_rho
 from tqdm import tqdm
 
 
@@ -28,6 +30,7 @@ class SequenceSpec:
     depthpro_dir: Path
     confidence_dir: Path
     prefix: str
+    K: np.ndarray
 
 
 @dataclass
@@ -35,6 +38,29 @@ class FrameData:
     rgb: torch.Tensor
     invdepth: torch.Tensor
     g_invdepth: torch.Tensor
+
+
+def _axis_angle_to_matrix(axis_angle: np.ndarray) -> np.ndarray:
+    theta = float(np.linalg.norm(axis_angle))
+    if theta < 1e-8:
+        return np.eye(3, dtype=np.float32)
+    axis = axis_angle / theta
+    x, y, z = axis.astype(np.float32)
+    K = np.array(
+        [[0.0, -z, y], [z, 0.0, -x], [-y, x, 0.0]],
+        dtype=np.float32,
+    )
+    eye3 = np.eye(3, dtype=np.float32)
+    return eye3 + np.sin(theta) * K + (1.0 - np.cos(theta)) * (K @ K)
+
+
+def _pose_vec_to_matrix(pose_vec: np.ndarray) -> np.ndarray:
+    if pose_vec.shape != (6,):
+        raise ValueError(f"Expected pose vector shape (6,), got {pose_vec.shape}.")
+    T = np.eye(4, dtype=np.float32)
+    T[:3, :3] = _axis_angle_to_matrix(pose_vec[3:])
+    T[:3, 3] = pose_vec[:3]
+    return T
 
 
 def _list_rgb(rgb_dir: Path) -> List[Path]:
@@ -113,6 +139,24 @@ def _parse_manifest(path: Path) -> List[SequenceSpec]:
             else:
                 confidence_dir = rgb_dir.parent / "confidence"
         prefix = str(entry["prefix"]).strip()
+        intrinsics = _optional_path("intrinsics_npy")
+        if intrinsics is not None:
+            if not intrinsics.exists():
+                raise FileNotFoundError(f"intrinsics_npy does not exist: {intrinsics}")
+            K = np.load(intrinsics).astype(np.float32)
+        elif isinstance(entry.get("intrinsics"), (list, tuple)) and len(entry["intrinsics"]) == 4:
+            fx, fy, cx, cy = [float(v) for v in entry["intrinsics"]]
+            K = np.array([[fx, 0.0, cx], [0.0, fy, cy], [0.0, 0.0, 1.0]], dtype=np.float32)
+        else:
+            inferred = rgb_dir.parent / "K.npy"
+            if not inferred.exists():
+                raise FileNotFoundError(
+                    "Missing intrinsics for sequence. Provide 'intrinsics_npy' or "
+                    f"'intrinsics' in manifest, or place K.npy at {inferred}."
+                )
+            K = np.load(inferred).astype(np.float32)
+        if K.shape != (3, 3):
+            raise ValueError(f"Expected intrinsics shape (3,3), got {K.shape}.")
         specs.append(
             SequenceSpec(
                 name=entry.get("name", rgb_dir.parent.name),
@@ -120,6 +164,7 @@ def _parse_manifest(path: Path) -> List[SequenceSpec]:
                 depthpro_dir=depthpro_dir,
                 confidence_dir=confidence_dir,
                 prefix=prefix,
+                K=K,
             )
         )
     return specs
@@ -148,7 +193,8 @@ def _save_outputs(
         "b_covis": out_dir / f"{prefix}_b_covis_{frame_idx:06d}.npy",
         "c_covis_sharp": out_dir / f"{prefix}_c_covis_sharp_{frame_idx:06d}.npy",
         "e_u": out_dir / f"{prefix}_e_u_{frame_idx:06d}.npy",
-        "r_warp_proxy": out_dir / f"{prefix}_r_warp_proxy_{frame_idx:06d}.npy",
+        "pose_rel": out_dir / f"{prefix}_pose_rel_{frame_idx:06d}.npy",
+        "r_warp_hat": out_dir / f"{prefix}_r_warp_hat_{frame_idx:06d}.npy",
     }
     for key, path in paths.items():
         value = outputs[key].float().detach().cpu().numpy().astype(np.float32)
@@ -168,6 +214,7 @@ def _iter_sequences(args: argparse.Namespace) -> List[SequenceSpec]:
             depthpro_dir=seq_dir / "depthpro",
             confidence_dir=seq_dir / "confidence",
             prefix=args.prefix,
+            K=np.load(seq_dir / "K.npy").astype(np.float32),
         )
     ]
 
@@ -237,6 +284,10 @@ def _process_sequence(
 
     pending_feats: List[torch.Tensor] = []
     pending_ids: List[int] = []
+    pending_prev_rgb: List[torch.Tensor] = []
+    pending_prev_inv: List[torch.Tensor] = []
+    pending_curr_rgb: List[torch.Tensor] = []
+    pending_curr_inv: List[torch.Tensor] = []
     batch_size = max(1, int(args.batch_size))
 
     if autocast_dtype is not None:
@@ -248,31 +299,49 @@ def _process_sequence(
         if not pending_feats:
             return
         feats = torch.cat(pending_feats, dim=0)
+        rgb_prev = torch.cat(pending_prev_rgb, dim=0)
+        inv_prev = torch.cat(pending_prev_inv, dim=0)
+        rgb_curr = torch.cat(pending_curr_rgb, dim=0)
+        inv_curr = torch.cat(pending_curr_inv, dim=0)
         with torch.inference_mode():
             with autocast_ctx:
                 out = model(feats)
+                pose_rel = model.predict_pose(rgb_prev, inv_prev, rgb_curr, inv_curr)
         out = apply_calibration(out, calib)
-        if "r_warp_proxy" not in out:
-            raise KeyError(
-                "ConfidenceNet checkpoint is missing r_warp_proxy output. "
-                "Retrain ConfidenceNet with the proxy head before running prediction precompute."
-            )
         for b, frame_idx in enumerate(pending_ids):
             c_covis = out["c_covis"][b, 0]
             b_covis = out["b_covis"][b, 0]
             c_covis_sharp = compute_c_covis_sharp(c_covis, b_covis, beta=args.covis_sharp_beta)
-            log_proxy = torch.clamp(out["r_warp_proxy"][b, 0], min=-20.0, max=20.0)
-            r_warp_proxy = torch.clamp(
-                torch.exp(log_proxy) - args.proxy_log_eps,
-                min=0.0,
-            )
+            pose_vec = pose_rel[b].detach().float().cpu().numpy().astype(np.float32)
+            if frame_idx == 0:
+                r_warp_hat = np.zeros_like(
+                    inv_curr[b, 0].detach().cpu().numpy().astype(np.float32)
+                )
+            else:
+                rho_prev = inv_prev[b, 0].detach().cpu().numpy().astype(np.float32)
+                rho_curr = inv_curr[b, 0].detach().cpu().numpy().astype(np.float32)
+                depth_prev = np.zeros_like(rho_prev, dtype=np.float32)
+                valid = rho_prev > 1e-8
+                depth_prev[valid] = 1.0 / (rho_prev[valid] + 1e-8)
+                T_prev_to_curr = _pose_vec_to_matrix(pose_vec)
+                rho_prev_warp, warp_mask = forward_warp_rho(
+                    rho_prev=rho_prev,
+                    depth_prev=depth_prev,
+                    T_prev_to_curr=T_prev_to_curr,
+                    K=spec.K,
+                    occlusion_tol=float(args.occlusion_tol),
+                    min_depth=float(args.min_depth),
+                )
+                r_warp_hat = np.abs(rho_curr - rho_prev_warp).astype(np.float32)
+                r_warp_hat = np.where(warp_mask > 0, r_warp_hat, 0.0).astype(np.float32)
             outputs = {
                 "c_depth": out["c_depth"][b, 0],
                 "c_covis": c_covis,
                 "b_covis": b_covis,
                 "c_covis_sharp": c_covis_sharp,
                 "e_u": out["e_u"][b, 0],
-                "r_warp_proxy": r_warp_proxy,
+                "pose_rel": torch.from_numpy(pose_vec),
+                "r_warp_hat": torch.from_numpy(r_warp_hat),
             }
             _save_outputs(
                 out_dir,
@@ -282,6 +351,10 @@ def _process_sequence(
             )
         pending_feats.clear()
         pending_ids.clear()
+        pending_prev_rgb.clear()
+        pending_prev_inv.clear()
+        pending_curr_rgb.clear()
+        pending_curr_inv.clear()
 
     for idx in tqdm(range(n_frames), desc=f"Predict {spec.name}", leave=False):
         prev = prev_frame
@@ -297,6 +370,10 @@ def _process_sequence(
         )
         pending_feats.append(feats)
         pending_ids.append(idx)
+        pending_prev_rgb.append(prev.rgb.unsqueeze(0))
+        pending_prev_inv.append(prev.invdepth.unsqueeze(0).unsqueeze(0))
+        pending_curr_rgb.append(curr.rgb.unsqueeze(0))
+        pending_curr_inv.append(curr.invdepth.unsqueeze(0).unsqueeze(0))
         if len(pending_feats) >= batch_size:
             _flush()
 
@@ -342,13 +419,9 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--batch-size", type=int, default=1)
     p.add_argument("--max-frames", type=int, default=0)
     p.add_argument("--eu-log-eps", type=float, default=1e-3)
-    p.add_argument(
-        "--proxy-log-eps",
-        type=float,
-        default=1e-4,
-        help="Epsilon for converting log proxy output to linear proxy value.",
-    )
     p.add_argument("--covis-sharp-beta", type=float, default=0.5)
+    p.add_argument("--occlusion-tol", type=float, default=0.01)
+    p.add_argument("--min-depth", type=float, default=1e-4)
     return p.parse_args()
 
 
@@ -373,14 +446,14 @@ def main() -> None:
 
     if hasattr(torch.serialization, "safe_globals"):
         with torch.serialization.safe_globals(
-            [ConfidenceNetConfig, pathlib.PosixPath, pathlib.WindowsPath]
+            [ConfidenceNetConfig, MambaRGBDPoseConfig, pathlib.PosixPath, pathlib.WindowsPath]
         ):
             ckpt = torch.load(args.ckpt, map_location="cpu", weights_only=False)
     else:
         ckpt = torch.load(args.ckpt, map_location="cpu")
     conf_cfg = ckpt.get("config", ConfidenceNetConfig())
     model = ConfidenceNet(conf_cfg).to(device)
-    load_result = model.load_state_dict(ckpt["model"], strict=False)
+    load_result = model.load_state_dict(ckpt["model"], strict=True)
     if load_result.missing_keys or load_result.unexpected_keys:
         raise RuntimeError(
             "Confidence checkpoint/model mismatch: "

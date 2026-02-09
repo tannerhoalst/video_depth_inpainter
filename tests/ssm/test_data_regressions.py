@@ -256,7 +256,7 @@ def test_precomputed_r_warp_low_uses_prev_covis_at_streaming_boundary(tmp_path: 
             np.zeros((8, 8), dtype=np.float32),
         )
         np.save(
-            tmp_path / "confidence" / "pred" / f"mono_r_warp_proxy_{idx:06d}.npy",
+            tmp_path / "confidence" / "pred" / f"mono_r_warp_hat_{idx:06d}.npy",
             np.zeros((8, 8), dtype=np.float32),
         )
         raw = 2.0 if idx >= 2 else 0.0
@@ -436,7 +436,7 @@ def test_non_precomputed_r_warp_uses_proxy_when_geometry_missing(tmp_path: Path)
             np.zeros((6, 6), dtype=np.float32),
         )
         np.save(
-            tmp_path / "confidence" / "pred" / f"mono_r_warp_proxy_{idx:06d}.npy",
+            tmp_path / "confidence" / "pred" / f"mono_r_warp_hat_{idx:06d}.npy",
             np.full((6, 6), 0.2 + 0.1 * idx, dtype=np.float32),
         )
 
@@ -506,7 +506,7 @@ def test_non_precomputed_r_warp_requires_geometry_when_proxy_fallback_disabled(
             np.zeros((6, 6), dtype=np.float32),
         )
         np.save(
-            tmp_path / "confidence" / "pred" / f"mono_r_warp_proxy_{idx:06d}.npy",
+            tmp_path / "confidence" / "pred" / f"mono_r_warp_hat_{idx:06d}.npy",
             np.full((6, 6), 0.2 + 0.1 * idx, dtype=np.float32),
         )
 
@@ -532,7 +532,7 @@ def test_non_precomputed_r_warp_requires_geometry_when_proxy_fallback_disabled(
         compute_r_warp=True,
         compute_f_flicker=False,
         use_precomputed_ssm=False,
-        allow_r_warp_proxy_fallback=False,
+        allow_r_warp_hat_fallback=False,
     )
 
     with pytest.raises(FileNotFoundError, match="Proxy fallback is disabled"):
@@ -1146,7 +1146,7 @@ def test_sample_exposes_only_conf_covis_sharp_for_ssm_gating(tmp_path: Path) -> 
         np.full((4, 4), 0.1, np.float32),
     )
     np.save(
-        tmp_path / "confidence" / "pred" / "mono_r_warp_proxy_000000.npy",
+        tmp_path / "confidence" / "pred" / "mono_r_warp_hat_000000.npy",
         np.full((4, 4), 0.05, np.float32),
     )
     np.save(
@@ -1202,7 +1202,7 @@ def test_pred_confidence_schema_requires_core_artifacts(tmp_path: Path, missing_
         "b_covis": np.full((4, 4), 0.1, dtype=np.float32),
         "c_covis_sharp": np.full((4, 4), 0.5, dtype=np.float32),
         "e_u": np.full((4, 4), 0.2, dtype=np.float32),
-        "r_warp_proxy": np.full((4, 4), 0.05, dtype=np.float32),
+        "r_warp_hat": np.full((4, 4), 0.05, dtype=np.float32),
     }.items():
         if name == missing_name:
             continue

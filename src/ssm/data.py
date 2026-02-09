@@ -60,7 +60,7 @@ class SSMClipDatasetConfig:
     r_warp_downsample: str = "bilinear"
     r_warp_pool_percentile: float = 0.9
     r_warp_multiscale_pool: str = "max_pool"
-    allow_r_warp_proxy_fallback: bool = True
+    allow_r_warp_hat_fallback: bool = True
     use_precomputed_ssm: bool = False
     device: Optional[torch.device] = None
 
@@ -89,7 +89,7 @@ class SSMStreamingDatasetConfig:
     r_warp_downsample: str = "bilinear"
     r_warp_pool_percentile: float = 0.9
     r_warp_multiscale_pool: str = "max_pool"
-    allow_r_warp_proxy_fallback: bool = True
+    allow_r_warp_hat_fallback: bool = True
     use_precomputed_ssm: bool = False
     device: Optional[torch.device] = None
 
@@ -209,7 +209,7 @@ class SSMClipDataset(Dataset):
         conf_covis_sharp = []
         b_covis = []
         err_u = []
-        r_warp_proxy = []
+        r_warp_hat = []
         rgb = []
         depth_gt = []
         m_gt = []
@@ -226,13 +226,13 @@ class SSMClipDataset(Dataset):
                 conf_covis_sharp_i,
                 b_covis_i,
                 err_u_i,
-                r_warp_proxy_i,
+                r_warp_hat_i,
             ) = self._load_confidence_bundle(frame_idx)
             conf_depth.append(conf_depth_i)
             conf_covis_sharp.append(conf_covis_sharp_i)
             b_covis.append(b_covis_i)
             err_u.append(err_u_i)
-            r_warp_proxy.append(r_warp_proxy_i)
+            r_warp_hat.append(r_warp_hat_i)
 
             if self.cfg.include_rgb:
                 rgb.append(self._load_rgb(frame_idx))
@@ -262,7 +262,7 @@ class SSMClipDataset(Dataset):
             ids,
             rho_pro_t,
             conf_covis_sharp_t,
-            r_warp_proxy,
+            r_warp_hat,
             r_warp_feat,
             r_warp_raw,
         )
@@ -352,7 +352,7 @@ class SSMClipDataset(Dataset):
         b_covis = self._load_conf_array("b_covis", idx, required=True)
         c_covis_sharp_pre = self._load_conf_array("c_covis_sharp", idx, required=False)
         e_u = self._load_conf_array("e_u", idx, required=True)
-        r_warp_proxy = self._load_conf_array("r_warp_proxy", idx, required=False)
+        r_warp_hat = self._load_conf_array("r_warp_hat", idx, required=False)
         if c_depth is None or c_covis is None or b_covis is None or e_u is None:
             raise FileNotFoundError(f"Missing required confidence maps for frame {idx}.")
 
@@ -376,16 +376,16 @@ class SSMClipDataset(Dataset):
         require_prob_map("c_covis", c_covis_t)
         require_prob_map("b_covis", b_covis_t)
         require_non_negative("e_u", e_u_t)
-        r_warp_proxy_t: Optional[torch.Tensor] = None
-        if r_warp_proxy is not None:
-            r_warp_proxy_t = _to_tensor(r_warp_proxy).float()
-            if r_warp_proxy_t.shape != c_depth_t.shape:
+        r_warp_hat_t: Optional[torch.Tensor] = None
+        if r_warp_hat is not None:
+            r_warp_hat_t = _to_tensor(r_warp_hat).float()
+            if r_warp_hat_t.shape != c_depth_t.shape:
                 raise ValueError(
                     "Confidence map shape mismatch: "
                     "c_depth="
-                    f"{tuple(c_depth_t.shape)} vs r_warp_proxy={tuple(r_warp_proxy_t.shape)}."
+                    f"{tuple(c_depth_t.shape)} vs r_warp_hat={tuple(r_warp_hat_t.shape)}."
                 )
-            require_non_negative("r_warp_proxy", r_warp_proxy_t)
+            require_non_negative("r_warp_hat", r_warp_hat_t)
 
         # Strict `pred` contract: consume precomputed c_covis_sharp directly to avoid
         # train/eval/runtime beta drift.
@@ -415,7 +415,7 @@ class SSMClipDataset(Dataset):
         require_prob_map("c_covis_sharp", c_covis_sharp_t)
         require_finite("c_covis_sharp", c_covis_sharp_t)
 
-        return c_depth_t, c_covis_sharp_t, b_covis_t, e_u_t, r_warp_proxy_t
+        return c_depth_t, c_covis_sharp_t, b_covis_t, e_u_t, r_warp_hat_t
 
     def _load_depth_gt(self, idx: int) -> torch.Tensor:
         if self.seq.depth_gt_dir is None:
@@ -621,7 +621,7 @@ class SSMClipDataset(Dataset):
         expected_hw = (int(rho_seq.shape[-2]), int(rho_seq.shape[-1]))
         self._validate_precomputed_shape("r_warp", ids, precomputed_feat, expected_hw)
         self._validate_precomputed_shape("r_warp_raw", ids, precomputed_raw, expected_hw)
-        self._validate_precomputed_shape("r_warp_proxy", ids, proxy_raw, expected_hw)
+        self._validate_precomputed_shape("r_warp_hat", ids, proxy_raw, expected_hw)
         mode = str(self.cfg.r_warp_downsample).lower()
         if self.cfg.use_precomputed_ssm:
             missing_raw = [ids[i] for i in range(len(ids)) if precomputed_raw[i] is None]
@@ -653,7 +653,7 @@ class SSMClipDataset(Dataset):
                 r_warp_raw_full = self._compute_r_warp_full(ids, rho_seq)
                 r_warp_raw_low = None
             else:
-                if not self.cfg.allow_r_warp_proxy_fallback:
+                if not self.cfg.allow_r_warp_hat_fallback:
                     raise FileNotFoundError(
                         "r_warp computation requires geometry (K.npy + poses.npy). "
                         "Proxy fallback is disabled by configuration."
@@ -664,7 +664,7 @@ class SSMClipDataset(Dataset):
                     suffix = " ..." if len(missing_proxy) > 8 else ""
                     raise FileNotFoundError(
                         "r_warp requires either geometry (K.npy + poses.npy) or "
-                        "confidence/pred r_warp_proxy coverage; missing proxy frame indices: "
+                        "confidence/pred r_warp_hat coverage; missing proxy frame indices: "
                         f"{preview}{suffix}"
                     )
                 proxy_frames = [cast(torch.Tensor, frame) for frame in proxy_raw]
@@ -985,7 +985,7 @@ class SSMStreamingDataset(SSMClipDataset):
             r_warp_downsample=cfg.r_warp_downsample,
             r_warp_pool_percentile=cfg.r_warp_pool_percentile,
             r_warp_multiscale_pool=cfg.r_warp_multiscale_pool,
-            allow_r_warp_proxy_fallback=cfg.allow_r_warp_proxy_fallback,
+            allow_r_warp_hat_fallback=cfg.allow_r_warp_hat_fallback,
             use_precomputed_ssm=cfg.use_precomputed_ssm,
             device=cfg.device,
         )

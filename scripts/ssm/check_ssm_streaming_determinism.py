@@ -97,7 +97,7 @@ def _load_batch(
             )
     elif seq.K_path is None or seq.poses_path is None:
         proxy_dir = seq.confidence_dir / confidence_subdir
-        proxy_glob = f"{seq.prefix}_r_warp_proxy_*.npy"
+        proxy_glob = f"{seq.prefix}_r_warp_hat_*.npy"
         has_proxy = proxy_dir.exists() and any(proxy_dir.glob(proxy_glob))
         if not has_proxy:
             raise FileNotFoundError(
@@ -119,7 +119,7 @@ def _load_batch(
         r_warp_downsample=r_warp_downsample,
         r_warp_pool_percentile=r_warp_percentile,
         r_warp_multiscale_pool=r_warp_multiscale_pool,
-        allow_r_warp_proxy_fallback=True,
+        allow_r_warp_hat_fallback=True,
     )
     dataset = SSMClipDataset(seq, cfg)
     batch = dataset[0]
