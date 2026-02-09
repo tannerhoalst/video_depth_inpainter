@@ -111,7 +111,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--config", type=Path, help="Optional YAML/JSON config.")
     p.add_argument(
         "--manifest-template",
-        default="manifests/ssm/tartanair_ssm_{split}.json",
+        default="manifests/confidence/tartanairv2_{split}.json",
         help="Manifest path template with {split} placeholder.",
     )
     p.add_argument("--splits", default="train,val,test", help="Comma-separated split names.")

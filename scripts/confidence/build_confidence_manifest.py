@@ -75,9 +75,10 @@ def _sequence_entry(
     depthpro_dir = seq_dir / "depthpro"
     invdepth_dir = depthpro_dir / "invdepth"
     mgt_dir = depthpro_dir / "m_gt"
-    labels_dir = seq_dir / "confidence" / "labels"
+    confidence_dir = seq_dir / "confidence"
+    labels_dir = confidence_dir / "labels"
     mcovis_dir = seq_dir / "geometry" / "masks"
-    meta_dir = seq_dir / "confidence" / "meta"
+    meta_dir = confidence_dir / "meta"
     sigma_rho = meta_dir / "mono_sigma_rho.npy"
     u_scale = meta_dir / "mono_u_scale.npy"
     if not include_incomplete:
@@ -128,6 +129,7 @@ def _sequence_entry(
         "depthpro_dir": str(depthpro_dir),
         "invdepth_dir": str(invdepth_dir),
         "mgt_dir": str(mgt_dir),
+        "confidence_dir": str(confidence_dir),
         "labels_dir": str(labels_dir),
         "mcovis_dir": str(mcovis_dir),
         "intrinsics_npy": str(intr),

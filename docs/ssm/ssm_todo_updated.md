@@ -91,6 +91,11 @@ Scripts:
 - scripts/confidence/precompute_dataset_confidence_labels.py (confidence training labels under `labels/`)
 - scripts/confidence/precompute_confidence_predictions_splits.py (ConfidenceNet predictions for SSM under `pred/`)
 - scripts/ssm/precompute_ssm_corpus.py (optional precompute of SSM-derived inputs like f_flicker/r_warp)
+Recommended precompute order (must be consistent with manifest contracts):
+1) `scripts/confidence/build_confidence_manifest.py`
+2) `scripts/confidence/precompute_confidence_predictions_splits.py`
+3) `scripts/ssm/build_joint_ssm_manifest.py`
+4) `scripts/ssm/precompute_ssm_corpus.py` (optional)
 Mode note:
 - this pipeline assumes offline precomputed confidence predictions (ConfidenceNet uses t-1/t/t+1 context)
 - SSM refinement itself is streaming with continuous causal state carry once inputs are prepared

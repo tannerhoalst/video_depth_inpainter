@@ -81,16 +81,37 @@ def _parse_manifest(path: Path) -> List[SequenceSpec]:
     for idx, entry in enumerate(entries):
         if not isinstance(entry, dict):
             raise ValueError(f"Manifest sequence entry at index {idx} must be a mapping.")
-        for required_key in ("rgb_dir", "depthpro_dir", "confidence_dir", "prefix"):
+        for required_key in ("rgb_dir", "depthpro_dir", "prefix"):
             value = entry.get(required_key)
             if not isinstance(value, str) or not value.strip():
                 raise ValueError(
                     f"Manifest sequence entry at index {idx} is missing required "
                     f"field '{required_key}'."
                 )
-        rgb_dir = Path(entry["rgb_dir"])
-        depthpro_dir = Path(entry["depthpro_dir"])
-        confidence_dir = Path(entry["confidence_dir"])
+
+        def _required_path(key: str) -> Path:
+            raw = entry.get(key)
+            if not isinstance(raw, str) or not raw.strip():
+                raise ValueError(
+                    f"Manifest sequence entry at index {idx} is missing required field '{key}'."
+                )
+            return Path(raw.strip())
+
+        def _optional_path(key: str) -> Optional[Path]:
+            raw = entry.get(key)
+            if not isinstance(raw, str) or not raw.strip():
+                return None
+            return Path(raw.strip())
+
+        rgb_dir = _required_path("rgb_dir")
+        depthpro_dir = _required_path("depthpro_dir")
+        confidence_dir = _optional_path("confidence_dir")
+        if confidence_dir is None:
+            labels_dir = _optional_path("labels_dir")
+            if labels_dir is not None:
+                confidence_dir = labels_dir.parent
+            else:
+                confidence_dir = rgb_dir.parent / "confidence"
         prefix = str(entry["prefix"]).strip()
         specs.append(
             SequenceSpec(

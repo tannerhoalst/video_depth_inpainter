@@ -90,6 +90,32 @@ def test_train_eval_defaults_do_not_reset_state_on_keyframe() -> None:
     assert _EVAL_SCRIPT._DEFAULTS["scene_cut_luma_threshold"] == pytest.approx(0.0)  # noqa: SLF001
 
 
+def test_train_defaults_include_checkpoint_regression_guardrails() -> None:
+    assert _TRAIN_SCRIPT._DEFAULTS["checkpoint_max_mae_regression"] == pytest.approx(0.02)  # noqa: SLF001
+    assert _TRAIN_SCRIPT._DEFAULTS["checkpoint_max_edge_boiling_regression"] == pytest.approx(0.05)  # noqa: SLF001
+    assert _TRAIN_SCRIPT._DEFAULTS["checkpoint_max_drift_regression"] == pytest.approx(0.10)  # noqa: SLF001
+
+
+def test_guardrail_with_baseline_handles_missing_metrics() -> None:
+    ok, limit = _TRAIN_SCRIPT._guardrail_with_baseline(  # noqa: SLF001
+        None,
+        1.0,
+        max_regression=0.1,
+    )
+    assert ok is True
+    assert limit is None
+
+
+def test_guardrail_with_baseline_enforces_relative_limit() -> None:
+    ok, limit = _TRAIN_SCRIPT._guardrail_with_baseline(  # noqa: SLF001
+        1.06,
+        1.0,
+        max_regression=0.05,
+    )
+    assert ok is False
+    assert limit == pytest.approx(1.05)
+
+
 @pytest.mark.parametrize(
     ("module", "parser_name", "script_name"),
     [

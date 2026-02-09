@@ -13,7 +13,8 @@ scene_cut_rho_threshold: 0.0
 scene_cut_luma_threshold: 0.0
 c_final_floor: 0.0
 confidence_subdir: pred
-# Runtime calibration on `pred` now safely recalibrates c_depth/c_covis only (e_u unchanged).
+# Runtime calibration is intentionally forbidden for `pred`.
+# Regenerate confidence/pred offline with the desired calibration instead.
 confidence_calibration: null
 calibrate_pred_eu: false
 covis_sharp_beta: 0.2

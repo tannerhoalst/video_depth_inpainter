@@ -25,7 +25,8 @@ resume: false
 seed: 0
 confidence_subdir: pred
 confidence_prefix: mono
-# Runtime calibration on `pred` now safely recalibrates c_depth/c_covis only (e_u unchanged).
+# Runtime calibration is intentionally forbidden for `pred`.
+# Regenerate confidence/pred offline with the desired calibration instead.
 confidence_calibration: null
 calibrate_pred_eu: false
 covis_sharp_beta: 0.2
@@ -42,6 +43,10 @@ eval_every: 1
 checkpoint_metric: temporal_stability_mc
 # Reject best-checkpoint updates when refined MAE exceeds DepthPro MAE by >2% on val.
 checkpoint_max_mae_regression: 0.02
+# Reject best-checkpoint updates when edge boiling regresses by >5% vs DepthPro on val.
+checkpoint_max_edge_boiling_regression: 0.05
+# Reject best-checkpoint updates when drift regresses by >10% vs DepthPro on val.
+checkpoint_max_drift_regression: 0.10
 lambda_temp: 4.0
 lambda_anchor: 0.2
 lambda_res_gate: 0.1

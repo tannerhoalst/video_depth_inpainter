@@ -13,6 +13,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple, cast
 
 import numpy as np
 import torch
+from torch.nn import functional as F
 from ssm.checkpoint_io import safe_load_checkpoint
 from ssm.config_io import load_config
 from ssm.corruption import SSMCorruptionConfig
@@ -106,6 +107,8 @@ _DEFAULTS = {
     "curriculum_temporal_epochs": 4,
     "checkpoint_metric": "temporal_stability_mc",
     "checkpoint_max_mae_regression": 0.02,
+    "checkpoint_max_edge_boiling_regression": 0.05,
+    "checkpoint_max_drift_regression": 0.10,
     "eval_every": 1,
     "resume": False,
     "resume_checkpoint": None,
@@ -586,6 +589,49 @@ def _mc_metric_terms(
     return num, denom
 
 
+def _luma_from_rgb_bt(rgb: torch.Tensor) -> torch.Tensor:
+    if rgb.dim() != 5 or rgb.shape[2] != 3:
+        raise ValueError(f"rgb must be shaped (B,T,3,H,W), got {tuple(rgb.shape)}.")
+    rgb_f = rgb.float()
+    return 0.2989 * rgb_f[:, :, 0] + 0.5870 * rgb_f[:, :, 1] + 0.1140 * rgb_f[:, :, 2]
+
+
+def _grad_mag_bt(x: torch.Tensor) -> torch.Tensor:
+    dx = x[..., :, 1:] - x[..., :, :-1]
+    dy = x[..., 1:, :] - x[..., :-1, :]
+    dx = F.pad(dx, (0, 1, 0, 0))
+    dy = F.pad(dy, (0, 0, 0, 1))
+    return torch.sqrt(dx * dx + dy * dy + 1e-6)
+
+
+def _edge_boiling_terms(
+    g_rho_prev: torch.Tensor,
+    g_rho_curr: torch.Tensor,
+    g_y_prev: torch.Tensor,
+    g_y_curr: torch.Tensor,
+) -> Tuple[float, float]:
+    m_edge = (g_y_curr > 0.05).to(dtype=g_rho_curr.dtype)
+    m_stable = m_edge * (g_y_curr - g_y_prev).abs().lt(0.02).to(dtype=g_rho_curr.dtype)
+    denom = float(m_stable.sum().item())
+    if denom <= 0.0:
+        return 0.0, 0.0
+    delta = (g_rho_curr - g_rho_prev).abs()
+    num = float((delta * m_stable).sum().item())
+    return num, denom
+
+
+def _guardrail_with_baseline(
+    value: Optional[float],
+    baseline: Optional[float],
+    *,
+    max_regression: float,
+) -> Tuple[bool, Optional[float]]:
+    if value is None or baseline is None:
+        return True, None
+    limit = float(baseline) * (1.0 + max(0.0, float(max_regression)))
+    return float(value) <= limit, limit
+
+
 def _validate_checkpoint_metric(name: str) -> None:
     if name not in _SUPPORTED_CHECKPOINT_METRICS:
         raise ValueError(
@@ -619,6 +665,16 @@ def _evaluate_temporal_stability_mc(
     total_mae_den = 0.0
     total_depthpro_mae_num = 0.0
     total_depthpro_mae_den = 0.0
+    total_edge_num = 0.0
+    total_edge_den = 0.0
+    total_depthpro_edge_num = 0.0
+    total_depthpro_edge_den = 0.0
+    total_drift_sum = 0.0
+    total_drift_sum_sq = 0.0
+    total_drift_count = 0.0
+    total_depthpro_drift_sum = 0.0
+    total_depthpro_drift_sum_sq = 0.0
+    total_depthpro_drift_count = 0.0
     runtime_cfg = SSMRuntimeConfig(
         keyframe_interval=int(args.keyframe_interval),
         keyframe_weight=float(args.keyframe_weight),
@@ -645,6 +701,9 @@ def _evaluate_temporal_stability_mc(
             prev_rho: Optional[torch.Tensor] = None
             prev_depth: Optional[torch.Tensor] = None
             prev_pose: Optional[torch.Tensor] = None
+            prev_g_y: Optional[torch.Tensor] = None
+            prev_g_rho_pred: Optional[torch.Tensor] = None
+            prev_g_rho_depthpro: Optional[torch.Tensor] = None
             seq_num = 0.0
             seq_den = 0.0
             seq_mae_num = 0.0
@@ -763,17 +822,84 @@ def _evaluate_temporal_stability_mc(
 
                     mae_diff = (rho_pred - rho_gt).abs()
                     depthpro_mae_diff = (rho_pro - rho_gt).abs()
+                    mask_f = mask.float() if mask is not None else None
                     if mask is None:
                         seq_mae_num += float(mae_diff.sum().item())
                         seq_mae_den += float(mae_diff.numel())
                         seq_depthpro_mae_num += float(depthpro_mae_diff.sum().item())
                         seq_depthpro_mae_den += float(depthpro_mae_diff.numel())
                     else:
-                        mask_f = mask.float()
                         seq_mae_num += float((mae_diff * mask_f).sum().item())
                         seq_mae_den += float(mask_f.sum().item())
                         seq_depthpro_mae_num += float((depthpro_mae_diff * mask_f).sum().item())
                         seq_depthpro_mae_den += float(mask_f.sum().item())
+
+                    if mask_f is None:
+                        means_pred = rho_pred.mean(dim=(-1, -2))
+                        means_depthpro = rho_pro.mean(dim=(-1, -2))
+                    else:
+                        denom = mask_f.sum(dim=(-1, -2)).clamp_min(1.0)
+                        means_pred = (rho_pred * mask_f).sum(dim=(-1, -2)) / denom
+                        means_depthpro = (rho_pro * mask_f).sum(dim=(-1, -2)) / denom
+                    total_drift_sum += float(means_pred.sum().item())
+                    total_drift_sum_sq += float((means_pred * means_pred).sum().item())
+                    total_drift_count += float(means_pred.numel())
+                    total_depthpro_drift_sum += float(means_depthpro.sum().item())
+                    total_depthpro_drift_sum_sq += float(
+                        (means_depthpro * means_depthpro).sum().item()
+                    )
+                    total_depthpro_drift_count += float(means_depthpro.numel())
+
+                    rgb = chunk.get("rgb")
+                    if rgb is not None:
+                        g_y = _grad_mag_bt(_luma_from_rgb_bt(rgb))
+                        g_rho_pred = _grad_mag_bt(rho_pred)
+                        g_rho_depthpro = _grad_mag_bt(rho_pro)
+                        if (
+                            prev_g_y is not None
+                            and prev_g_rho_pred is not None
+                            and prev_g_rho_depthpro is not None
+                        ):
+                            num_edge, den_edge = _edge_boiling_terms(
+                                prev_g_rho_pred,
+                                g_rho_pred[:, 0],
+                                prev_g_y,
+                                g_y[:, 0],
+                            )
+                            total_edge_num += num_edge
+                            total_edge_den += den_edge
+                            num_edge_depthpro, den_edge_depthpro = _edge_boiling_terms(
+                                prev_g_rho_depthpro,
+                                g_rho_depthpro[:, 0],
+                                prev_g_y,
+                                g_y[:, 0],
+                            )
+                            total_depthpro_edge_num += num_edge_depthpro
+                            total_depthpro_edge_den += den_edge_depthpro
+                        for t in range(1, g_rho_pred.shape[1]):
+                            num_edge, den_edge = _edge_boiling_terms(
+                                g_rho_pred[:, t - 1],
+                                g_rho_pred[:, t],
+                                g_y[:, t - 1],
+                                g_y[:, t],
+                            )
+                            total_edge_num += num_edge
+                            total_edge_den += den_edge
+                            num_edge_depthpro, den_edge_depthpro = _edge_boiling_terms(
+                                g_rho_depthpro[:, t - 1],
+                                g_rho_depthpro[:, t],
+                                g_y[:, t - 1],
+                                g_y[:, t],
+                            )
+                            total_depthpro_edge_num += num_edge_depthpro
+                            total_depthpro_edge_den += den_edge_depthpro
+                        prev_g_y = g_y[:, -1]
+                        prev_g_rho_pred = g_rho_pred[:, -1]
+                        prev_g_rho_depthpro = g_rho_depthpro[:, -1]
+                    else:
+                        prev_g_y = None
+                        prev_g_rho_pred = None
+                        prev_g_rho_depthpro = None
 
                     if (
                         prev_rho is not None
@@ -862,6 +988,24 @@ def _evaluate_temporal_stability_mc(
         metrics["mae_rho_delta_vs_depthpro"] = (
             float(metrics["mae_rho"]) - float(metrics["depthpro_mae_rho"])
         )
+    if total_edge_den > 0.0:
+        metrics["edge_boiling"] = float(total_edge_num / max(total_edge_den, 1e-8))
+    if total_depthpro_edge_den > 0.0:
+        metrics["depthpro_edge_boiling"] = float(
+            total_depthpro_edge_num / max(total_depthpro_edge_den, 1e-8)
+        )
+    if total_drift_count > 1.0:
+        var = (total_drift_sum_sq - (total_drift_sum * total_drift_sum) / total_drift_count) / max(
+            total_drift_count - 1.0,
+            1.0,
+        )
+        metrics["drift"] = float(var)
+    if total_depthpro_drift_count > 1.0:
+        var_depthpro = (
+            total_depthpro_drift_sum_sq
+            - (total_depthpro_drift_sum * total_depthpro_drift_sum) / total_depthpro_drift_count
+        ) / max(total_depthpro_drift_count - 1.0, 1.0)
+        metrics["depthpro_drift"] = float(var_depthpro)
     return metrics
 
 
@@ -1634,6 +1778,18 @@ def main() -> None:
                         if "mae_rho" in val_metrics and "depthpro_mae_rho" in val_metrics
                         else ""
                     )
+                    + (
+                        f", edge_boiling={val_metrics['edge_boiling']:.6f}, "
+                        f"depthpro_edge_boiling={val_metrics['depthpro_edge_boiling']:.6f}"
+                        if "edge_boiling" in val_metrics and "depthpro_edge_boiling" in val_metrics
+                        else ""
+                    )
+                    + (
+                        f", drift={val_metrics['drift']:.6f}, "
+                        f"depthpro_drift={val_metrics['depthpro_drift']:.6f}"
+                        if "drift" in val_metrics and "depthpro_drift" in val_metrics
+                        else ""
+                    )
                 )
 
         ckpt = {
@@ -1658,18 +1814,32 @@ def main() -> None:
         torch.save(ckpt, epoch_ckpt_path)
 
         metric_val = val_metrics.get(best_metric_name)
-        mae_guardrail_ok = True
         mae_rho_val = val_metrics.get("mae_rho")
         depthpro_mae_rho_val = val_metrics.get("depthpro_mae_rho")
-        mae_limit = None
-        if mae_rho_val is not None and depthpro_mae_rho_val is not None:
-            max_regression = max(0.0, float(args.checkpoint_max_mae_regression))
-            mae_limit = float(depthpro_mae_rho_val) * (1.0 + max_regression)
-            mae_guardrail_ok = float(mae_rho_val) <= mae_limit
+        mae_guardrail_ok, mae_limit = _guardrail_with_baseline(
+            mae_rho_val,
+            depthpro_mae_rho_val,
+            max_regression=float(args.checkpoint_max_mae_regression),
+        )
+        edge_boiling_val = val_metrics.get("edge_boiling")
+        depthpro_edge_boiling_val = val_metrics.get("depthpro_edge_boiling")
+        edge_guardrail_ok, edge_limit = _guardrail_with_baseline(
+            edge_boiling_val,
+            depthpro_edge_boiling_val,
+            max_regression=float(args.checkpoint_max_edge_boiling_regression),
+        )
+        drift_val = val_metrics.get("drift")
+        depthpro_drift_val = val_metrics.get("depthpro_drift")
+        drift_guardrail_ok, drift_limit = _guardrail_with_baseline(
+            drift_val,
+            depthpro_drift_val,
+            max_regression=float(args.checkpoint_max_drift_regression),
+        )
+        checkpoint_guardrails_ok = mae_guardrail_ok and edge_guardrail_ok and drift_guardrail_ok
         if (
             metric_val is not None
             and metric_val < best_metric_value
-            and mae_guardrail_ok
+            and checkpoint_guardrails_ok
         ):
             best_metric_value = float(metric_val)
             best_metric_epoch = epoch + 1
@@ -1682,14 +1852,36 @@ def main() -> None:
                 f"New best checkpoint at epoch {best_metric_epoch}: "
                 f"{best_metric_name}={best_metric_value:.6f} ({best_ckpt_path})"
             )
-        elif metric_val is not None and metric_val < best_metric_value and not mae_guardrail_ok:
-            max_regression = max(0.0, float(args.checkpoint_max_mae_regression))
+        elif metric_val is not None and metric_val < best_metric_value and not checkpoint_guardrails_ok:
+            blocked_by: List[str] = []
+            if not mae_guardrail_ok:
+                blocked_by.append(
+                    "MAE "
+                    f"(mae_rho={float(mae_rho_val):.6f}, "
+                    f"depthpro_mae_rho={float(depthpro_mae_rho_val):.6f}, "
+                    f"allowed_max={float(mae_limit):.6f}, "
+                    f"checkpoint_max_mae_regression={float(args.checkpoint_max_mae_regression):.4f})"
+                )
+            if not edge_guardrail_ok:
+                blocked_by.append(
+                    "edge_boiling "
+                    f"(edge_boiling={float(edge_boiling_val):.6f}, "
+                    f"depthpro_edge_boiling={float(depthpro_edge_boiling_val):.6f}, "
+                    f"allowed_max={float(edge_limit):.6f}, "
+                    "checkpoint_max_edge_boiling_regression="
+                    f"{float(args.checkpoint_max_edge_boiling_regression):.4f})"
+                )
+            if not drift_guardrail_ok:
+                blocked_by.append(
+                    "drift "
+                    f"(drift={float(drift_val):.6f}, "
+                    f"depthpro_drift={float(depthpro_drift_val):.6f}, "
+                    f"allowed_max={float(drift_limit):.6f}, "
+                    f"checkpoint_max_drift_regression={float(args.checkpoint_max_drift_regression):.4f})"
+                )
             print(
-                "Best-checkpoint update skipped by MAE guardrail: "
-                f"mae_rho={float(mae_rho_val):.6f}, "
-                f"depthpro_mae_rho={float(depthpro_mae_rho_val):.6f}, "
-                f"allowed_max={float(mae_limit):.6f} "
-                f"(checkpoint_max_mae_regression={max_regression:.4f})."
+                "Best-checkpoint update skipped by guardrails: "
+                + "; ".join(blocked_by)
             )
 
         in_progress_path.unlink(missing_ok=True)

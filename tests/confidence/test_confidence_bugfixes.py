@@ -704,6 +704,7 @@ def test_manifest_entry_uses_baseline_file_value(tmp_path: Path) -> None:
     entry = module._sequence_entry(seq, baseline_default=0.065, include_incomplete=False)
     assert entry is not None
     assert float(entry["baseline"]) == pytest.approx(0.123)
+    assert entry["confidence_dir"] == str(seq / "confidence")
     assert entry["sigma_rho"] == str(seq / "confidence" / "meta" / "mono_sigma_rho.npy")
     assert entry["u_scale"] == str(seq / "confidence" / "meta" / "mono_u_scale.npy")
 
@@ -747,7 +748,7 @@ def test_manifest_collect_split_raises_for_missing_sequences() -> None:
         module._collect_split("train", splits, sequences, split_default="train")
 
 
-def test_prediction_manifest_requires_explicit_confidence_dir(tmp_path: Path) -> None:
+def test_prediction_manifest_infers_confidence_dir_from_labels_dir(tmp_path: Path) -> None:
     module = _load_script_module(
         "scripts/confidence/precompute_confidence_predictions.py",
         "precompute_confidence_predictions_script_for_manifest_contract_tests",
@@ -761,13 +762,41 @@ def test_prediction_manifest_requires_explicit_confidence_dir(tmp_path: Path) ->
                         "name": "seq0",
                         "rgb_dir": str(tmp_path / "seq0" / "image"),
                         "depthpro_dir": str(tmp_path / "seq0" / "depthpro"),
+                        "labels_dir": str(tmp_path / "seq0" / "confidence" / "labels"),
+                        "prefix": "mono",
                     }
                 ]
             )
         )
     )
-    with pytest.raises(ValueError, match="missing required field 'confidence_dir'"):
-        module._parse_manifest(manifest)  # noqa: SLF001
+    specs = module._parse_manifest(manifest)  # noqa: SLF001
+    assert len(specs) == 1
+    assert specs[0].confidence_dir == tmp_path / "seq0" / "confidence"
+
+
+def test_prediction_manifest_infers_confidence_dir_from_rgb_parent(tmp_path: Path) -> None:
+    module = _load_script_module(
+        "scripts/confidence/precompute_confidence_predictions.py",
+        "precompute_confidence_predictions_script_for_rgb_fallback_tests",
+    )
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text(
+        json.dumps(
+            _confidence_manifest_payload(
+                [
+                    {
+                        "name": "seq0",
+                        "rgb_dir": str(tmp_path / "seq0" / "image"),
+                        "depthpro_dir": str(tmp_path / "seq0" / "depthpro"),
+                        "prefix": "mono",
+                    }
+                ]
+            )
+        )
+    )
+    specs = module._parse_manifest(manifest)  # noqa: SLF001
+    assert len(specs) == 1
+    assert specs[0].confidence_dir == tmp_path / "seq0" / "confidence"
 
 
 def test_prediction_manifest_requires_explicit_prefix(tmp_path: Path) -> None:
@@ -1081,6 +1110,22 @@ def test_precompute_predictions_splits_allows_disabled_calibration() -> None:
     cmd = module._build_command(Path("manifest.json"), Path("runner.py"), args)  # noqa: SLF001
     calib_idx = cmd.index("--calibration") + 1
     assert cmd[calib_idx] == ""
+
+
+def test_precompute_predictions_splits_default_manifest_template_is_confidence(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    module = _load_script_module(
+        "scripts/confidence/precompute_confidence_predictions_splits.py",
+        "precompute_confidence_predictions_splits_script_for_default_manifest_template_tests",
+    )
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["precompute_confidence_predictions_splits.py"],
+    )
+    args = module.parse_args()  # noqa: SLF001
+    assert args.manifest_template == "manifests/confidence/tartanairv2_{split}.json"
 
 
 def test_build_confidence_manifest_rejects_split_overlap(tmp_path: Path) -> None:
