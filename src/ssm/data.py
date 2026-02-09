@@ -692,6 +692,25 @@ class SSMClipDataset(Dataset):
 
         return r_warp_raw_full, r_warp_raw_low, r_warp_feat_full, r_warp_feat_low
 
+    def _match_covis_shape(
+        self,
+        c_prev: torch.Tensor,
+        target_hw: Tuple[int, int],
+    ) -> torch.Tensor:
+        if c_prev.dim() != 2:
+            raise ValueError(
+                "Expected previous-frame c_covis_sharp shaped "
+                f"(H,W), got {c_prev.shape}."
+            )
+        source_hw = (int(c_prev.shape[-2]), int(c_prev.shape[-1]))
+        if source_hw == target_hw:
+            return c_prev
+        c_prev_3d = c_prev.unsqueeze(0)
+        if target_hw[0] <= source_hw[0] and target_hw[1] <= source_hw[1]:
+            # Preserve conservative occlusion semantics when reducing resolution.
+            return self._pool_hw(c_prev_3d, target_hw, mode="min")[0]
+        return self._resize_hw(c_prev_3d, target_hw)[0]
+
     def _apply_covis_gate(
         self, r_warp: torch.Tensor, c_covis: torch.Tensor, ids: List[int]
     ) -> torch.Tensor:
@@ -709,11 +728,10 @@ class SSMClipDataset(Dataset):
                     dtype=c_covis.dtype,
                     device=c_covis.device,
                 )
-                if c_prev.shape != c_covis[0].shape:
-                    raise ValueError(
-                        "Previous-frame c_covis_sharp shape mismatch for r_warp gating: "
-                        f"got {tuple(c_prev.shape)}, expected {tuple(c_covis[0].shape)}."
-                    )
+                c_prev = self._match_covis_shape(
+                    c_prev,
+                    (int(c_covis.shape[-2]), int(c_covis.shape[-1])),
+                )
                 c_covis_prev[0] = c_prev
         return r_warp * c_covis_prev
 

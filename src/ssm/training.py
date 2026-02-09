@@ -23,7 +23,8 @@ class GradScalerLike(Protocol):
 def resolve_conf_covis_sharp_for_gating(batch: Dict[str, Tensor]) -> Tensor:
     covis_sharp = batch.get("conf_covis_sharp")
     if isinstance(covis_sharp, torch.Tensor):
-        require_prob_map("conf_covis_sharp", covis_sharp[:, :, 0] if covis_sharp.dim() == 5 else covis_sharp)
+        covis = covis_sharp[:, :, 0] if covis_sharp.dim() == 5 else covis_sharp
+        require_prob_map("conf_covis_sharp", covis)
         return covis_sharp
     raise KeyError("Batch is missing 'conf_covis_sharp' required for SSM.")
 

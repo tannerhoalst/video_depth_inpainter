@@ -3,7 +3,6 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
-
 from confidence.config_io import load_config as load_conf_config
 from confidence.manifest_schema import load_manifest_sequences
 from ssm.config_io import load_config as load_ssm_config
