@@ -217,6 +217,17 @@ def forward_loss(
     target_eu = torch.log(labels_eu + args.eu_log_eps)
     loss_eu = masked_huber(pred_eu, target_eu, m_gt, delta=1.0)
 
+    labels_r_warp_teacher = batch["labels_r_warp_teacher"]
+    pred_r_warp_proxy = out["r_warp_proxy"]
+    target_r_warp_proxy = torch.log(labels_r_warp_teacher + args.proxy_log_eps)
+    proxy_mask = m_gt.float() * (batch["m_covis_prev"] > 0.5).float()
+    loss_proxy = masked_huber(
+        pred_r_warp_proxy,
+        target_r_warp_proxy,
+        proxy_mask,
+        delta=args.proxy_huber_delta,
+    )
+
     loss_smooth = edge_aware_smoothness(
         out["c_depth"], guide_g, alpha=args.alpha_smooth
     ) + edge_aware_smoothness(out["c_covis"], guide_g, alpha=args.alpha_smooth)
@@ -228,6 +239,7 @@ def forward_loss(
         + args.lambda_covis * loss_covis
         + args.lambda_boundary * loss_boundary
         + args.lambda_eu * loss_eu
+        + args.lambda_proxy * loss_proxy
         + args.lambda_smooth * loss_smooth
         + (args.lambda_prior * prior_weight) * loss_prior
     )
@@ -239,6 +251,7 @@ def forward_loss(
         "depth": loss_depth,
         "covis": loss_covis,
         "eu": loss_eu,
+        "proxy": loss_proxy,
         "boundary": loss_boundary,
         "smooth": loss_smooth,
         "prior": loss_prior,
@@ -309,8 +322,21 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--lambda-covis", type=float, default=1.0)
     p.add_argument("--lambda-boundary", type=float, default=0.25)
     p.add_argument("--lambda-eu", type=float, default=1.0)
+    p.add_argument("--lambda-proxy", type=float, default=1.0)
     p.add_argument("--lambda-smooth", type=float, default=0.02)
     p.add_argument("--lambda-prior", type=float, default=0.01)
+    p.add_argument(
+        "--proxy-log-eps",
+        type=float,
+        default=1e-4,
+        help="Epsilon for log(r_warp_teacher + eps) proxy supervision.",
+    )
+    p.add_argument(
+        "--proxy-huber-delta",
+        type=float,
+        default=1.0,
+        help="Huber delta for proxy regression in log-space.",
+    )
     p.add_argument("--w-pos", type=float, default=3.0)
     p.add_argument("--lambda-bnd", type=float, default=2.0)
     p.add_argument("--sigma-bnd", type=float, default=4.0)
@@ -334,6 +360,26 @@ def _build_appearance_augment(args: argparse.Namespace) -> Optional[ConfidenceAp
         data = json.loads(args.augment_config.read_text())
         cfg = AppearanceAugmentConfig(**data)
     return ConfidenceAppearanceAugment(cfg)
+
+
+def _load_confidence_state_dict(
+    model: ConfidenceNet,
+    state_dict: Dict[str, torch.Tensor],
+) -> None:
+    result = model.load_state_dict(state_dict, strict=False)
+    allowed_missing = {"head_r_warp_proxy.weight", "head_r_warp_proxy.bias"}
+    missing = set(result.missing_keys)
+    unexpected = set(result.unexpected_keys)
+    if unexpected or (missing - allowed_missing):
+        raise RuntimeError(
+            "Confidence checkpoint/model mismatch: "
+            f"missing={result.missing_keys[:8]}, unexpected={result.unexpected_keys[:8]}"
+        )
+    if missing:
+        print(
+            "Warning: checkpoint has no r_warp_proxy head; "
+            "initializing proxy head from scratch for resume."
+        )
 
 
 def _validate_single_dataset_args(args: argparse.Namespace) -> None:
@@ -530,7 +576,7 @@ def main() -> None:
     if args.ckpt and args.ckpt.exists():
         with torch.serialization.safe_globals([ConfidenceNetConfig]):
             ckpt = torch.load(args.ckpt, map_location=device, weights_only=False)
-        model.load_state_dict(ckpt["model"])
+        _load_confidence_state_dict(model, ckpt["model"])
         optim.load_state_dict(ckpt["optim"])
         scaler.load_state_dict(ckpt["scaler"])
         print(f"Resumed from {args.ckpt}")
@@ -574,6 +620,7 @@ def main() -> None:
                     c=f"{losses['covis'].item():.4f}",
                     b=f"{losses['boundary'].item():.4f}",
                     eu=f"{losses['eu'].item():.4f}",
+                    px=f"{losses['proxy'].item():.4f}",
                     sm=f"{losses['smooth'].item():.4f}",
                     pr=f"{losses['prior'].item():.4f}",
                     gn=f"{losses['grad_norm_depth'].item():.4f}",

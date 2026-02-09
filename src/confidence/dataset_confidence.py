@@ -6,7 +6,7 @@ covisibility masks, and confidence supervision labels produced by
 
 Outputs per sample include:
 - feature stack (10ch) for frame t
-- labels: c_depth, c_covis, b_covis, d_covis, e_u
+- labels: c_depth, c_covis, b_covis, d_covis, e_u, r_warp_teacher
 - masks: m_gt, m_covis_prev (optional)
 - metadata: intrinsics K (fx, fy, cx, cy), baseline B, sigma_rho
 - optional raw RGB / invdepth sequences for debugging or auxiliary losses
@@ -134,6 +134,7 @@ class ConfidenceDataset(Dataset):
             "labels_b_covis": labels["covis_boundary"],
             "labels_covis_dist": labels["covis_dist"],
             "labels_e_u": labels["e_u"],
+            "labels_r_warp_teacher": labels["r_warp_teacher"],
             "m_gt": m_gt,
             "m_covis_prev": m_covis_prev,
             "K": torch.tensor(self.K, dtype=torch.float32),
@@ -203,7 +204,7 @@ class ConfidenceDataset(Dataset):
     def _load_labels(self, idx: int) -> Dict[str, torch.Tensor]:
         L = {}
         prefix = self.cfg.prefix
-        names = ["c_depth", "c_covis", "covis_boundary", "covis_dist", "e_u"]
+        names = ["c_depth", "c_covis", "covis_boundary", "covis_dist", "e_u", "r_warp_teacher"]
         for n in names:
             path = self.cfg.labels_dir / f"{prefix}_{n}_{idx:06d}.npy"
             if not path.exists():

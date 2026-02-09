@@ -149,17 +149,33 @@ def _require_existing_path(seq: SSMSequence, field: str) -> None:
         raise SystemExit(f"Sequence '{seq.name}' has non-existent '{field}': {path}")
 
 
+def _has_proxy_contract(seq: SSMSequence, confidence_subdir: str) -> bool:
+    proxy_dir = seq.confidence_dir / confidence_subdir
+    proxy_glob = f"{seq.prefix}_r_warp_proxy_*.npy"
+    return proxy_dir.exists() and any(proxy_dir.glob(proxy_glob))
+
+
 def _validate_sequence_contract(
     seq: SSMSequence,
     *,
     use_precomputed_ssm: bool,
+    confidence_subdir: str,
     require_quality_targets: bool,
 ) -> None:
     if use_precomputed_ssm:
         _require_existing_path(seq, "ssm_dir")
     else:
-        _require_existing_path(seq, "K_path")
-        _require_existing_path(seq, "poses_path")
+        has_geometry = seq.K_path is not None and seq.poses_path is not None
+        if has_geometry:
+            _require_existing_path(seq, "K_path")
+            _require_existing_path(seq, "poses_path")
+        elif not _has_proxy_contract(seq, confidence_subdir):
+            proxy_dir = seq.confidence_dir / confidence_subdir
+            proxy_glob = f"{seq.prefix}_r_warp_proxy_*.npy"
+            raise SystemExit(
+                "Non-precomputed benchmark mode requires either geometry (K_path + poses_path) "
+                f"or confidence proxy maps ({proxy_dir / proxy_glob})."
+            )
     if require_quality_targets:
         _require_existing_path(seq, "depth_gt_dir")
         _require_existing_path(seq, "geometry_dir")
@@ -443,6 +459,7 @@ def main() -> None:
         _validate_sequence_contract(
             seq,
             use_precomputed_ssm=bool(args.use_precomputed_ssm),
+            confidence_subdir=str(args.confidence_subdir),
             require_quality_targets=needs_quality_targets,
         )
     dataset_cfg = SSMClipDatasetConfig(
@@ -452,6 +469,7 @@ def main() -> None:
         confidence_subdir=args.confidence_subdir,
         confidence_prefix=args.confidence_prefix,
         use_precomputed_ssm=args.use_precomputed_ssm,
+        recompute_f_flicker_with_runtime_covis=not bool(args.use_precomputed_ssm),
         include_depth_gt=needs_quality_targets,
         include_masks=needs_quality_targets,
         compute_r_warp=True,

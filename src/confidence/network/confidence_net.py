@@ -1,10 +1,11 @@
 """Lightweight multi-head ConfidenceNet (Phase 6).
 
-Shared encoder-decoder trunk with four heads:
+Shared encoder-decoder trunk with five heads:
  - c_depth   : sigmoid
  - c_covis   : sigmoid
  - b_covis   : sigmoid
  - e_u       : raw log-space output (log(E_u + eps))
+ - r_warp_proxy : raw log-space output (log(r_warp_proxy + eps))
 
 Architecture: small UNet with dilated residual blocks in the bottleneck.
 Defaults follow the recommendations in docs/confidence_todo.md.
@@ -143,6 +144,7 @@ class ConfidenceNet(nn.Module):
         self.head_covis = nn.Conv2d(head_in, 1, kernel_size=1)
         self.head_boundary = nn.Conv2d(head_in, 1, kernel_size=1)
         self.head_eu = nn.Conv2d(head_in, 1, kernel_size=1)
+        self.head_r_warp_proxy = nn.Conv2d(head_in, 1, kernel_size=1)
 
         self._init_weights()
 
@@ -180,12 +182,15 @@ class ConfidenceNet(nn.Module):
         b_covis = torch.sigmoid(self.head_boundary(x))
         # e_u is log(E_u + eps) in pixel-units; apply exp() downstream to recover E_u.
         e_u = self.head_eu(x)
+        # r_warp_proxy is log(proxy + eps); apply exp() downstream to recover the proxy.
+        r_warp_proxy = self.head_r_warp_proxy(x)
 
         return {
             "c_depth": c_depth,
             "c_covis": c_covis,
             "b_covis": b_covis,
             "e_u": e_u,
+            "r_warp_proxy": r_warp_proxy,
         }
 
 

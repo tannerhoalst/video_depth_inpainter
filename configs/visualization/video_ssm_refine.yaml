@@ -5,6 +5,7 @@ u_scale_path: /mnt/vrdata/depth_ground_truth/tartanairv2_prepared/u_scale.json
 rho_scale: 2.0
 local_norm_ksize: 5
 covis_sharp_beta: 0.3
+proxy_log_eps: 0.0001
 rho_diff_scale: 0.1
 keyframe_interval: 120
 keyframe_weight: 0.8

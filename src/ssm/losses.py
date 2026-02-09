@@ -185,6 +185,18 @@ def _normalize_err_u(err_u: Optional[Tensor], u_scale: Optional[Tensor]) -> Opti
     return torch.clamp(err / (scale + 1e-8), 0.0, 1.0)
 
 
+def _resolve_transition_weight(
+    transition_valid: Optional[Tensor],
+    size: Tuple[int, int],
+) -> Optional[Tensor]:
+    if transition_valid is None:
+        return None
+    valid = _strip_channel(transition_valid, name="transition_valid")
+    if valid is None:
+        return None
+    return _upsample_weight(valid, size)
+
+
 def _split_m_prev(m_prev: Tensor) -> Tuple[Tensor, Tensor, Tensor]:
     if m_prev.ndim != 5 or int(m_prev.shape[2]) != 3:
         raise ValueError(
@@ -291,6 +303,7 @@ def loss_temp(
     m_covis_prev: Optional[Tensor],
     m_gt: Optional[Tensor],
     cfg: SSMLossConfig,
+    transition_valid: Optional[Tensor] = None,
 ) -> Tensor:
     if rho_final.shape[1] < 2:
         return rho_final.new_tensor(0.0)
@@ -308,6 +321,12 @@ def loss_temp(
     w_temp = m_covis_prev
     if m_gt is not None:
         w_temp = w_temp * m_gt
+    transition_weight = _resolve_transition_weight(
+        transition_valid,
+        (int(rho_final.shape[-2]), int(rho_final.shape[-1])),
+    )
+    if transition_weight is not None:
+        w_temp = w_temp * transition_weight
     diff = diff[:, 1:]
     w_temp = w_temp[:, 1:]
     return _masked_mean(diff, w_temp)
@@ -404,6 +423,7 @@ def loss_edge_static(
     b_covis: Optional[Tensor],
     r_warp_raw_low: Optional[Tensor],
     cfg: SSMLossConfig,
+    transition_valid: Optional[Tensor] = None,
 ) -> Tensor:
     if rho_final.shape[1] < 2:
         return rho_final.new_tensor(0.0)
@@ -424,6 +444,9 @@ def loss_edge_static(
         b_map = _strip_channel(b_covis, name="b_covis")
         if b_map is not None:
             weight = weight * torch.clamp(1.0 - cfg.beta * b_map[:, 1:], 0.0, 1.0)
+    transition_weight = _resolve_transition_weight(transition_valid, spatial_size)
+    if transition_weight is not None:
+        weight = weight * transition_weight[:, 1:]
 
     delta = (g_rho_curr - g_rho_prev_warp).abs()
     return _masked_mean(delta, weight)
@@ -438,6 +461,7 @@ def loss_flicker_mc(
     err_u: Optional[Tensor],
     u_scale: Optional[Tensor],
     cfg: SSMLossConfig,
+    transition_valid: Optional[Tensor] = None,
 ) -> Tensor:
     if rho_final.shape[1] < 2:
         return rho_final.new_tensor(0.0)
@@ -461,12 +485,20 @@ def loss_flicker_mc(
         f_map = _strip_channel(f_flicker, name="f_flicker")
         if f_map is not None:
             weight = weight * torch.clamp(1.0 + cfg.gamma * f_map[:, 1:], 1.0, cfg.w_max)
+    transition_weight = _resolve_transition_weight(transition_valid, spatial_size)
+    if transition_weight is not None:
+        weight = weight * transition_weight[:, 1:]
 
     diff = (rho_curr - rho_prev_warp).abs()
     return _masked_mean(diff, weight)
 
 
-def loss_static(rho_final: Tensor, rgb: Tensor, cfg: SSMLossConfig) -> Tensor:
+def loss_static(
+    rho_final: Tensor,
+    rgb: Tensor,
+    cfg: SSMLossConfig,
+    transition_valid: Optional[Tensor] = None,
+) -> Tensor:
     if rho_final.shape[1] < 2:
         return rho_final.new_tensor(0.0)
     luma = _luma_from_rgb(rgb)
@@ -484,6 +516,12 @@ def loss_static(rho_final: Tensor, rgb: Tensor, cfg: SSMLossConfig) -> Tensor:
         m_static = (delta_y < cfg.static_tau_y).float() * (delta_g < cfg.static_tau_edge).float()
     else:
         raise ValueError(f"Unsupported static_mask_mode: {cfg.static_mask_mode}")
+    transition_weight = _resolve_transition_weight(
+        transition_valid,
+        (int(rho_final.shape[-2]), int(rho_final.shape[-1])),
+    )
+    if transition_weight is not None:
+        m_static = m_static * transition_weight[:, 1:]
     diff = (rho_final[:, 1:] - rho_final[:, :-1]).abs()
     return _masked_mean(diff, m_static)
 
@@ -507,13 +545,24 @@ def compute_supervised_losses(
     poses: Optional[Tensor],
     K: Optional[Tensor],
     cfg: SSMLossConfig,
+    transition_valid: Optional[Tensor] = None,
 ) -> Dict[str, Tensor]:
     losses: Dict[str, Tensor] = {}
     losses["gt"] = loss_gt(rho_final, rho_gt, m_gt, cfg)
     if cfg.lambda_temp > 0:
         if m_covis_prev is None:
             raise ValueError("L_temp requires m_covis_prev.")
-        losses["temp"] = loss_temp(rho_final, rho_gt, depth_gt, poses, K, m_covis_prev, m_gt, cfg)
+        losses["temp"] = loss_temp(
+            rho_final,
+            rho_gt,
+            depth_gt,
+            poses,
+            K,
+            m_covis_prev,
+            m_gt,
+            cfg,
+            transition_valid=transition_valid,
+        )
     else:
         losses["temp"] = rho_final.new_tensor(0.0)
     if cfg.lambda_flicker > 0:
@@ -536,6 +585,7 @@ def compute_supervised_losses(
             err_u,
             u_scale,
             cfg,
+            transition_valid=transition_valid,
         )
     else:
         losses["flicker_mc"] = rho_final.new_tensor(0.0)
@@ -565,12 +615,23 @@ def compute_supervised_losses(
         if r_warp_raw_low is None:
             raise ValueError("L_edge_static requires r_warp_raw_low.")
         losses["edge_static"] = loss_edge_static(
-            rho_final, rgb, m_prev, b_covis, r_warp_raw_low, cfg
+            rho_final,
+            rgb,
+            m_prev,
+            b_covis,
+            r_warp_raw_low,
+            cfg,
+            transition_valid=transition_valid,
         )
     else:
         losses["edge_static"] = rho_final.new_tensor(0.0)
     if cfg.lambda_static > 0:
-        losses["static"] = loss_static(rho_final, rgb, cfg)
+        losses["static"] = loss_static(
+            rho_final,
+            rgb,
+            cfg,
+            transition_valid=transition_valid,
+        )
     else:
         losses["static"] = rho_final.new_tensor(0.0)
 

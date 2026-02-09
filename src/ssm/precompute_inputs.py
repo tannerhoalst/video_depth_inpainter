@@ -17,7 +17,7 @@ class PrecomputeSSMInputsConfig:
     confidence_subdir: str = "pred"
     out_dir: Optional[Path] = None
     rho_diff_scale: float = 0.1
-    compute_r_warp: bool = False
+    compute_r_warp: bool = True
     compute_f_flicker: bool = False
     compute_c_final: bool = False
     save_r_warp_raw: bool = True
@@ -66,7 +66,15 @@ def load_conf(conf_dir: Path, prefix: str, name: str, idx: int) -> np.ndarray:
     if name == "e_u":
         arr_min = float(arr.min())
         if arr_min < 0.0:
-            raise ValueError(f"Confidence map {name} must be >= 0, got min={arr_min:.6g} at {path}.")
+            raise ValueError(
+                f"Confidence map {name} must be >= 0, got min={arr_min:.6g} at {path}."
+            )
+    if name == "r_warp_proxy":
+        arr_min = float(arr.min())
+        if arr_min < 0.0:
+            raise ValueError(
+                f"Confidence map {name} must be >= 0, got min={arr_min:.6g} at {path}."
+            )
     return arr
 
 
@@ -182,30 +190,39 @@ def precompute_sequence(seq_dir: Path, cfg: PrecomputeSSMInputsConfig) -> Path:
             np.save(out_dir / f"{cfg.prefix}_c_final_{idx:06d}.npy", c_final.astype(np.float32))
 
         if cfg.compute_r_warp and idx > 0:
-            if K is None or poses is None:
-                raise SystemExit("r_warp requires K.npy and poses.npy.")
             if rho_prev is None:
                 raise RuntimeError("Internal error: previous frame rho is missing.")
-            depth_prev = np.zeros_like(rho_prev, dtype=np.float32)
-            valid = rho_prev > 0
-            depth_prev[valid] = 1.0 / (rho_prev[valid] + 1e-8)
-            T_prev_to_curr = compute_rel(poses[idx - 1], poses[idx])
-            rho_warp, warp_mask = forward_warp_rho(
-                rho_prev,
-                depth_prev,
-                T_prev_to_curr,
-                K,
-                occlusion_tol=cfg.occlusion_tol,
-                min_depth=cfg.min_depth,
-            )
-            r_warp = np.abs(rho - rho_warp)
-            r_warp = np.where(warp_mask > 0, r_warp, 0.0)
+            if K is not None and poses is not None:
+                depth_prev = np.zeros_like(rho_prev, dtype=np.float32)
+                valid = rho_prev > 0
+                depth_prev[valid] = 1.0 / (rho_prev[valid] + 1e-8)
+                T_prev_to_curr = compute_rel(poses[idx - 1], poses[idx])
+                rho_warp, warp_mask = forward_warp_rho(
+                    rho_prev,
+                    depth_prev,
+                    T_prev_to_curr,
+                    K,
+                    occlusion_tol=cfg.occlusion_tol,
+                    min_depth=cfg.min_depth,
+                )
+                r_warp_raw = np.abs(rho - rho_warp)
+                r_warp_raw = np.where(warp_mask > 0, r_warp_raw, 0.0)
+            else:
+                # Pose-free deployment path: consume ConfidenceNet proxy output.
+                r_warp_raw = load_conf(conf_dir, cfg.prefix, "r_warp_proxy", idx)
+
             if cfg.save_r_warp_raw:
                 np.save(
-                    out_dir / f"{cfg.prefix}_r_warp_raw_{idx:06d}.npy", r_warp.astype(np.float32)
+                    out_dir / f"{cfg.prefix}_r_warp_raw_{idx:06d}.npy",
+                    r_warp_raw.astype(np.float32),
                 )
             c_covis_prev = load_conf(conf_dir, cfg.prefix, "c_covis_sharp", idx - 1)
-            r_warp = r_warp * c_covis_prev
+            if c_covis_prev.shape != r_warp_raw.shape:
+                raise ValueError(
+                    "r_warp/c_covis_prev shape mismatch at frame "
+                    f"{idx}: {r_warp_raw.shape} vs {c_covis_prev.shape}."
+                )
+            r_warp = r_warp_raw * c_covis_prev
             np.save(out_dir / f"{cfg.prefix}_r_warp_{idx:06d}.npy", r_warp.astype(np.float32))
         elif cfg.compute_r_warp and idx == 0:
             zero = np.zeros_like(rho, dtype=np.float32)

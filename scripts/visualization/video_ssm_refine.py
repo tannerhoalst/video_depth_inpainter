@@ -172,6 +172,12 @@ def parse_args() -> argparse.Namespace:
         help="Epsilon for log(E_u + eps) when converting ConfidenceNet outputs.",
     )
     parser.add_argument(
+        "--proxy-log-eps",
+        type=float,
+        default=1e-4,
+        help="Epsilon for converting log(r_warp_proxy + eps) outputs to linear space.",
+    )
+    parser.add_argument(
         "--max-frames",
         type=int,
         default=0,
@@ -315,7 +321,9 @@ def _load_confidence_model(
         cfg = ConfidenceNetConfig()
     model = ConfidenceNet(cfg).to(device)
     load_result = model.load_state_dict(ckpt["model"], strict=False)
-    if load_result.missing_keys or load_result.unexpected_keys:
+    missing = set(load_result.missing_keys)
+    unexpected = set(load_result.unexpected_keys)
+    if unexpected or missing:
         raise RuntimeError(
             "Confidence checkpoint/model mismatch: "
             f"missing={load_result.missing_keys[:8]}, "
@@ -421,10 +429,20 @@ def _infer_confidence(
     model: ConfidenceNet,
     feats: torch.Tensor,
     calib: dict,
+    *,
+    proxy_log_eps: float,
 ) -> dict:
     with torch.no_grad():
         out = model(feats)
-    return apply_calibration(out, calib)
+    out = apply_calibration(out, calib)
+    if "r_warp_proxy" not in out:
+        raise KeyError(
+            "ConfidenceNet output is missing r_warp_proxy. "
+            "Use a checkpoint trained with the proxy head."
+        )
+    log_proxy = torch.clamp(out["r_warp_proxy"], min=-20.0, max=20.0)
+    out["r_warp_proxy"] = torch.clamp(torch.exp(log_proxy) - proxy_log_eps, min=0.0)
+    return out
 
 
 def _infer_ssm(
@@ -435,6 +453,8 @@ def _infer_ssm(
     b_covis: Optional[torch.Tensor],
     err_u: torch.Tensor,
     f_flicker: torch.Tensor,
+    r_warp_feat: torch.Tensor,
+    r_warp_raw: Optional[torch.Tensor],
     rgb: torch.Tensor,
     state,
     keyframe_interval: int,
@@ -450,6 +470,8 @@ def _infer_ssm(
         err_u=err_u,
         f_flicker=f_flicker,
         b_covis=b_covis,
+        r_warp_feat=r_warp_feat,
+        r_warp_raw=r_warp_raw,
         rgb=rgb,
         u_scale=u_scale,
     )
@@ -647,10 +669,11 @@ def main() -> None:
         state = None
         u_scale = torch.tensor(u_scale_value, device=device) if u_scale_value is not None else None
         prev_rho = None
+        prev_covis_sharp = None
         processed = 0
 
         def process_frame(prev: FrameData, curr: FrameData, nxt: FrameData, idx: int) -> None:
-            nonlocal state, prev_rho, processed
+            nonlocal state, prev_rho, prev_covis_sharp, processed
             feats = _confidence_features(
                 prev,
                 curr,
@@ -658,7 +681,12 @@ def main() -> None:
                 rho_scale=args.rho_scale,
                 local_norm_ksize=args.local_norm_ksize,
             )
-            conf = _infer_confidence(conf_model, feats, calib)
+            conf = _infer_confidence(
+                conf_model,
+                feats,
+                calib,
+                proxy_log_eps=float(args.proxy_log_eps),
+            )
 
             c_depth = conf["c_depth"]
             c_covis = conf["c_covis"]
@@ -667,15 +695,23 @@ def main() -> None:
                 raise ValueError("b_covis is required to compute c_covis_sharp.")
             c_covis_sharp = compute_c_covis_sharp(c_covis, b_covis, beta=args.covis_sharp_beta)
             e_u = conf["e_u"]
+            r_warp_proxy = conf["r_warp_proxy"]
 
             rho = curr.invdepth
             if prev_rho is None:
                 flicker = torch.zeros_like(c_covis_sharp[:, 0])
+                r_warp_raw = torch.zeros_like(c_covis_sharp[:, 0])
+                r_warp_feat = torch.zeros_like(c_covis_sharp[:, 0])
             else:
                 diff = (rho - prev_rho).abs()
                 diff = diff.unsqueeze(0)
                 flicker = torch.clamp(diff / max(args.rho_diff_scale, 1e-6), 0.0, 1.0)
                 flicker = flicker * c_covis_sharp[:, 0]
+                r_warp_raw = r_warp_proxy[:, 0]
+                if prev_covis_sharp is None:
+                    r_warp_feat = torch.zeros_like(r_warp_raw)
+                else:
+                    r_warp_feat = r_warp_raw * prev_covis_sharp
 
             rho_pro = rho.unsqueeze(0).unsqueeze(0)
             conf_depth = c_depth[:, 0].unsqueeze(1)
@@ -683,6 +719,8 @@ def main() -> None:
             b_covis_frame = b_covis[:, 0].unsqueeze(1) if b_covis is not None else None
             err_u = e_u[:, 0].unsqueeze(1)
             f_flicker = flicker.unsqueeze(1)
+            r_warp_feat_frame = r_warp_feat.unsqueeze(1)
+            r_warp_raw_frame = r_warp_raw.unsqueeze(1)
             rgb = curr.rgb_float.unsqueeze(0).unsqueeze(0)
 
             rho_refined, state = _infer_ssm(
@@ -693,6 +731,8 @@ def main() -> None:
                 b_covis=b_covis_frame,
                 err_u=err_u,
                 f_flicker=f_flicker,
+                r_warp_feat=r_warp_feat_frame,
+                r_warp_raw=r_warp_raw_frame,
                 rgb=rgb,
                 state=state,
                 keyframe_interval=args.keyframe_interval,
@@ -731,6 +771,7 @@ def main() -> None:
                     outfile.write(packet)
 
             prev_rho = rho
+            prev_covis_sharp = c_covis_sharp[:, 0]
             processed += 1
             if args.state_reset_interval > 0 and processed % args.state_reset_interval == 0:
                 state = ssm_model.init_ssm_state(
@@ -739,6 +780,8 @@ def main() -> None:
                     device=device,
                     dtype=rho.dtype,
                 )
+                prev_rho = None
+                prev_covis_sharp = None
             elif args.state_decay_interval > 0 and processed % args.state_decay_interval == 0:
                 _apply_state_decay(state, 1.0 - args.state_decay)
 

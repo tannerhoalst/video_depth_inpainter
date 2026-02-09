@@ -79,6 +79,9 @@ Precompute:
 - ρ_pro_t (Depth Pro)
 - confidence predictions ĉ_depth_t, ĉ_covis_t, b̂_covis_t, ê_u_t, c_covis_sharp_t (from ConfidenceNet, typically under `pred/`)
 - derived SSM inputs:
+  - r_temporal_t:
+    - true geometry branch: r_warp_t from poses+intrinsics
+    - pose-free branch: r_warp_proxy_t (predicted proxy)
   - f_flicker_t from temporal Depth Pro diffs gated by c_covis_sharp (computed by SSM data/precompute)
   - c_final_t = ĉ_depth_t * c_covis_sharp_t (computed by SSM runtime/model)
 - m_gt_t: valid GT depth mask (1 where GT depth is valid, 0 otherwise)
@@ -90,12 +93,12 @@ Scripts:
 - scripts/confidence/precompute_dataset_geometry.py (M_prev + m_covis)
 - scripts/confidence/precompute_dataset_confidence_labels.py (confidence training labels under `labels/`)
 - scripts/confidence/precompute_confidence_predictions_splits.py (ConfidenceNet predictions for SSM under `pred/`)
-- scripts/ssm/precompute_ssm_corpus.py (optional precompute of SSM-derived inputs like f_flicker/r_warp)
+- scripts/ssm/precompute_ssm_corpus.py (required precompute of SSM-derived inputs like f_flicker/r_warp)
 Recommended precompute order (must be consistent with manifest contracts):
 1) `scripts/confidence/build_confidence_manifest.py`
 2) `scripts/confidence/precompute_confidence_predictions_splits.py`
 3) `scripts/ssm/build_joint_ssm_manifest.py`
-4) `scripts/ssm/precompute_ssm_corpus.py` (optional)
+4) `scripts/ssm/precompute_ssm_corpus.py`
 Mode note:
 - this pipeline assumes offline precomputed confidence predictions (ConfidenceNet uses t-1/t/t+1 context)
 - SSM refinement itself is streaming with continuous causal state carry once inputs are prepared
@@ -147,7 +150,7 @@ X_low_t = concat[
   ĉ_depth_low_t (avg-pooled),
   ĉ_covis_low_t (min-pooled),
   ê_u_low_t,
-  r_warp_low_t,
+  r_temporal_low_t,
   Y_low_t,
   gY_low_t,
   f_flicker_low_t
@@ -157,12 +160,12 @@ Definitions:
 - ê_u_low_t: normalize/clamp to [0,1] using percentile scaling
 - Cap ê_u to a functionally relevant max (e.g., 10 px) before scaling so outliers do not skew inputs.
 - ê_u represents expected reprojection error severity and should bias the SSM toward conservative updates when large, even if covisible.
-- r_warp_low_t = |ρ_pro_low_t − W_{t-1→t}(ρ_pro_low_{t-1})|
-- r_warp uses poses + intrinsics; compute at low-res for speed
-- use r_warp_low_t for flicker/edge weighting to stay consistent with model inputs
-- poses are required to compute r_warp
+- r_temporal_low_t:
+  - if poses+intrinsics are available: r_temporal_low_t = r_warp_low_t = |ρ_pro_low_t − W_{t-1→t}(ρ_pro_low_{t-1})|
+  - if poses are unavailable: r_temporal_low_t = r_warp_proxy_low_t (predicted pose-free proxy)
+- use r_temporal_low_t for flicker/edge weighting to stay consistent with model inputs
 - f_flicker_low_t: normalize/clamp to [0,1] (flicker likelihood)
-- r_warp_low_t: low-res warp disagreement magnitude (motion/parallax proxy)
+- r_temporal_low_t: low-res temporal disagreement magnitude (geometry branch or learned proxy branch)
 
 ### 4.2 Spatial encoder
 - small conv stack producing F_t (B, C_feat, H_low, W_low)
@@ -424,7 +427,7 @@ Intent: long clips → learn long-run stability and domain robustness (flicker/e
 Dataset: TartanAir v2 long sequences with GT depth plus camera intrinsics and poses.
 Benefit: high-quality GT depth, reliable poses/intrinsics, and long sequences.
 Therefore:
-- r_warp is computed from poses + intrinsics (no zero defaults)
+- true r_warp is computed from poses + intrinsics (no zero defaults) for teacher supervision
 - motion-compensated L_temp + L_flicker_mc are enabled
 - m_covis can be computed and used for temporal weighting
 Compared to Stage 1:
@@ -432,10 +435,17 @@ Compared to Stage 1:
 - increase λ_flicker/λ_edge_static/λ_drift relative to λ_gt
 - add compression/exposure jitter to mimic sensor artifacts
 - apply mild pose noise when computing r_warp to harden against SLAM jitter
+- mix teacher/predicted temporal disagreement inputs when training SSM:
+  - teacher branch: true r_warp
+  - deployment branch: r_warp_proxy
+  - occasional proxy dropout/jitter so SSM does not over-trust proxy quality
 Precompute per frame:
 - Depth Pro ρ_pro
 - confidence predictions ĉ_depth, ĉ_covis, b̂_covis, ê_u, c_covis_sharp (via ConfidenceNet)
 - SSM-derived inputs f_flicker and c_final (computed from Depth Pro diffs + confidence outputs)
+- temporal disagreement input:
+  - true r_warp (teacher, from geometry), and
+  - r_warp_proxy (predicted pose-free proxy)
 - m_covis_{t-1→t} masks, M_prev maps, and any warp inputs needed for r_warp/L_temp/L_flicker_mc
 L_temp + L_flicker_mc enforce motion-compensated temporal consistency; emphasize stability losses to suppress flicker/edge boil without smearing real motion.
 f_flicker is a derived soft cue (not a ConfidenceNet head output) and is always combined with anchor and residual gating.
@@ -475,6 +485,9 @@ Per frame:
 - Depth Pro output ρ_pro_t
 - confidence predictions ĉ_depth_t, ĉ_covis_t, b̂_covis_t, ê_u_t, c_covis_sharp_t
 - derived inputs f_flicker_t and c_final_t
+- temporal disagreement input r_temporal_t:
+  - true r_warp_t if poses+K are available
+  - otherwise r_warp_proxy_t
 
 Loop:
 - process in fixed chunk sizes with continuous state carry (no per-frame Python loops)
@@ -556,6 +569,9 @@ Data
 - [ ] Precompute Depth Pro outputs (ρ_pro)
 - [ ] Precompute confidence predictions (ĉ_depth, ĉ_covis, b̂_covis, ê_u, c_covis_sharp)
 - [ ] Compute SSM-derived inputs (f_flicker, c_final) from Depth Pro + confidence outputs
+- [ ] Produce temporal disagreement input (`r_temporal`):
+  - [ ] true r_warp branch (geometry)
+  - [ ] r_warp_proxy branch (pose-free)
 - [ ] Compute m_gt and m_covis masks
 - [ ] Precompute M_prev maps (u_prev, v_prev, vflag)
 
@@ -581,6 +597,7 @@ Training
 - [ ] Stage 1 supervised (streaming, continuous state carry)
 - [ ] Stage 2 long-sequence stability training (TartanAir v2; poses+intrinsics available)
 - [ ] Add state dropout during training to harden state recovery
+- [ ] Train with mixed temporal disagreement sources (r_warp teacher + r_warp_proxy deployment)
 
 Runtime
 - [x] streaming state carry (chunked, continuous state)

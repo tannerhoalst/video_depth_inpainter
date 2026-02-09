@@ -99,15 +99,21 @@ def _load_batch(
                 "Determinism check with --use-precomputed-ssm requires seq/ssm to exist."
             )
     elif seq.K_path is None or seq.poses_path is None:
-        raise FileNotFoundError(
-            "Determinism check requires K.npy and poses.npy when --use-precomputed-ssm is false."
-        )
+        proxy_dir = seq.confidence_dir / confidence_subdir
+        proxy_glob = f"{seq.prefix}_r_warp_proxy_*.npy"
+        has_proxy = proxy_dir.exists() and any(proxy_dir.glob(proxy_glob))
+        if not has_proxy:
+            raise FileNotFoundError(
+                "Determinism check requires either geometry (K.npy + poses.npy) or "
+                f"confidence proxy maps ({proxy_dir / proxy_glob})."
+            )
     cfg = SSMClipDatasetConfig(
         clip_len=1_000_000,
         stride=1,
         random_start=False,
         confidence_subdir=confidence_subdir,
         use_precomputed_ssm=use_precomputed_ssm,
+        recompute_f_flicker_with_runtime_covis=not bool(use_precomputed_ssm),
         include_depth_gt=False,
         include_masks=False,
         compute_r_warp=True,

@@ -6,6 +6,7 @@ Outputs (per frame t):
 - labels/{prefix}_covis_boundary_XXXXXX.npy : occlusion boundary target b*_covis
 - labels/{prefix}_covis_dist_XXXXXX.npy   : distance-to-boundary map d_covis
 - labels/{prefix}_e_u_XXXXXX.npy          : reprojection error proxy E_u
+- labels/{prefix}_r_warp_teacher_XXXXXX.npy : geometry teacher for proxy r_warp prediction
 - meta/{prefix}_sigma_rho.npy             : scalar σ_ρ used (same for all frames; saved once)
 - meta/{prefix}_u_scale.npy               : fixed scale for E_u normalization (saved once)
 
@@ -243,6 +244,84 @@ def _load_depth_pair(
     depth_pro = load_depth(depth_pro_path)
     depth_gt = load_depth(gt_depth_path)
     return depth_pro, depth_gt
+
+
+def _load_depthpro_invdepth(depth_pro_dir: Path, prefix: str, idx: int, eps: float) -> np.ndarray:
+    inv_path = depth_pro_dir / "invdepth" / f"{prefix}_invdepth_{idx:06d}.npy"
+    if inv_path.exists():
+        inv = np.load(inv_path).astype(np.float32)
+        if inv.ndim != 2:
+            raise ValueError(f"DepthPro invdepth must be 2D (H,W), got {inv.shape} at {inv_path}.")
+        return inv
+    depth_path = depth_pro_dir / f"{prefix}_depth_{idx:06d}.npy"
+    if not depth_path.exists():
+        raise FileNotFoundError(
+            f"Missing DepthPro invdepth/depth for frame {idx}: {inv_path} or {depth_path}"
+        )
+    depth = load_depth(depth_path)
+    inv = np.zeros_like(depth, dtype=np.float32)
+    valid = np.isfinite(depth) & (depth > 0.0)
+    inv[valid] = 1.0 / (depth[valid] + eps)
+    return inv
+
+
+def _sample_map_bilinear(
+    image: np.ndarray,
+    u: np.ndarray,
+    v: np.ndarray,
+    valid: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    height, width = image.shape
+    out = np.zeros_like(image, dtype=np.float32)
+    out_valid = np.zeros_like(valid, dtype=bool)
+    if not np.any(valid):
+        return out, out_valid
+
+    u_valid = u[valid]
+    v_valid = v[valid]
+    u0 = np.floor(u_valid).astype(np.int32)
+    v0 = np.floor(v_valid).astype(np.int32)
+    u1 = np.clip(u0 + 1, 0, width - 1)
+    v1 = np.clip(v0 + 1, 0, height - 1)
+
+    inside = (u0 >= 0) & (v0 >= 0) & (u0 < width) & (v0 < height)
+    if not np.any(inside):
+        return out, out_valid
+
+    indices = np.flatnonzero(valid)[inside]
+    u0 = u0[inside]
+    v0 = v0[inside]
+    u1 = u1[inside]
+    v1 = v1[inside]
+    u_valid = u_valid[inside]
+    v_valid = v_valid[inside]
+
+    du = u_valid - u0.astype(np.float32)
+    dv = v_valid - v0.astype(np.float32)
+    w00 = (1.0 - du) * (1.0 - dv)
+    w01 = (1.0 - du) * dv
+    w10 = du * (1.0 - dv)
+    w11 = du * dv
+
+    s00 = image[v0, u0]
+    s01 = image[v1, u0]
+    s10 = image[v0, u1]
+    s11 = image[v1, u1]
+
+    finite = np.isfinite(s00) & np.isfinite(s01) & np.isfinite(s10) & np.isfinite(s11)
+    if not np.any(finite):
+        return out, out_valid
+
+    indices = indices[finite]
+    out_vals = (
+        w00[finite] * s00[finite]
+        + w01[finite] * s01[finite]
+        + w10[finite] * s10[finite]
+        + w11[finite] * s11[finite]
+    )
+    out.reshape(-1)[indices] = out_vals.astype(np.float32)
+    out_valid.reshape(-1)[indices] = True
+    return out, out_valid
 
 
 def _load_m_gt(
@@ -579,24 +658,22 @@ def precompute_labels(
                 if mprev_path.exists():
                     m_prev = np.load(mprev_path).astype(np.float32)
 
-            if m_prev is not None and m_prev.ndim == 3 and m_prev.shape[-1] >= 3:
-                covis_base = m_prev[..., 2]
-            else:
-                mc_path = mcovis_dir / f"{prefix}_m_covis_prev_{idx:06d}.npy"
-                if mc_path.exists():
-                    covis_base = np.load(mc_path).astype(np.float32)
-                else:
-                    map_hint = (
-                        str(mprev_path)
-                        if mprev_path is not None
-                        else str(mcovis_dir.parent / "maps" / f"{prefix}_M_prev_{idx:06d}.npy")
-                    )
-                    raise FileNotFoundError(
-                        "Missing covisibility input. Expected one of: "
-                        f"{map_hint} or {mc_path}. "
-                        "Run geometry precompute to materialize M_prev/m_covis_prev for all frames, "
-                        "including frame 0."
-                    )
+            if m_prev is None or m_prev.ndim != 3 or m_prev.shape[-1] < 3:
+                expected_map = (
+                    str(mprev_path)
+                    if mprev_path is not None
+                    else str(mcovis_dir.parent / "maps" / f"{prefix}_M_prev_{idx:06d}.npy")
+                )
+                raise FileNotFoundError(
+                    "Missing or invalid M_prev map required for r_warp teacher labels. "
+                    f"Expected {expected_map} with shape (H,W,3)."
+                )
+            covis_base = m_prev[..., 2]
+            if covis_base.shape != depth_pro.shape:
+                raise ValueError(
+                    f"M_prev covis shape mismatch at frame {idx}: "
+                    f"got {covis_base.shape}, expected {depth_pro.shape}."
+                )
 
             c_covis, b_covis, d_covis = compute_covis_targets(
                 covis_base,
@@ -608,11 +685,37 @@ def precompute_labels(
                 eps,
             )
 
+            rho_t = _load_depthpro_invdepth(depth_pro_dir, prefix, idx, eps)
+            if rho_t.shape != depth_pro.shape:
+                raise ValueError(
+                    f"DepthPro invdepth shape mismatch at frame {idx}: "
+                    f"got {rho_t.shape}, expected {depth_pro.shape}."
+                )
+            if idx > 0:
+                rho_prev = _load_depthpro_invdepth(depth_pro_dir, prefix, idx - 1, eps)
+                if rho_prev.shape != rho_t.shape:
+                    raise ValueError(
+                        f"DepthPro invdepth shape mismatch at frame {idx - 1}: "
+                        f"got {rho_prev.shape}, expected {rho_t.shape}."
+                    )
+                u_prev = m_prev[..., 0].astype(np.float32)
+                v_prev = m_prev[..., 1].astype(np.float32)
+                vflag = m_prev[..., 2] > 0.5
+                rho_prev_warp, warp_valid = _sample_map_bilinear(rho_prev, u_prev, v_prev, vflag)
+                teacher_valid = warp_valid & np.isfinite(rho_t)
+                r_warp_teacher = np.zeros_like(rho_t, dtype=np.float32)
+                r_warp_teacher[teacher_valid] = np.abs(
+                    rho_t[teacher_valid] - rho_prev_warp[teacher_valid]
+                )
+            else:
+                r_warp_teacher = np.zeros_like(rho_t, dtype=np.float32)
+
             np.save(labels_dir / f"{prefix}_c_depth_{idx:06d}.npy", c_depth)
             np.save(labels_dir / f"{prefix}_c_covis_{idx:06d}.npy", c_covis)
             np.save(labels_dir / f"{prefix}_covis_boundary_{idx:06d}.npy", b_covis)
             np.save(labels_dir / f"{prefix}_covis_dist_{idx:06d}.npy", d_covis)
             np.save(labels_dir / f"{prefix}_e_u_{idx:06d}.npy", E_u.astype(np.float32))
+            np.save(labels_dir / f"{prefix}_r_warp_teacher_{idx:06d}.npy", r_warp_teacher)
 
             if progress is not None:
                 progress.update(1)

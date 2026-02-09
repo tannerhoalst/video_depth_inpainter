@@ -237,3 +237,86 @@ def test_compute_supervised_losses_requires_flicker_artifacts(
             cfg=cfg,
             **cast(dict[str, Any], kwargs),
         )
+
+
+def test_transition_valid_masks_flicker_and_static_terms() -> None:
+    bsz, time, height, width = 1, 2, 2, 2
+    rho_final = torch.zeros(bsz, time, height, width)
+    rho_final[:, 1] = 1.0
+    rho_pro = rho_final.clone()
+    rho_gt = rho_final.clone()
+    depth_gt = torch.ones_like(rho_final)
+    delta_rho_up = torch.zeros(bsz, time, 1, height, width)
+    rgb = torch.zeros(bsz, time, 3, height, width)
+    c_final = torch.zeros_like(rho_final)
+
+    m_prev = torch.zeros(bsz, time, 3, height, width)
+    u = (
+        torch.arange(width, dtype=torch.float32)
+        .view(1, 1, 1, width)
+        .expand(bsz, 1, height, width)
+    )
+    v = (
+        torch.arange(height, dtype=torch.float32)
+        .view(1, 1, height, 1)
+        .expand(bsz, 1, height, width)
+    )
+    m_prev[:, 1, 0] = u[:, 0]
+    m_prev[:, 1, 1] = v[:, 0]
+    m_prev[:, 1, 2] = 1.0
+
+    cfg = SSMLossConfig(
+        lambda_temp=0.0,
+        lambda_flicker=1.0,
+        lambda_anchor=0.0,
+        lambda_res_gate=0.0,
+        lambda_drift=0.0,
+        lambda_smooth=0.0,
+        lambda_edge_align=0.0,
+        lambda_edge_static=0.0,
+        lambda_static=1.0,
+        static_mask_mode="luma",
+    )
+    kwargs = dict(
+        m_gt=torch.ones_like(rho_final),
+        m_covis_prev=None,
+        m_prev=m_prev,
+        b_covis=torch.zeros_like(rho_final),
+        err_u=torch.zeros_like(rho_final),
+        u_scale=torch.tensor(1.0),
+        f_flicker=torch.zeros_like(rho_final),
+        r_warp_raw_low=torch.zeros_like(rho_final),
+        poses=None,
+        K=None,
+        cfg=cfg,
+    )
+
+    losses_unmasked = compute_supervised_losses(
+        rho_final=rho_final,
+        rho_pro=rho_pro,
+        rho_gt=rho_gt,
+        depth_gt=depth_gt,
+        delta_rho_up=delta_rho_up,
+        rgb=rgb,
+        c_final=c_final,
+        transition_valid=None,
+        **kwargs,
+    )
+    assert float(losses_unmasked["flicker_mc"].item()) > 0.5
+    assert float(losses_unmasked["static"].item()) > 0.5
+
+    transition_valid = torch.ones_like(rho_final)
+    transition_valid[:, 1] = 0.0
+    losses_masked = compute_supervised_losses(
+        rho_final=rho_final,
+        rho_pro=rho_pro,
+        rho_gt=rho_gt,
+        depth_gt=depth_gt,
+        delta_rho_up=delta_rho_up,
+        rgb=rgb,
+        c_final=c_final,
+        transition_valid=transition_valid,
+        **kwargs,
+    )
+    assert losses_masked["flicker_mc"].item() == pytest.approx(0.0, abs=1e-6)
+    assert losses_masked["static"].item() == pytest.approx(0.0, abs=1e-6)

@@ -13,10 +13,9 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple, cast
 
 import numpy as np
 import torch
-from torch.nn import functional as F
 from ssm.checkpoint_io import safe_load_checkpoint
-from ssm.config_io import load_config
 from ssm.confidence_contract import validate_c_final_floor
+from ssm.config_io import load_config
 from ssm.corruption import SSMCorruptionConfig
 from ssm.geometry import forward_warp, relative_transform
 from ssm.losses import compute_supervised_losses, loss_edge_static, loss_flicker_mc, loss_temp
@@ -34,6 +33,7 @@ from ssm.training import (
     compute_c_final_for_gating,
     resolve_conf_covis_sharp_for_gating,
 )
+from torch.nn import functional as F
 from torch.utils.data import ConcatDataset, DataLoader
 from tqdm import tqdm
 
@@ -318,6 +318,7 @@ def _make_streaming_cfg(
         covis_sharp_beta=float(args.covis_sharp_beta),
         prefer_precomputed_covis_sharp=bool(args.prefer_precomputed_covis_sharp),
         use_precomputed_ssm=args.use_precomputed_ssm,
+        recompute_f_flicker_with_runtime_covis=False,
         corruption=corruption,
         corruption_seed=args.seed,
         r_warp_lowres_factor=low_res_factor,
@@ -972,7 +973,9 @@ def _evaluate_temporal_stability_mc(
     if total_mae_den > 0.0:
         metrics["mae_rho"] = float(total_mae_num / max(total_mae_den, 1e-8))
     if total_depthpro_mae_den > 0.0:
-        metrics["depthpro_mae_rho"] = float(total_depthpro_mae_num / max(total_depthpro_mae_den, 1e-8))
+        metrics["depthpro_mae_rho"] = float(
+            total_depthpro_mae_num / max(total_depthpro_mae_den, 1e-8)
+        )
     if "mae_rho" in metrics and "depthpro_mae_rho" in metrics:
         metrics["mae_rho_delta_vs_depthpro"] = (
             float(metrics["mae_rho"]) - float(metrics["depthpro_mae_rho"])
@@ -1028,27 +1031,25 @@ def _resolve_c_final_floor(
     max_clamp_fraction: float,
 ) -> Tuple[float, Dict[str, float]]:
     floor = validate_c_final_floor(requested_floor)
-    stats = _collect_cfinal_stats(conf_depth, conf_covis_sharp, floor=floor)
-    if floor <= 0.0:
-        return 0.0, stats
-
     clamp_threshold = float(max_clamp_fraction)
     if clamp_threshold < 0.0 or clamp_threshold > 1.0:
         raise ValueError(
             f"c_final_floor_max_clamp_fraction must be in [0,1], got {clamp_threshold}."
         )
-    floor_frac = float(stats["c_final_floor_fraction"])
-    if floor_frac <= clamp_threshold:
-        return floor, stats
+    stats = _collect_cfinal_stats(conf_depth, conf_covis_sharp, floor=floor)
+    if floor <= 0.0:
+        return 0.0, stats
 
-    c_pre = compute_c_final_for_gating(conf_depth, conf_covis_sharp, floor=0.0)
-    flat_pre = c_pre.detach().reshape(-1).float()
-    relaxed_floor = _quantiles_linear_safe(flat_pre, (clamp_threshold,))[0]
-    if not np.isfinite(relaxed_floor):
-        relaxed_floor = 0.0
-    relaxed_floor = max(0.0, min(floor, float(relaxed_floor)))
-    relaxed_stats = _collect_cfinal_stats(conf_depth, conf_covis_sharp, floor=relaxed_floor)
-    return relaxed_floor, relaxed_stats
+    floor_frac = float(stats["c_final_floor_fraction"])
+    if floor_frac > clamp_threshold:
+        raise ValueError(
+            "Configured c_final_floor over-clamps preview confidence mass. "
+            f"requested={floor:.4f}, "
+            f"max_clamp_fraction={clamp_threshold:.2f}, "
+            f"observed_floor_fraction={floor_frac:.4f}. "
+            "Reduce c_final_floor or increase c_final_floor_max_clamp_fraction explicitly."
+        )
+    return floor, stats
 
 
 def _depth_to_rho(depth_gt: torch.Tensor) -> torch.Tensor:
@@ -1099,6 +1100,94 @@ def _scene_cut_boundaries_for_batch(
         luma_threshold=luma_threshold,
         base_frame_idx=start_idx,
     )
+
+
+def _build_streaming_chunk_plan(
+    *,
+    start_idx: int,
+    time: int,
+    chunk_len: int,
+    runtime_cfg: SSMRuntimeConfig,
+    state_decay_interval: int,
+    state_reset_interval: int,
+    scene_cut_boundaries: Sequence[int],
+) -> List[Tuple[int, int, bool, bool, bool, bool]]:
+    plan: List[Tuple[int, int, bool, bool, bool, bool]] = []
+    scene_cut_ptr = 0
+    start = 0
+    while start < time:
+        global_start = start_idx + start
+        global_end = min(start_idx + time, global_start + chunk_len)
+        global_end = next_boundary(global_start, global_end, state_decay_interval)
+        global_end = next_boundary(global_start, global_end, state_reset_interval)
+        global_end = next_boundary(global_start, global_end, int(runtime_cfg.keyframe_interval))
+        while (
+            scene_cut_ptr < len(scene_cut_boundaries)
+            and scene_cut_boundaries[scene_cut_ptr] <= global_start
+        ):
+            scene_cut_ptr += 1
+        if scene_cut_ptr < len(scene_cut_boundaries):
+            cut_boundary = int(scene_cut_boundaries[scene_cut_ptr])
+            if cut_boundary < global_end:
+                global_end = cut_boundary
+        end = global_end - start_idx
+        hit_reset = state_reset_interval > 0 and global_end % state_reset_interval == 0
+        hit_scene_cut = (
+            scene_cut_ptr < len(scene_cut_boundaries)
+            and global_end == scene_cut_boundaries[scene_cut_ptr]
+        )
+        hit_keyframe = (
+            runtime_cfg.state_reset_on_keyframe
+            and runtime_cfg.keyframe_interval > 0
+            and global_end % runtime_cfg.keyframe_interval == 0
+        )
+        hit_decay = state_decay_interval > 0 and global_end % state_decay_interval == 0
+        plan.append((start, end, hit_reset, hit_scene_cut, hit_keyframe, hit_decay))
+        if hit_scene_cut:
+            scene_cut_ptr += 1
+        start = end
+    return plan
+
+
+def _invalid_transition_indices_for_plan(
+    plan: Sequence[Tuple[int, int, bool, bool, bool, bool]],
+    *,
+    time: int,
+) -> List[int]:
+    invalid: List[int] = []
+    for _, end, hit_reset, hit_scene_cut, hit_keyframe, _ in plan:
+        if end < time and (hit_reset or hit_scene_cut or hit_keyframe):
+            invalid.append(int(end))
+    return sorted(set(invalid))
+
+
+def _plan_ends_with_state_reset(
+    plan: Sequence[Tuple[int, int, bool, bool, bool, bool]],
+    *,
+    time: int,
+) -> bool:
+    if not plan:
+        return False
+    _, end, hit_reset, hit_scene_cut, hit_keyframe, _ = plan[-1]
+    return int(end) >= int(time) and bool(hit_reset or hit_scene_cut or hit_keyframe)
+
+
+def _build_transition_valid_mask(
+    rho_pro: torch.Tensor,
+    *,
+    invalid_transition_indices: Sequence[int],
+) -> Optional[torch.Tensor]:
+    if not invalid_transition_indices:
+        return None
+    rho_bt = _as_bt_hw(rho_pro, name="rho_pro")
+    if rho_bt is None:
+        return None
+    mask = torch.ones_like(rho_bt, dtype=rho_bt.dtype)
+    time = int(rho_bt.shape[1])
+    for idx in sorted(set(int(i) for i in invalid_transition_indices)):
+        if 0 < idx < time:
+            mask[:, idx] = 0.0
+    return mask
 
 
 def _pair_from_prev_curr(prev: torch.Tensor, curr: torch.Tensor) -> torch.Tensor:
@@ -1276,34 +1365,28 @@ def _forward_streaming_train_chunks(
     state_reset_interval: int,
     detach_state_between_chunks: bool,
     autocast_ctx,
+    chunk_plan: Optional[Sequence[Tuple[int, int, bool, bool, bool, bool]]] = None,
 ) -> Tuple[List[torch.Tensor], List[torch.Tensor], Any]:
     rho_chunks: List[torch.Tensor] = []
     delta_chunks: List[torch.Tensor] = []
     time = int(batch["rho_pro"].shape[1])
-    scene_cut_boundaries = _scene_cut_boundaries_for_batch(
-        batch,
-        start_idx=start_idx,
-        rho_threshold=float(runtime_cfg.scene_cut_rho_threshold),
-        luma_threshold=float(runtime_cfg.scene_cut_luma_threshold),
-    )
-    scene_cut_ptr = 0
-    start = 0
-    while start < time:
-        global_start = start_idx + start
-        global_end = min(start_idx + time, global_start + chunk_len)
-        global_end = next_boundary(global_start, global_end, state_decay_interval)
-        global_end = next_boundary(global_start, global_end, state_reset_interval)
-        global_end = next_boundary(global_start, global_end, int(runtime_cfg.keyframe_interval))
-        while (
-            scene_cut_ptr < len(scene_cut_boundaries)
-            and scene_cut_boundaries[scene_cut_ptr] <= global_start
-        ):
-            scene_cut_ptr += 1
-        if scene_cut_ptr < len(scene_cut_boundaries):
-            cut_boundary = int(scene_cut_boundaries[scene_cut_ptr])
-            if cut_boundary < global_end:
-                global_end = cut_boundary
-        end = global_end - start_idx
+    if chunk_plan is None:
+        scene_cut_boundaries = _scene_cut_boundaries_for_batch(
+            batch,
+            start_idx=start_idx,
+            rho_threshold=float(runtime_cfg.scene_cut_rho_threshold),
+            luma_threshold=float(runtime_cfg.scene_cut_luma_threshold),
+        )
+        chunk_plan = _build_streaming_chunk_plan(
+            start_idx=start_idx,
+            time=time,
+            chunk_len=chunk_len,
+            runtime_cfg=runtime_cfg,
+            state_decay_interval=state_decay_interval,
+            state_reset_interval=state_reset_interval,
+            scene_cut_boundaries=scene_cut_boundaries,
+        )
+    for start, end, hit_reset, hit_scene_cut, hit_keyframe, hit_decay in chunk_plan:
         chunk = _slice_batch_time(batch, start, end)
         with autocast_ctx:
             inputs = build_inputs_from_batch(chunk)
@@ -1332,18 +1415,6 @@ def _forward_streaming_train_chunks(
                 )
             rho_chunks.append(rho_chunk)
             delta_chunks.append(out.delta_rho_up)
-
-        hit_reset = state_reset_interval > 0 and global_end % state_reset_interval == 0
-        hit_scene_cut = (
-            scene_cut_ptr < len(scene_cut_boundaries)
-            and global_end == scene_cut_boundaries[scene_cut_ptr]
-        )
-        hit_keyframe = (
-            runtime_cfg.state_reset_on_keyframe
-            and runtime_cfg.keyframe_interval > 0
-            and global_end % runtime_cfg.keyframe_interval == 0
-        )
-        hit_decay = state_decay_interval > 0 and global_end % state_decay_interval == 0
         should_detach = (
             detach_state_between_chunks or hit_reset or hit_keyframe or hit_scene_cut or hit_decay
         )
@@ -1351,11 +1422,8 @@ def _forward_streaming_train_chunks(
             state = _detach_state(state)
         if hit_reset or hit_keyframe or hit_scene_cut:
             state = None
-            if hit_scene_cut:
-                scene_cut_ptr += 1
         elif hit_decay:
             decay_streaming_state(state, state_decay)
-        start = end
 
     return rho_chunks, delta_chunks, state
 
@@ -1460,6 +1528,8 @@ def main() -> None:
         loss_cfg: SSMLossConfig,
         prev_ctx: Optional[Dict[str, torch.Tensor]] = None,
         rho_gt: Optional[torch.Tensor] = None,
+        transition_valid: Optional[torch.Tensor] = None,
+        allow_prev_ctx_boundary: bool = True,
     ):
         conf_depth = batch["conf_depth"]
         conf_covis_sharp = resolve_conf_covis_sharp_for_gating(batch)
@@ -1491,6 +1561,7 @@ def main() -> None:
             poses=batch.get("poses"),
             K=batch.get("K"),
             cfg=loss_cfg,
+            transition_valid=transition_valid,
         )
 
         losses = _apply_boundary_temporal_losses(
@@ -1499,7 +1570,7 @@ def main() -> None:
             rho_gt=rho_gt,
             batch=batch,
             loss_cfg=loss_cfg,
-            prev_ctx=prev_ctx,
+            prev_ctx=prev_ctx if allow_prev_ctx_boundary else None,
         )
         return losses
 
@@ -1569,20 +1640,12 @@ def main() -> None:
 
     preview_sample = _add_batch_dim(datasets[0][0])
     requested_floor = float(model_cfg.c_final_floor)
-    resolved_floor, c_stats = _resolve_c_final_floor(
+    _, c_stats = _resolve_c_final_floor(
         preview_sample["conf_depth"],
         resolve_conf_covis_sharp_for_gating(preview_sample),
         requested_floor=requested_floor,
         max_clamp_fraction=float(args.c_final_floor_max_clamp_fraction),
     )
-    if resolved_floor + 1e-8 < requested_floor:
-        raise ValueError(
-            "Configured c_final_floor over-clamps preview confidence mass. "
-            f"requested={requested_floor:.4f}, "
-            f"max_clamp_fraction={float(args.c_final_floor_max_clamp_fraction):.2f}, "
-            f"observed_floor_fraction={c_stats['c_final_floor_fraction']:.4f}. "
-            "Reduce c_final_floor or increase c_final_floor_max_clamp_fraction explicitly."
-        )
     print("Initial c_final stats: " + ", ".join(f"{k}={v:.4f}" for k, v in c_stats.items()))
 
     args.save_dir.mkdir(parents=True, exist_ok=True)
@@ -1627,10 +1690,31 @@ def main() -> None:
         model.train()
         optimizer.zero_grad(set_to_none=True)
         state = _maybe_state_dropout(state, args.state_dropout_prob)
+        allow_prev_ctx_boundary = state is not None
         batch = _move_batch_to_device(batch, device)
         time = int(batch["rho_pro"].shape[1])
         start_idx = int(batch["index_start"].view(-1)[0].item())
         chunk_len = int(args.chunk_len) if args.chunk_len and args.chunk_len > 0 else time
+        scene_cut_boundaries = _scene_cut_boundaries_for_batch(
+            batch,
+            start_idx=start_idx,
+            rho_threshold=float(train_runtime_cfg.scene_cut_rho_threshold),
+            luma_threshold=float(train_runtime_cfg.scene_cut_luma_threshold),
+        )
+        chunk_plan = _build_streaming_chunk_plan(
+            start_idx=start_idx,
+            time=time,
+            chunk_len=chunk_len,
+            runtime_cfg=train_runtime_cfg,
+            state_decay_interval=int(args.state_decay_interval),
+            state_reset_interval=int(args.state_reset_interval),
+            scene_cut_boundaries=scene_cut_boundaries,
+        )
+        invalid_transition_indices = _invalid_transition_indices_for_plan(chunk_plan, time=time)
+        transition_valid = _build_transition_valid_mask(
+            batch["rho_pro"],
+            invalid_transition_indices=invalid_transition_indices,
+        )
         rho_chunks, delta_chunks, state = _forward_streaming_train_chunks(
             model=model,
             batch=batch,
@@ -1643,6 +1727,7 @@ def main() -> None:
             state_reset_interval=int(args.state_reset_interval),
             detach_state_between_chunks=bool(args.detach_state_between_chunks),
             autocast_ctx=autocast_ctx,
+            chunk_plan=chunk_plan,
         )
 
         rho_final = torch.cat(rho_chunks, dim=1)
@@ -1656,6 +1741,8 @@ def main() -> None:
                 loss_cfg=loss_cfg,
                 prev_ctx=prev_ctx,
                 rho_gt=rho_gt,
+                transition_valid=transition_valid,
+                allow_prev_ctx_boundary=allow_prev_ctx_boundary,
             )
             total = losses["total"]
         if scaler is not None and use_amp and amp_dtype == torch.float16:
@@ -1673,6 +1760,8 @@ def main() -> None:
             rho_gt=rho_gt,
             batch=batch,
         )
+        if _plan_ends_with_state_reset(chunk_plan, time=time):
+            next_ctx = None
         state = _detach_state(state)
         return {k: v.detach() for k, v in losses.items()}, state, next_ctx
 
@@ -1840,7 +1929,11 @@ def main() -> None:
                 f"New best checkpoint at epoch {best_metric_epoch}: "
                 f"{best_metric_name}={best_metric_value:.6f} ({best_ckpt_path})"
             )
-        elif metric_val is not None and metric_val < best_metric_value and not checkpoint_guardrails_ok:
+        elif (
+            metric_val is not None
+            and metric_val < best_metric_value
+            and not checkpoint_guardrails_ok
+        ):
             blocked_by: List[str] = []
             if not mae_guardrail_ok:
                 blocked_by.append(

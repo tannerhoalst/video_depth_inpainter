@@ -97,9 +97,21 @@ def _parse_manifest(path: Path) -> List[SequenceSpec]:
                 )
             return Path(raw.strip())
 
+        def _optional_path(key: str) -> Optional[Path]:
+            raw = entry.get(key)
+            if not isinstance(raw, str) or not raw.strip():
+                return None
+            return Path(raw.strip())
+
         rgb_dir = _required_path("rgb_dir")
         depthpro_dir = _required_path("depthpro_dir")
-        confidence_dir = _required_path("confidence_dir")
+        confidence_dir = _optional_path("confidence_dir")
+        if confidence_dir is None:
+            labels_dir = _optional_path("labels_dir")
+            if labels_dir is not None:
+                confidence_dir = labels_dir.parent
+            else:
+                confidence_dir = rgb_dir.parent / "confidence"
         prefix = str(entry["prefix"]).strip()
         specs.append(
             SequenceSpec(
@@ -136,6 +148,7 @@ def _save_outputs(
         "b_covis": out_dir / f"{prefix}_b_covis_{frame_idx:06d}.npy",
         "c_covis_sharp": out_dir / f"{prefix}_c_covis_sharp_{frame_idx:06d}.npy",
         "e_u": out_dir / f"{prefix}_e_u_{frame_idx:06d}.npy",
+        "r_warp_proxy": out_dir / f"{prefix}_r_warp_proxy_{frame_idx:06d}.npy",
     }
     for key, path in paths.items():
         value = outputs[key].float().detach().cpu().numpy().astype(np.float32)
@@ -239,16 +252,27 @@ def _process_sequence(
             with autocast_ctx:
                 out = model(feats)
         out = apply_calibration(out, calib)
+        if "r_warp_proxy" not in out:
+            raise KeyError(
+                "ConfidenceNet checkpoint is missing r_warp_proxy output. "
+                "Retrain ConfidenceNet with the proxy head before running prediction precompute."
+            )
         for b, frame_idx in enumerate(pending_ids):
             c_covis = out["c_covis"][b, 0]
             b_covis = out["b_covis"][b, 0]
             c_covis_sharp = compute_c_covis_sharp(c_covis, b_covis, beta=args.covis_sharp_beta)
+            log_proxy = torch.clamp(out["r_warp_proxy"][b, 0], min=-20.0, max=20.0)
+            r_warp_proxy = torch.clamp(
+                torch.exp(log_proxy) - args.proxy_log_eps,
+                min=0.0,
+            )
             outputs = {
                 "c_depth": out["c_depth"][b, 0],
                 "c_covis": c_covis,
                 "b_covis": b_covis,
                 "c_covis_sharp": c_covis_sharp,
                 "e_u": out["e_u"][b, 0],
+                "r_warp_proxy": r_warp_proxy,
             }
             _save_outputs(
                 out_dir,
@@ -318,6 +342,12 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--batch-size", type=int, default=1)
     p.add_argument("--max-frames", type=int, default=0)
     p.add_argument("--eu-log-eps", type=float, default=1e-3)
+    p.add_argument(
+        "--proxy-log-eps",
+        type=float,
+        default=1e-4,
+        help="Epsilon for converting log proxy output to linear proxy value.",
+    )
     p.add_argument("--covis-sharp-beta", type=float, default=0.5)
     return p.parse_args()
 
@@ -350,7 +380,13 @@ def main() -> None:
         ckpt = torch.load(args.ckpt, map_location="cpu")
     conf_cfg = ckpt.get("config", ConfidenceNetConfig())
     model = ConfidenceNet(conf_cfg).to(device)
-    model.load_state_dict(ckpt["model"], strict=True)
+    load_result = model.load_state_dict(ckpt["model"], strict=False)
+    if load_result.missing_keys or load_result.unexpected_keys:
+        raise RuntimeError(
+            "Confidence checkpoint/model mismatch: "
+            f"missing={load_result.missing_keys[:8]}, "
+            f"unexpected={load_result.unexpected_keys[:8]}"
+        )
     model.eval()
 
     calib_raw = str(args.calibration).strip() if args.calibration is not None else ""

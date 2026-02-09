@@ -346,6 +346,7 @@ def _load_chunk(
     conf_covis_sharp = []
     b_covis = []
     err_u = []
+    r_warp_proxy = []
     rgb = []
     depth_gt = []
     m_gt = []
@@ -361,11 +362,13 @@ def _load_chunk(
             conf_covis_sharp_i,
             b_covis_i,
             err_u_i,
+            r_warp_proxy_i,
         ) = dataset._load_confidence_bundle(frame_idx)
         conf_depth.append(conf_depth_i)
         conf_covis_sharp.append(conf_covis_sharp_i)
         b_covis.append(b_covis_i)
         err_u.append(err_u_i)
+        r_warp_proxy.append(r_warp_proxy_i)
 
         if dataset.cfg.include_rgb:
             rgb.append(dataset._load_rgb(frame_idx))
@@ -394,6 +397,7 @@ def _load_chunk(
         ids_ctx,
         rho_pro_t,
         conf_covis_sharp_t,
+        r_warp_proxy,
         r_warp_feat,
         r_warp_raw,
     )
@@ -850,6 +854,7 @@ def _evaluate_sequence_streaming(
         covis_sharp_beta=float(args.covis_sharp_beta),
         prefer_precomputed_covis_sharp=bool(args.prefer_precomputed_covis_sharp),
         use_precomputed_ssm=args.use_precomputed_ssm,
+        recompute_f_flicker_with_runtime_covis=not bool(args.use_precomputed_ssm),
         include_depth_gt=True,
         include_masks=True,
         compute_r_warp=compute_r_warp,
@@ -1121,6 +1126,7 @@ def _evaluate_sequence(
         covis_sharp_beta=float(args.covis_sharp_beta),
         prefer_precomputed_covis_sharp=bool(args.prefer_precomputed_covis_sharp),
         use_precomputed_ssm=args.use_precomputed_ssm,
+        recompute_f_flicker_with_runtime_covis=not bool(args.use_precomputed_ssm),
         include_depth_gt=True,
         include_masks=True,
         compute_r_warp=compute_r_warp,

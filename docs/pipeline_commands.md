@@ -125,7 +125,7 @@ source .venv/bin/activate
 # Set u_scale_path to the u_scale.json from the compute_u_scale step (no manual copy).
 # DepthPro uses fixed intrinsics (f=320, cx=cy=320 at 640x640) and emits g_invdepth.
 # Geometry writes geometry/maps (M_prev) and geometry/masks (m_covis_prev).
-# Labels include covis_boundary + covis_dist.
+# Labels include covis_boundary + covis_dist + r_warp_teacher.
 # eu_clip_pct clamps E_u label outliers per sequence (see config).
 python scripts/confidence/precompute_confidence_geometry_labels_corpus.py \
   --config configs/confidence/precompute_geometry.yaml
@@ -166,6 +166,7 @@ Train (TartanAir v2, full dataset):
 source .venv/bin/activate
 
 # Edit reports/confidence_sweep/best/train.json to tune loss terms (lambda_boundary, w_pos, lambda_bnd, sigma_bnd).
+# Keep lambda_proxy enabled (r_warp_proxy supervision from labels/*_r_warp_teacher_XXXXXX.npy).
 python scripts/confidence/train_confidence_net.py \
   --config reports/confidence_sweep/best/train.json
 ```
@@ -263,7 +264,8 @@ Precompute ConfidenceNet predictions (SSM inputs):
 ```shell
 source .venv/bin/activate
 
-# Writes confidence/pred for train/val/test confidence manifests (includes b_covis + c_covis_sharp).
+# Writes confidence/pred for train/val/test confidence manifests
+# (includes b_covis + c_covis_sharp + r_warp_proxy).
 # Edit configs/confidence/precompute_confidence_predictions_splits.yaml for ckpt/calibration/gpu/manifests.
 python scripts/confidence/precompute_confidence_predictions_splits.py \
   --config configs/confidence/precompute_confidence_predictions_splits.yaml
@@ -276,7 +278,8 @@ source .venv/bin/activate
 # TartanAir v2 only (no Hypersim branches).
 # Reuse the prepared TartanAir v2 data from the ConfidenceNet section.
 # Use the same splits you generated for ConfidenceNet.
-# This step validates that confidence/pred is already present.
+# This step validates that confidence/pred is already present
+# (including mono_r_warp_proxy_XXXXXX.npy).
 # Edit configs/ssm/build_joint_manifest.yaml for roots/splits/out path.
 python scripts/ssm/build_joint_ssm_manifest.py \
   --config configs/ssm/build_joint_manifest.yaml
@@ -286,7 +289,10 @@ Precompute SSM inputs (corpus-level, required for streaming training):
 ```shell
 source .venv/bin/activate
 
-# Writes to <seq>/ssm/ (r_warp, f_flicker); consumed by streaming SSM training (use_precomputed_ssm=true).
+# Writes to <seq>/ssm/ (r_warp_raw, r_warp, f_flicker); consumed by streaming SSM training (use_precomputed_ssm=true).
+# r_warp source policy:
+#   - if K.npy + poses.npy exist: geometry teacher r_warp_raw
+#   - otherwise: confidence/pred mono_r_warp_proxy_XXXXXX.npy
 # Edit configs/ssm/precompute.yaml for root and precompute flags.
 # confidence_subdir should be "pred" to consume ConfidenceNet predictions.
 python scripts/ssm/precompute_ssm_corpus.py \

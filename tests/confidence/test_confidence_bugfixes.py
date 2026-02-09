@@ -457,7 +457,7 @@ def test_precompute_labels_requires_frame0_covisibility_artifact(tmp_path: Path)
     np.save(depth_pro_dir / "mono_depth_000000.npy", np.ones((4, 4), dtype=np.float32))
     np.save(gt_depth_dir / "000000.npy", np.ones((4, 4), dtype=np.float32))
 
-    with pytest.raises(FileNotFoundError, match="Missing covisibility input"):
+    with pytest.raises(FileNotFoundError, match="M_prev map required for r_warp teacher labels"):
         module.precompute_labels(
             rgb_dir=rgb_dir,
             depth_pro_dir=depth_pro_dir,
@@ -696,6 +696,10 @@ def test_manifest_entry_uses_baseline_file_value(tmp_path: Path) -> None:
     np.save(
         seq / "confidence" / "labels" / "mono_e_u_000000.npy",
         np.ones((2, 2), dtype=np.float32),
+    )
+    np.save(
+        seq / "confidence" / "labels" / "mono_r_warp_teacher_000000.npy",
+        np.zeros((2, 2), dtype=np.float32),
     )
     np.save(seq / "confidence" / "meta" / "mono_sigma_rho.npy", np.array([0.1], dtype=np.float32))
     np.save(seq / "confidence" / "meta" / "mono_u_scale.npy", np.array([1.0], dtype=np.float32))
@@ -1105,6 +1109,7 @@ def test_precompute_predictions_splits_allows_disabled_calibration() -> None:
     args.batch_size = 1
     args.max_frames = 0
     args.eu_log_eps = 1e-3
+    args.proxy_log_eps = 1e-4
     args.covis_sharp_beta = 0.5
 
     cmd = module._build_command(Path("manifest.json"), Path("runner.py"), args)  # noqa: SLF001
@@ -1126,6 +1131,7 @@ def test_precompute_predictions_splits_default_manifest_template_is_confidence(
     )
     args = module.parse_args()  # noqa: SLF001
     assert args.manifest_template == "manifests/confidence/tartanairv2_{split}.json"
+    assert args.covis_sharp_beta == pytest.approx(0.2)
 
 
 def test_build_confidence_manifest_rejects_split_overlap(tmp_path: Path) -> None:

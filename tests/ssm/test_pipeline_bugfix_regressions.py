@@ -103,7 +103,30 @@ def test_train_defaults_include_checkpoint_regression_guardrails() -> None:
     assert _TRAIN_SCRIPT._DEFAULTS["checkpoint_max_drift_regression"] == pytest.approx(0.10)  # noqa: SLF001
 
 
-def test_confidence_precompute_manifest_requires_confidence_dir(tmp_path: Path) -> None:
+def test_train_streaming_cfg_disables_runtime_f_flicker_recompute() -> None:
+    args = SimpleNamespace(
+        confidence_subdir="pred",
+        confidence_prefix="mono",
+        covis_sharp_beta=0.5,
+        prefer_precomputed_covis_sharp=False,
+        use_precomputed_ssm=True,
+        seed=7,
+        r_warp_downsample="bilinear",
+        r_warp_percentile=0.9,
+        r_warp_multiscale_pool="max_pool",
+    )
+    cfg = _TRAIN_SCRIPT._make_streaming_cfg(  # noqa: SLF001
+        args,
+        window_len=16,
+        corruption=None,
+        low_res_factor=4,
+    )
+    assert cfg.recompute_f_flicker_with_runtime_covis is False
+
+
+def test_confidence_precompute_manifest_infers_confidence_dir_from_rgb_parent(
+    tmp_path: Path,
+) -> None:
     manifest = tmp_path / "confidence_manifest.json"
     manifest.write_text(
         json.dumps(
@@ -120,8 +143,9 @@ def test_confidence_precompute_manifest_requires_confidence_dir(tmp_path: Path) 
             }
         )
     )
-    with pytest.raises(ValueError, match="confidence_dir"):
-        _CONF_PRECOMP_SCRIPT._parse_manifest(manifest)  # noqa: SLF001
+    specs = _CONF_PRECOMP_SCRIPT._parse_manifest(manifest)  # noqa: SLF001
+    assert len(specs) == 1
+    assert specs[0].confidence_dir == Path("/tmp/seq0/confidence")
 
 
 def test_confidence_precompute_manifest_uses_explicit_confidence_dir(tmp_path: Path) -> None:
@@ -393,7 +417,7 @@ def test_model_pack_inputs_requires_positive_u_scale() -> None:
 
 
 def test_determinism_loader_requires_geometry_when_not_precomputed(tmp_path: Path) -> None:
-    with pytest.raises(FileNotFoundError, match="requires K.npy and poses.npy"):
+    with pytest.raises(FileNotFoundError, match="requires either geometry"):
         _DETERMINISM_SCRIPT._load_batch(  # noqa: SLF001
             seq_dir=tmp_path,
             confidence_subdir="pred",
@@ -461,6 +485,48 @@ def test_determinism_loader_enforces_temporal_feature_config(
     cfg = captured["cfg"]
     assert getattr(cfg, "compute_r_warp") is True
     assert getattr(cfg, "compute_f_flicker") is True
+    assert getattr(cfg, "recompute_f_flicker_with_runtime_covis") is True
+
+
+def test_determinism_loader_disables_runtime_f_flicker_recompute_in_precomputed_mode(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    (tmp_path / "ssm").mkdir(parents=True, exist_ok=True)
+    captured: dict[str, object] = {}
+
+    class _DummyDataset:
+        def __init__(self, _seq, cfg) -> None:
+            captured["cfg"] = cfg
+
+        def __getitem__(self, _idx: int) -> dict[str, torch.Tensor]:
+            zeros = torch.zeros((2, 4, 4), dtype=torch.float32)
+            return {
+                "rho_pro": zeros,
+                "conf_depth": zeros,
+                "conf_covis_sharp": zeros,
+                "err_u": zeros,
+                "f_flicker": zeros,
+                "r_warp_feat": zeros,
+                "r_warp_feat_low": zeros,
+                "r_warp_raw": zeros,
+                "r_warp_raw_low": zeros,
+                "u_scale": torch.tensor(1.0, dtype=torch.float32),
+            }
+
+    monkeypatch.setattr(_DETERMINISM_SCRIPT, "SSMClipDataset", _DummyDataset)
+    _ = _DETERMINISM_SCRIPT._load_batch(  # noqa: SLF001
+        seq_dir=tmp_path,
+        confidence_subdir="pred",
+        use_precomputed_ssm=True,
+        r_warp_downsample="bilinear",
+        r_warp_percentile=0.9,
+        r_warp_multiscale_pool="max_pool",
+        device=torch.device("cpu"),
+        low_res_factor=4,
+    )
+    cfg = captured["cfg"]
+    assert getattr(cfg, "recompute_f_flicker_with_runtime_covis") is False
 
 
 def test_benchmark_sequence_contract_requires_r_warp_sources() -> None:
@@ -471,16 +537,18 @@ def test_benchmark_sequence_contract_requires_r_warp_sources() -> None:
         confidence_dir=Path("/tmp/conf"),
         prefix="mono",
     )
-    with pytest.raises(SystemExit, match="missing required field 'K_path'"):
+    with pytest.raises(SystemExit, match="requires either geometry"):
         _BENCHMARK_SCRIPT._validate_sequence_contract(  # noqa: SLF001
             seq,
             use_precomputed_ssm=False,
+            confidence_subdir="pred",
             require_quality_targets=False,
         )
     with pytest.raises(SystemExit, match="missing required field 'ssm_dir'"):
         _BENCHMARK_SCRIPT._validate_sequence_contract(  # noqa: SLF001
             seq,
             use_precomputed_ssm=True,
+            confidence_subdir="pred",
             require_quality_targets=False,
         )
 
@@ -503,6 +571,7 @@ def test_benchmark_sequence_contract_requires_quality_artifacts(tmp_path: Path) 
         _BENCHMARK_SCRIPT._validate_sequence_contract(  # noqa: SLF001
             seq,
             use_precomputed_ssm=False,
+            confidence_subdir="pred",
             require_quality_targets=True,
         )
 
@@ -629,6 +698,41 @@ def test_train_streaming_chunks_reset_state_on_scene_cut_threshold() -> None:
     rho_out = torch.cat(rho_chunks, dim=1)
     expected = torch.tensor([1.0, 2.0, 1.0, 2.0]).view(1, 4, 1, 1).expand_as(rho_out)
     torch.testing.assert_close(rho_out, expected, rtol=0.0, atol=0.0)
+
+
+def test_train_streaming_chunk_plan_marks_temporal_boundaries() -> None:
+    runtime_cfg = SSMRuntimeConfig(
+        keyframe_interval=0,
+        state_reset_on_keyframe=False,
+        scene_cut_rho_threshold=0.0,
+        scene_cut_luma_threshold=0.0,
+    )
+    plan = _TRAIN_SCRIPT._build_streaming_chunk_plan(  # noqa: SLF001
+        start_idx=0,
+        time=4,
+        chunk_len=4,
+        runtime_cfg=runtime_cfg,
+        state_decay_interval=0,
+        state_reset_interval=0,
+        scene_cut_boundaries=[2],
+    )
+    invalid = _TRAIN_SCRIPT._invalid_transition_indices_for_plan(  # noqa: SLF001
+        plan,
+        time=4,
+    )
+    assert invalid == [2]
+    assert _TRAIN_SCRIPT._plan_ends_with_state_reset(plan, time=4) is False  # noqa: SLF001
+
+    reset_plan = _TRAIN_SCRIPT._build_streaming_chunk_plan(  # noqa: SLF001
+        start_idx=0,
+        time=4,
+        chunk_len=4,
+        runtime_cfg=runtime_cfg,
+        state_decay_interval=0,
+        state_reset_interval=4,
+        scene_cut_boundaries=[],
+    )
+    assert _TRAIN_SCRIPT._plan_ends_with_state_reset(reset_plan, time=4) is True  # noqa: SLF001
 
 
 def test_train_boundary_temporal_losses_cover_window_edges() -> None:
@@ -959,9 +1063,22 @@ def test_train_restore_checkpoint_rejects_param_mismatch(tmp_path: Path) -> None
         )
 
 
-def test_train_relaxes_c_final_floor_when_floor_clamps_too_much() -> None:
+def test_train_rejects_c_final_floor_when_floor_clamps_too_much() -> None:
     conf_depth = torch.full((1, 2, 4, 4), 0.1)
     conf_covis_sharp = torch.full((1, 2, 4, 4), 0.1)
+
+    with pytest.raises(ValueError, match="over-clamps preview confidence mass"):
+        _ = _TRAIN_SCRIPT._resolve_c_final_floor(  # noqa: SLF001
+            conf_depth,
+            conf_covis_sharp,
+            requested_floor=0.3,
+            max_clamp_fraction=0.5,
+        )
+
+
+def test_train_accepts_c_final_floor_when_within_clamp_budget() -> None:
+    conf_depth = torch.full((1, 2, 4, 4), 0.8)
+    conf_covis_sharp = torch.full((1, 2, 4, 4), 0.8)
 
     resolved_floor, stats = _TRAIN_SCRIPT._resolve_c_final_floor(  # noqa: SLF001
         conf_depth,
@@ -970,7 +1087,7 @@ def test_train_relaxes_c_final_floor_when_floor_clamps_too_much() -> None:
         max_clamp_fraction=0.5,
     )
 
-    assert resolved_floor < 0.3
+    assert resolved_floor == pytest.approx(0.3)
     assert stats["c_final_floor_fraction"] <= 0.5 + 1e-6
 
 

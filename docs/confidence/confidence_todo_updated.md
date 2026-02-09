@@ -7,6 +7,7 @@ Outputs:
 - ĉ_covis(x,t) in [0,1]: is this pixel covisible / warpable over time (not occluded / not out-of-FOV)
 - b̂_covis(x,t) in [0,1]: occlusion boundary probability (used to sharpen ĉ_covis)
 - ê_u(x,t) >= 0: expected reprojection error in pixels (aux regression, improves calibration)
+- r̂_warp_proxy(x,t) >= 0: pose-free proxy for warp disagreement (for SSM deployment without poses)
 
 Runtime usage:
 - Default gating uses sharpened covis:
@@ -19,6 +20,7 @@ Notes:
 - Auxiliary reprojection regression (ê_u) is the primary geometry-violation severity signal for SSM gating.
 - Tie sigma_rho to pixel density (δu_tol and focal length) so confidence tracks the display and sensor scale.
 - Pipeline mode is offline-only: this model uses future context (t+1) and is intended for precompute before SSM.
+- When poses are unavailable at runtime (in-the-wild video), the r_warp proxy head supplies a geometry-optional temporal disagreement signal to SSM.
 
 ---
 
@@ -258,17 +260,21 @@ Compute per frame t at the SSM's low resolution:
 2) ĉ_depth_low(t)  (how accurate Depth Pro is at this pixel; use Average Pooling, not Nearest, to preserve uncertainty)
 3) ĉ_covis_low(t)  (is temporal warping even valid here; use Min Pooling or Average Pooling to strictly propagate occlusions)
 4) ê_u_low(t)  (expected reprojection error -> reliability weight, normalize/clamp to [0,1])
-5) r_warp_low(t) = ĉ_covis_low(t-1) * |ρ_pro_low(t) - warp(ρ_pro_low(t-1) -> t)|
-      - (direct temporal disagreement signal: how much warped past depth disagrees with current)
+5) r_temporal_low(t):
+      - if poses+intrinsics are available:
+        r_temporal_low(t) = r_warp_low(t) = ĉ_covis_low(t-1) * |ρ_pro_low(t) - warp(ρ_pro_low(t-1) -> t)|
+      - if poses are unavailable:
+        r_temporal_low(t) = r_warp_proxy_low(t) (predicted pose-free proxy)
 6) Y_low(t)  (appearance context for texture/lighting shifts)
 7) gY_low(t) (luminance gradient magnitude -> boundary cue)
 8) f_flicker_low(t) = ĉ_covis_low(t) * min(1, |ρ_diff_prev_low| / ρdiff_scale)
       - (flicker proxy from depth changes, gated by covisibility)
 
 Notes:
-- r_warp uses poses + intrinsics; compute at low-res for speed.
+- r_warp uses poses + intrinsics; compute at low-res for speed when geometry is available.
 - r_warp must ignore pixels that violate the t-1 -> t frustum/in-bounds check even if the z-buffer passes.
-- Keep an unweighted r_warp_raw for debugging if needed.
+- Keep an unweighted r_warp_raw for debugging and for supervising r_warp_proxy.
+- Runtime SSM should consume a unified channel name (`r_temporal`) even if the source differs (`r_warp` vs `r_warp_proxy`).
 - Normalize e_u by a percentile or fixed scale, then clamp to [0,1].
 - Lock u_scale at train time (e.g., 95th percentile of E_u) and reuse at inference.
 - Set ρdiff_scale from a training percentile of |ρ_diff_prev_low|.
@@ -279,7 +285,41 @@ Notes:
   - `<prefix>_b_covis_<frame>.npy`
   - `<prefix>_c_covis_sharp_<frame>.npy`
   - `<prefix>_e_u_<frame>.npy`
+  - `<prefix>_r_warp_proxy_<frame>.npy`
 - Any confidence/e_u calibration must be applied before writing these artifacts; SSM runtime does not recalibrate them.
+
+---
+
+## Phase 6c — r_warp proxy head (pose-free deployment)
+
+Goal:
+- preserve temporal coherence in in-the-wild videos where poses/intrinsics are unavailable at runtime.
+
+Teacher target:
+- compute `r_warp_teacher` from GT/sim geometry during precompute:
+  `r_warp_teacher = |rho_t - warp(rho_{t-1} -> t)|`
+- gate with previous covisibility confidence/mask exactly as the SSM contract expects.
+
+Student prediction:
+- add a lightweight head (`r_warp_proxy`) that predicts non-negative temporal disagreement from pose-free inputs (RGB/depth-pro/confidence features).
+- recommended output parameterization: `log(r_warp_proxy + eps)` during training for stability, with `exp` at save/runtime.
+
+Supervision:
+- `L_proxy = Huber(log(r_warp_proxy + eps) - log(r_warp_teacher + eps))`
+- weight the loss by valid temporal support (`m_covis_prev` or `vflag`) and optionally by confidence.
+- no GT leakage in inputs: the proxy head does not ingest GT depth, poses, or M_prev at runtime.
+
+Training policy:
+- train SSM with confidence predictions and `r_temporal` from mixed sources:
+  - true `r_warp` branch (geometry available),
+  - predicted `r_warp_proxy` branch (pose-free),
+  - occasional proxy dropout/perturbation to prevent over-trust.
+- this keeps SSM robust to proxy error while still benefiting from geometric supervision during training.
+
+Runtime policy:
+- if poses+K are available: use true `r_warp`.
+- otherwise: use `r_warp_proxy`.
+- keep the SSM input interface stable via the unified `r_temporal` channel.
 
 ---
 
@@ -476,6 +516,7 @@ Model
 - [x] Implement feature stack (C_in=10 base)
 - [x] Implement ConfidenceNet (+ ê_u)
 - [x] Add occlusion boundary head (b̂_covis) + inference sharpening
+- [ ] r_warp_proxy head (pose-free temporal disagreement predictor)
 
 Train/Eval
 - [x] Train with augmentations
@@ -486,3 +527,4 @@ Train/Eval
 - [x] Temperature scaling calibration
 - [x] Integrate runtime gating: c_final = ĉ_depth * c_covis_sharp
 - [x] Track grad_norm of ĉ_depth and tune α/λ_smooth to avoid texture-copy artifacts
+- [ ] Supervise r_warp_proxy with geometry teacher r_warp on training data

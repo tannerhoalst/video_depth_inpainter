@@ -106,6 +106,7 @@ def _sequence_entry(
             (labels_dir, "mono_covis_boundary_*.npy"),
             (labels_dir, "mono_covis_dist_*.npy"),
             (labels_dir, "mono_e_u_*.npy"),
+            (labels_dir, "mono_r_warp_teacher_*.npy"),
             (mcovis_dir, "mono_m_covis_prev_*.npy"),
         ]
         for base_dir, pattern in required_patterns:
