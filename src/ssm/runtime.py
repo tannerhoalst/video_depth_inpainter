@@ -10,26 +10,25 @@ from torch import Tensor
 from .confidence_contract import compute_c_final, require_prob_map
 from .model import SSMInputs
 from .streaming_common import (
-    apply_keyframe_anchoring,
     compute_scene_cut_boundaries,
     decay_streaming_state,
     next_boundary,
+    resolve_interval_frames,
     validate_state_controls,
 )
 
 
 @dataclass
 class SSMRuntimeConfig:
-    keyframe_interval: int = 120
-    keyframe_weight: float = 0.8
-    use_keyframe_weight_floor: bool = False
-    state_reset_on_keyframe: bool = False
     state_decay: float = 0.05
     state_decay_interval: int = 256
+    state_decay_interval_seconds: Optional[float] = None
     state_reset_interval: int = 0
-    scene_cut_rho_threshold: float = 0.0
+    state_reset_interval_seconds: Optional[float] = None
+    scene_cut_rho_threshold: float = 0.5
     scene_cut_luma_threshold: float = 0.0
     streaming_chunk_len: int = 0
+    reference_fps: Optional[float] = None
 
 
 def refine_sequence(
@@ -128,11 +127,22 @@ def refine_sequence_streaming(
     ssm_state: Optional[Sequence[Any]] = None,
     start_frame_idx: int = 0,
 ) -> Tuple[Tensor, Optional[Sequence[Any]]]:
+    state_decay_interval = resolve_interval_frames(
+        interval_frames=int(cfg.state_decay_interval),
+        interval_seconds=cfg.state_decay_interval_seconds,
+        fps=cfg.reference_fps,
+        name="state_decay_interval",
+    )
+    state_reset_interval = resolve_interval_frames(
+        interval_frames=int(cfg.state_reset_interval),
+        interval_seconds=cfg.state_reset_interval_seconds,
+        fps=cfg.reference_fps,
+        name="state_reset_interval",
+    )
     validate_state_controls(
         state_decay=cfg.state_decay,
-        state_decay_interval=cfg.state_decay_interval,
-        state_reset_interval=cfg.state_reset_interval,
-        keyframe_interval=cfg.keyframe_interval,
+        state_decay_interval=state_decay_interval,
+        state_reset_interval=state_reset_interval,
         scene_cut_rho_threshold=cfg.scene_cut_rho_threshold,
         scene_cut_luma_threshold=cfg.scene_cut_luma_threshold,
     )
@@ -186,9 +196,8 @@ def refine_sequence_streaming(
             while cursor < time:
                 global_start = base_frame_idx + cursor
                 global_end = min(base_frame_idx + time, global_start + chunk_len)
-                global_end = next_boundary(global_start, global_end, cfg.state_decay_interval)
-                global_end = next_boundary(global_start, global_end, cfg.state_reset_interval)
-                global_end = next_boundary(global_start, global_end, cfg.keyframe_interval)
+                global_end = next_boundary(global_start, global_end, state_decay_interval)
+                global_end = next_boundary(global_start, global_end, state_reset_interval)
                 while (
                     scene_cut_ptr < len(scene_cut_boundaries)
                     and scene_cut_boundaries[scene_cut_ptr] <= global_start
@@ -202,41 +211,25 @@ def refine_sequence_streaming(
                 chunk_inputs = inputs.slice_time(cursor, end_idx)
                 out, ssm_state = model.forward_streaming(chunk_inputs, ssm_state)
                 rho_chunk = out.rho_final
-                if cfg.keyframe_interval > 0:
-                    c_chunk = c_final[:, cursor:end_idx]
-                    rho_chunk = apply_keyframe_anchoring(
-                        rho_pred=rho_chunk,
-                        rho_ref=rho_pro[:, cursor:end_idx],
-                        c_final=c_chunk,
-                        chunk_start_idx=global_start,
-                        keyframe_interval=cfg.keyframe_interval,
-                        keyframe_weight=cfg.keyframe_weight,
-                        use_keyframe_weight_floor=cfg.use_keyframe_weight_floor,
-                    )
                 outputs.append(rho_chunk)
                 hit_reset = (
-                    cfg.state_reset_interval > 0
-                    and global_end % cfg.state_reset_interval == 0
+                    state_reset_interval > 0
+                    and global_end % state_reset_interval == 0
                 )
                 hit_scene_cut = (
                     scene_cut_ptr < len(scene_cut_boundaries)
                     and global_end == scene_cut_boundaries[scene_cut_ptr]
                 )
-                hit_keyframe = (
-                    cfg.state_reset_on_keyframe
-                    and cfg.keyframe_interval > 0
-                    and global_end % cfg.keyframe_interval == 0
-                )
-                if hit_reset or hit_keyframe or hit_scene_cut:
+                if hit_reset or hit_scene_cut:
                     ssm_state = _init_streaming_state(
                         model, inputs, device=rho_pro.device, dtype=rho_pro.dtype
                     )
                     if hit_scene_cut:
                         scene_cut_ptr += 1
                 elif (
-                    cfg.state_decay_interval > 0
+                    state_decay_interval > 0
                     and cfg.state_decay > 0.0
-                    and global_end % cfg.state_decay_interval == 0
+                    and global_end % state_decay_interval == 0
                 ):
                     decay_streaming_state(ssm_state, cfg.state_decay)
                 cursor = end_idx

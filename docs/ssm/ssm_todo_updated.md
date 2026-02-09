@@ -6,7 +6,7 @@ Core approach:
 - Depth Pro provides strong per-frame metric depth.
 - We refine temporally to reduce flicker and correct errors, but keep a strict do-no-harm posture via confidence-weighted anchoring and residual gating.
 - Supervised training uses TartanAir v2 GT depth with motion-compensated temporal losses.
-- Long-video consistency uses streaming state carry + keyframe re-anchoring + state hygiene (decay).
+- Long-video consistency uses streaming state carry + scene-cut/state-interval hygiene (decay + optional resets).
 
 We use VideoMamba as the temporal SSM backbone, and modify it to support true streaming by carrying SSM + conv state across frames.
 
@@ -367,32 +367,12 @@ Process long videos by carrying state frame-by-frame or in fixed chunk sizes for
 - state is continuous across the full sequence by default (no overlap or automatic hard reset in the core path)
 - chunking is a throughput detail only; it must not change state semantics
 - default runtime posture:
-  - `state_reset_on_keyframe = false`
   - `state_reset_interval = 0`
-  - rely on keyframe anchoring + soft decay for drift control
-
-### 7.2 Keyframe re-anchoring (prevents state drift)
-Every K frames (e.g., K=120), apply a keyframe anchor:
-ρ_final(t_k) ← lerp(ρ_final(t_k), ρ_pro(t_k), w_key)
-where w_key = stopgrad(c_final)
-
-Re-locks to a trusted metric reference periodically.
+  - rely on soft decay + optional scene-cut detection for drift control
 
 ---
 
-## 8. Input corruption (match Depth Pro artifacts)
-
-Avoid only Gaussian noise. Inject structured corruption on ρ_pro_low input:
-- global scale jitter: ρ' = s·ρ (s ~ lognormal)
-- low-frequency bias field: ρ' = ρ + b(x) (smooth field)
-- edge-local jitter: perturb near depth edges
-- temporal breathing: slowly varying s(t) within a clip
-
-Keep corruption mild.
-
----
-
-## 9. Training plan (staged)
+## 8. Training plan (staged)
 
 Stage 1: Supervised streaming training (TBPTT)
 Intent: teach true streaming behavior on clean GT data using truncated backpropagation through time.
@@ -423,7 +403,7 @@ Hyperparameters:
 - Gradient Clipping: clip gradients on SSM parameters (tighter than convs) to prevent exploding states.
 
 Stage 2: long-sequence stability training (long clips)
-Intent: long clips → learn long-run stability and domain robustness (flicker/edge-boil suppression, drift control).
+Intent: long clips → learn long-run stability (flicker/edge-boil suppression, drift control).
 Dataset: TartanAir v2 long sequences with GT depth plus camera intrinsics and poses.
 Benefit: high-quality GT depth, reliable poses/intrinsics, and long sequences.
 Therefore:
@@ -433,21 +413,14 @@ Therefore:
 Compared to Stage 1:
 - use much longer sequences (hundreds–thousands of frames)
 - increase λ_flicker/λ_edge_static/λ_drift relative to λ_gt
-- add compression/exposure jitter to mimic sensor artifacts
-- apply mild pose noise when computing r_warp to harden against SLAM jitter
-- mix teacher/predicted temporal disagreement inputs when training SSM:
-  - teacher branch: true r_warp
-  - deployment branch: r_warp_proxy
-  - occasional proxy dropout/jitter so SSM does not over-trust proxy quality
+- keep the temporal disagreement input sourced from geometry teacher `r_warp` for supervised training
 Precompute per frame:
 - Depth Pro ρ_pro
 - confidence predictions ĉ_depth, ĉ_covis, b̂_covis, ê_u, c_covis_sharp (via ConfidenceNet)
 - SSM-derived inputs f_flicker and c_final (computed from Depth Pro diffs + confidence outputs)
-- temporal disagreement input:
-  - true r_warp (teacher, from geometry), and
-  - r_warp_proxy (predicted pose-free proxy)
+- temporal disagreement input: true r_warp (teacher, from geometry)
 - m_covis_{t-1→t} masks, M_prev maps, and any warp inputs needed for r_warp/L_temp/L_flicker_mc
-L_temp + L_flicker_mc enforce motion-compensated temporal consistency; emphasize stability losses to suppress flicker/edge boil without smearing real motion.
+L_temp + L_flicker_mc enforce motion-compensated temporal consistency; emphasize stability losses to suppress flicker/edge boil.
 f_flicker is a derived soft cue (not a ConfidenceNet head output) and is always combined with anchor and residual gating.
 
 Stage 3: qualitative evaluation (no training)
@@ -478,7 +451,7 @@ Goal:
 
 ---
 
-## 10. Runtime inference (streaming)
+## 9. Runtime inference (streaming)
 
 Per frame:
 - RGB_t
@@ -491,7 +464,6 @@ Per frame:
 
 Loop:
 - process in fixed chunk sizes with continuous state carry (no per-frame Python loops)
-- apply keyframe re-anchoring every K frames
 
 State hygiene:
 - periodic soft state decay every R frames:
@@ -502,14 +474,13 @@ Hard reset policy (enabled only when needed):
 - always reset at sequence boundaries
 - allow resets on detected scene cut/discontinuity/manual override
 - optional safety reset by interval for unstable deployments
-- keep `state_reset_on_keyframe=false` by default; keyframes are for anchoring, not state flush
   - optional runtime scene-cut detectors:
     - `scene_cut_rho_threshold`: reset when mean |Δρ_pro| between consecutive frames exceeds threshold
     - `scene_cut_luma_threshold`: reset when mean |ΔY| exceeds threshold
 
 ---
 
-## 11. VideoMamba state plumbing plan (implementation)
+## 10. VideoMamba state plumbing plan (implementation)
 
 Goal:
 - VideoMamba.forward(x, state=(conv_state, ssm_state), return_state=True) carries conv + SSM state
@@ -531,7 +502,7 @@ Notes:
 
 ---
 
-## 12. Evaluation (VR-first)
+## 11. Evaluation (VR-first)
 
 Baselines:
 - raw Depth Pro
@@ -555,7 +526,7 @@ Confidence alignment:
 - verify high ĉ_depth / ĉ_covis regions get small |Δρ|
 - verify low c_final regions are treated conservatively
 
-## 13. Future extensions (only if needed)
+## 12. Future extensions (only if needed)
 - Overlap blending + L_overlap to suppress chunk boundary artifacts when chunked training is used
 - Chunk boundary error metric for overlap-based training runs
 - Cut/discontinuity detection to trigger automatic state resets
@@ -597,11 +568,9 @@ Training
 - [ ] Stage 1 supervised (streaming, continuous state carry)
 - [ ] Stage 2 long-sequence stability training (TartanAir v2; poses+intrinsics available)
 - [ ] Add state dropout during training to harden state recovery
-- [ ] Train with mixed temporal disagreement sources (r_warp teacher + r_warp_proxy deployment)
 
 Runtime
 - [x] streaming state carry (chunked, continuous state)
-- [x] keyframe re-anchoring every K frames
 - [x] periodic state decay + interval-based resets
 
 Evaluation

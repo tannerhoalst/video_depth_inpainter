@@ -2,6 +2,8 @@ root: /mnt/vrdata/depth_ground_truth/tartanairv2_prepared
 prefix: mono
 confidence_subdir: pred
 rho_diff_scale: 0.1
+rho_diff_scale_per_second: 1.0
+input_fps: 10.0
 compute_r_warp: true
 compute_f_flicker: true
 compute_c_final: false

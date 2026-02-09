@@ -13,9 +13,9 @@ from torch.nn import functional as F
 from torch.utils.data import Dataset
 
 from .confidence_contract import require_finite, require_non_negative, require_prob_map
-from .corruption import SSMCorruptionConfig, apply_corruption
 from .geometry import compute_r_warp, relative_transform, scale_intrinsics
 from .io_common import apply_camera_convention, list_rgb_frames, load_depth_array, load_pose_array
+from .streaming_common import resolve_per_frame_scale
 
 
 @dataclass
@@ -46,6 +46,8 @@ class SSMClipDatasetConfig:
     covis_sharp_beta: float = 0.5
     prefer_precomputed_covis_sharp: bool = False
     rho_diff_scale: float = 0.1
+    rho_diff_scale_per_second: Optional[float] = None
+    input_fps: Optional[float] = None
     occlusion_tol: float = 0.01
     min_depth: float = 1e-4
     include_rgb: bool = True
@@ -59,8 +61,6 @@ class SSMClipDatasetConfig:
     r_warp_pool_percentile: float = 0.9
     r_warp_multiscale_pool: str = "max_pool"
     use_precomputed_ssm: bool = False
-    corruption: Optional[SSMCorruptionConfig] = None
-    corruption_seed: Optional[int] = None
     device: Optional[torch.device] = None
 
 
@@ -74,6 +74,8 @@ class SSMStreamingDatasetConfig:
     covis_sharp_beta: float = 0.5
     prefer_precomputed_covis_sharp: bool = False
     rho_diff_scale: float = 0.1
+    rho_diff_scale_per_second: Optional[float] = None
+    input_fps: Optional[float] = None
     occlusion_tol: float = 0.01
     min_depth: float = 1e-4
     include_rgb: bool = True
@@ -87,8 +89,6 @@ class SSMStreamingDatasetConfig:
     r_warp_pool_percentile: float = 0.9
     r_warp_multiscale_pool: str = "max_pool"
     use_precomputed_ssm: bool = False
-    corruption: Optional[SSMCorruptionConfig] = None
-    corruption_seed: Optional[int] = None
     device: Optional[torch.device] = None
 
 def _ray_norm_map(K_inv: np.ndarray, height: int, width: int) -> np.ndarray:
@@ -264,8 +264,6 @@ class SSMClipDataset(Dataset):
             r_warp_feat,
             r_warp_raw,
         )
-
-        rho_pro_t = self._maybe_corrupt_rho(rho_pro_t, idx)
 
         sample: Dict[str, torch.Tensor] = {
             "rho_pro": rho_pro_t,
@@ -582,7 +580,12 @@ class SSMClipDataset(Dataset):
                 )
             diffs[0] = (rho_seq[0] - prev_rho).abs()
 
-        scale = max(float(self.cfg.rho_diff_scale), 1e-6)
+        scale = resolve_per_frame_scale(
+            scale_per_frame=float(self.cfg.rho_diff_scale),
+            scale_per_second=self.cfg.rho_diff_scale_per_second,
+            fps=self.cfg.input_fps,
+            name="rho_diff_scale",
+        )
         flicker = torch.clamp(diffs / scale, 0.0, 1.0)
         return flicker * c_covis
 
@@ -651,12 +654,10 @@ class SSMClipDataset(Dataset):
             height, width = rho_seq.shape[-2], rho_seq.shape[-1]
             height_low, width_low = self._lowres_size(height, width)
             if has_geometry:
-                if mode == "bilinear":
-                    r_warp_raw_low = self._compute_r_warp_low(ids, rho_seq, height_low, width_low)
-                    r_warp_raw_full = self._resize_hw(r_warp_raw_low, (height, width))
-                else:
-                    r_warp_raw_full = self._compute_r_warp_full(ids, rho_seq)
-                    r_warp_raw_low = None
+                # Keep runtime/precompute numerics aligned by always resolving from full-res
+                # geometry first, then deriving low-res features from the same tensor.
+                r_warp_raw_full = self._compute_r_warp_full(ids, rho_seq)
+                r_warp_raw_low = None
             else:
                 missing_proxy = [ids[i] for i, v in enumerate(proxy_raw) if v is None]
                 if missing_proxy:
@@ -948,16 +949,6 @@ class SSMClipDataset(Dataset):
             raise ValueError(f"Unsupported pool mode: {mode}")
         return pooled.squeeze(1)
 
-    def _maybe_corrupt_rho(self, rho_seq: torch.Tensor, index: int) -> torch.Tensor:
-        if self.cfg.corruption is None or not self.cfg.corruption.enable:
-            return rho_seq
-        generator = None
-        if self.cfg.corruption_seed is not None:
-            generator = torch.Generator(device=rho_seq.device)
-            generator.manual_seed(int(self.cfg.corruption_seed) + int(index))
-        return apply_corruption(rho_seq, self.cfg.corruption, generator=generator)
-
-
 class SSMStreamingDataset(SSMClipDataset):
     """Returns sequential windows with sequence metadata for streaming training."""
 
@@ -981,6 +972,8 @@ class SSMStreamingDataset(SSMClipDataset):
             covis_sharp_beta=cfg.covis_sharp_beta,
             prefer_precomputed_covis_sharp=cfg.prefer_precomputed_covis_sharp,
             rho_diff_scale=cfg.rho_diff_scale,
+            rho_diff_scale_per_second=cfg.rho_diff_scale_per_second,
+            input_fps=cfg.input_fps,
             occlusion_tol=cfg.occlusion_tol,
             min_depth=cfg.min_depth,
             include_rgb=cfg.include_rgb,
@@ -994,8 +987,6 @@ class SSMStreamingDataset(SSMClipDataset):
             r_warp_pool_percentile=cfg.r_warp_pool_percentile,
             r_warp_multiscale_pool=cfg.r_warp_multiscale_pool,
             use_precomputed_ssm=cfg.use_precomputed_ssm,
-            corruption=cfg.corruption,
-            corruption_seed=cfg.corruption_seed,
             device=cfg.device,
         )
         super().__init__(seq, clip_cfg)

@@ -55,14 +55,12 @@ def test_streaming_chunk_matches_full_sequence():
 
     inputs = _build_inputs(batch=1, time=4, height=8, width=8, device=device)
     runtime_cfg_full = SSMRuntimeConfig(
-        keyframe_interval=64,
         state_decay=0.05,
         state_decay_interval=64,
         state_reset_interval=0,
         streaming_chunk_len=0,
     )
     runtime_cfg_chunked = SSMRuntimeConfig(
-        keyframe_interval=64,
         state_decay=0.05,
         state_decay_interval=64,
         state_reset_interval=0,

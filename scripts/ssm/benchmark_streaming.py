@@ -22,7 +22,7 @@ from ssm.metrics import (
     per_frame_temporal_stability,
 )
 from ssm.runtime import SSMRuntimeConfig, refine_sequence, refine_sequence_streaming
-from ssm.streaming_common import apply_state_decay, keyframe_mix_weight, next_boundary
+from ssm.streaming_common import apply_state_decay, next_boundary
 from ssm.training import (
     build_inputs_from_batch,
     compute_c_final_for_gating,
@@ -80,10 +80,6 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--throughput-chunks", default="1,4,16,64,0")
     p.add_argument("--warmup-iters", type=int, default=1)
     p.add_argument("--repeat-iters", type=int, default=5)
-    p.add_argument("--keyframe-interval", type=int, default=120)
-    p.add_argument("--keyframe-weight", type=float, default=0.8)
-    p.add_argument("--use-keyframe-weight-floor", action="store_true")
-    p.add_argument("--state-reset-on-keyframe", action="store_true")
     p.add_argument("--state-decay", type=float, default=0.05)
     p.add_argument("--state-decay-interval", type=int, default=256)
     p.add_argument("--state-reset-interval", type=int, default=0)
@@ -339,7 +335,6 @@ def _run_streaming_manual(
             end_idx = min(frame_idx + chunk_len, time_len)
             end_idx = next_boundary(frame_idx, end_idx, cfg.state_decay_interval)
             end_idx = next_boundary(frame_idx, end_idx, cfg.state_reset_interval)
-            end_idx = next_boundary(frame_idx, end_idx, cfg.keyframe_interval)
             while (
                 scene_cut_ptr < len(scene_cut_boundaries)
                 and scene_cut_boundaries[scene_cut_ptr] <= frame_idx
@@ -351,34 +346,14 @@ def _run_streaming_manual(
                     end_idx = cut_boundary
             chunk_inputs = inputs.slice_time(frame_idx, end_idx)
             out, state = model.forward_streaming(chunk_inputs, state)
-            rho_chunk = out.rho_final
-            if cfg.keyframe_interval > 0:
-                first_k = (
-                    (frame_idx + cfg.keyframe_interval - 1) // cfg.keyframe_interval
-                ) * cfg.keyframe_interval
-                for k in range(first_k, end_idx, cfg.keyframe_interval):
-                    rel = k - frame_idx
-                    c_value = c_final[:, k] if c_final is not None else None
-                    w = keyframe_mix_weight(
-                        keyframe_weight=cfg.keyframe_weight,
-                        use_keyframe_weight_floor=cfg.use_keyframe_weight_floor,
-                        rho_ref=rho_chunk[:, rel],
-                        c_value=c_value,
-                    )
-                    rho_chunk[:, rel] = rho_chunk[:, rel] * (1.0 - w) + rho_pro[:, k] * w
-            outputs.append(rho_chunk)
+            outputs.append(out.rho_final)
             frame_idx = end_idx
             hit_reset = cfg.state_reset_interval > 0 and frame_idx % cfg.state_reset_interval == 0
-            hit_keyframe = (
-                cfg.state_reset_on_keyframe
-                and cfg.keyframe_interval > 0
-                and frame_idx % cfg.keyframe_interval == 0
-            )
             hit_scene_cut = (
                 scene_cut_ptr < len(scene_cut_boundaries)
                 and frame_idx == scene_cut_boundaries[scene_cut_ptr]
             )
-            if hit_reset or hit_keyframe or hit_scene_cut:
+            if hit_reset or hit_scene_cut:
                 state = _init_streaming_state(model, inputs)
                 if hit_scene_cut:
                     scene_cut_ptr += 1
@@ -494,10 +469,6 @@ def main() -> None:
         for seq, batch in bench_batches:
             inputs = build_inputs_from_batch(batch)
             runtime_cfg = SSMRuntimeConfig(
-                keyframe_interval=args.keyframe_interval,
-                keyframe_weight=args.keyframe_weight,
-                use_keyframe_weight_floor=args.use_keyframe_weight_floor,
-                state_reset_on_keyframe=bool(args.state_reset_on_keyframe),
                 scene_cut_rho_threshold=args.scene_cut_rho_threshold,
                 scene_cut_luma_threshold=args.scene_cut_luma_threshold,
             )
@@ -528,10 +499,6 @@ def main() -> None:
             inputs = build_inputs_from_batch(batch)
             frames = int(inputs.rho_pro.shape[1])
             runtime_cfg = SSMRuntimeConfig(
-                keyframe_interval=args.keyframe_interval,
-                keyframe_weight=args.keyframe_weight,
-                use_keyframe_weight_floor=args.use_keyframe_weight_floor,
-                state_reset_on_keyframe=bool(args.state_reset_on_keyframe),
                 scene_cut_rho_threshold=args.scene_cut_rho_threshold,
                 scene_cut_luma_threshold=args.scene_cut_luma_threshold,
             )
@@ -585,10 +552,6 @@ def main() -> None:
         for seq, batch in bench_batches:
             inputs = build_inputs_from_batch(batch)
             runtime_cfg = SSMRuntimeConfig(
-                keyframe_interval=args.keyframe_interval,
-                keyframe_weight=args.keyframe_weight,
-                use_keyframe_weight_floor=args.use_keyframe_weight_floor,
-                state_reset_on_keyframe=bool(args.state_reset_on_keyframe),
                 scene_cut_rho_threshold=args.scene_cut_rho_threshold,
                 scene_cut_luma_threshold=args.scene_cut_luma_threshold,
             )
@@ -626,10 +589,6 @@ def main() -> None:
         if curves_dir:
             curves_dir.mkdir(parents=True, exist_ok=True)
         runtime_cfg = SSMRuntimeConfig(
-            keyframe_interval=args.keyframe_interval,
-            keyframe_weight=args.keyframe_weight,
-            use_keyframe_weight_floor=args.use_keyframe_weight_floor,
-            state_reset_on_keyframe=bool(args.state_reset_on_keyframe),
             state_decay=args.state_decay,
             state_decay_interval=args.state_decay_interval,
             state_reset_interval=args.state_reset_interval,
@@ -729,19 +688,11 @@ def main() -> None:
         for seq, batch in bench_batches:
             inputs = build_inputs_from_batch(batch)
             base_cfg = SSMRuntimeConfig(
-                keyframe_interval=args.keyframe_interval,
-                keyframe_weight=args.keyframe_weight,
-                use_keyframe_weight_floor=args.use_keyframe_weight_floor,
-                state_reset_on_keyframe=bool(args.state_reset_on_keyframe),
                 scene_cut_rho_threshold=args.scene_cut_rho_threshold,
                 scene_cut_luma_threshold=args.scene_cut_luma_threshold,
                 streaming_chunk_len=0,
             )
             test_cfg = SSMRuntimeConfig(
-                keyframe_interval=args.keyframe_interval,
-                keyframe_weight=args.keyframe_weight,
-                use_keyframe_weight_floor=args.use_keyframe_weight_floor,
-                state_reset_on_keyframe=bool(args.state_reset_on_keyframe),
                 state_decay=args.state_decay,
                 state_decay_interval=args.state_decay_interval,
                 state_reset_interval=args.state_reset_interval,
@@ -759,10 +710,6 @@ def main() -> None:
             if args.state_reset_interval > 0:
                 boundaries.extend(
                     range(args.state_reset_interval, diff.shape[0], args.state_reset_interval)
-                )
-            if args.keyframe_interval > 0:
-                boundaries.extend(
-                    range(args.keyframe_interval, diff.shape[0], args.keyframe_interval)
                 )
             if args.state_decay_interval > 0:
                 boundaries.extend(
@@ -802,10 +749,6 @@ def main() -> None:
             inputs = build_inputs_from_batch(batch)
             c_final = _compute_c_final_for_gating(batch, floor=float(model.config.c_final_floor))
             runtime_cfg = SSMRuntimeConfig(
-                keyframe_interval=args.keyframe_interval,
-                keyframe_weight=args.keyframe_weight,
-                use_keyframe_weight_floor=args.use_keyframe_weight_floor,
-                state_reset_on_keyframe=bool(args.state_reset_on_keyframe),
                 scene_cut_rho_threshold=args.scene_cut_rho_threshold,
                 scene_cut_luma_threshold=args.scene_cut_luma_threshold,
                 streaming_chunk_len=16,

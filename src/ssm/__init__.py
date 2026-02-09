@@ -1,5 +1,4 @@
 from .config import SSMRefinerConfig
-from .corruption import SSMCorruptionConfig
 from .data import (
     SSMClipDataset,
     SSMClipDatasetConfig,
@@ -18,7 +17,6 @@ __all__ = [
     "SSMInputs",
     "SSMRefinerOutput",
     "GuidedFilterConfig",
-    "SSMCorruptionConfig",
     "SSMClipDataset",
     "SSMClipDatasetConfig",
     "SSMSequence",

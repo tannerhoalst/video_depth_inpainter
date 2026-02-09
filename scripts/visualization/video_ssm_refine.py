@@ -25,7 +25,10 @@ from confidence.utils.conf_calibration import apply_calibration
 from confidence.utils.conf_features import build_confidence_feature_stack, grad_mag
 from confidence.utils.runtime_gating import compute_c_covis_sharp
 from confidence.utils.u_scale import resolve_u_scale_value
-from ssm.streaming_common import apply_keyframe_anchoring
+from ssm.streaming_common import (
+    resolve_interval_frames,
+    resolve_per_frame_scale,
+)
 from torch.utils import dlpack as torch_dlpack
 
 from ssm import SSMInputs, SSMRefiner, SSMRefinerConfig
@@ -147,12 +150,33 @@ def parse_args() -> argparse.Namespace:
         default=0.1,
         help="Scale for f_flicker normalization.",
     )
-    parser.add_argument("--keyframe-interval", type=int, default=120)
-    parser.add_argument("--keyframe-weight", type=float, default=0.8)
-    parser.add_argument("--use-keyframe-weight-floor", action="store_true")
+    parser.add_argument(
+        "--rho-diff-scale-per-second",
+        type=float,
+        default=1.0,
+        help="Optional per-second scale for f_flicker normalization.",
+    )
     parser.add_argument("--state-decay", type=float, default=0.05)
     parser.add_argument("--state-decay-interval", type=int, default=256)
     parser.add_argument("--state-reset-interval", type=int, default=0)
+    parser.add_argument(
+        "--state-decay-interval-seconds",
+        type=float,
+        default=25.6,
+        help="Time-normalized cadence for soft state decay.",
+    )
+    parser.add_argument(
+        "--state-reset-interval-seconds",
+        type=float,
+        default=None,
+        help="Optional time-normalized cadence for hard state resets.",
+    )
+    parser.add_argument(
+        "--reference-fps",
+        type=float,
+        default=None,
+        help="Override FPS used for time-normalized controls.",
+    )
     parser.add_argument(
         "--u-scale",
         type=float,
@@ -457,10 +481,6 @@ def _infer_ssm(
     r_warp_raw: Optional[torch.Tensor],
     rgb: torch.Tensor,
     state,
-    keyframe_interval: int,
-    keyframe_weight: float,
-    use_keyframe_weight_floor: bool,
-    frame_idx: int,
     u_scale: Optional[torch.Tensor],
 ) -> tuple[torch.Tensor, Optional[object]]:
     inputs = SSMInputs(
@@ -476,25 +496,7 @@ def _infer_ssm(
         u_scale=u_scale,
     )
     out, state = model.forward_streaming(inputs, state)
-    rho_final = out.rho_final
-    if keyframe_interval > 0:
-        c_final = torch.clamp(conf_depth * conf_covis_sharp, 0.0, 1.0)
-        if model.config.c_final_floor > 0.0:
-            c_floor = max(0.0, min(1.0, float(model.config.c_final_floor)))
-            c_final = torch.clamp(c_final, min=c_floor, max=1.0)
-        if c_final.dim() == 5:
-            c_final = c_final[:, :, 0]
-        rho_ref = rho_pro[:, :, 0] if rho_pro.dim() == 5 else rho_pro
-        rho_final = apply_keyframe_anchoring(
-            rho_pred=rho_final,
-            rho_ref=rho_ref,
-            c_final=c_final,
-            chunk_start_idx=int(frame_idx),
-            keyframe_interval=int(keyframe_interval),
-            keyframe_weight=float(keyframe_weight),
-            use_keyframe_weight_floor=bool(use_keyframe_weight_floor),
-        )
-    return rho_final, state
+    return out.rho_final, state
 
 
 def main() -> None:
@@ -557,6 +559,27 @@ def main() -> None:
             )
         else:
             print(f"Video info: {width}x{height} @ {fps or 'unknown'} fps")
+        control_fps = float(args.reference_fps) if args.reference_fps is not None else fps
+        if control_fps is None or control_fps <= 0:
+            control_fps = 30.0
+        state_decay_interval = resolve_interval_frames(
+            interval_frames=int(args.state_decay_interval),
+            interval_seconds=args.state_decay_interval_seconds,
+            fps=control_fps,
+            name="state_decay_interval",
+        )
+        state_reset_interval = resolve_interval_frames(
+            interval_frames=int(args.state_reset_interval),
+            interval_seconds=args.state_reset_interval_seconds,
+            fps=control_fps,
+            name="state_reset_interval",
+        )
+        rho_diff_scale = resolve_per_frame_scale(
+            scale_per_frame=float(args.rho_diff_scale),
+            scale_per_second=args.rho_diff_scale_per_second,
+            fps=control_fps,
+            name="rho_diff_scale",
+        )
 
         lut = create_lut(device)
 
@@ -705,7 +728,7 @@ def main() -> None:
             else:
                 diff = (rho - prev_rho).abs()
                 diff = diff.unsqueeze(0)
-                flicker = torch.clamp(diff / max(args.rho_diff_scale, 1e-6), 0.0, 1.0)
+                flicker = torch.clamp(diff / rho_diff_scale, 0.0, 1.0)
                 flicker = flicker * c_covis_sharp[:, 0]
                 r_warp_raw = r_warp_proxy[:, 0]
                 if prev_covis_sharp is None:
@@ -735,10 +758,6 @@ def main() -> None:
                 r_warp_raw=r_warp_raw_frame,
                 rgb=rgb,
                 state=state,
-                keyframe_interval=args.keyframe_interval,
-                keyframe_weight=args.keyframe_weight,
-                use_keyframe_weight_floor=args.use_keyframe_weight_floor,
-                frame_idx=idx,
                 u_scale=u_scale,
             )
 
@@ -773,7 +792,7 @@ def main() -> None:
             prev_rho = rho
             prev_covis_sharp = c_covis_sharp[:, 0]
             processed += 1
-            if args.state_reset_interval > 0 and processed % args.state_reset_interval == 0:
+            if state_reset_interval > 0 and processed % state_reset_interval == 0:
                 state = ssm_model.init_ssm_state(
                     batch_size=1,
                     low_res_shape=low_res_shape,
@@ -782,7 +801,7 @@ def main() -> None:
                 )
                 prev_rho = None
                 prev_covis_sharp = None
-            elif args.state_decay_interval > 0 and processed % args.state_decay_interval == 0:
+            elif state_decay_interval > 0 and processed % state_decay_interval == 0:
                 _apply_state_decay(state, 1.0 - args.state_decay)
 
             if processed % 25 == 0:

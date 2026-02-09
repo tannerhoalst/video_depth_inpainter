@@ -220,7 +220,7 @@ can you help me implement these changes to the codebase (specifically the ssm mo
   - Update SSM precompute and data loading to read c_covis_sharp and b̂_covis from ConfidenceNet outputs.
   - Lock stride strategy: default stride 8; reduce to 4 only if upsampled edges are blurry in qualitative eval.
   - Enforce low‑res pooling behavior: ĉ_depth_low must be avg‑pooled, ĉ_covis_low must be min‑pooled (avoid nearest neighbor).
-  - Explicitly set Stage‑1 runtime matching: state decay + keyframe anchoring schedules are fixed, not optional.
+  - Explicitly set Stage‑1 runtime matching: state decay + reset/scene-cut schedules are fixed, not optional.
   - Remove any TartanAir‑agnostic assumptions (no Hypersim; no no‑pose branches).
 
   ———
@@ -266,7 +266,7 @@ can you help me implement these changes to the codebase (specifically the ssm mo
 
   Runtime gating
 
-  - src/ssm/runtime.py: compute c_final using c_covis_sharp; update keyframe anchoring to use it.
+  - src/ssm/runtime.py: compute c_final using c_covis_sharp and keep state hygiene deterministic.
 
   Evaluation
 
@@ -301,7 +301,7 @@ can you help me implement these changes to the codebase (specifically the ssm mo
      Ensure SSM precompute uses c_covis_sharp and matches new inputs.
      Files: src/ssm/precompute_inputs.py.
   8. Stage 1/2 training schedule
-     Hard‑code state decay + keyframe anchoring defaults in configs.
+     Hard‑code state decay + reset/scene-cut defaults in configs.
      Files: configs/ssm/train*.yaml, scripts/ssm/train_ssm_refiner_streaming.py.
 
 ___________________________________________________________________________

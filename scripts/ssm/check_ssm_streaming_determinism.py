@@ -43,9 +43,6 @@ def parse_args() -> argparse.Namespace:
         default="max_pool",
         help="Pooling mode used for full-res r_warp in multiscale mode.",
     )
-    p.add_argument("--keyframe-interval", type=int, default=120)
-    p.add_argument("--keyframe-weight", type=float, default=0.8)
-    p.add_argument("--state-reset-on-keyframe", action="store_true")
     p.add_argument("--scene-cut-rho-threshold", type=float, default=0.0)
     p.add_argument("--scene-cut-luma-threshold", type=float, default=0.0)
     p.add_argument(
@@ -182,17 +179,11 @@ def main() -> None:
     model.eval()
 
     runtime_cfg_base = SSMRuntimeConfig(
-        keyframe_interval=args.keyframe_interval,
-        keyframe_weight=args.keyframe_weight,
-        state_reset_on_keyframe=bool(args.state_reset_on_keyframe),
         scene_cut_rho_threshold=float(args.scene_cut_rho_threshold),
         scene_cut_luma_threshold=float(args.scene_cut_luma_threshold),
         streaming_chunk_len=0,
     )
     runtime_cfg_test = SSMRuntimeConfig(
-        keyframe_interval=args.keyframe_interval,
-        keyframe_weight=args.keyframe_weight,
-        state_reset_on_keyframe=bool(args.state_reset_on_keyframe),
         scene_cut_rho_threshold=float(args.scene_cut_rho_threshold),
         scene_cut_luma_threshold=float(args.scene_cut_luma_threshold),
         streaming_chunk_len=args.streaming_chunk_len,
@@ -212,9 +203,6 @@ def main() -> None:
         "device": str(device),
         "use_precomputed_ssm": bool(args.use_precomputed_ssm),
         "runtime": {
-            "keyframe_interval": args.keyframe_interval,
-            "keyframe_weight": args.keyframe_weight,
-            "state_reset_on_keyframe": bool(args.state_reset_on_keyframe),
             "scene_cut_rho_threshold": float(args.scene_cut_rho_threshold),
             "scene_cut_luma_threshold": float(args.scene_cut_luma_threshold),
             "base_streaming_chunk_len": 0,

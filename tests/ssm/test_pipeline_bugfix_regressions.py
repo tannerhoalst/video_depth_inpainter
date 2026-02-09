@@ -16,7 +16,6 @@ from ssm.manifest import SSM_MANIFEST_SCHEMA_VERSION, load_manifest_entries, loa
 from ssm.metrics import compute_metrics, drift_metric
 from ssm.precompute_inputs import load_conf
 from ssm.runtime import SSMRuntimeConfig
-from ssm.streaming_common import keyframe_mix_weight
 from ssm.training import build_inputs_from_batch
 
 from ssm import SSMInputs, SSMRefiner, SSMRefinerConfig, SSMSequence
@@ -88,12 +87,10 @@ def test_train_defaults_keep_chunk_gradients_connected() -> None:
     assert _TRAIN_SCRIPT._DEFAULTS["detach_state_between_chunks"] is False  # noqa: SLF001
 
 
-def test_train_eval_defaults_do_not_reset_state_on_keyframe() -> None:
-    assert _TRAIN_SCRIPT._DEFAULTS["state_reset_on_keyframe"] is False  # noqa: SLF001
-    assert _EVAL_SCRIPT._DEFAULTS["state_reset_on_keyframe"] is False  # noqa: SLF001
-    assert _TRAIN_SCRIPT._DEFAULTS["scene_cut_rho_threshold"] == pytest.approx(0.0)  # noqa: SLF001
+def test_train_eval_defaults_include_scene_cut_controls() -> None:
+    assert _TRAIN_SCRIPT._DEFAULTS["scene_cut_rho_threshold"] == pytest.approx(0.5)  # noqa: SLF001
     assert _TRAIN_SCRIPT._DEFAULTS["scene_cut_luma_threshold"] == pytest.approx(0.0)  # noqa: SLF001
-    assert _EVAL_SCRIPT._DEFAULTS["scene_cut_rho_threshold"] == pytest.approx(0.0)  # noqa: SLF001
+    assert _EVAL_SCRIPT._DEFAULTS["scene_cut_rho_threshold"] == pytest.approx(0.5)  # noqa: SLF001
     assert _EVAL_SCRIPT._DEFAULTS["scene_cut_luma_threshold"] == pytest.approx(0.0)  # noqa: SLF001
 
 
@@ -109,8 +106,10 @@ def test_train_streaming_cfg_disables_runtime_f_flicker_recompute() -> None:
         confidence_prefix="mono",
         covis_sharp_beta=0.5,
         prefer_precomputed_covis_sharp=False,
+        rho_diff_scale=0.1,
+        rho_diff_scale_per_second=3.0,
+        input_fps=30.0,
         use_precomputed_ssm=True,
-        seed=7,
         r_warp_downsample="bilinear",
         r_warp_percentile=0.9,
         r_warp_multiscale_pool="max_pool",
@@ -118,7 +117,6 @@ def test_train_streaming_cfg_disables_runtime_f_flicker_recompute() -> None:
     cfg = _TRAIN_SCRIPT._make_streaming_cfg(  # noqa: SLF001
         args,
         window_len=16,
-        corruption=None,
         low_res_factor=4,
     )
     assert cfg.recompute_f_flicker_with_runtime_covis is False
@@ -261,7 +259,6 @@ def test_train_raises_when_val_manifest_path_is_missing(
         state_decay=0.0,
         state_decay_interval=0,
         state_reset_interval=0,
-        keyframe_interval=0,
         scene_cut_rho_threshold=0.0,
         scene_cut_luma_threshold=0.0,
         seed=0,
@@ -610,9 +607,8 @@ def test_train_chunk_rollout_matches_full_grad_when_detach_disabled() -> None:
     def _grad_for(chunk_len: int, detach_state_between_chunks: bool) -> float:
         model = _TinyStateModel()
         runtime_cfg = SSMRuntimeConfig(
-            keyframe_interval=0,
-            keyframe_weight=0.8,
-            use_keyframe_weight_floor=False,
+            scene_cut_rho_threshold=0.0,
+            scene_cut_luma_threshold=0.0,
         )
         rho_chunks, _, _ = _TRAIN_SCRIPT._forward_streaming_train_chunks(  # noqa: SLF001
             model=model,
@@ -676,8 +672,6 @@ def test_train_streaming_chunks_reset_state_on_scene_cut_threshold() -> None:
         "f_flicker": zeros,
     }
     runtime_cfg = SSMRuntimeConfig(
-        keyframe_interval=0,
-        state_reset_on_keyframe=False,
         scene_cut_rho_threshold=1.0,
         scene_cut_luma_threshold=0.0,
     )
@@ -702,8 +696,6 @@ def test_train_streaming_chunks_reset_state_on_scene_cut_threshold() -> None:
 
 def test_train_streaming_chunk_plan_marks_temporal_boundaries() -> None:
     runtime_cfg = SSMRuntimeConfig(
-        keyframe_interval=0,
-        state_reset_on_keyframe=False,
         scene_cut_rho_threshold=0.0,
         scene_cut_luma_threshold=0.0,
     )
@@ -815,26 +807,6 @@ def test_streaming_metrics_omits_mc_for_zero_denom() -> None:
     assert "temporal_stability_mc" not in finalized
 
 
-def test_runtime_keyframe_weight_floor_varies_with_confidence() -> None:
-    cfg = SSMRuntimeConfig(keyframe_weight=0.8, use_keyframe_weight_floor=True)
-    ref = torch.zeros(1, 2, 2)
-    w_lo = keyframe_mix_weight(
-        keyframe_weight=cfg.keyframe_weight,
-        use_keyframe_weight_floor=cfg.use_keyframe_weight_floor,
-        rho_ref=ref,
-        c_value=torch.full_like(ref, 0.0),
-    )
-    w_hi = keyframe_mix_weight(
-        keyframe_weight=cfg.keyframe_weight,
-        use_keyframe_weight_floor=cfg.use_keyframe_weight_floor,
-        rho_ref=ref,
-        c_value=torch.full_like(ref, 1.0),
-    )
-    assert float(w_lo.mean()) == pytest.approx(0.8)
-    assert float(w_hi.mean()) == pytest.approx(1.0)
-    assert float(w_hi.mean()) > float(w_lo.mean())
-
-
 def test_benchmark_manual_streaming_requires_luma_or_rgb_for_luma_scene_cut() -> None:
     class _DummyStreamingModel:
         def __init__(self) -> None:
@@ -874,7 +846,6 @@ def test_benchmark_manual_streaming_requires_luma_or_rgb_for_luma_scene_cut() ->
         u_scale=torch.tensor(1.0),
     )
     cfg = SSMRuntimeConfig(
-        keyframe_interval=0,
         state_decay=0.0,
         state_decay_interval=0,
         state_reset_interval=0,
@@ -1009,10 +980,6 @@ def test_eval_streaming_resets_state_on_scene_cut_threshold(tmp_path: Path) -> N
         r_warp_downsample="bilinear",
         r_warp_percentile=0.9,
         r_warp_multiscale_pool="max_pool",
-        keyframe_interval=0,
-        keyframe_weight=0.8,
-        use_keyframe_weight_floor=False,
-        state_reset_on_keyframe=False,
         state_decay=0.0,
         state_decay_interval=0,
         state_reset_interval=0,

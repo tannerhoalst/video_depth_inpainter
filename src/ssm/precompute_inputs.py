@@ -9,6 +9,7 @@ from typing import Optional, Tuple
 import numpy as np
 
 from .io_common import apply_camera_convention, list_rgb_frames, load_depth_array, load_pose_array
+from .streaming_common import resolve_per_frame_scale
 
 
 @dataclass(frozen=True)
@@ -17,6 +18,8 @@ class PrecomputeSSMInputsConfig:
     confidence_subdir: str = "pred"
     out_dir: Optional[Path] = None
     rho_diff_scale: float = 0.1
+    rho_diff_scale_per_second: Optional[float] = None
+    input_fps: Optional[float] = None
     compute_r_warp: bool = True
     compute_f_flicker: bool = False
     compute_c_final: bool = False
@@ -171,6 +174,12 @@ def precompute_sequence(seq_dir: Path, cfg: PrecomputeSSMInputsConfig) -> Path:
         poses = apply_camera_convention(poses)
 
     rho_prev = None
+    flicker_scale = resolve_per_frame_scale(
+        scale_per_frame=float(cfg.rho_diff_scale),
+        scale_per_second=cfg.rho_diff_scale_per_second,
+        fps=cfg.input_fps,
+        name="rho_diff_scale",
+    )
     for idx in range(n):
         rho = load_invdepth(depthpro_dir, cfg.prefix, idx)
         if cfg.compute_f_flicker:
@@ -179,7 +188,7 @@ def precompute_sequence(seq_dir: Path, cfg: PrecomputeSSMInputsConfig) -> Path:
                 flicker = np.zeros_like(rho, dtype=np.float32)
             else:
                 diff = np.abs(rho - rho_prev)
-                flicker = np.clip(diff / max(cfg.rho_diff_scale, 1e-6), 0.0, 1.0)
+                flicker = np.clip(diff / flicker_scale, 0.0, 1.0)
                 flicker = flicker * c_covis
             np.save(out_dir / f"{cfg.prefix}_f_flicker_{idx:06d}.npy", flicker.astype(np.float32))
 

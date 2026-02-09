@@ -7,11 +7,13 @@ local_norm_ksize: 5
 covis_sharp_beta: 0.2
 proxy_log_eps: 0.0001
 rho_diff_scale: 0.1
-keyframe_interval: 120
-keyframe_weight: 0.8
+rho_diff_scale_per_second: 1.0
 state_decay: 0.05
 state_decay_interval: 256
+state_decay_interval_seconds: 25.6
 state_reset_interval: 0
+state_reset_interval_seconds: null
+reference_fps: null
 precision: auto
 bitrate: 10M
 gop: 30

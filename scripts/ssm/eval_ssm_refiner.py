@@ -26,17 +26,13 @@ from ssm.metrics import (
 )
 from ssm.runtime import SSMRuntimeConfig, refine_sequence
 from ssm.streaming_common import (
-    apply_keyframe_anchoring,
     compute_scene_cut_boundaries,
     decay_streaming_state,
     next_boundary,
+    resolve_interval_frames,
     validate_state_controls,
 )
-from ssm.training import (
-    build_inputs_from_batch,
-    compute_c_final_for_gating,
-    resolve_conf_covis_sharp_for_gating,
-)
+from ssm.training import build_inputs_from_batch
 from tqdm import tqdm
 
 from ssm import (
@@ -56,6 +52,9 @@ _DEFAULTS = {
     "confidence_prefix": "mono",
     "covis_sharp_beta": 0.5,
     "prefer_precomputed_covis_sharp": False,
+    "rho_diff_scale": 0.1,
+    "rho_diff_scale_per_second": 1.0,
+    "input_fps": 10.0,
     "use_precomputed_ssm": False,
     "r_warp_downsample": "bilinear",
     "r_warp_percentile": 0.9,
@@ -64,15 +63,14 @@ _DEFAULTS = {
     "out": None,
     "out_dir": Path("reports/ssm"),
     "ema_alpha": 0.9,
-    "keyframe_interval": 120,
-    "keyframe_weight": 0.8,
-    "use_keyframe_weight_floor": False,
-    "state_reset_on_keyframe": False,
     "streaming_chunk_len": 0,
     "state_decay": 0.05,
     "state_decay_interval": 256,
+    "state_decay_interval_seconds": 25.6,
     "state_reset_interval": 0,
-    "scene_cut_rho_threshold": 0.0,
+    "state_reset_interval_seconds": None,
+    "reference_fps": 10.0,
+    "scene_cut_rho_threshold": 0.5,
     "scene_cut_luma_threshold": 0.0,
     "c_final_floor": None,
     "curves_out": None,
@@ -317,18 +315,6 @@ def _batch_luma_for_scene_cut(batch: Dict[str, torch.Tensor]) -> Optional[torch.
     return 0.2989 * rgb_f[:, :, 0] + 0.5870 * rgb_f[:, :, 1] + 0.1140 * rgb_f[:, :, 2]
 
 
-def _compute_c_final_for_gating(
-    batch: Dict[str, torch.Tensor],
-    *,
-    floor: float,
-) -> torch.Tensor:
-    return compute_c_final_for_gating(
-        batch["conf_depth"],
-        resolve_conf_covis_sharp_for_gating(batch),
-        floor=floor,
-    )
-
-
 def _load_chunk(
     dataset: SSMClipDataset,
     *,
@@ -401,8 +387,6 @@ def _load_chunk(
         r_warp_feat,
         r_warp_raw,
     )
-
-    rho_pro_t = dataset._maybe_corrupt_rho(rho_pro_t, start)
 
     sample: Dict[str, torch.Tensor] = {
         "rho_pro": rho_pro_t,
@@ -845,6 +829,9 @@ def _evaluate_sequence_streaming(
     _validate_eval_sequence_contract(seq, use_precomputed_ssm=bool(args.use_precomputed_ssm))
     compute_r_warp = _should_enable_r_warp(seq, use_precomputed_ssm=bool(args.use_precomputed_ssm))
 
+    rho_diff_scale = float(getattr(args, "rho_diff_scale", 0.1))
+    rho_diff_scale_per_second = getattr(args, "rho_diff_scale_per_second", None)
+    input_fps = getattr(args, "input_fps", None)
     cfg = SSMClipDatasetConfig(
         clip_len=1_000_000,
         stride=1,
@@ -853,6 +840,11 @@ def _evaluate_sequence_streaming(
         confidence_prefix=args.confidence_prefix,
         covis_sharp_beta=float(args.covis_sharp_beta),
         prefer_precomputed_covis_sharp=bool(args.prefer_precomputed_covis_sharp),
+        rho_diff_scale=rho_diff_scale,
+        rho_diff_scale_per_second=(
+            None if rho_diff_scale_per_second is None else float(rho_diff_scale_per_second)
+        ),
+        input_fps=None if input_fps is None else float(input_fps),
         use_precomputed_ssm=args.use_precomputed_ssm,
         recompute_f_flicker_with_runtime_covis=not bool(args.use_precomputed_ssm),
         include_depth_gt=True,
@@ -865,10 +857,6 @@ def _evaluate_sequence_streaming(
     )
     dataset = SSMClipDataset(seq, cfg)
     runtime_cfg = SSMRuntimeConfig(
-        keyframe_interval=args.keyframe_interval,
-        keyframe_weight=args.keyframe_weight,
-        use_keyframe_weight_floor=args.use_keyframe_weight_floor,
-        state_reset_on_keyframe=bool(args.state_reset_on_keyframe),
         state_decay=args.state_decay,
         state_decay_interval=args.state_decay_interval,
         state_reset_interval=args.state_reset_interval,
@@ -909,7 +897,6 @@ def _evaluate_sequence_streaming(
                 end_idx = min(frame_idx + chunk_len, dataset.n_frames)
                 end_idx = next_boundary(frame_idx, end_idx, runtime_cfg.state_decay_interval)
                 end_idx = next_boundary(frame_idx, end_idx, runtime_cfg.state_reset_interval)
-                end_idx = next_boundary(frame_idx, end_idx, runtime_cfg.keyframe_interval)
 
                 batch = _load_chunk(dataset, start=frame_idx, end=end_idx)
                 batch = {
@@ -956,21 +943,6 @@ def _evaluate_sequence_streaming(
                 chunk_rho_pro = batch["rho_pro"]
                 if chunk_rho_pro.dim() == 5:
                     chunk_rho_pro = chunk_rho_pro[:, :, 0]
-
-                if runtime_cfg.keyframe_interval > 0:
-                    chunk_c_final = _compute_c_final_for_gating(
-                        batch,
-                        floor=float(model_cfg.c_final_floor),
-                    )
-                    rho_chunk = apply_keyframe_anchoring(
-                        rho_pred=rho_chunk,
-                        rho_ref=chunk_rho_pro,
-                        c_final=chunk_c_final,
-                        chunk_start_idx=frame_idx,
-                        keyframe_interval=runtime_cfg.keyframe_interval,
-                        keyframe_weight=runtime_cfg.keyframe_weight,
-                        use_keyframe_weight_floor=runtime_cfg.use_keyframe_weight_floor,
-                    )
 
                 depth_gt = batch.get("depth_gt")
                 rho_gt = None
@@ -1042,12 +1014,7 @@ def _evaluate_sequence_streaming(
                     and frame_idx % runtime_cfg.state_reset_interval == 0
                 )
                 hit_scene_cut = chunk_hit_scene_cut
-                hit_keyframe = (
-                    runtime_cfg.state_reset_on_keyframe
-                    and runtime_cfg.keyframe_interval > 0
-                    and frame_idx % runtime_cfg.keyframe_interval == 0
-                )
-                if hit_reset or hit_keyframe or hit_scene_cut:
+                if hit_reset or hit_scene_cut:
                     state = _init_streaming_state(model, inputs_gpu)
                 elif (
                     runtime_cfg.state_decay_interval > 0
@@ -1117,6 +1084,9 @@ def _evaluate_sequence(
     _validate_eval_sequence_contract(seq, use_precomputed_ssm=bool(args.use_precomputed_ssm))
     compute_r_warp = _should_enable_r_warp(seq, use_precomputed_ssm=bool(args.use_precomputed_ssm))
 
+    rho_diff_scale = float(getattr(args, "rho_diff_scale", 0.1))
+    rho_diff_scale_per_second = getattr(args, "rho_diff_scale_per_second", None)
+    input_fps = getattr(args, "input_fps", None)
     cfg = SSMClipDatasetConfig(
         clip_len=1_000_000,
         stride=1,
@@ -1125,6 +1095,11 @@ def _evaluate_sequence(
         confidence_prefix=args.confidence_prefix,
         covis_sharp_beta=float(args.covis_sharp_beta),
         prefer_precomputed_covis_sharp=bool(args.prefer_precomputed_covis_sharp),
+        rho_diff_scale=rho_diff_scale,
+        rho_diff_scale_per_second=(
+            None if rho_diff_scale_per_second is None else float(rho_diff_scale_per_second)
+        ),
+        input_fps=None if input_fps is None else float(input_fps),
         use_precomputed_ssm=args.use_precomputed_ssm,
         recompute_f_flicker_with_runtime_covis=not bool(args.use_precomputed_ssm),
         include_depth_gt=True,
@@ -1155,10 +1130,6 @@ def _evaluate_sequence(
             k: (v.unsqueeze(0) if isinstance(v, torch.Tensor) else v) for k, v in batch.items()
         }
         runtime_cfg = SSMRuntimeConfig(
-            keyframe_interval=args.keyframe_interval,
-            keyframe_weight=args.keyframe_weight,
-            use_keyframe_weight_floor=args.use_keyframe_weight_floor,
-            state_reset_on_keyframe=bool(args.state_reset_on_keyframe),
             state_decay=args.state_decay,
             state_decay_interval=args.state_decay_interval,
             state_reset_interval=args.state_reset_interval,
@@ -1298,11 +1269,26 @@ def _evaluate_sequence(
 
 def main() -> None:
     args = parse_args()
+    reference_fps = getattr(args, "reference_fps", None)
+    fps_ref = None if reference_fps is None else float(reference_fps)
+    state_decay_seconds = getattr(args, "state_decay_interval_seconds", None)
+    state_reset_seconds = getattr(args, "state_reset_interval_seconds", None)
+    args.state_decay_interval = resolve_interval_frames(
+        interval_frames=int(args.state_decay_interval),
+        interval_seconds=state_decay_seconds,
+        fps=fps_ref,
+        name="state_decay_interval",
+    )
+    args.state_reset_interval = resolve_interval_frames(
+        interval_frames=int(args.state_reset_interval),
+        interval_seconds=state_reset_seconds,
+        fps=fps_ref,
+        name="state_reset_interval",
+    )
     validate_state_controls(
         state_decay=float(args.state_decay),
         state_decay_interval=int(args.state_decay_interval),
         state_reset_interval=int(args.state_reset_interval),
-        keyframe_interval=int(args.keyframe_interval),
         scene_cut_rho_threshold=float(args.scene_cut_rho_threshold),
         scene_cut_luma_threshold=float(args.scene_cut_luma_threshold),
     )
@@ -1403,13 +1389,12 @@ def main() -> None:
         "streaming": bool(args.streaming),
         "device": str(device),
         "runtime": {
-            "keyframe_interval": args.keyframe_interval,
-            "keyframe_weight": args.keyframe_weight,
-            "use_keyframe_weight_floor": bool(args.use_keyframe_weight_floor),
-            "state_reset_on_keyframe": bool(args.state_reset_on_keyframe),
             "state_decay": args.state_decay,
             "state_decay_interval": args.state_decay_interval,
+            "state_decay_interval_seconds": getattr(args, "state_decay_interval_seconds", None),
             "state_reset_interval": args.state_reset_interval,
+            "state_reset_interval_seconds": getattr(args, "state_reset_interval_seconds", None),
+            "reference_fps": getattr(args, "reference_fps", None),
             "scene_cut_rho_threshold": args.scene_cut_rho_threshold,
             "scene_cut_luma_threshold": args.scene_cut_luma_threshold,
             "streaming_chunk_len": args.streaming_chunk_len,

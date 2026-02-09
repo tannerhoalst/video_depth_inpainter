@@ -16,15 +16,14 @@ import torch
 from ssm.checkpoint_io import safe_load_checkpoint
 from ssm.confidence_contract import validate_c_final_floor
 from ssm.config_io import load_config
-from ssm.corruption import SSMCorruptionConfig
 from ssm.geometry import forward_warp, relative_transform
 from ssm.losses import compute_supervised_losses, loss_edge_static, loss_flicker_mc, loss_temp
 from ssm.manifest import load_manifest_entries, load_train_sequences
 from ssm.streaming_common import (
-    apply_keyframe_anchoring,
     compute_scene_cut_boundaries,
     decay_streaming_state,
     next_boundary,
+    resolve_interval_frames,
     validate_state_controls,
 )
 from ssm.training import (
@@ -68,24 +67,21 @@ _DEFAULTS = {
     "confidence_prefix": "mono",
     "covis_sharp_beta": 0.5,
     "prefer_precomputed_covis_sharp": False,
+    "rho_diff_scale": 0.1,
+    "rho_diff_scale_per_second": 1.0,
+    "input_fps": 10.0,
     "use_precomputed_ssm": True,
     "r_warp_downsample": "bilinear",
     "r_warp_percentile": 0.9,
     "r_warp_multiscale_pool": "max_pool",
-    "corrupt_inputs": False,
-    "corrupt_scale_std": 0.05,
-    "corrupt_bias_std": 0.02,
-    "corrupt_edge_std": 0.02,
-    "corrupt_breathing_std": 0.02,
     "state_dropout_prob": 0.0,
-    "keyframe_interval": 120,
-    "keyframe_weight": 0.8,
-    "use_keyframe_weight_floor": False,
-    "state_reset_on_keyframe": False,
     "state_decay": 0.05,
     "state_decay_interval": 256,
+    "state_decay_interval_seconds": 25.6,
     "state_reset_interval": 0,
-    "scene_cut_rho_threshold": 0.0,
+    "state_reset_interval_seconds": None,
+    "reference_fps": 10.0,
+    "scene_cut_rho_threshold": 0.5,
     "scene_cut_luma_threshold": 0.0,
     "detach_state_between_chunks": False,
     "seed": 0,
@@ -306,9 +302,11 @@ def _make_streaming_cfg(
     args: argparse.Namespace,
     *,
     window_len: int,
-    corruption: Optional[SSMCorruptionConfig],
     low_res_factor: int,
 ) -> SSMStreamingDatasetConfig:
+    rho_diff_scale = float(getattr(args, "rho_diff_scale", 0.1))
+    rho_diff_scale_per_second = getattr(args, "rho_diff_scale_per_second", None)
+    input_fps = getattr(args, "input_fps", None)
     return SSMStreamingDatasetConfig(
         window_len=window_len,
         stride=max(1, window_len),
@@ -317,10 +315,13 @@ def _make_streaming_cfg(
         confidence_prefix=args.confidence_prefix,
         covis_sharp_beta=float(args.covis_sharp_beta),
         prefer_precomputed_covis_sharp=bool(args.prefer_precomputed_covis_sharp),
+        rho_diff_scale=rho_diff_scale,
+        rho_diff_scale_per_second=(
+            None if rho_diff_scale_per_second is None else float(rho_diff_scale_per_second)
+        ),
+        input_fps=None if input_fps is None else float(input_fps),
         use_precomputed_ssm=args.use_precomputed_ssm,
         recompute_f_flicker_with_runtime_covis=False,
-        corruption=corruption,
-        corruption_seed=args.seed,
         r_warp_lowres_factor=low_res_factor,
         r_warp_downsample=args.r_warp_downsample,
         r_warp_pool_percentile=args.r_warp_percentile,
@@ -355,7 +356,6 @@ def _probe_peak_memory(
     cfg = _make_streaming_cfg(
         args,
         window_len=window_len,
-        corruption=None,
         low_res_factor=model.config.low_res_factor,
     )
     dataset = SSMStreamingDataset(seq, cfg)
@@ -409,7 +409,6 @@ def _auto_window_len(
     base_cfg = _make_streaming_cfg(
         args,
         window_len=1,
-        corruption=None,
         low_res_factor=model.config.low_res_factor,
     )
     base_dataset = SSMStreamingDataset(seq, base_cfg)
@@ -649,7 +648,6 @@ def _evaluate_temporal_stability_mc(
         state_decay=float(args.state_decay),
         state_decay_interval=int(args.state_decay_interval),
         state_reset_interval=int(args.state_reset_interval),
-        keyframe_interval=int(args.keyframe_interval),
         scene_cut_rho_threshold=float(args.scene_cut_rho_threshold),
         scene_cut_luma_threshold=float(args.scene_cut_luma_threshold),
     )
@@ -671,10 +669,6 @@ def _evaluate_temporal_stability_mc(
     total_depthpro_drift_sum_sq = 0.0
     total_depthpro_drift_count = 0.0
     runtime_cfg = SSMRuntimeConfig(
-        keyframe_interval=int(args.keyframe_interval),
-        keyframe_weight=float(args.keyframe_weight),
-        use_keyframe_weight_floor=bool(args.use_keyframe_weight_floor),
-        state_reset_on_keyframe=bool(args.state_reset_on_keyframe),
         state_decay=float(args.state_decay),
         state_decay_interval=int(args.state_decay_interval),
         state_reset_interval=int(args.state_reset_interval),
@@ -688,7 +682,6 @@ def _evaluate_temporal_stability_mc(
             cfg = _make_streaming_cfg(
                 args,
                 window_len=window_len,
-                corruption=None,
                 low_res_factor=model.config.low_res_factor,
             )
             dataset = SSMStreamingDataset(seq, cfg)
@@ -735,11 +728,6 @@ def _evaluate_temporal_stability_mc(
                         global_end,
                         int(runtime_cfg.state_reset_interval),
                     )
-                    global_end = next_boundary(
-                        global_start,
-                        global_end,
-                        int(runtime_cfg.keyframe_interval),
-                    )
                     while (
                         scene_cut_ptr < len(scene_cut_boundaries)
                         and scene_cut_boundaries[scene_cut_ptr] <= global_start
@@ -765,22 +753,6 @@ def _evaluate_temporal_stability_mc(
                     rho_pro = chunk["rho_pro"]
                     if rho_pro.dim() == 5:
                         rho_pro = rho_pro[:, :, 0]
-
-                    if runtime_cfg.keyframe_interval > 0:
-                        c_final = compute_c_final_for_gating(
-                            chunk["conf_depth"],
-                            resolve_conf_covis_sharp_for_gating(chunk),
-                            floor=float(model.config.c_final_floor),
-                        )
-                        rho_pred = apply_keyframe_anchoring(
-                            rho_pred=rho_pred,
-                            rho_ref=rho_pro,
-                            c_final=c_final,
-                            chunk_start_idx=chunk_start_idx,
-                            keyframe_interval=runtime_cfg.keyframe_interval,
-                            keyframe_weight=runtime_cfg.keyframe_weight,
-                            use_keyframe_weight_floor=runtime_cfg.use_keyframe_weight_floor,
-                        )
 
                     depth_gt = chunk.get("depth_gt")
                     poses = chunk.get("poses")
@@ -939,12 +911,7 @@ def _evaluate_temporal_stability_mc(
                         scene_cut_ptr < len(scene_cut_boundaries)
                         and global_end == scene_cut_boundaries[scene_cut_ptr]
                     )
-                    hit_keyframe = (
-                        runtime_cfg.state_reset_on_keyframe
-                        and runtime_cfg.keyframe_interval > 0
-                        and global_end % runtime_cfg.keyframe_interval == 0
-                    )
-                    if hit_reset or hit_keyframe or hit_scene_cut:
+                    if hit_reset or hit_scene_cut:
                         state = None
                         if hit_scene_cut:
                             scene_cut_ptr += 1
@@ -1111,8 +1078,8 @@ def _build_streaming_chunk_plan(
     state_decay_interval: int,
     state_reset_interval: int,
     scene_cut_boundaries: Sequence[int],
-) -> List[Tuple[int, int, bool, bool, bool, bool]]:
-    plan: List[Tuple[int, int, bool, bool, bool, bool]] = []
+) -> List[Tuple[int, int, bool, bool, bool]]:
+    plan: List[Tuple[int, int, bool, bool, bool]] = []
     scene_cut_ptr = 0
     start = 0
     while start < time:
@@ -1120,7 +1087,6 @@ def _build_streaming_chunk_plan(
         global_end = min(start_idx + time, global_start + chunk_len)
         global_end = next_boundary(global_start, global_end, state_decay_interval)
         global_end = next_boundary(global_start, global_end, state_reset_interval)
-        global_end = next_boundary(global_start, global_end, int(runtime_cfg.keyframe_interval))
         while (
             scene_cut_ptr < len(scene_cut_boundaries)
             and scene_cut_boundaries[scene_cut_ptr] <= global_start
@@ -1136,13 +1102,8 @@ def _build_streaming_chunk_plan(
             scene_cut_ptr < len(scene_cut_boundaries)
             and global_end == scene_cut_boundaries[scene_cut_ptr]
         )
-        hit_keyframe = (
-            runtime_cfg.state_reset_on_keyframe
-            and runtime_cfg.keyframe_interval > 0
-            and global_end % runtime_cfg.keyframe_interval == 0
-        )
         hit_decay = state_decay_interval > 0 and global_end % state_decay_interval == 0
-        plan.append((start, end, hit_reset, hit_scene_cut, hit_keyframe, hit_decay))
+        plan.append((start, end, hit_reset, hit_scene_cut, hit_decay))
         if hit_scene_cut:
             scene_cut_ptr += 1
         start = end
@@ -1150,26 +1111,26 @@ def _build_streaming_chunk_plan(
 
 
 def _invalid_transition_indices_for_plan(
-    plan: Sequence[Tuple[int, int, bool, bool, bool, bool]],
+    plan: Sequence[Tuple[int, int, bool, bool, bool]],
     *,
     time: int,
 ) -> List[int]:
     invalid: List[int] = []
-    for _, end, hit_reset, hit_scene_cut, hit_keyframe, _ in plan:
-        if end < time and (hit_reset or hit_scene_cut or hit_keyframe):
+    for _, end, hit_reset, hit_scene_cut, _ in plan:
+        if end < time and (hit_reset or hit_scene_cut):
             invalid.append(int(end))
     return sorted(set(invalid))
 
 
 def _plan_ends_with_state_reset(
-    plan: Sequence[Tuple[int, int, bool, bool, bool, bool]],
+    plan: Sequence[Tuple[int, int, bool, bool, bool]],
     *,
     time: int,
 ) -> bool:
     if not plan:
         return False
-    _, end, hit_reset, hit_scene_cut, hit_keyframe, _ = plan[-1]
-    return int(end) >= int(time) and bool(hit_reset or hit_scene_cut or hit_keyframe)
+    _, end, hit_reset, hit_scene_cut, _ = plan[-1]
+    return int(end) >= int(time) and bool(hit_reset or hit_scene_cut)
 
 
 def _build_transition_valid_mask(
@@ -1365,7 +1326,7 @@ def _forward_streaming_train_chunks(
     state_reset_interval: int,
     detach_state_between_chunks: bool,
     autocast_ctx,
-    chunk_plan: Optional[Sequence[Tuple[int, int, bool, bool, bool, bool]]] = None,
+    chunk_plan: Optional[Sequence[Tuple[int, int, bool, bool, bool]]] = None,
 ) -> Tuple[List[torch.Tensor], List[torch.Tensor], Any]:
     rho_chunks: List[torch.Tensor] = []
     delta_chunks: List[torch.Tensor] = []
@@ -1386,7 +1347,7 @@ def _forward_streaming_train_chunks(
             state_reset_interval=state_reset_interval,
             scene_cut_boundaries=scene_cut_boundaries,
         )
-    for start, end, hit_reset, hit_scene_cut, hit_keyframe, hit_decay in chunk_plan:
+    for start, end, hit_reset, hit_scene_cut, hit_decay in chunk_plan:
         chunk = _slice_batch_time(batch, start, end)
         with autocast_ctx:
             inputs = build_inputs_from_batch(chunk)
@@ -1394,33 +1355,14 @@ def _forward_streaming_train_chunks(
                 inputs,
                 cast(Optional[Sequence[Any]], state),
             )
-            rho_chunk = out.rho_final
-            if runtime_cfg.keyframe_interval > 0:
-                rho_pro = chunk["rho_pro"]
-                if rho_pro.dim() == 5:
-                    rho_pro = rho_pro[:, :, 0]
-                c_final = compute_c_final_for_gating(
-                    chunk["conf_depth"],
-                    resolve_conf_covis_sharp_for_gating(chunk),
-                    floor=float(model.config.c_final_floor),
-                )
-                rho_chunk = apply_keyframe_anchoring(
-                    rho_pred=rho_chunk,
-                    rho_ref=rho_pro,
-                    c_final=c_final,
-                    chunk_start_idx=start_idx + start,
-                    keyframe_interval=runtime_cfg.keyframe_interval,
-                    keyframe_weight=runtime_cfg.keyframe_weight,
-                    use_keyframe_weight_floor=runtime_cfg.use_keyframe_weight_floor,
-                )
-            rho_chunks.append(rho_chunk)
+            rho_chunks.append(out.rho_final)
             delta_chunks.append(out.delta_rho_up)
         should_detach = (
-            detach_state_between_chunks or hit_reset or hit_keyframe or hit_scene_cut or hit_decay
+            detach_state_between_chunks or hit_reset or hit_scene_cut or hit_decay
         )
         if should_detach:
             state = _detach_state(state)
-        if hit_reset or hit_keyframe or hit_scene_cut:
+        if hit_reset or hit_scene_cut:
             state = None
         elif hit_decay:
             decay_streaming_state(state, state_decay)
@@ -1430,12 +1372,27 @@ def _forward_streaming_train_chunks(
 
 def main() -> None:
     args = parse_args()
+    reference_fps = getattr(args, "reference_fps", None)
+    fps_ref = None if reference_fps is None else float(reference_fps)
+    state_decay_seconds = getattr(args, "state_decay_interval_seconds", None)
+    state_reset_seconds = getattr(args, "state_reset_interval_seconds", None)
+    args.state_decay_interval = resolve_interval_frames(
+        interval_frames=int(args.state_decay_interval),
+        interval_seconds=state_decay_seconds,
+        fps=fps_ref,
+        name="state_decay_interval",
+    )
+    args.state_reset_interval = resolve_interval_frames(
+        interval_frames=int(args.state_reset_interval),
+        interval_seconds=state_reset_seconds,
+        fps=fps_ref,
+        name="state_reset_interval",
+    )
     _validate_checkpoint_metric(str(args.checkpoint_metric))
     validate_state_controls(
         state_decay=float(args.state_decay),
         state_decay_interval=int(args.state_decay_interval),
         state_reset_interval=int(args.state_reset_interval),
-        keyframe_interval=int(args.keyframe_interval),
         scene_cut_rho_threshold=float(args.scene_cut_rho_threshold),
         scene_cut_luma_threshold=float(args.scene_cut_luma_threshold),
     )
@@ -1610,19 +1567,9 @@ def main() -> None:
 
     datasets = []
     for seq in sequences:
-        corruption = None
-        if args.corrupt_inputs:
-            corruption = SSMCorruptionConfig(
-                enable=True,
-                scale_jitter_std=args.corrupt_scale_std,
-                bias_field_std=args.corrupt_bias_std,
-                edge_jitter_std=args.corrupt_edge_std,
-                breathing_std=args.corrupt_breathing_std,
-            )
         cfg = _make_streaming_cfg(
             args,
             window_len=window_len,
-            corruption=corruption,
             low_res_factor=model_cfg.low_res_factor,
         )
         datasets.append(SSMStreamingDataset(seq, cfg))
@@ -1673,10 +1620,6 @@ def main() -> None:
         in_progress_path.unlink(missing_ok=True)
 
     train_runtime_cfg = SSMRuntimeConfig(
-        keyframe_interval=int(args.keyframe_interval),
-        keyframe_weight=float(args.keyframe_weight),
-        use_keyframe_weight_floor=bool(args.use_keyframe_weight_floor),
-        state_reset_on_keyframe=bool(args.state_reset_on_keyframe),
         scene_cut_rho_threshold=float(args.scene_cut_rho_threshold),
         scene_cut_luma_threshold=float(args.scene_cut_luma_threshold),
     )
