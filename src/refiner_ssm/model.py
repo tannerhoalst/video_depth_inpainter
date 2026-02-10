@@ -12,6 +12,7 @@ from torch.utils import checkpoint as ckpt
 
 from .confidence_contract import (
     compute_c_final,
+    flatten_bt_hw,
     require_non_negative,
     require_positive_scale,
     require_prob_map,
@@ -43,6 +44,7 @@ class SSMInputs:
     conf_covis_sharp: torch.Tensor
     err_u: torch.Tensor
     f_flicker: torch.Tensor
+    c_final: Optional[torch.Tensor] = None
     b_covis: Optional[torch.Tensor] = None
     rgb: Optional[torch.Tensor] = None
     luma: Optional[torch.Tensor] = None
@@ -67,6 +69,7 @@ class SSMInputs:
             rho_pro=_slice_required(self.rho_pro),
             conf_depth=_slice_required(self.conf_depth),
             conf_covis_sharp=_slice_required(self.conf_covis_sharp),
+            c_final=_slice_optional(self.c_final),
             b_covis=_slice_optional(self.b_covis),
             err_u=_slice_required(self.err_u),
             f_flicker=_slice_required(self.f_flicker),
@@ -581,11 +584,20 @@ class SSMRefiner(nn.Module):
         rho_source = inputs.rho_pro
         if rho_source.dim() == 5:
             rho_source = rho_source[:, :, 0]
-        c_final = compute_c_final(
-            inputs.conf_depth,
-            inputs.conf_covis_sharp,
-            floor=float(self.config.c_final_floor),
-        )
+        if inputs.c_final is not None:
+            c_final = flatten_bt_hw("c_final", inputs.c_final)
+            require_prob_map("c_final", c_final)
+            if c_final.shape != rho_source.shape:
+                raise ValueError(
+                    "c_final shape must match rho_pro after channel flattening; "
+                    f"got {tuple(c_final.shape)} vs {tuple(rho_source.shape)}."
+                )
+        else:
+            c_final = compute_c_final(
+                inputs.conf_depth,
+                inputs.conf_covis_sharp,
+                floor=float(self.config.c_final_floor),
+            )
         rho_final = rho_source + (1.0 - c_final) * delta_up[:, :, 0]
 
         output = SSMRefinerOutput(

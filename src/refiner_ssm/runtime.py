@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Optional, Sequence, Tuple
 
 import torch
@@ -161,20 +161,15 @@ def refine_sequence_streaming(
         if time == 0:
             return rho_pro[:, :0], ssm_state
 
-        c_final_expected = _compute_c_final_from_inputs(model, inputs, time)
+        if c_final is None and inputs.c_final is not None:
+            c_final = inputs.c_final
         if c_final is None:
-            c_final = c_final_expected
+            c_final = _compute_c_final_from_inputs(model, inputs, time)
         else:
             c_final = _flatten_temporal_input("c_final", c_final)
             _validate_time_axis("c_final", c_final, time)
             require_prob_map("c_final", c_final)
-            max_abs = float((c_final - c_final_expected).abs().max().item())
-            if max_abs > 1e-5:
-                raise ValueError(
-                    "Provided c_final does not match conf_depth*conf_covis_sharp "
-                    f"(max_abs_diff={max_abs:.3e})."
-                )
-            c_final = c_final_expected
+        inputs_for_model = replace(inputs, c_final=c_final)
 
         outputs = []
         chunk_len = cfg.streaming_chunk_len if cfg.streaming_chunk_len > 0 else time
@@ -208,7 +203,7 @@ def refine_sequence_streaming(
                     if cut_boundary < global_end:
                         global_end = cut_boundary
                 end_idx = global_end - base_frame_idx
-                chunk_inputs = inputs.slice_time(cursor, end_idx)
+                chunk_inputs = inputs_for_model.slice_time(cursor, end_idx)
                 out, ssm_state = model.forward_streaming(chunk_inputs, ssm_state)
                 rho_chunk = out.rho_final
                 outputs.append(rho_chunk)

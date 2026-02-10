@@ -357,6 +357,8 @@ def _run_streaming_manual(
                 if cut_boundary < end_idx:
                     end_idx = cut_boundary
             chunk_inputs = inputs.slice_time(frame_idx, end_idx)
+            if c_final is not None:
+                chunk_inputs.c_final = c_final[:, frame_idx:end_idx]
             out, state = model.forward_streaming(chunk_inputs, state)
             outputs.append(out.rho_final)
             frame_idx = end_idx

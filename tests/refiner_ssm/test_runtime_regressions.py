@@ -171,6 +171,18 @@ class _StateAccumulatorModel:
         return SimpleNamespace(rho_final=torch.stack(outs, dim=1)), [state]
 
 
+class _CFinalEchoModel(_DummyStreamingModel):
+    def forward_streaming(
+        self,
+        inputs: SSMInputs,
+        ssm_state: list[torch.Tensor],
+    ) -> tuple[SimpleNamespace, list[torch.Tensor]]:
+        self.forward_calls += 1
+        if inputs.c_final is None:
+            raise RuntimeError("Expected runtime to pass c_final into streaming inputs.")
+        return SimpleNamespace(rho_final=inputs.c_final), ssm_state
+
+
 def test_runtime_scene_cut_rho_threshold_resets_state() -> None:
     model = _StateAccumulatorModel()
     rho = torch.tensor([0.0, 0.0, 10.0, 10.0], dtype=torch.float32).view(1, 4, 1, 1)
@@ -229,8 +241,8 @@ def test_runtime_scene_cut_luma_threshold_requires_luma_or_rgb() -> None:
         _ = refine_sequence_streaming(model, inputs, cfg)
 
 
-def test_runtime_rejects_inconsistent_provided_c_final() -> None:
-    model = _DummyStreamingModel()
+def test_runtime_accepts_and_uses_provided_c_final_override() -> None:
+    model = _CFinalEchoModel()
     rho = torch.rand((1, 3, 2, 2), dtype=torch.float32)
     ones = torch.ones_like(rho)
     zeros = torch.zeros_like(rho)
@@ -242,7 +254,7 @@ def test_runtime_rejects_inconsistent_provided_c_final() -> None:
         f_flicker=zeros,
         u_scale=torch.tensor(1.0),
     )
-    bad_c_final = torch.zeros_like(rho)
+    provided_c_final = torch.zeros_like(rho)
     cfg = SSMRuntimeConfig(
         state_decay=0.0,
         state_decay_interval=0,
@@ -251,8 +263,8 @@ def test_runtime_rejects_inconsistent_provided_c_final() -> None:
         streaming_chunk_len=0,
     )
 
-    with pytest.raises(ValueError, match="Provided c_final does not match"):
-        _ = refine_sequence_streaming(model, inputs, cfg, c_final=bad_c_final)
+    out, _ = refine_sequence_streaming(model, inputs, cfg, c_final=provided_c_final)
+    torch.testing.assert_close(out, provided_c_final, rtol=0.0, atol=0.0)
 
 
 def test_runtime_rejects_out_of_range_provided_c_final() -> None:

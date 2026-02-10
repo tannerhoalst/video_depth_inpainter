@@ -46,6 +46,7 @@ def build_inputs_from_batch(batch: Dict[str, Tensor]) -> SSMInputs:
         rho_pro=batch["rho_pro"],
         conf_depth=conf_depth,
         conf_covis_sharp=conf_covis_sharp,
+        c_final=batch.get("c_final"),
         err_u=batch["err_u"],
         f_flicker=batch["f_flicker"],
         b_covis=batch.get("b_covis"),
@@ -125,6 +126,7 @@ def train_step(
     amp_dtype: Optional[torch.dtype] = None,
     scaler: Optional[GradScalerLike] = None,
     clip_grad_norm: Optional[float] = 1.0,
+    detach_state_between_chunks: bool = False,
 ) -> Tuple[Dict[str, Tensor], Optional[Sequence[Any]]]:
     model.train()
     if previous_state is not None and _is_start_flag(batch.get("is_start")):
@@ -171,13 +173,14 @@ def train_step(
     time = batch["rho_pro"].shape[1]
     state = previous_state
     total_losses: Dict[str, Tensor] = {}
+    total_weighted_loss: Optional[Tensor] = None
+    optimizer.zero_grad(set_to_none=True)
     for start in range(0, time, chunk_len):
         end = min(time, start + chunk_len)
         weight = float(end - start) / max(1, time)
         chunk = _slice_batch_time(batch, start, end)
         chunk = _move_batch_to_device(chunk, device)
 
-        optimizer.zero_grad(set_to_none=True)
         with autocast_ctx:
             inputs = build_inputs_from_batch(chunk)
             out, state = model(inputs, ssm_state=state, return_state=True)
@@ -191,16 +194,23 @@ def train_step(
             )
 
             total = losses["total"]
-        _step_optimizer(total)
+            weighted = total * weight
+            if total_weighted_loss is None:
+                total_weighted_loss = weighted
+            else:
+                total_weighted_loss = total_weighted_loss + weighted
 
-        state = cast(Optional[Sequence[Any]], _detach_state(state))
+        if detach_state_between_chunks:
+            state = cast(Optional[Sequence[Any]], _detach_state(state))
         for key, value in losses.items():
             if key in total_losses:
                 total_losses[key] = total_losses[key] + value.detach() * weight
             else:
                 total_losses[key] = value.detach() * weight
 
-    return total_losses, cast(Optional[Sequence[Any]], state)
+    if total_weighted_loss is not None:
+        _step_optimizer(total_weighted_loss)
+    return total_losses, cast(Optional[Sequence[Any]], _detach_state(state))
 
 
 def eval_step(
