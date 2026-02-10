@@ -8,7 +8,7 @@ from typing import Dict, Tuple
 class SSMRefinerConfig:
     """Configuration for the VideoMamba-based SSM refiner."""
 
-    in_channels: int = 8
+    in_channels: int = 9
     low_res_factor: int = 4
     spatial_channels: int = 64
     spatial_layers: int = 2
@@ -26,12 +26,18 @@ class SSMRefinerConfig:
 
     clamp_scale: float = 0.1
     flicker_bias: float = 0.3
+    rho_input_scale: float = 2.0
     err_u_clip: float = 10.0
     flicker_clip: float = 1.0
     c_final_floor: float = 0.0
+    m_dyn_tau: float = 1.0
+    m_dyn_k: float = 8.0
+    m_dyn_quantile: float = 0.95
 
     guided_upsample_mode: str = "convex"
     mask_hidden_channels: int = 256
+    mask_use_highres_guidance: bool = True
+    mask_include_b_covis_guidance: bool = True
     guided_filter_radius: int = 4
     guided_filter_eps: float = 1e-3
     guided_filter_pad: str = "reflect"

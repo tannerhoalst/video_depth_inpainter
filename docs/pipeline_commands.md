@@ -270,8 +270,9 @@ Precompute PoseSSM artifacts (`pose_rel`, `r_warp_hat`) for split manifests:
 ```shell
 source .venv/bin/activate
 
+# Use split precompute so train/val/test all get pose_rel + r_warp_hat.
 python scripts/pose_ssm/precompute_pose_ssm_predictions_splits.py \
-  --config configs/pose_ssm/precompute.yaml
+  --config configs/pose_ssm/precompute_splits.yaml
 ```
 
 Evaluate PoseSSM:
@@ -327,8 +328,9 @@ Precompute PoseSSM predictions (required when using r_warp_hat fallback and/or p
 ```shell
 source .venv/bin/activate
 
+# Use split precompute so train/val/test all have complete pose artifacts.
 python scripts/pose_ssm/precompute_pose_ssm_predictions_splits.py \
-  --config configs/pose_ssm/precompute.yaml
+  --config configs/pose_ssm/precompute_splits.yaml
 ```
 
 Build SSM manifests (TartanAir v2 only):
@@ -365,6 +367,12 @@ source .venv/bin/activate
 # stride/low_res_factor defaults to 4.
 # Streaming training requires precomputed SSM temporal inputs (r_warp_raw/f_flicker coverage in <seq>/refiner_ssm).
 # Keep use_precomputed_ssm: true in configs/refiner_ssm/train.yaml.
+# Curriculum safety is hard-phased in trainer code:
+# - epoch 0-4: GT + anchor only
+# - epoch 5-9: + flicker + temp
+# - epoch 10+: + smooth + drift + edge_static + dyn_spatial
+# For the default geometry-backed training path, keep pose_conditioning_enabled=false and stage2b_enable=false.
+# If you enable either one, make sure pose_rel artifacts are precomputed for every split.
 # Stage 2b knobs:
 # - stage2b_enable
 # - stage2b_teacher_prob

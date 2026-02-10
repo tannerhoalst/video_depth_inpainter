@@ -15,9 +15,22 @@ class MambaRGBDPoseConfig:
     d_state: int = 16
     d_conv: int = 4
     expand: int = 2
-    invdepth_scale: float = 2.0
-    invdepth_max: float = 4.0
+    # Recommended input normalization: clamp(rho, 0, max_expected) / max_expected.
+    invdepth_scale: float = 10.0
+    invdepth_max: float = 10.0
+    # CoordConv channels are required for rotation-vs-translation disambiguation.
     use_coord_channels: bool = True
+
+    def __post_init__(self) -> None:
+        if not self.use_coord_channels:
+            raise ValueError(
+                "MambaRGBDPose requires coordinate channels; "
+                "use_coord_channels=False is unsupported."
+            )
+        if float(self.invdepth_scale) <= 0.0:
+            raise ValueError("invdepth_scale must be > 0.")
+        if float(self.invdepth_max) <= 0.0:
+            raise ValueError("invdepth_max must be > 0.")
 
 
 class MambaRGBDPose(nn.Module):
@@ -28,7 +41,7 @@ class MambaRGBDPose(nn.Module):
         self.cfg = cfg or MambaRGBDPoseConfig()
         cfg = self.cfg
 
-        in_ch = 8 + (2 if cfg.use_coord_channels else 0)
+        in_ch = 10
         self.encoder = nn.Sequential(
             nn.Conv2d(in_ch, 32, kernel_size=3, stride=2, padding=1, bias=False),
             nn.GroupNorm(8, 32),
@@ -68,6 +81,17 @@ class MambaRGBDPose(nn.Module):
         grid = torch.stack([xx, yy], dim=0).unsqueeze(0)
         return grid.expand(batch, -1, -1, -1)
 
+    @staticmethod
+    def _normalize_invdepth(
+        invdepth: torch.Tensor,
+        *,
+        invdepth_max: float,
+        invdepth_scale: float,
+    ) -> torch.Tensor:
+        inv_max = max(float(invdepth_max), 1e-6)
+        inv_scale = max(float(invdepth_scale), 1e-6)
+        return torch.clamp(invdepth, min=0.0, max=inv_max) / inv_scale
+
     def forward(
         self,
         rgb_prev: torch.Tensor,
@@ -96,21 +120,28 @@ class MambaRGBDPose(nn.Module):
         ):
             raise ValueError("RGB and invdepth spatial shapes must match.")
 
-        inv_max = max(float(self.cfg.invdepth_max), 1e-6)
-        inv_scale = max(float(self.cfg.invdepth_scale), 1e-6)
-        invdepth_prev = torch.clamp(invdepth_prev, min=0.0, max=inv_max) / inv_scale
-        invdepth_curr = torch.clamp(invdepth_curr, min=0.0, max=inv_max) / inv_scale
+        invdepth_prev = self._normalize_invdepth(
+            invdepth_prev,
+            invdepth_max=self.cfg.invdepth_max,
+            invdepth_scale=self.cfg.invdepth_scale,
+        )
+        invdepth_curr = self._normalize_invdepth(
+            invdepth_curr,
+            invdepth_max=self.cfg.invdepth_max,
+            invdepth_scale=self.cfg.invdepth_scale,
+        )
 
         x = torch.cat([rgb_prev, invdepth_prev, rgb_curr, invdepth_curr], dim=1)
-        if self.cfg.use_coord_channels:
-            coord = self._coord_grid(
-                batch=x.shape[0],
-                height=x.shape[-2],
-                width=x.shape[-1],
-                device=x.device,
-                dtype=x.dtype,
-            )
-            x = torch.cat([x, coord], dim=1)
+        coord = self._coord_grid(
+            batch=x.shape[0],
+            height=x.shape[-2],
+            width=x.shape[-1],
+            device=x.device,
+            dtype=x.dtype,
+        )
+        x = torch.cat([x, coord], dim=1)
+        if x.shape[1] != 10:
+            raise RuntimeError(f"Expected 10 input channels for MambaRGBDPose, got {x.shape[1]}.")
 
         feat = self.encoder(x).flatten(1)  # (B, d_model)
         seq = feat.unsqueeze(1)  # (B, 1, d_model)

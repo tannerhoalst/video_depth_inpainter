@@ -44,6 +44,7 @@ _DEFAULTS = {
     "lambda_rot": 2.0,
     "lambda_warp_hat": 2.0,
     "lambda_photo": 0.0,
+    "translation_scale": 10.0,
     "huber_delta": 1.0,
     "min_depth": 1e-4,
     "occlusion_tol": 0.01,
@@ -51,8 +52,8 @@ _DEFAULTS = {
     "d_state": 16,
     "d_conv": 4,
     "expand": 2,
-    "invdepth_scale": 2.0,
-    "invdepth_max": 4.0,
+    "invdepth_scale": 10.0,
+    "invdepth_max": 10.0,
     "use_coord_channels": True,
 }
 
@@ -100,6 +101,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--lambda-rot", type=float)
     p.add_argument("--lambda-warp-hat", type=float)
     p.add_argument("--lambda-photo", type=float)
+    p.add_argument("--translation-scale", type=float)
     p.add_argument("--huber-delta", type=float)
     p.add_argument("--min-depth", type=float)
     p.add_argument("--occlusion-tol", type=float)
@@ -114,6 +116,10 @@ def parse_args() -> argparse.Namespace:
     args = p.parse_args()
     if args.manifest is None:
         raise SystemExit("manifest is required")
+    if not bool(args.use_coord_channels):
+        raise SystemExit(
+            "PoseSSM requires coordinate channels for rotation-vs-translation disambiguation."
+        )
     return args
 
 
@@ -150,6 +156,7 @@ def _make_loss_cfg(args: argparse.Namespace, mode: str) -> PoseLossConfig:
         lambda_rot=float(args.lambda_rot),
         lambda_warp_hat=warp_weight,
         lambda_photo=float(args.lambda_photo),
+        translation_scale=float(args.translation_scale),
         huber_delta=float(args.huber_delta),
         min_depth=float(args.min_depth),
         occlusion_tol=float(args.occlusion_tol),

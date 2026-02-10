@@ -20,6 +20,11 @@ from .io_common import (
     load_depth_array,
     load_pose_array,
 )
+from .pose_scale_alignment import (
+    PoseScaleAlignmentConfig,
+    align_pose_translation_scale_np,
+    pose_vec_to_matrix_np,
+)
 from .streaming_common import resolve_per_frame_scale
 
 
@@ -65,9 +70,22 @@ class SSMClipDatasetConfig:
     r_warp_downsample: str = "bilinear"
     r_warp_pool_percentile: float = 0.9
     r_warp_multiscale_pool: str = "max_pool"
+    m_dyn_tau: float = 1.0
+    m_dyn_k: float = 8.0
+    m_dyn_quantile: float = 0.95
     allow_r_warp_hat_fallback: bool = True
     use_pose_rel: bool = False
     require_pose_rel_on_fallback: bool = False
+    pose_scale_align: bool = True
+    pose_scale_align_on_external: bool = False
+    pose_scale_conf_depth_min: float = 0.7
+    pose_scale_covis_min: float = 0.7
+    pose_scale_static_quantile: float = 0.5
+    pose_scale_min_static_pixels: int = 128
+    pose_scale_min: float = 0.25
+    pose_scale_max: float = 4.0
+    pose_scale_search_radius_log: float = 0.7
+    pose_scale_num_candidates: int = 9
     use_precomputed_ssm: bool = False
     device: Optional[torch.device] = None
 
@@ -96,9 +114,22 @@ class SSMStreamingDatasetConfig:
     r_warp_downsample: str = "bilinear"
     r_warp_pool_percentile: float = 0.9
     r_warp_multiscale_pool: str = "max_pool"
+    m_dyn_tau: float = 1.0
+    m_dyn_k: float = 8.0
+    m_dyn_quantile: float = 0.95
     allow_r_warp_hat_fallback: bool = True
     use_pose_rel: bool = False
     require_pose_rel_on_fallback: bool = False
+    pose_scale_align: bool = True
+    pose_scale_align_on_external: bool = False
+    pose_scale_conf_depth_min: float = 0.7
+    pose_scale_covis_min: float = 0.7
+    pose_scale_static_quantile: float = 0.5
+    pose_scale_min_static_pixels: int = 128
+    pose_scale_min: float = 0.25
+    pose_scale_max: float = 4.0
+    pose_scale_search_radius_log: float = 0.7
+    pose_scale_num_candidates: int = 9
     use_precomputed_ssm: bool = False
     device: Optional[torch.device] = None
 
@@ -152,6 +183,18 @@ class SSMClipDataset(Dataset):
         self.geometry_dir = seq.geometry_dir
         self.ssm_dir = self._resolve_ssm_dir(seq) if cfg.use_precomputed_ssm else None
         self.u_scale = self._load_u_scale()
+        self._pose_scale_cfg = PoseScaleAlignmentConfig(
+            enabled=bool(cfg.pose_scale_align),
+            align_external_poses=bool(cfg.pose_scale_align_on_external),
+            conf_depth_min=float(cfg.pose_scale_conf_depth_min),
+            covis_min=float(cfg.pose_scale_covis_min),
+            static_quantile=float(cfg.pose_scale_static_quantile),
+            min_static_pixels=int(cfg.pose_scale_min_static_pixels),
+            scale_min=float(cfg.pose_scale_min),
+            scale_max=float(cfg.pose_scale_max),
+            search_radius_log=float(cfg.pose_scale_search_radius_log),
+            num_candidates=int(cfg.pose_scale_num_candidates),
+        )
 
         self.K = None
         if seq.K_path and seq.K_path.exists():
@@ -227,6 +270,7 @@ class SSMClipDataset(Dataset):
         m_prev = []
         r_warp_feat = []
         r_warp_raw = []
+        m_dyn = []
         f_flicker = []
 
         for i, frame_idx in enumerate(ids):
@@ -257,6 +301,7 @@ class SSMClipDataset(Dataset):
                 m_covis_prev.append(self._load_m_covis_prev(frame_idx, rho_pro[-1].shape[-2:]))
                 m_prev.append(self._load_m_prev(frame_idx, rho_pro[-1].shape[-2:]))
 
+            m_dyn.append(self._load_ssm("m_dyn", frame_idx))
             if self.cfg.compute_r_warp:
                 r_warp_feat.append(self._load_ssm("r_warp", frame_idx))
                 r_warp_raw.append(self._load_ssm("r_warp_raw", frame_idx))
@@ -273,11 +318,19 @@ class SSMClipDataset(Dataset):
         r_warp_raw_t, r_warp_raw_low_t, r_warp_feat_t, r_warp_feat_low_t = self._resolve_r_warp(
             ids,
             rho_pro_t,
+            conf_depth_t,
             conf_covis_sharp_t,
             r_warp_hat,
             pose_rel,
             r_warp_feat,
             r_warp_raw,
+        )
+        m_dyn_t = self._resolve_m_dyn(
+            ids,
+            r_warp_raw_t,
+            conf_depth_t,
+            conf_covis_sharp_t,
+            m_dyn,
         )
 
         sample: Dict[str, torch.Tensor] = {
@@ -291,6 +344,7 @@ class SSMClipDataset(Dataset):
             "r_warp_raw_low": r_warp_raw_low_t,
             "r_warp_feat": r_warp_feat_t,
             "r_warp_feat_low": r_warp_feat_low_t,
+            "m_dyn": m_dyn_t,
             "index_start": torch.tensor(start, dtype=torch.int32),
         }
         if any(v is not None for v in r_warp_hat):
@@ -680,6 +734,7 @@ class SSMClipDataset(Dataset):
         self,
         ids: List[int],
         rho_seq: torch.Tensor,
+        conf_depth: torch.Tensor,
         c_covis: torch.Tensor,
         proxy_raw: List[Optional[torch.Tensor]],
         pose_rel: List[Optional[torch.Tensor]],
@@ -723,7 +778,12 @@ class SSMClipDataset(Dataset):
             if has_geometry:
                 # Keep runtime/precompute numerics aligned by always resolving from full-res
                 # geometry first, then deriving low-res features from the same tensor.
-                r_warp_raw_full = self._compute_r_warp_full(ids, rho_seq)
+                r_warp_raw_full = self._compute_r_warp_full(
+                    ids,
+                    rho_seq,
+                    conf_depth=conf_depth,
+                    c_covis=c_covis,
+                )
                 r_warp_raw_low = None
             else:
                 if not self.cfg.allow_r_warp_hat_fallback:
@@ -731,27 +791,50 @@ class SSMClipDataset(Dataset):
                         "r_warp computation requires geometry (K.npy + poses.npy). "
                         "Proxy fallback is disabled by configuration."
                     )
-                missing_proxy = [ids[i] for i, v in enumerate(proxy_raw) if v is None]
-                if missing_proxy:
-                    preview = ", ".join(str(idx) for idx in missing_proxy[:8])
-                    suffix = " ..." if len(missing_proxy) > 8 else ""
-                    raise FileNotFoundError(
-                        "r_warp requires either geometry (K.npy + poses.npy) or "
-                        "confidence/pred r_warp_hat coverage; missing proxy frame indices: "
-                        f"{preview}{suffix}"
-                    )
-                proxy_frames = [cast(torch.Tensor, frame) for frame in proxy_raw]
-                if self.cfg.require_pose_rel_on_fallback:
+                can_recompute_from_pose = (
+                    self.K is not None and bool(self.cfg.pose_scale_align)
+                )
+                if can_recompute_from_pose:
                     missing_pose = [ids[i] for i, v in enumerate(pose_rel) if v is None]
                     if missing_pose:
                         preview = ", ".join(str(idx) for idx in missing_pose[:8])
                         suffix = " ..." if len(missing_pose) > 8 else ""
                         raise FileNotFoundError(
-                            "r_warp fallback requires pose_rel artifacts in confidence/pred; "
+                            "Pose-scale-aligned fallback requires pose_rel artifacts in "
+                            "confidence/pred when intrinsics are available; "
                             f"missing frame indices: {preview}{suffix}"
                         )
-                r_warp_raw_full = torch.stack(proxy_frames, dim=0)
-                r_warp_raw_low = None
+                    pose_rel_frames = [cast(torch.Tensor, frame) for frame in pose_rel]
+                    r_warp_raw_full = self._compute_r_warp_from_pose_rel(
+                        ids,
+                        rho_seq,
+                        pose_rel_frames,
+                        conf_depth=conf_depth,
+                        c_covis=c_covis,
+                    )
+                    r_warp_raw_low = None
+                else:
+                    missing_proxy = [ids[i] for i, v in enumerate(proxy_raw) if v is None]
+                    if missing_proxy:
+                        preview = ", ".join(str(idx) for idx in missing_proxy[:8])
+                        suffix = " ..." if len(missing_proxy) > 8 else ""
+                        raise FileNotFoundError(
+                            "r_warp requires either geometry (K.npy + poses.npy) or "
+                            "confidence/pred r_warp_hat coverage; missing proxy frame indices: "
+                            f"{preview}{suffix}"
+                        )
+                    proxy_frames = [cast(torch.Tensor, frame) for frame in proxy_raw]
+                    if self.cfg.require_pose_rel_on_fallback:
+                        missing_pose = [ids[i] for i, v in enumerate(pose_rel) if v is None]
+                        if missing_pose:
+                            preview = ", ".join(str(idx) for idx in missing_pose[:8])
+                            suffix = " ..." if len(missing_pose) > 8 else ""
+                            raise FileNotFoundError(
+                                "r_warp fallback requires pose_rel artifacts in confidence/pred; "
+                                f"missing frame indices: {preview}{suffix}"
+                            )
+                    r_warp_raw_full = torch.stack(proxy_frames, dim=0)
+                    r_warp_raw_low = None
 
         height, width = rho_seq.shape[-2], rho_seq.shape[-1]
         height_low, width_low = self._lowres_size(height, width)
@@ -773,6 +856,58 @@ class SSMClipDataset(Dataset):
             )
 
         return r_warp_raw_full, r_warp_raw_low, r_warp_feat_full, r_warp_feat_low
+
+    def _resolve_m_dyn(
+        self,
+        ids: List[int],
+        r_warp_raw: torch.Tensor,
+        conf_depth: torch.Tensor,
+        conf_covis_sharp: torch.Tensor,
+        precomputed: List[Optional[torch.Tensor]],
+    ) -> torch.Tensor:
+        expected_hw = (int(r_warp_raw.shape[-2]), int(r_warp_raw.shape[-1]))
+        self._validate_precomputed_shape("m_dyn", ids, precomputed, expected_hw)
+        needs_compute = any(v is None for v in precomputed)
+        computed = (
+            self._compute_m_dyn(r_warp_raw, conf_depth, conf_covis_sharp)
+            if needs_compute
+            else None
+        )
+        out: List[torch.Tensor] = []
+        for i in range(len(ids)):
+            value = precomputed[i]
+            if value is None:
+                if computed is None:
+                    raise RuntimeError("Missing computed m_dyn tensor.")
+                value = computed[i]
+            require_prob_map("m_dyn", value)
+            out.append(value)
+        return torch.stack(out, dim=0)
+
+    def _compute_m_dyn(
+        self,
+        r_warp_raw: torch.Tensor,
+        conf_depth: torch.Tensor,
+        conf_covis_sharp: torch.Tensor,
+    ) -> torch.Tensor:
+        if (
+            r_warp_raw.shape != conf_depth.shape
+            or r_warp_raw.shape != conf_covis_sharp.shape
+        ):
+            raise ValueError(
+                "m_dyn computation requires matching shapes for "
+                "r_warp_raw/conf_depth/conf_covis_sharp, "
+                f"got {tuple(r_warp_raw.shape)}, {tuple(conf_depth.shape)}, "
+                f"{tuple(conf_covis_sharp.shape)}."
+            )
+        r = torch.clamp(r_warp_raw, min=0.0)
+        q = float(np.clip(self.cfg.m_dyn_quantile, 0.5, 0.999))
+        flat = r.reshape(r.shape[0], -1)
+        qv = torch.quantile(flat, q, dim=-1, keepdim=True).clamp_min(1e-6)
+        r_norm = (flat / qv).reshape_as(r)
+        m_dyn = torch.sigmoid(float(self.cfg.m_dyn_k) * (r_norm - float(self.cfg.m_dyn_tau)))
+        m_dyn = m_dyn * conf_depth * conf_covis_sharp
+        return torch.clamp(m_dyn, 0.0, 1.0)
 
     def _match_covis_shape(
         self,
@@ -850,6 +985,9 @@ class SSMClipDataset(Dataset):
         self,
         ids: List[int],
         rho_seq: torch.Tensor,
+        *,
+        conf_depth: torch.Tensor,
+        c_covis: torch.Tensor,
     ) -> torch.Tensor:
         r_warp = torch.zeros_like(rho_seq)
 
@@ -866,6 +1004,15 @@ class SSMClipDataset(Dataset):
                     f"got {tuple(rho_prev.shape)}, expected {tuple(rho_seq[0].shape)}."
                 )
             T_prev_to_curr = relative_transform(self._poses_torch[prev_idx], poses[0])
+            if bool(self.cfg.pose_scale_align) and bool(self.cfg.pose_scale_align_on_external):
+                T_prev_to_curr = self._align_pose_transform(
+                    rho_prev=rho_prev,
+                    rho_curr=rho_seq[0],
+                    conf_depth_curr=conf_depth[0],
+                    c_covis_curr=c_covis[0],
+                    T_raw=T_prev_to_curr,
+                    K=K,
+                )
             r_warp[0] = (
                 compute_r_warp(
                     rho_prev.unsqueeze(0),
@@ -880,6 +1027,15 @@ class SSMClipDataset(Dataset):
             )
         for t in range(1, len(ids)):
             T_prev_to_curr = relative_transform(poses[t - 1], poses[t])
+            if bool(self.cfg.pose_scale_align) and bool(self.cfg.pose_scale_align_on_external):
+                T_prev_to_curr = self._align_pose_transform(
+                    rho_prev=rho_seq[t - 1],
+                    rho_curr=rho_seq[t],
+                    conf_depth_curr=conf_depth[t],
+                    c_covis_curr=c_covis[t],
+                    T_raw=T_prev_to_curr,
+                    K=K,
+                )
             r_warp[t] = (
                 compute_r_warp(
                     rho_seq[t - 1].unsqueeze(0),
@@ -893,6 +1049,103 @@ class SSMClipDataset(Dataset):
                 .squeeze(0)
             )
         return r_warp
+
+    def _compute_r_warp_from_pose_rel(
+        self,
+        ids: List[int],
+        rho_seq: torch.Tensor,
+        pose_rel_seq: List[torch.Tensor],
+        *,
+        conf_depth: torch.Tensor,
+        c_covis: torch.Tensor,
+    ) -> torch.Tensor:
+        if self._K_torch is None:
+            raise FileNotFoundError(
+                "Pose-rel fallback with alignment requires intrinsics (K.npy)."
+            )
+        K = self._K_torch
+        r_warp = torch.zeros_like(rho_seq)
+        for t in range(len(ids)):
+            frame_idx = int(ids[t])
+            if frame_idx == 0:
+                continue
+            if t == 0:
+                rho_prev = self._load_invdepth(frame_idx - 1).to(
+                    dtype=rho_seq.dtype,
+                    device=rho_seq.device,
+                )
+                if rho_prev.shape != rho_seq[0].shape:
+                    raise ValueError(
+                        "Previous-frame invdepth shape mismatch while computing aligned "
+                        "pose-rel r_warp: "
+                        f"got {tuple(rho_prev.shape)}, expected {tuple(rho_seq[0].shape)}."
+                    )
+            else:
+                rho_prev = rho_seq[t - 1]
+            rho_curr = rho_seq[t]
+            pose_vec = pose_rel_seq[t].to(dtype=torch.float32).reshape(-1)
+            if pose_vec.shape[0] != 6:
+                raise ValueError(f"pose_rel must contain 6 values, got {tuple(pose_vec.shape)}.")
+            T_raw = torch.from_numpy(
+                pose_vec_to_matrix_np(pose_vec.detach().cpu().numpy().astype(np.float32))
+            ).to(device=rho_seq.device, dtype=rho_seq.dtype)
+            if bool(self.cfg.pose_scale_align):
+                T_use = self._align_pose_transform(
+                    rho_prev=rho_prev,
+                    rho_curr=rho_curr,
+                    conf_depth_curr=conf_depth[t],
+                    c_covis_curr=c_covis[t],
+                    T_raw=T_raw,
+                    K=K,
+                )
+            else:
+                T_use = T_raw
+            r_warp[t] = (
+                compute_r_warp(
+                    rho_prev.unsqueeze(0),
+                    rho_curr.unsqueeze(0),
+                    T_use,
+                    K,
+                    occlusion_tol=self.cfg.occlusion_tol,
+                    min_depth=self.cfg.min_depth,
+                )
+                .squeeze(0)
+                .squeeze(0)
+            )
+        return r_warp
+
+    def _align_pose_transform(
+        self,
+        *,
+        rho_prev: torch.Tensor,
+        rho_curr: torch.Tensor,
+        conf_depth_curr: torch.Tensor,
+        c_covis_curr: torch.Tensor,
+        T_raw: torch.Tensor,
+        K: torch.Tensor,
+    ) -> torch.Tensor:
+        rho_prev_np = rho_prev.detach().cpu().numpy().astype(np.float32, copy=False)
+        rho_curr_np = rho_curr.detach().cpu().numpy().astype(np.float32, copy=False)
+        conf_depth_np = conf_depth_curr.detach().cpu().numpy().astype(np.float32, copy=False)
+        c_covis_np = c_covis_curr.detach().cpu().numpy().astype(np.float32, copy=False)
+        depth_prev = np.zeros_like(rho_prev_np, dtype=np.float32)
+        valid = rho_prev_np > 0
+        depth_prev[valid] = 1.0 / (rho_prev_np[valid] + 1e-8)
+        T_raw_np = T_raw.detach().cpu().numpy().astype(np.float32, copy=False)
+        K_np = K.detach().cpu().numpy().astype(np.float32, copy=False)
+        T_aligned_np, _, _ = align_pose_translation_scale_np(
+            rho_prev=rho_prev_np,
+            rho_curr=rho_curr_np,
+            depth_prev=depth_prev,
+            T_raw=T_raw_np,
+            K=K_np,
+            c_depth=conf_depth_np,
+            c_covis_sharp=c_covis_np,
+            cfg=self._pose_scale_cfg,
+            occlusion_tol=self.cfg.occlusion_tol,
+            min_depth=self.cfg.min_depth,
+        )
+        return torch.from_numpy(T_aligned_np).to(device=T_raw.device, dtype=T_raw.dtype)
 
     def _compute_r_warp_low(
         self,
@@ -1067,9 +1320,22 @@ class SSMStreamingDataset(SSMClipDataset):
             r_warp_downsample=cfg.r_warp_downsample,
             r_warp_pool_percentile=cfg.r_warp_pool_percentile,
             r_warp_multiscale_pool=cfg.r_warp_multiscale_pool,
+            m_dyn_tau=cfg.m_dyn_tau,
+            m_dyn_k=cfg.m_dyn_k,
+            m_dyn_quantile=cfg.m_dyn_quantile,
             allow_r_warp_hat_fallback=cfg.allow_r_warp_hat_fallback,
             use_pose_rel=cfg.use_pose_rel,
             require_pose_rel_on_fallback=cfg.require_pose_rel_on_fallback,
+            pose_scale_align=cfg.pose_scale_align,
+            pose_scale_align_on_external=cfg.pose_scale_align_on_external,
+            pose_scale_conf_depth_min=cfg.pose_scale_conf_depth_min,
+            pose_scale_covis_min=cfg.pose_scale_covis_min,
+            pose_scale_static_quantile=cfg.pose_scale_static_quantile,
+            pose_scale_min_static_pixels=cfg.pose_scale_min_static_pixels,
+            pose_scale_min=cfg.pose_scale_min,
+            pose_scale_max=cfg.pose_scale_max,
+            pose_scale_search_radius_log=cfg.pose_scale_search_radius_log,
+            pose_scale_num_candidates=cfg.pose_scale_num_candidates,
             use_precomputed_ssm=cfg.use_precomputed_ssm,
             device=cfg.device,
         )

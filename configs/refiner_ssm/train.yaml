@@ -38,8 +38,8 @@ pose_conditioning_gain: 0.1
 c_final_floor: 0.0
 c_final_floor_max_clamp_fraction: 0.5
 curriculum_enable: true
-curriculum_warmup_epochs: 4
-curriculum_temporal_epochs: 4
+curriculum_warmup_epochs: 5
+curriculum_temporal_epochs: 5
 eval_every: 1
 checkpoint_metric: temporal_stability_mc
 # Reject best-checkpoint updates when refined MAE exceeds DepthPro MAE by >2% on val.
@@ -48,11 +48,13 @@ checkpoint_max_mae_regression: 0.02
 checkpoint_max_edge_boiling_regression: 0.05
 # Reject best-checkpoint updates when drift regresses by >10% vs DepthPro on val.
 checkpoint_max_drift_regression: 0.10
+lambda_gt: 1.0
 lambda_temp: 4.0
 lambda_anchor: 0.2
-lambda_res_gate: 0.1
+lambda_res_gate: 0.0
 lambda_drift: 0.1
 lambda_smooth: 0.1
+lambda_dyn_spatial: 0.05
 lambda_edge_align: 0.1
 lambda_edge_static: 1.0
 lambda_static: 0.5

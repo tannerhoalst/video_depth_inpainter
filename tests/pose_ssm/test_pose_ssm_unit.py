@@ -67,6 +67,43 @@ def test_pose_model_output_shape_cuda() -> None:
     assert torch.isfinite(out).all()
 
 
+def test_pose_model_requires_coordinate_channels() -> None:
+    with pytest.raises(ValueError, match="requires coordinate channels"):
+        _ = MambaRGBDPoseConfig(use_coord_channels=False)
+
+
+def test_pose_model_coordinate_grid_is_normalized_unit_range() -> None:
+    grid = MambaRGBDPose._coord_grid(  # noqa: SLF001
+        batch=2,
+        height=5,
+        width=7,
+        device=torch.device("cpu"),
+        dtype=torch.float32,
+    )
+    assert tuple(grid.shape) == (2, 2, 5, 7)
+    x = grid[:, 0]
+    y = grid[:, 1]
+    assert float(x.min()) == pytest.approx(-1.0, abs=1e-6)
+    assert float(x.max()) == pytest.approx(1.0, abs=1e-6)
+    assert float(y.min()) == pytest.approx(-1.0, abs=1e-6)
+    assert float(y.max()) == pytest.approx(1.0, abs=1e-6)
+    assert float(x[0, 0, 0]) == pytest.approx(-1.0, abs=1e-6)
+    assert float(x[0, -1, -1]) == pytest.approx(1.0, abs=1e-6)
+    assert float(y[0, 0, 0]) == pytest.approx(-1.0, abs=1e-6)
+    assert float(y[0, -1, -1]) == pytest.approx(1.0, abs=1e-6)
+
+
+def test_pose_model_invdepth_normalization_matches_recommended_clamp_divide() -> None:
+    inv = torch.tensor([[[[-1.0, 0.0, 5.0, 20.0]]]], dtype=torch.float32)
+    norm = MambaRGBDPose._normalize_invdepth(  # noqa: SLF001
+        inv,
+        invdepth_max=10.0,
+        invdepth_scale=10.0,
+    )
+    expected = torch.tensor([[[[0.0, 0.0, 0.5, 1.0]]]], dtype=torch.float32)
+    torch.testing.assert_close(norm, expected)
+
+
 def test_pose_losses_return_finite_scalars() -> None:
     pred_pose = torch.zeros((2, 6), dtype=torch.float32)
     target_pose = torch.zeros((2, 6), dtype=torch.float32)
@@ -89,6 +126,34 @@ def test_pose_losses_return_finite_scalars() -> None:
     for key in ("total", "trans", "rot", "warp_hat", "photo"):
         assert key in losses
         assert torch.isfinite(losses[key])
+
+
+def test_pose_losses_translation_scaling_amplifies_small_translation_error() -> None:
+    pred_pose = torch.tensor([[0.05, 0.0, 0.0, 0.0, 0.0, 0.0]], dtype=torch.float32)
+    target_pose = torch.zeros((1, 6), dtype=torch.float32)
+    rho_prev = torch.ones((1, 1, 8, 8), dtype=torch.float32)
+    rho_curr = torch.ones((1, 1, 8, 8), dtype=torch.float32)
+    K = torch.tensor([[[4.0, 0.0, 3.5], [0.0, 4.0, 3.5], [0.0, 0.0, 1.0]]], dtype=torch.float32)
+    warp_teacher = torch.zeros((1, 8, 8), dtype=torch.float32)
+    base = compute_pose_losses(
+        pred_pose_rel=pred_pose,
+        target_pose_rel=target_pose,
+        rho_prev=rho_prev,
+        rho_curr=rho_curr,
+        K=K,
+        warp_teacher=warp_teacher,
+        cfg=PoseLossConfig(translation_scale=1.0),
+    )
+    scaled = compute_pose_losses(
+        pred_pose_rel=pred_pose,
+        target_pose_rel=target_pose,
+        rho_prev=rho_prev,
+        rho_curr=rho_curr,
+        K=K,
+        warp_teacher=warp_teacher,
+        cfg=PoseLossConfig(translation_scale=10.0),
+    )
+    assert float(scaled["trans"]) > float(base["trans"])
 
 
 def test_pose_losses_photometric_identity_is_small() -> None:

@@ -13,6 +13,7 @@ lambda_trans: 1.0
 lambda_rot: 2.0
 lambda_warp_hat: 2.0
 lambda_photo: 0.0
+translation_scale: 10.0
 huber_delta: 1.0
 min_depth: 0.0001
 occlusion_tol: 0.01
@@ -20,7 +21,7 @@ d_model: 128
 d_state: 16
 d_conv: 4
 expand: 2
-invdepth_scale: 2.0
-invdepth_max: 4.0
+invdepth_scale: 10.0
+invdepth_max: 10.0
 use_coord_channels: true
 seed: 0

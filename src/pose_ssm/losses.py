@@ -16,6 +16,7 @@ class PoseLossConfig:
     lambda_rot: float = 2.0
     lambda_warp_hat: float = 2.0
     lambda_photo: float = 0.0
+    translation_scale: float = 10.0
     huber_delta: float = 1.0
     min_depth: float = 1e-4
     occlusion_tol: float = 0.01
@@ -203,7 +204,12 @@ def compute_pose_losses(
             f"got {tuple(pred_pose_rel.shape)} vs {tuple(target_pose_rel.shape)}"
         )
 
-    loss_trans = _smooth_l1(pred_pose_rel[:, :3], target_pose_rel[:, :3], cfg.huber_delta)
+    trans_scale = max(float(cfg.translation_scale), 1e-6)
+    loss_trans = _smooth_l1(
+        pred_pose_rel[:, :3] * trans_scale,
+        target_pose_rel[:, :3] * trans_scale,
+        cfg.huber_delta,
+    )
     loss_rot = _smooth_l1(pred_pose_rel[:, 3:], target_pose_rel[:, 3:], cfg.huber_delta)
 
     r_warp_hat, _ = compute_r_warp_hat(

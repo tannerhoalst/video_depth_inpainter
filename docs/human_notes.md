@@ -120,3 +120,9 @@ ___________________________________________________________________________
   3. Stage 2b adaptation training.
   4. Strict pose_rel contract checks.
   5. Pose eval + jitter benchmarks + tests.
+
+
+
+
+
+

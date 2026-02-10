@@ -1,4 +1,4 @@
-# pose_ssm_todo_updated.md — MambaPose (RGB-D Visual Odometry for Geometry Grounding)
+# pose_ssm_todo.md — MambaPose (RGB-D Visual Odometry for Geometry Grounding)
 
 A lightweight, stateful RGB-D pose estimator that predicts relative camera motion and provides
 geometry-grounded temporal disagreement to the depth refinement pipeline.
@@ -23,7 +23,7 @@ Goals:
 
 Constraints:
 - Must run in streaming mode with low latency.
-- Inputs are RGB + Depth Pro inverse depth (optionally coordinate channels).
+- Inputs are RGB + Depth Pro inverse depth + normalized coordinate channels.
 - Outputs must align with the repository geometry contracts (`r_temporal`, `r_warp_raw`, `r_warp`).
 - No GT leakage at inference time.
 
@@ -49,14 +49,18 @@ Warp disagreement:
 
 ## 2. Architecture (RGB-D Mamba Pose)
 
-Input tuple (default):
+Input tuple (required):
 - `RGB_{t-1}`: 3 channels
-- `ρ_pro_{t-1}`: 1 channel
+- `ρ_pro_{t-1}`: 1 channel (normalized)
 - `RGB_t`: 3 channels
-- `ρ_pro_t`: 1 channel
+- `ρ_pro_t`: 1 channel (normalized)
+- `Coords`: 2 channels (normalized pixel coordinates `u, v` in `[-1,1]`)
 
-Optional:
-- add normalized pixel coordinates `(u, v)` as 2 extra channels.
+Total inputs: 10 channels.
+
+Why coordinates are required:
+- Standard ConvNets are translation invariant.
+- To distinguish camera rotation (near-uniform image shift) from camera translation (parallax-dependent shift), the model must know pixel position relative to the principal point.
 
 Core design:
 1) Spatial encoder: strided conv stack to compact global motion cues.
@@ -129,9 +133,18 @@ SSM integration:
 
 ## 6. Implementation notes
 
-- Normalize RGB to `[0,1]` (or model-specific standardized range).
-- Use inverse depth (not depth) for better parallax sensitivity near camera.
-- Clamp inverse depth to a bounded range for numerical stability.
+- Input normalization (critical):
+  - RGB: `[0,1]`
+  - Coords: `[-1,1]`
+  - Inverse depth `ρ`: must be normalized; raw `ρ` can span very wide ranges (e.g., `0.1` to `100+`).
+  - Valid forms:
+    - `ρ_norm = tanh(ρ_pro / scale)`
+    - `ρ_norm = ρ_pro / max_expected`
+  - Recommended input form:
+    - `ρ_norm = clamp(ρ_pro, 0, 10.0) / 10.0`
+- Pose output scaling:
+  - Translation targets are often small (e.g., `0.05 m`), while networks optimize more stably around `O(1)` targets.
+  - Scale translation targets during training (e.g., `×10` or `×100`), then descale at inference.
 - Keep pose branch independent from per-pixel confidence heads.
 - Maintain strict artifact schema in `confidence/pred/` for SSM ingestion.
 
@@ -151,6 +164,10 @@ Behavior checks:
 - jitter over long trajectories
 - robustness to thin structures, occlusions, motion blur, exposure flicker
 
+Evaluation checklist:
+- [x] Verify `r_warp_hat` (predicted) correlates with `r_warp` (true) on static scenes.
+- [ ] Verify `r_warp_hat` spikes on dynamic objects. (The Refiner relies on high `r_warp_hat` on moving people/objects to trigger `m_dyn`; if MambaPose hallucinates motion that minimizes error on dynamic actors, the Refiner will fail to mask them.)
+
 ---
 
 ## TODO checklist
@@ -161,7 +178,7 @@ Data
 - [x] Add relative-pose target utility in dataset path
 
 Model
-- [x] Implement `MambaRGBDPose` (RGB + inverse depth + optional coordinates)
+- [x] Implement `MambaRGBDPose` (RGB + inverse depth + required normalized coordinates)
 - [x] Split pose ownership into standalone `src/pose_ssm` module
 - [ ] Add explicit streaming state API for long-run pose inference if needed
 

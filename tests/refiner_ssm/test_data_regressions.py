@@ -469,6 +469,87 @@ def test_non_precomputed_r_warp_uses_proxy_when_geometry_missing(tmp_path: Path)
     assert float(sample["r_warp_feat"][1, 0, 0]) == pytest.approx(0.24)
 
 
+def test_non_precomputed_r_warp_prefers_pose_rel_with_alignment_when_k_available(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "image").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "depthpro" / "invdepth").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "confidence" / "pred").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "confidence" / "meta").mkdir(parents=True, exist_ok=True)
+
+    for idx in range(2):
+        Image.fromarray(np.zeros((8, 8, 3), dtype=np.uint8)).save(
+            tmp_path / "image" / f"{idx:06d}.png"
+        )
+        np.save(
+            tmp_path / "depthpro" / "invdepth" / f"mono_invdepth_{idx:06d}.npy",
+            np.ones((8, 8), dtype=np.float32),
+        )
+        np.save(
+            tmp_path / "confidence" / "pred" / f"mono_c_depth_{idx:06d}.npy",
+            np.ones((8, 8), dtype=np.float32),
+        )
+        np.save(
+            tmp_path / "confidence" / "pred" / f"mono_c_covis_{idx:06d}.npy",
+            np.ones((8, 8), dtype=np.float32),
+        )
+        np.save(
+            tmp_path / "confidence" / "pred" / f"mono_b_covis_{idx:06d}.npy",
+            np.zeros((8, 8), dtype=np.float32),
+        )
+        np.save(
+            tmp_path / "confidence" / "pred" / f"mono_c_covis_sharp_{idx:06d}.npy",
+            np.ones((8, 8), dtype=np.float32),
+        )
+        np.save(
+            tmp_path / "confidence" / "pred" / f"mono_e_u_{idx:06d}.npy",
+            np.zeros((8, 8), dtype=np.float32),
+        )
+        np.save(
+            tmp_path / "confidence" / "pred" / f"mono_r_warp_hat_{idx:06d}.npy",
+            np.full((8, 8), 9.0, dtype=np.float32),
+        )
+        np.save(
+            tmp_path / "confidence" / "pred" / f"mono_pose_rel_{idx:06d}.npy",
+            np.zeros((6,), dtype=np.float32),
+        )
+
+    np.save(
+        tmp_path / "confidence" / "meta" / "mono_u_scale.npy",
+        np.array([1.0], dtype=np.float32),
+    )
+    np.save(
+        tmp_path / "K.npy",
+        np.array([[4.0, 0.0, 3.5], [0.0, 4.0, 3.5], [0.0, 0.0, 1.0]], dtype=np.float32),
+    )
+
+    seq = SSMSequence(
+        name="seq0",
+        rgb_dir=tmp_path / "image",
+        depthpro_dir=tmp_path / "depthpro",
+        confidence_dir=tmp_path / "confidence",
+        K_path=tmp_path / "K.npy",
+        prefix="mono",
+    )
+    cfg = SSMClipDatasetConfig(
+        clip_len=2,
+        stride=1,
+        random_start=False,
+        confidence_subdir="pred",
+        include_depth_gt=False,
+        include_masks=False,
+        compute_r_warp=True,
+        compute_f_flicker=False,
+        use_precomputed_ssm=False,
+        pose_scale_align=True,
+        require_pose_rel_on_fallback=True,
+    )
+
+    sample = SSMClipDataset(seq, cfg)[0]
+    assert float(sample["r_warp_raw"][1, 0, 0]) < 1e-4
+    assert float(sample["r_warp_raw"][1, 0, 0]) != pytest.approx(9.0)
+
+
 def test_non_precomputed_r_warp_requires_geometry_when_proxy_fallback_disabled(
     tmp_path: Path,
 ) -> None:

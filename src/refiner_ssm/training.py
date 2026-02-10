@@ -46,6 +46,7 @@ def build_inputs_from_batch(batch: Dict[str, Tensor]) -> SSMInputs:
         rho_pro=batch["rho_pro"],
         conf_depth=conf_depth,
         conf_covis_sharp=conf_covis_sharp,
+        m_dyn=batch.get("m_dyn"),
         c_final=batch.get("c_final"),
         err_u=batch["err_u"],
         f_flicker=batch["f_flicker"],

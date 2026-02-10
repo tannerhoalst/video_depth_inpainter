@@ -63,6 +63,16 @@ _DEFAULTS = {
     "r_warp_downsample": "bilinear",
     "r_warp_percentile": 0.9,
     "r_warp_multiscale_pool": "max_pool",
+    "pose_scale_align": True,
+    "pose_scale_align_on_external": False,
+    "pose_scale_conf_depth_min": 0.7,
+    "pose_scale_covis_min": 0.7,
+    "pose_scale_static_quantile": 0.5,
+    "pose_scale_min_static_pixels": 128,
+    "pose_scale_min": 0.25,
+    "pose_scale_max": 4.0,
+    "pose_scale_search_radius_log": 0.7,
+    "pose_scale_num_candidates": 9,
     "streaming": False,
     "out": None,
     "out_dir": Path("reports/refiner_ssm"),
@@ -87,6 +97,7 @@ _TIME_MAJOR_KEYS = {
     "rho_pro",
     "conf_depth",
     "conf_covis_sharp",
+    "m_dyn",
     "b_covis",
     "err_u",
     "f_flicker",
@@ -230,6 +241,7 @@ def _move_inputs_to_device(inputs: SSMInputs, device: torch.device) -> SSMInputs
         rho_pro=_move_required(inputs.rho_pro),
         conf_depth=_move_required(inputs.conf_depth),
         conf_covis_sharp=_move_required(inputs.conf_covis_sharp),
+        m_dyn=_move_optional(inputs.m_dyn),
         err_u=_move_required(inputs.err_u),
         f_flicker=_move_required(inputs.f_flicker),
         b_covis=_move_optional(inputs.b_covis),
@@ -370,6 +382,7 @@ def _load_chunk(
     m_covis_prev = []
     r_warp_feat = []
     r_warp_raw = []
+    m_dyn = []
     f_flicker = []
 
     for frame_idx in ids_ctx:
@@ -399,6 +412,7 @@ def _load_chunk(
         if dataset.cfg.include_masks:
             m_covis_prev.append(dataset._load_m_covis_prev(frame_idx, rho_pro[-1].shape[-2:]))
 
+        m_dyn.append(dataset._load_ssm("m_dyn", frame_idx))
         if dataset.cfg.compute_r_warp:
             r_warp_feat.append(dataset._load_ssm("r_warp", frame_idx))
             r_warp_raw.append(dataset._load_ssm("r_warp_raw", frame_idx))
@@ -415,11 +429,19 @@ def _load_chunk(
     r_warp_raw_t, r_warp_raw_low_t, r_warp_feat_t, r_warp_feat_low_t = dataset._resolve_r_warp(
         ids_ctx,
         rho_pro_t,
+        conf_depth_t,
         conf_covis_sharp_t,
         r_warp_hat,
         pose_rel,
         r_warp_feat,
         r_warp_raw,
+    )
+    m_dyn_t = dataset._resolve_m_dyn(
+        ids_ctx,
+        r_warp_raw_t,
+        conf_depth_t,
+        conf_covis_sharp_t,
+        m_dyn,
     )
 
     sample: Dict[str, torch.Tensor] = {
@@ -433,6 +455,7 @@ def _load_chunk(
         "r_warp_raw_low": r_warp_raw_low_t,
         "r_warp_feat": r_warp_feat_t,
         "r_warp_feat_low": r_warp_feat_low_t,
+        "m_dyn": m_dyn_t,
         "index_start": torch.tensor(start, dtype=torch.int32),
     }
     if any(v is not None for v in pose_rel):
@@ -900,6 +923,16 @@ def _evaluate_sequence_streaming(
         allow_r_warp_hat_fallback=True,
         use_pose_rel=bool(model_cfg.pose_conditioning_enabled),
         require_pose_rel_on_fallback=bool(model_cfg.pose_conditioning_enabled),
+        pose_scale_align=bool(getattr(args, "pose_scale_align", True)),
+        pose_scale_align_on_external=bool(getattr(args, "pose_scale_align_on_external", False)),
+        pose_scale_conf_depth_min=float(getattr(args, "pose_scale_conf_depth_min", 0.7)),
+        pose_scale_covis_min=float(getattr(args, "pose_scale_covis_min", 0.7)),
+        pose_scale_static_quantile=float(getattr(args, "pose_scale_static_quantile", 0.5)),
+        pose_scale_min_static_pixels=int(getattr(args, "pose_scale_min_static_pixels", 128)),
+        pose_scale_min=float(getattr(args, "pose_scale_min", 0.25)),
+        pose_scale_max=float(getattr(args, "pose_scale_max", 4.0)),
+        pose_scale_search_radius_log=float(getattr(args, "pose_scale_search_radius_log", 0.7)),
+        pose_scale_num_candidates=int(getattr(args, "pose_scale_num_candidates", 9)),
     )
     dataset = SSMClipDataset(seq, cfg)
     runtime_cfg = SSMRuntimeConfig(
@@ -1166,6 +1199,16 @@ def _evaluate_sequence(
         allow_r_warp_hat_fallback=True,
         use_pose_rel=bool(model_cfg.pose_conditioning_enabled),
         require_pose_rel_on_fallback=bool(model_cfg.pose_conditioning_enabled),
+        pose_scale_align=bool(getattr(args, "pose_scale_align", True)),
+        pose_scale_align_on_external=bool(getattr(args, "pose_scale_align_on_external", False)),
+        pose_scale_conf_depth_min=float(getattr(args, "pose_scale_conf_depth_min", 0.7)),
+        pose_scale_covis_min=float(getattr(args, "pose_scale_covis_min", 0.7)),
+        pose_scale_static_quantile=float(getattr(args, "pose_scale_static_quantile", 0.5)),
+        pose_scale_min_static_pixels=int(getattr(args, "pose_scale_min_static_pixels", 128)),
+        pose_scale_min=float(getattr(args, "pose_scale_min", 0.25)),
+        pose_scale_max=float(getattr(args, "pose_scale_max", 4.0)),
+        pose_scale_search_radius_log=float(getattr(args, "pose_scale_search_radius_log", 0.7)),
+        pose_scale_num_candidates=int(getattr(args, "pose_scale_num_candidates", 9)),
     )
     dataset = SSMClipDataset(seq, cfg)
     micro_steps = 5 + int(args.curves_out is not None)

@@ -244,6 +244,9 @@ def test_eval_script_writes_expected_metrics_schema(tmp_path: Path, monkeypatch)
         "translation_rmse",
         "rotation_mae",
         "rotation_rmse",
+        "r_warp_static_corr_mean",
+        "dynamic_spike_rate",
+        "dynamic_spike_ratio_mean",
         "num_pairs",
     }
     assert payload["num_pairs"] == 1

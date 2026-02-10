@@ -73,9 +73,57 @@ def test_compute_supervised_losses_skips_zero_weight_terms():
     assert losses["res_gate"].item() == 0.0
     assert losses["drift"].item() == 0.0
     assert losses["smooth"].item() == 0.0
+    assert losses["dyn_spatial"].item() == 0.0
     assert losses["edge_align"].item() == 0.0
     assert losses["edge_static"].item() == 0.0
     assert losses["static"].item() == 0.0
+
+
+def test_compute_supervised_losses_honors_lambda_gt_weight() -> None:
+    bsz, time, height, width = 1, 2, 4, 4
+    rho_final = torch.zeros(bsz, time, height, width)
+    rho_pro = torch.zeros_like(rho_final)
+    rho_gt = torch.ones_like(rho_final) * 0.25
+    depth_gt = torch.ones_like(rho_final)
+    delta_rho_up = torch.zeros(bsz, time, 1, height, width)
+    rgb = torch.zeros(bsz, time, 3, height, width)
+    c_final = torch.zeros_like(rho_final)
+
+    cfg = SSMLossConfig(
+        lambda_gt=0.0,
+        lambda_temp=0.0,
+        lambda_flicker=0.0,
+        lambda_anchor=0.0,
+        lambda_res_gate=0.0,
+        lambda_drift=0.0,
+        lambda_smooth=0.0,
+        lambda_edge_align=0.0,
+        lambda_edge_static=0.0,
+        lambda_static=0.0,
+    )
+
+    losses = compute_supervised_losses(
+        rho_final=rho_final,
+        rho_pro=rho_pro,
+        rho_gt=rho_gt,
+        depth_gt=depth_gt,
+        delta_rho_up=delta_rho_up,
+        rgb=rgb,
+        c_final=c_final,
+        m_gt=None,
+        m_covis_prev=None,
+        m_prev=None,
+        b_covis=None,
+        err_u=None,
+        u_scale=None,
+        f_flicker=None,
+        r_warp_raw_low=None,
+        poses=None,
+        K=None,
+        cfg=cfg,
+    )
+    assert float(losses["gt"].item()) > 0.0
+    assert losses["total"].item() == pytest.approx(0.0, abs=1e-7)
 
 
 def test_compute_supervised_losses_requires_mcovis_for_temp():

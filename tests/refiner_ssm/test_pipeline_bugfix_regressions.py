@@ -21,6 +21,7 @@ from refiner_ssm.metrics import compute_metrics, drift_metric
 from refiner_ssm.precompute_inputs import load_conf
 from refiner_ssm.runtime import SSMRuntimeConfig
 from refiner_ssm.training import build_inputs_from_batch
+from torch.nn import functional as F
 
 from refiner_ssm import SSMInputs, SSMRefiner, SSMRefinerConfig, SSMSequence
 
@@ -102,6 +103,88 @@ def test_train_defaults_include_checkpoint_regression_guardrails() -> None:
     assert _TRAIN_SCRIPT._DEFAULTS["checkpoint_max_mae_regression"] == pytest.approx(0.02)  # noqa: SLF001
     assert _TRAIN_SCRIPT._DEFAULTS["checkpoint_max_edge_boiling_regression"] == pytest.approx(0.05)  # noqa: SLF001
     assert _TRAIN_SCRIPT._DEFAULTS["checkpoint_max_drift_regression"] == pytest.approx(0.10)  # noqa: SLF001
+
+
+def test_train_curriculum_applies_hard_phases() -> None:
+    base = SSMLossConfig(
+        lambda_gt=7.0,
+        lambda_temp=7.0,
+        lambda_flicker=7.0,
+        lambda_anchor=7.0,
+        lambda_res_gate=7.0,
+        lambda_drift=7.0,
+        lambda_smooth=7.0,
+        lambda_dyn_spatial=7.0,
+        lambda_edge_align=7.0,
+        lambda_edge_static=7.0,
+        lambda_static=7.0,
+    )
+
+    phase1_cfg, phase1_name = _TRAIN_SCRIPT._loss_cfg_for_epoch(  # noqa: SLF001
+        base,
+        epoch=0,
+        curriculum_enable=True,
+        warmup_epochs=99,
+        temporal_epochs=99,
+    )
+    assert phase1_name == "phase1_identity"
+    assert phase1_cfg.lambda_gt == pytest.approx(1.0)
+    assert phase1_cfg.lambda_anchor == pytest.approx(1.0)
+    assert phase1_cfg.lambda_flicker == pytest.approx(0.0)
+    assert phase1_cfg.lambda_temp == pytest.approx(0.0)
+
+    phase2_cfg, phase2_name = _TRAIN_SCRIPT._loss_cfg_for_epoch(  # noqa: SLF001
+        base,
+        epoch=5,
+        curriculum_enable=True,
+        warmup_epochs=0,
+        temporal_epochs=0,
+    )
+    assert phase2_name == "phase2_temporal_stability"
+    assert phase2_cfg.lambda_gt == pytest.approx(0.5)
+    assert phase2_cfg.lambda_anchor == pytest.approx(1.0)
+    assert phase2_cfg.lambda_flicker == pytest.approx(1.0)
+    assert phase2_cfg.lambda_temp == pytest.approx(1.0)
+    assert phase2_cfg.lambda_smooth == pytest.approx(0.0)
+    assert phase2_cfg.lambda_drift == pytest.approx(0.0)
+
+    phase3_cfg, phase3_name = _TRAIN_SCRIPT._loss_cfg_for_epoch(  # noqa: SLF001
+        base,
+        epoch=10,
+        curriculum_enable=True,
+        warmup_epochs=0,
+        temporal_epochs=0,
+    )
+    assert phase3_name == "phase3_full_refinement"
+    assert phase3_cfg.lambda_gt == pytest.approx(0.2)
+    assert phase3_cfg.lambda_anchor == pytest.approx(1.0)
+    assert phase3_cfg.lambda_flicker == pytest.approx(1.0)
+    assert phase3_cfg.lambda_temp == pytest.approx(1.0)
+    assert phase3_cfg.lambda_smooth == pytest.approx(0.1)
+    assert phase3_cfg.lambda_drift == pytest.approx(0.1)
+    assert phase3_cfg.lambda_edge_static == pytest.approx(0.05)
+    assert phase3_cfg.lambda_dyn_spatial == pytest.approx(0.5)
+
+
+def test_train_curriculum_can_be_disabled() -> None:
+    base = SSMLossConfig(
+        lambda_gt=0.9,
+        lambda_temp=1.7,
+        lambda_flicker=1.3,
+        lambda_anchor=0.4,
+    )
+    cfg, stage = _TRAIN_SCRIPT._loss_cfg_for_epoch(  # noqa: SLF001
+        base,
+        epoch=3,
+        curriculum_enable=False,
+        warmup_epochs=5,
+        temporal_epochs=5,
+    )
+    assert stage == "full"
+    assert cfg.lambda_gt == pytest.approx(base.lambda_gt)
+    assert cfg.lambda_temp == pytest.approx(base.lambda_temp)
+    assert cfg.lambda_flicker == pytest.approx(base.lambda_flicker)
+    assert cfg.lambda_anchor == pytest.approx(base.lambda_anchor)
 
 
 def test_train_streaming_cfg_disables_runtime_f_flicker_recompute() -> None:
@@ -423,6 +506,210 @@ def test_model_pack_inputs_requires_positive_u_scale() -> None:
     )
     with pytest.raises(ValueError, match="u_scale must be > 0"):
         _ = model._pack_inputs(inputs)  # noqa: SLF001
+
+
+def test_model_pack_inputs_normalizes_rho_with_tanh_scale() -> None:
+    model = SSMRefiner(
+        SSMRefinerConfig(
+            spatial_channels=8,
+            spatial_layers=1,
+            temporal_embed_dim=8,
+            temporal_depth=1,
+            patch_size=2,
+            ssm_cfg={"d_state": 4, "d_conv": 2, "expand": 1},
+            guided_upsample_mode="bilinear",
+            low_res_factor=1,
+            rho_input_scale=2.0,
+        )
+    )
+    rho = torch.tensor(
+        [[[[0.0, 2.0], [4.0, 6.0]], [[1.0, 3.0], [5.0, 7.0]]]],
+        dtype=torch.float32,
+    )
+    ones = torch.ones_like(rho)
+    zeros = torch.zeros_like(rho)
+    inputs = SSMInputs(
+        rho_pro=rho,
+        conf_depth=ones,
+        conf_covis_sharp=ones,
+        err_u=zeros,
+        f_flicker=zeros,
+        rgb=torch.zeros((1, 2, 3, 2, 2), dtype=torch.float32),
+        r_warp_feat=zeros,
+        u_scale=torch.tensor(1.0, dtype=torch.float32),
+    )
+    x_low, _ = model._pack_inputs(inputs)  # noqa: SLF001
+    expected = torch.tanh(rho / 2.0)
+    torch.testing.assert_close(x_low[:, :, 0], expected, rtol=0.0, atol=1e-6)
+
+
+def test_model_pack_inputs_uses_max_pool_for_boundary_mask_guidance() -> None:
+    model = SSMRefiner(
+        SSMRefinerConfig(
+            spatial_channels=8,
+            spatial_layers=1,
+            temporal_embed_dim=8,
+            temporal_depth=1,
+            patch_size=2,
+            ssm_cfg={"d_state": 4, "d_conv": 2, "expand": 1},
+            guided_upsample_mode="convex",
+            low_res_factor=2,
+        )
+    )
+    rho = torch.zeros((1, 1, 4, 4), dtype=torch.float32)
+    ones = torch.ones_like(rho)
+    zeros = torch.zeros_like(rho)
+    b_covis = torch.tensor(
+        [
+            [
+                [
+                    [1.0, 0.0, 1.0, 0.0],
+                    [0.0, 0.0, 0.0, 0.0],
+                    [1.0, 0.0, 1.0, 0.0],
+                    [0.0, 0.0, 0.0, 0.0],
+                ]
+            ]
+        ],
+        dtype=torch.float32,
+    )
+    inputs = SSMInputs(
+        rho_pro=rho,
+        conf_depth=ones,
+        conf_covis_sharp=ones,
+        b_covis=b_covis,
+        err_u=zeros,
+        f_flicker=zeros,
+        rgb=torch.zeros((1, 1, 3, 4, 4), dtype=torch.float32),
+        r_warp_feat=zeros,
+        u_scale=torch.tensor(1.0, dtype=torch.float32),
+    )
+    _, pack = model._pack_inputs(inputs)  # noqa: SLF001
+    b_covis_low = pack["b_covis_low"]
+    assert b_covis_low is not None
+    expected_low = F.adaptive_max_pool2d(b_covis.reshape(1, 1, 4, 4), output_size=(2, 2)).reshape(
+        1, 1, 1, 2, 2
+    )
+    torch.testing.assert_close(b_covis_low, expected_low, rtol=0.0, atol=0.0)
+    torch.testing.assert_close(b_covis_low, torch.ones_like(b_covis_low), rtol=0.0, atol=0.0)
+
+
+def test_model_pack_inputs_concats_highfreq_and_boundary_mask_guidance() -> None:
+    model = SSMRefiner(
+        SSMRefinerConfig(
+            spatial_channels=8,
+            spatial_layers=1,
+            temporal_embed_dim=8,
+            temporal_depth=1,
+            patch_size=2,
+            ssm_cfg={"d_state": 4, "d_conv": 2, "expand": 1},
+            guided_upsample_mode="convex",
+            low_res_factor=2,
+            mask_use_highres_guidance=True,
+            mask_include_b_covis_guidance=True,
+        )
+    )
+    rho = torch.zeros((1, 1, 4, 4), dtype=torch.float32)
+    ones = torch.ones_like(rho)
+    zeros = torch.zeros_like(rho)
+    luma = torch.tensor(
+        [
+            [
+                [
+                    [0.0, 0.0, 0.0, 0.0],
+                    [0.0, 1.0, 0.0, 0.0],
+                    [0.0, 0.0, 0.0, 0.0],
+                    [0.0, 0.0, 0.0, 0.0],
+                ]
+            ]
+        ],
+        dtype=torch.float32,
+    )
+    b_covis = torch.tensor(
+        [
+            [
+                [
+                    [0.0, 0.0, 0.0, 0.0],
+                    [0.0, 0.0, 0.0, 0.0],
+                    [0.0, 0.0, 1.0, 0.0],
+                    [0.0, 0.0, 0.0, 0.0],
+                ]
+            ]
+        ],
+        dtype=torch.float32,
+    )
+    inputs = SSMInputs(
+        rho_pro=rho,
+        conf_depth=ones,
+        conf_covis_sharp=ones,
+        b_covis=b_covis,
+        err_u=zeros,
+        f_flicker=zeros,
+        luma=luma,
+        r_warp_feat=zeros,
+        u_scale=torch.tensor(1.0, dtype=torch.float32),
+    )
+    _, pack = model._pack_inputs(inputs)  # noqa: SLF001
+    mask_guidance = pack["mask_guidance_low"]
+    hf_guidance = pack["hf_guidance_low"]
+    b_covis_low = pack["b_covis_low"]
+    assert mask_guidance is not None
+    assert hf_guidance is not None
+    assert b_covis_low is not None
+    assert tuple(mask_guidance.shape) == (1, 1, 4, 2, 2)
+    expected = torch.cat([hf_guidance, b_covis_low], dim=2)
+    torch.testing.assert_close(mask_guidance, expected, rtol=0.0, atol=0.0)
+
+
+def test_convex_mask_head_guidance_channel_contract() -> None:
+    model = SSMRefiner(
+        SSMRefinerConfig(
+            spatial_channels=8,
+            spatial_layers=1,
+            temporal_embed_dim=8,
+            temporal_depth=1,
+            patch_size=2,
+            ssm_cfg={"d_state": 4, "d_conv": 2, "expand": 1},
+            guided_upsample_mode="convex",
+            mask_use_highres_guidance=True,
+            mask_include_b_covis_guidance=False,
+        )
+    )
+    assert model.residual_head.mask_guidance_channels == 3
+
+
+def test_model_forward_ignores_c_final_for_soft_anchoring() -> None:
+    if not torch.cuda.is_available():
+        pytest.skip("VideoMamba forward test requires CUDA kernels.", allow_module_level=False)
+    device = torch.device("cuda")
+    model = SSMRefiner(
+        SSMRefinerConfig(
+            spatial_channels=8,
+            spatial_layers=1,
+            temporal_embed_dim=8,
+            temporal_depth=1,
+            patch_size=1,
+            ssm_cfg={"d_state": 4, "d_conv": 2, "expand": 1},
+            guided_upsample_mode="bilinear",
+            low_res_factor=1,
+        )
+    ).to(device).eval()
+    rho = torch.ones((1, 2, 2, 2), dtype=torch.float32, device=device)
+    ones = torch.ones_like(rho)
+    zeros = torch.zeros_like(rho)
+    common_kwargs = dict(
+        rho_pro=rho,
+        conf_depth=ones,
+        conf_covis_sharp=ones,
+        err_u=zeros,
+        f_flicker=zeros,
+        rgb=torch.zeros((1, 2, 3, 2, 2), dtype=torch.float32, device=device),
+        r_warp_feat=zeros,
+        u_scale=torch.tensor(1.0, dtype=torch.float32, device=device),
+    )
+    with torch.no_grad():
+        out_zero = model(SSMInputs(**common_kwargs, c_final=zeros)).rho_final
+        out_one = model(SSMInputs(**common_kwargs, c_final=ones)).rho_final
+    torch.testing.assert_close(out_zero, out_one, rtol=0.0, atol=1e-6)
 
 
 def test_determinism_loader_requires_geometry_when_not_precomputed(tmp_path: Path) -> None:

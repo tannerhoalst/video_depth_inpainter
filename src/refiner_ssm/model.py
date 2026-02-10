@@ -11,7 +11,6 @@ from torch.nn import functional as F
 from torch.utils import checkpoint as ckpt
 
 from .confidence_contract import (
-    compute_c_final,
     flatten_bt_hw,
     require_non_negative,
     require_positive_scale,
@@ -44,6 +43,7 @@ class SSMInputs:
     conf_covis_sharp: torch.Tensor
     err_u: torch.Tensor
     f_flicker: torch.Tensor
+    m_dyn: Optional[torch.Tensor] = None
     c_final: Optional[torch.Tensor] = None
     b_covis: Optional[torch.Tensor] = None
     rgb: Optional[torch.Tensor] = None
@@ -69,6 +69,7 @@ class SSMInputs:
             rho_pro=_slice_required(self.rho_pro),
             conf_depth=_slice_required(self.conf_depth),
             conf_covis_sharp=_slice_required(self.conf_covis_sharp),
+            m_dyn=_slice_optional(self.m_dyn),
             c_final=_slice_optional(self.c_final),
             b_covis=_slice_optional(self.b_covis),
             err_u=_slice_required(self.err_u),
@@ -441,15 +442,20 @@ class SSMRefiner(nn.Module):
         )
         upsample_mode = config.guided_upsample_mode
         mask_channels = 0
+        mask_guidance_channels = 0
         if upsample_mode == "convex":
             mask_channels = config.low_res_factor * config.low_res_factor * 9
+            if bool(config.mask_use_highres_guidance):
+                mask_guidance_channels += 3
+            if bool(config.mask_include_b_covis_guidance):
+                mask_guidance_channels += 1
         self.residual_head = ResidualHead(
             in_channels=config.spatial_channels,
             clamp_scale=config.clamp_scale,
             flicker_bias=config.flicker_bias,
             mask_channels=mask_channels,
             mask_hidden_channels=config.mask_hidden_channels,
-            mask_guidance_channels=1 if upsample_mode == "convex" else 0,
+            mask_guidance_channels=mask_guidance_channels if upsample_mode == "convex" else 0,
         )
         if upsample_mode == "convex":
             self.guided_upsampler = ConvexUpsampler(config.low_res_factor)
@@ -553,9 +559,14 @@ class SSMRefiner(nn.Module):
                 + beta.unsqueeze(-1).unsqueeze(-1)
             )
         flicker_low = pack["f_flicker_low"].reshape(bsz * time, 1, height_low, width_low)
-        mask_guidance = pack.get("b_covis_low")
+        mask_guidance = pack.get("mask_guidance_low")
         if mask_guidance is not None:
-            mask_guidance = mask_guidance.reshape(bsz * time, 1, height_low, width_low)
+            mask_guidance = mask_guidance.reshape(
+                bsz * time,
+                mask_guidance.shape[2],
+                height_low,
+                width_low,
+            )
         delta_low, up_mask = self.residual_head(
             features, flicker=flicker_low, mask_guidance=mask_guidance
         )
@@ -592,13 +603,7 @@ class SSMRefiner(nn.Module):
                     "c_final shape must match rho_pro after channel flattening; "
                     f"got {tuple(c_final.shape)} vs {tuple(rho_source.shape)}."
                 )
-        else:
-            c_final = compute_c_final(
-                inputs.conf_depth,
-                inputs.conf_covis_sharp,
-                floor=float(self.config.c_final_floor),
-            )
-        rho_final = rho_source + (1.0 - c_final) * delta_up[:, :, 0]
+        rho_final = rho_source + delta_up[:, :, 0]
 
         output = SSMRefinerOutput(
             rho_final=rho_final,
@@ -659,6 +664,7 @@ class SSMRefiner(nn.Module):
             raise ValueError("pose_conditioning_enabled=True requires pose_rel in SSMInputs.")
 
         rho_low = self._resize_tensor(rho_pro, (height_low, width_low))
+        rho_in_low = self._normalize_rho_input(rho_low)
         conf_depth_low = self._pool_tensor(conf_depth, (height_low, width_low), mode="avg")
         conf_covis_sharp_low = self._pool_tensor(
             conf_covis_sharp, (height_low, width_low), mode="min"
@@ -694,6 +700,28 @@ class SSMRefiner(nn.Module):
             r_warp_low = self._resize_tensor(
                 self._ensure_5d(inputs.r_warp_feat, name="r_warp_feat"), (height_low, width_low)
             )
+        if inputs.m_dyn is not None:
+            m_dyn_low = self._ensure_5d(inputs.m_dyn, name="m_dyn")
+            require_prob_map("m_dyn", m_dyn_low[:, :, 0])
+            if (m_dyn_low.shape[-2], m_dyn_low.shape[-1]) != (height_low, width_low):
+                m_dyn_low = self._resize_tensor(m_dyn_low, (height_low, width_low))
+        else:
+            if inputs.r_warp_raw_low is not None:
+                r_warp_dyn_low = self._ensure_5d(inputs.r_warp_raw_low, name="r_warp_raw_low")
+                if (r_warp_dyn_low.shape[-2], r_warp_dyn_low.shape[-1]) != (height_low, width_low):
+                    r_warp_dyn_low = self._resize_tensor(r_warp_dyn_low, (height_low, width_low))
+            elif inputs.r_warp_raw is not None:
+                r_warp_dyn_low = self._resize_tensor(
+                    self._ensure_5d(inputs.r_warp_raw, name="r_warp_raw"),
+                    (height_low, width_low),
+                )
+            else:
+                r_warp_dyn_low = r_warp_low
+            m_dyn_low = self._derive_m_dyn_low(
+                r_warp_dyn_low,
+                conf_depth_low,
+                conf_covis_sharp_low,
+            )
 
         luma_full = self._build_luma_full(inputs, height, width)
         luma_low = self._resize_tensor(luma_full, (height_low, width_low))
@@ -701,7 +729,36 @@ class SSMRefiner(nn.Module):
         b_covis_low = None
         if b_covis is not None:
             b_covis_full = b_covis
-            b_covis_low = self._resize_tensor(b_covis_full, (height_low, width_low))
+            # Preserve thin 1-2px boundaries when mapping to low-res mask guidance.
+            b_covis_low = self._pool_tensor(b_covis_full, (height_low, width_low), mode="max")
+        hf_guidance_low: Optional[torch.Tensor] = None
+        if self.config.guided_upsample_mode == "convex" and bool(
+            self.config.mask_use_highres_guidance
+        ):
+            hf_full = self._sobel_features(luma_full)
+            hf_guidance_low = self._pool_tensor(hf_full, (height_low, width_low), mode="max")
+
+        mask_guidance_parts = []
+        if self.config.guided_upsample_mode == "convex":
+            if bool(self.config.mask_use_highres_guidance):
+                if hf_guidance_low is None:
+                    hf_guidance_low = torch.zeros(
+                        (bsz, time, 3, height_low, width_low),
+                        dtype=luma_low.dtype,
+                        device=luma_low.device,
+                    )
+                mask_guidance_parts.append(hf_guidance_low)
+            if bool(self.config.mask_include_b_covis_guidance):
+                if b_covis_low is None:
+                    b_covis_low = torch.zeros(
+                        (bsz, time, 1, height_low, width_low),
+                        dtype=luma_low.dtype,
+                        device=luma_low.device,
+                    )
+                mask_guidance_parts.append(b_covis_low)
+        mask_guidance_low = (
+            torch.cat(mask_guidance_parts, dim=2) if mask_guidance_parts else None
+        )
 
         if inputs.luma_grad is None:
             g_y_low = self._grad_mag(luma_low)
@@ -709,28 +766,81 @@ class SSMRefiner(nn.Module):
             g_y_full = self._ensure_5d(inputs.luma_grad, name="luma_grad")
             g_y_low = self._resize_tensor(g_y_full, (height_low, width_low))
 
-        x_low = torch.cat(
-            [
-                rho_low,
-                conf_depth_low,
-                conf_covis_sharp_low,
-                err_u_low,
-                r_warp_low,
-                luma_low,
-                g_y_low,
-                f_flicker_low,
-            ],
-            dim=2,
-        )
+        legacy_features = [
+            rho_in_low,
+            conf_depth_low,
+            conf_covis_sharp_low,
+            err_u_low,
+            r_warp_low,
+            luma_low,
+            g_y_low,
+            f_flicker_low,
+        ]
+        full_features = [
+            rho_in_low,
+            conf_depth_low,
+            conf_covis_sharp_low,
+            err_u_low,
+            r_warp_low,
+            m_dyn_low,
+            luma_low,
+            g_y_low,
+            f_flicker_low,
+        ]
+        if int(self.config.in_channels) == 8:
+            features_cat = legacy_features
+        elif int(self.config.in_channels) == 9:
+            features_cat = full_features
+        else:
+            raise ValueError(
+                "Unsupported in_channels for SSM input pack; "
+                f"expected 8 (legacy) or 9 (default), got {self.config.in_channels}."
+            )
+        x_low = torch.cat(features_cat, dim=2)
+        if x_low.shape[2] != int(self.config.in_channels):
+            raise RuntimeError(
+                "Input pack channel mismatch: "
+                "packed "
+                f"{x_low.shape[2]} channels but "
+                f"config.in_channels={self.config.in_channels}."
+            )
         pack = {
             "luma_full": luma_full,
             "luma_low": luma_low,
             "f_flicker_low": f_flicker_low,
+            "m_dyn_low": m_dyn_low,
             "b_covis_full": b_covis_full,
             "b_covis_low": b_covis_low,
+            "hf_guidance_low": hf_guidance_low,
+            "mask_guidance_low": mask_guidance_low,
             "pose_rel": pose_rel_t,
         }
         return x_low, pack
+
+    def _normalize_rho_input(self, rho_low: torch.Tensor) -> torch.Tensor:
+        scale = max(float(self.config.rho_input_scale), 1e-6)
+        return torch.tanh(rho_low / scale)
+
+    def _derive_m_dyn_low(
+        self,
+        r_warp_low: torch.Tensor,
+        conf_depth_low: torch.Tensor,
+        conf_covis_sharp_low: torch.Tensor,
+    ) -> torch.Tensor:
+        # m_dyn = sigmoid(k * (r_norm - tau)) * c_depth * c_covis_sharp
+        # where r_norm is robustly normalized by a per-frame high quantile.
+        r = torch.clamp(r_warp_low, min=0.0)
+        q = float(self.config.m_dyn_quantile)
+        q = min(max(q, 0.5), 0.999)
+        bsz, time, _, _, _ = r.shape
+        r_flat = r[:, :, 0].reshape(bsz, time, -1)
+        qv = torch.quantile(r_flat, q, dim=-1, keepdim=True).clamp_min(1e-6)
+        r_norm = (r_flat / qv).reshape_as(r[:, :, 0])
+        k_dyn = float(self.config.m_dyn_k)
+        tau_dyn = float(self.config.m_dyn_tau)
+        m_dyn = torch.sigmoid(k_dyn * (r_norm - tau_dyn))
+        m_dyn = m_dyn * conf_depth_low[:, :, 0] * conf_covis_sharp_low[:, :, 0]
+        return torch.clamp(m_dyn, 0.0, 1.0).unsqueeze(2)
 
     def _build_luma_full(self, inputs: SSMInputs, height: int, width: int) -> torch.Tensor:
         if inputs.luma is not None:
@@ -786,6 +896,8 @@ class SSMRefiner(nn.Module):
         x = x.reshape(bsz * time, channels, height, width)
         if mode == "avg":
             pooled = F.adaptive_avg_pool2d(x, output_size=size)
+        elif mode == "max":
+            pooled = F.adaptive_max_pool2d(x, output_size=size)
         elif mode == "min":
             pooled = -F.adaptive_max_pool2d(-x, output_size=size)
         else:
@@ -802,3 +914,25 @@ class SSMRefiner(nn.Module):
         dy = F.pad(dy, (0, 0, 0, 1))
         grad = torch.sqrt(dx * dx + dy * dy + 1e-6)
         return grad.reshape(bsz, time, channels, height, width)
+
+    @staticmethod
+    def _sobel_features(x: torch.Tensor) -> torch.Tensor:
+        if x.dim() != 5 or x.shape[2] != 1:
+            raise ValueError("Sobel guidance expects luma tensor shaped (B,T,1,H,W).")
+        bsz, time, _, height, width = x.shape
+        x4d = x.reshape(bsz * time, 1, height, width)
+        kernel_x = torch.tensor(
+            [[-1.0, 0.0, 1.0], [-2.0, 0.0, 2.0], [-1.0, 0.0, 1.0]],
+            device=x4d.device,
+            dtype=x4d.dtype,
+        ).view(1, 1, 3, 3) / 8.0
+        kernel_y = torch.tensor(
+            [[-1.0, -2.0, -1.0], [0.0, 0.0, 0.0], [1.0, 2.0, 1.0]],
+            device=x4d.device,
+            dtype=x4d.dtype,
+        ).view(1, 1, 3, 3) / 8.0
+        sobel_x = F.conv2d(x4d, kernel_x, padding=1)
+        sobel_y = F.conv2d(x4d, kernel_y, padding=1)
+        grad_mag = torch.sqrt(sobel_x.square() + sobel_y.square() + 1e-6)
+        out = torch.cat([sobel_x.abs(), sobel_y.abs(), grad_mag], dim=1)
+        return out.reshape(bsz, time, 3, height, width)

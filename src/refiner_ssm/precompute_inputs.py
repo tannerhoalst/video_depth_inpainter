@@ -1,4 +1,4 @@
-"""Precompute SSM-specific inputs (f_flicker, r_warp, c_final) for a sequence."""
+"""Precompute SSM-specific inputs (f_flicker, r_warp, c_final, m_dyn) for a sequence."""
 
 from __future__ import annotations
 
@@ -15,6 +15,12 @@ from .io_common import (
     load_depth_array,
     load_pose_array,
 )
+from .pose_scale_alignment import (
+    PoseScaleAlignmentConfig,
+    align_pose_translation_scale_np,
+    forward_warp_rho_np,
+    pose_vec_to_matrix_np,
+)
 from .streaming_common import resolve_per_frame_scale
 
 
@@ -29,9 +35,24 @@ class PrecomputeSSMInputsConfig:
     compute_r_warp: bool = True
     compute_f_flicker: bool = False
     compute_c_final: bool = False
+    compute_m_dyn: bool = True
     save_r_warp_raw: bool = True
+    m_dyn_tau: float = 1.0
+    m_dyn_k: float = 8.0
+    m_dyn_quantile: float = 0.95
     allow_r_warp_hat_fallback: bool = True
     require_pose_rel_on_fallback: bool = False
+    pose_scale_align: bool = True
+    pose_scale_align_on_external: bool = False
+    pose_scale_conf_depth_min: float = 0.7
+    pose_scale_covis_min: float = 0.7
+    pose_scale_static_quantile: float = 0.5
+    pose_scale_min_static_pixels: int = 128
+    pose_scale_min: float = 0.25
+    pose_scale_max: float = 4.0
+    pose_scale_search_radius_log: float = 0.7
+    pose_scale_num_candidates: int = 9
+    save_pose_scale: bool = True
     occlusion_tol: float = 0.01
     min_depth: float = 1e-4
     camera_forward_neg_z: bool = False
@@ -111,54 +132,16 @@ def forward_warp_rho(
     occlusion_tol: float,
     min_depth: float,
 ) -> Tuple[np.ndarray, np.ndarray]:
-    H, W = depth_prev.shape
-    u, v = np.meshgrid(np.arange(W, dtype=np.float32), np.arange(H, dtype=np.float32))
-    ones = np.ones_like(u)
-    pix = np.stack([u, v, ones], axis=0).reshape(3, -1)
-    K_inv = np.linalg.inv(K)
-    valid = np.isfinite(depth_prev) & (depth_prev > min_depth)
-    z = np.where(valid, depth_prev, 0.0).reshape(-1)
-    xyz_prev = (K_inv @ pix) * z.reshape(1, -1)
-
-    R = T_prev_to_curr[:3, :3]
-    t = T_prev_to_curr[:3, 3:4]
-    xyz_curr = R @ xyz_prev + t
-    z_curr = xyz_curr[2]
-    valid_z = np.isfinite(z_curr) & (z_curr > min_depth)
-
-    x = xyz_curr[0] / (z_curr + 1e-8)
-    y = xyz_curr[1] / (z_curr + 1e-8)
-    u_proj = K[0, 0] * x + K[0, 2]
-    v_proj = K[1, 1] * y + K[1, 2]
-
-    valid_proj = np.isfinite(u_proj) & np.isfinite(v_proj)
-    in_bounds_float = (
-        valid_proj & (u_proj >= 0.0) & (u_proj <= (W - 1)) & (v_proj >= 0.0) & (v_proj <= (H - 1))
+    out, mask, _ = forward_warp_rho_np(
+        rho_prev,
+        depth_prev,
+        T_prev_to_curr,
+        K,
+        occlusion_tol=occlusion_tol,
+        min_depth=min_depth,
+        return_flow=False,
     )
-    u_int = np.full(u_proj.shape, -1, dtype=np.int32)
-    v_int = np.full(v_proj.shape, -1, dtype=np.int32)
-    if np.any(in_bounds_float):
-        u_int[in_bounds_float] = np.round(u_proj[in_bounds_float]).astype(np.int32)
-        v_int[in_bounds_float] = np.round(v_proj[in_bounds_float]).astype(np.int32)
-    in_bounds_int = (u_int >= 0) & (u_int < W) & (v_int >= 0) & (v_int < H)
-    keep = valid.reshape(-1) & valid_z & in_bounds_float & in_bounds_int
-
-    if not np.any(keep):
-        return np.zeros_like(rho_prev, dtype=np.float32), np.zeros_like(rho_prev, dtype=np.uint8)
-
-    idx = v_int[keep] * W + u_int[keep]
-    z_keep = z_curr[keep]
-    rho_keep = rho_prev.reshape(-1)[keep]
-
-    min_z = np.full(H * W, np.inf, dtype=np.float32)
-    np.minimum.at(min_z, idx, z_keep)
-    visible = z_keep <= (min_z[idx] + occlusion_tol)
-
-    out = np.zeros(H * W, dtype=np.float32)
-    np.maximum.at(out, idx[visible], rho_keep[visible])
-    mask = np.zeros(H * W, dtype=np.uint8)
-    mask[idx[visible]] = 1
-    return out.reshape(H, W), mask.reshape(H, W)
+    return out, mask
 
 
 def precompute_sequence(seq_dir: Path, cfg: PrecomputeSSMInputsConfig) -> Path:
@@ -192,6 +175,18 @@ def precompute_sequence(seq_dir: Path, cfg: PrecomputeSSMInputsConfig) -> Path:
         poses = apply_camera_convention(poses)
 
     rho_prev = None
+    align_cfg = PoseScaleAlignmentConfig(
+        enabled=bool(cfg.pose_scale_align),
+        align_external_poses=bool(cfg.pose_scale_align_on_external),
+        conf_depth_min=float(cfg.pose_scale_conf_depth_min),
+        covis_min=float(cfg.pose_scale_covis_min),
+        static_quantile=float(cfg.pose_scale_static_quantile),
+        min_static_pixels=int(cfg.pose_scale_min_static_pixels),
+        scale_min=float(cfg.pose_scale_min),
+        scale_max=float(cfg.pose_scale_max),
+        search_radius_log=float(cfg.pose_scale_search_radius_log),
+        num_candidates=int(cfg.pose_scale_num_candidates),
+    )
     flicker_scale = resolve_per_frame_scale(
         scale_per_frame=float(cfg.rho_diff_scale),
         scale_per_second=cfg.rho_diff_scale_per_second,
@@ -200,6 +195,8 @@ def precompute_sequence(seq_dir: Path, cfg: PrecomputeSSMInputsConfig) -> Path:
     )
     for idx in range(n):
         rho = load_invdepth(depthpro_dir, cfg.prefix, idx)
+        pose_scale = 1.0
+        r_warp_raw_curr: Optional[np.ndarray] = None
         if cfg.compute_f_flicker:
             c_covis = load_conf(conf_dir, cfg.prefix, "c_covis_sharp", idx)
             if rho_prev is None:
@@ -219,55 +216,129 @@ def precompute_sequence(seq_dir: Path, cfg: PrecomputeSSMInputsConfig) -> Path:
         if cfg.compute_r_warp and idx > 0:
             if rho_prev is None:
                 raise RuntimeError("Internal error: previous frame rho is missing.")
+            depth_prev = np.zeros_like(rho_prev, dtype=np.float32)
+            valid = rho_prev > 0
+            depth_prev[valid] = 1.0 / (rho_prev[valid] + 1e-8)
             if K is not None and poses is not None:
-                depth_prev = np.zeros_like(rho_prev, dtype=np.float32)
-                valid = rho_prev > 0
-                depth_prev[valid] = 1.0 / (rho_prev[valid] + 1e-8)
-                T_prev_to_curr = compute_rel(poses[idx - 1], poses[idx])
-                rho_warp, warp_mask = forward_warp_rho(
-                    rho_prev,
-                    depth_prev,
-                    T_prev_to_curr,
-                    K,
-                    occlusion_tol=cfg.occlusion_tol,
-                    min_depth=cfg.min_depth,
-                )
-                r_warp_raw = np.abs(rho - rho_warp)
-                r_warp_raw = np.where(warp_mask > 0, r_warp_raw, 0.0)
+                T_raw = compute_rel(poses[idx - 1], poses[idx]).astype(np.float32)
+                if bool(cfg.pose_scale_align) and bool(cfg.pose_scale_align_on_external):
+                    c_depth = load_conf(conf_dir, cfg.prefix, "c_depth", idx)
+                    c_covis_sharp = load_conf(conf_dir, cfg.prefix, "c_covis_sharp", idx)
+                    _, pose_scale, r_warp_raw = align_pose_translation_scale_np(
+                        rho_prev=rho_prev,
+                        rho_curr=rho,
+                        depth_prev=depth_prev,
+                        T_raw=T_raw,
+                        K=K,
+                        c_depth=c_depth,
+                        c_covis_sharp=c_covis_sharp,
+                        cfg=align_cfg,
+                        occlusion_tol=cfg.occlusion_tol,
+                        min_depth=cfg.min_depth,
+                    )
+                else:
+                    rho_warp, warp_mask = forward_warp_rho(
+                        rho_prev,
+                        depth_prev,
+                        T_raw,
+                        K,
+                        occlusion_tol=cfg.occlusion_tol,
+                        min_depth=cfg.min_depth,
+                    )
+                    r_warp_raw = np.abs(rho - rho_warp)
+                    r_warp_raw = np.where(warp_mask > 0, r_warp_raw, 0.0)
             else:
                 if not cfg.allow_r_warp_hat_fallback:
                     raise FileNotFoundError(
                         "Missing geometry for r_warp computation and "
                         "allow_r_warp_hat_fallback=False."
                     )
-                # Pose-estimated inference path: consume MambaPose warp disagreement output.
-                r_warp_raw = load_conf(conf_dir, cfg.prefix, "r_warp_hat", idx)
-                if cfg.require_pose_rel_on_fallback:
+                pose_rel: Optional[np.ndarray] = None
+                if K is not None and bool(cfg.pose_scale_align):
                     pose_rel = load_conf(conf_dir, cfg.prefix, "pose_rel", idx)
-                    if pose_rel.reshape(-1).shape[0] != 6:
+                    pose_rel_flat = pose_rel.reshape(-1)
+                    if pose_rel_flat.shape[0] != 6:
                         raise ValueError(
                             "pose_rel fallback contract requires 6-DoF vectors; "
                             f"got shape {tuple(pose_rel.shape)} at frame {idx}."
                         )
+                    T_raw = pose_vec_to_matrix_np(pose_rel_flat.astype(np.float32))
+                    c_depth = load_conf(conf_dir, cfg.prefix, "c_depth", idx)
+                    c_covis_sharp = load_conf(conf_dir, cfg.prefix, "c_covis_sharp", idx)
+                    _, pose_scale, r_warp_raw = align_pose_translation_scale_np(
+                        rho_prev=rho_prev,
+                        rho_curr=rho,
+                        depth_prev=depth_prev,
+                        T_raw=T_raw,
+                        K=K,
+                        c_depth=c_depth,
+                        c_covis_sharp=c_covis_sharp,
+                        cfg=align_cfg,
+                        occlusion_tol=cfg.occlusion_tol,
+                        min_depth=cfg.min_depth,
+                    )
+                else:
+                    # Backward-compatible fallback when intrinsics are unavailable.
+                    r_warp_raw = load_conf(conf_dir, cfg.prefix, "r_warp_hat", idx)
+                    if cfg.require_pose_rel_on_fallback:
+                        pose_rel = load_conf(conf_dir, cfg.prefix, "pose_rel", idx)
+                        if pose_rel.reshape(-1).shape[0] != 6:
+                            raise ValueError(
+                                "pose_rel fallback contract requires 6-DoF vectors; "
+                                f"got shape {tuple(pose_rel.shape)} at frame {idx}."
+                            )
+            r_warp_raw_curr = r_warp_raw.astype(np.float32, copy=False)
 
             if cfg.save_r_warp_raw:
                 np.save(
                     out_dir / f"{cfg.prefix}_r_warp_raw_{idx:06d}.npy",
-                    r_warp_raw.astype(np.float32),
+                    r_warp_raw_curr.astype(np.float32),
                 )
             c_covis_prev = load_conf(conf_dir, cfg.prefix, "c_covis_sharp", idx - 1)
-            if c_covis_prev.shape != r_warp_raw.shape:
+            if c_covis_prev.shape != r_warp_raw_curr.shape:
                 raise ValueError(
                     "r_warp/c_covis_prev shape mismatch at frame "
-                    f"{idx}: {r_warp_raw.shape} vs {c_covis_prev.shape}."
+                    f"{idx}: {r_warp_raw_curr.shape} vs {c_covis_prev.shape}."
                 )
-            r_warp = r_warp_raw * c_covis_prev
+            r_warp = r_warp_raw_curr * c_covis_prev
             np.save(out_dir / f"{cfg.prefix}_r_warp_{idx:06d}.npy", r_warp.astype(np.float32))
         elif cfg.compute_r_warp and idx == 0:
             zero = np.zeros_like(rho, dtype=np.float32)
             np.save(out_dir / f"{cfg.prefix}_r_warp_{idx:06d}.npy", zero)
             if cfg.save_r_warp_raw:
                 np.save(out_dir / f"{cfg.prefix}_r_warp_raw_{idx:06d}.npy", zero)
+            r_warp_raw_curr = zero
+
+        if cfg.save_pose_scale:
+            np.save(
+                out_dir / f"{cfg.prefix}_pose_scale_{idx:06d}.npy",
+                np.array([pose_scale], dtype=np.float32),
+            )
+
+        if cfg.compute_m_dyn:
+            if r_warp_raw_curr is None:
+                if idx == 0:
+                    r_warp_raw_curr = np.zeros_like(rho, dtype=np.float32)
+                else:
+                    r_warp_raw_curr = load_conf(conf_dir, cfg.prefix, "r_warp_hat", idx)
+            c_depth = load_conf(conf_dir, cfg.prefix, "c_depth", idx)
+            c_covis_sharp = load_conf(conf_dir, cfg.prefix, "c_covis_sharp", idx)
+            if (
+                r_warp_raw_curr.shape != c_depth.shape
+                or r_warp_raw_curr.shape != c_covis_sharp.shape
+            ):
+                raise ValueError(
+                    "m_dyn shape mismatch at frame "
+                    f"{idx}: r_warp_raw={r_warp_raw_curr.shape}, "
+                    f"c_depth={c_depth.shape}, c_covis_sharp={c_covis_sharp.shape}."
+                )
+            q = float(np.clip(cfg.m_dyn_quantile, 0.5, 0.999))
+            qv = float(np.quantile(r_warp_raw_curr.reshape(-1), q))
+            denom = max(qv, 1e-6)
+            r_norm = r_warp_raw_curr / denom
+            m_dyn = 1.0 / (1.0 + np.exp(-cfg.m_dyn_k * (r_norm - cfg.m_dyn_tau)))
+            m_dyn = np.clip(m_dyn * c_depth * c_covis_sharp, 0.0, 1.0).astype(np.float32)
+            np.save(out_dir / f"{cfg.prefix}_m_dyn_{idx:06d}.npy", m_dyn)
 
         rho_prev = rho
 

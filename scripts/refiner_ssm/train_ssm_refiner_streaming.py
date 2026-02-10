@@ -82,6 +82,16 @@ _DEFAULTS = {
     "r_warp_downsample": "bilinear",
     "r_warp_percentile": 0.9,
     "r_warp_multiscale_pool": "max_pool",
+    "pose_scale_align": True,
+    "pose_scale_align_on_external": False,
+    "pose_scale_conf_depth_min": 0.7,
+    "pose_scale_covis_min": 0.7,
+    "pose_scale_static_quantile": 0.5,
+    "pose_scale_min_static_pixels": 128,
+    "pose_scale_min": 0.25,
+    "pose_scale_max": 4.0,
+    "pose_scale_search_radius_log": 0.7,
+    "pose_scale_num_candidates": 9,
     "state_dropout_prob": 0.0,
     "state_decay": 0.05,
     "state_decay_interval": 256,
@@ -100,11 +110,13 @@ _DEFAULTS = {
     "stage2b_teacher_prob": 0.5,
     "stage2b_pose_ckpt": None,
     "seed": 0,
+    "lambda_gt": _LOSS_DEFAULTS.lambda_gt,
     "lambda_temp": _LOSS_DEFAULTS.lambda_temp,
     "lambda_anchor": _LOSS_DEFAULTS.lambda_anchor,
     "lambda_res_gate": _LOSS_DEFAULTS.lambda_res_gate,
     "lambda_drift": _LOSS_DEFAULTS.lambda_drift,
     "lambda_smooth": _LOSS_DEFAULTS.lambda_smooth,
+    "lambda_dyn_spatial": _LOSS_DEFAULTS.lambda_dyn_spatial,
     "lambda_edge_align": _LOSS_DEFAULTS.lambda_edge_align,
     "lambda_edge_static": _LOSS_DEFAULTS.lambda_edge_static,
     "lambda_static": _LOSS_DEFAULTS.lambda_static,
@@ -114,8 +126,8 @@ _DEFAULTS = {
     "gamma": _LOSS_DEFAULTS.gamma,
     "w_max": _LOSS_DEFAULTS.w_max,
     "curriculum_enable": True,
-    "curriculum_warmup_epochs": 3,
-    "curriculum_temporal_epochs": 4,
+    "curriculum_warmup_epochs": 5,
+    "curriculum_temporal_epochs": 5,
     "checkpoint_metric": "temporal_stability_mc",
     "checkpoint_max_mae_regression": 0.02,
     "checkpoint_max_edge_boiling_regression": 0.05,
@@ -129,6 +141,8 @@ _CKPT_RE = re.compile(r"^ssm_refiner_epoch_(\d{3})\.pt$")
 _IN_PROGRESS_RE = re.compile(r"^ssm_refiner_epoch_(\d{3})\.in_progress$")
 _QUANTILE_NUMEL_LIMIT = 1 << 24
 _SUPPORTED_CHECKPOINT_METRICS = {"temporal_stability_mc"}
+_CURRICULUM_PHASE1_END = 5
+_CURRICULUM_PHASE2_END = 10
 
 
 def _merge_strict_defaults(overrides: Dict[str, Any]) -> Dict[str, Any]:
@@ -434,6 +448,16 @@ def _make_streaming_cfg(
         use_pose_rel=bool(getattr(args, "pose_conditioning_enabled", False))
         or bool(getattr(args, "stage2b_enable", False)),
         require_pose_rel_on_fallback=bool(getattr(args, "stage2b_enable", False)),
+        pose_scale_align=bool(getattr(args, "pose_scale_align", True)),
+        pose_scale_align_on_external=bool(getattr(args, "pose_scale_align_on_external", False)),
+        pose_scale_conf_depth_min=float(getattr(args, "pose_scale_conf_depth_min", 0.7)),
+        pose_scale_covis_min=float(getattr(args, "pose_scale_covis_min", 0.7)),
+        pose_scale_static_quantile=float(getattr(args, "pose_scale_static_quantile", 0.5)),
+        pose_scale_min_static_pixels=int(getattr(args, "pose_scale_min_static_pixels", 128)),
+        pose_scale_min=float(getattr(args, "pose_scale_min", 0.25)),
+        pose_scale_max=float(getattr(args, "pose_scale_max", 4.0)),
+        pose_scale_search_radius_log=float(getattr(args, "pose_scale_search_radius_log", 0.7)),
+        pose_scale_num_candidates=int(getattr(args, "pose_scale_num_candidates", 9)),
     )
 
 
@@ -631,33 +655,72 @@ def _loss_cfg_for_epoch(
     if not curriculum_enable:
         return cfg, "full"
 
-    warmup = max(0, int(warmup_epochs))
-    temporal = max(0, int(temporal_epochs))
+    # Keep these params accepted for config compatibility while using fixed safety phases.
+    _ = warmup_epochs, temporal_epochs
 
-    # Stage 1: L_gt + L_res_gate only.
-    if epoch < warmup:
-        cfg.lambda_temp = 0.0
+    # Strict phased curriculum:
+    # - phase 1 (epoch 0..4): identity learning
+    # - phase 2 (epoch 5..9): temporal stability
+    # - phase 3 (epoch >=10): full refinement
+    if epoch < _CURRICULUM_PHASE1_END:
+        cfg.lambda_gt = 1.0
+        cfg.lambda_anchor = 1.0
         cfg.lambda_flicker = 0.0
-        cfg.lambda_anchor = 0.0
+        cfg.lambda_temp = 0.0
+        cfg.lambda_res_gate = 0.0
         cfg.lambda_drift = 0.0
         cfg.lambda_smooth = 0.0
+        cfg.lambda_dyn_spatial = 0.0
         cfg.lambda_edge_align = 0.0
         cfg.lambda_edge_static = 0.0
         cfg.lambda_static = 0.0
-        return cfg, "warmup"
+        return cfg, "phase1_identity"
 
-    # Stage 2: add motion-compensated temporal objectives.
-    if epoch < warmup + temporal:
-        cfg.lambda_anchor = 0.0
+    if epoch < _CURRICULUM_PHASE2_END:
+        cfg.lambda_gt = 0.5
+        cfg.lambda_anchor = 1.0
+        cfg.lambda_flicker = 1.0
+        cfg.lambda_temp = 1.0
+        cfg.lambda_res_gate = 0.0
         cfg.lambda_drift = 0.0
         cfg.lambda_smooth = 0.0
+        cfg.lambda_dyn_spatial = 0.0
         cfg.lambda_edge_align = 0.0
         cfg.lambda_edge_static = 0.0
         cfg.lambda_static = 0.0
-        return cfg, "temporal"
+        return cfg, "phase2_temporal_stability"
 
-    # Stage 3: full objective.
-    return cfg, "full"
+    cfg.lambda_gt = 0.2
+    cfg.lambda_anchor = 1.0
+    cfg.lambda_flicker = 1.0
+    cfg.lambda_temp = 1.0
+    cfg.lambda_res_gate = 0.0
+    cfg.lambda_drift = 0.1
+    cfg.lambda_smooth = 0.1
+    cfg.lambda_dyn_spatial = 0.5
+    cfg.lambda_edge_align = 0.0
+    cfg.lambda_edge_static = 0.05
+    cfg.lambda_static = 0.0
+    return cfg, "phase3_full_refinement"
+
+
+def _curriculum_log_line(stage_name: str, cfg: SSMLossConfig, epoch: int) -> str:
+    if stage_name == "phase1_identity":
+        title = "Phase 1 - Identity Learning (GT + Anchor)"
+    elif stage_name == "phase2_temporal_stability":
+        title = "Phase 2 - Temporal Stability (Flicker + Temp)"
+    elif stage_name == "phase3_full_refinement":
+        title = "Phase 3 - Full Refinement"
+    else:
+        title = "Curriculum Disabled - Using Config Weights"
+    return (
+        f"[Curriculum] Epoch {epoch}: {title} "
+        f"(lambda_gt={cfg.lambda_gt:.3f}, lambda_anchor={cfg.lambda_anchor:.3f}, "
+        f"lambda_flicker={cfg.lambda_flicker:.3f}, lambda_temp={cfg.lambda_temp:.3f}, "
+        f"lambda_smooth={cfg.lambda_smooth:.3f}, lambda_drift={cfg.lambda_drift:.3f}, "
+        f"lambda_edge_static={cfg.lambda_edge_static:.3f}, "
+        f"lambda_dyn_spatial={cfg.lambda_dyn_spatial:.3f})"
+    )
 
 
 def _mc_metric_terms(
@@ -1334,6 +1397,33 @@ def _min_pool_bt_hw(x: torch.Tensor, size: Tuple[int, int]) -> torch.Tensor:
     return x_4d.reshape(bsz, time, size[0], size[1])
 
 
+def _compute_m_dyn_from_raw(
+    r_warp_raw: torch.Tensor,
+    conf_depth: torch.Tensor,
+    conf_covis_sharp: torch.Tensor,
+    *,
+    tau: float = 1.0,
+    k_dyn: float = 8.0,
+    q_norm: float = 0.95,
+) -> torch.Tensor:
+    if (
+        r_warp_raw.shape != conf_depth.shape
+        or r_warp_raw.shape != conf_covis_sharp.shape
+    ):
+        raise ValueError(
+            "stage2b m_dyn computation requires matching shapes for r_warp_raw/conf_depth/"
+            f"conf_covis_sharp; got {tuple(r_warp_raw.shape)}, {tuple(conf_depth.shape)}, "
+            f"{tuple(conf_covis_sharp.shape)}."
+        )
+    q_norm = float(np.clip(q_norm, 0.5, 0.999))
+    r = torch.clamp(r_warp_raw, min=0.0)
+    flat = r.reshape(r.shape[0], r.shape[1], -1)
+    qv = torch.quantile(flat, q_norm, dim=-1, keepdim=True).clamp_min(1e-6)
+    r_norm = (flat / qv).reshape_as(r)
+    m_dyn = torch.sigmoid(k_dyn * (r_norm - tau))
+    return torch.clamp(m_dyn * conf_depth * conf_covis_sharp, 0.0, 1.0)
+
+
 def _refresh_stage2b_temporal_features(
     batch: Dict[str, torch.Tensor],
     *,
@@ -1347,6 +1437,14 @@ def _refresh_stage2b_temporal_features(
         )
     batch["r_warp_raw"] = r_warp_raw
     batch["r_warp_feat"] = r_warp_raw * covis_prev
+    conf_depth = _as_bt_hw(batch.get("conf_depth"), name="conf_depth")
+    conf_covis_sharp = resolve_conf_covis_sharp_for_gating(batch)
+    if conf_depth is not None:
+        batch["m_dyn"] = _compute_m_dyn_from_raw(
+            r_warp_raw,
+            conf_depth,
+            conf_covis_sharp,
+        )
 
     target_hw: Optional[Tuple[int, int]] = None
     for key in ("r_warp_raw_low", "r_warp_feat_low"):
@@ -1367,6 +1465,14 @@ def _refresh_stage2b_temporal_features(
     covis_prev_low = _min_pool_bt_hw(covis_prev, target_hw)
     batch["r_warp_raw_low"] = r_warp_raw_low
     batch["r_warp_feat_low"] = r_warp_raw_low * covis_prev_low
+    if conf_depth is not None:
+        conf_depth_low = _resize_bt_hw(conf_depth, target_hw)
+        conf_covis_low = _min_pool_bt_hw(conf_covis_sharp, target_hw)
+        batch["m_dyn_low"] = _compute_m_dyn_from_raw(
+            r_warp_raw_low,
+            conf_depth_low,
+            conf_covis_low,
+        )
 
 
 def _apply_stage2b_batch_mix(
@@ -1406,7 +1512,7 @@ def _apply_stage2b_batch_mix(
     if r_warp_hat.dim() != 4:
         raise ValueError(
             f"stage2b fallback expects r_warp_hat shaped (B,T,H,W), got {tuple(r_warp_hat.shape)}."
-    )
+        )
     conf_covis = resolve_conf_covis_sharp_for_gating(batch)
     covis_prev = _shift_prev_map(conf_covis)
     _refresh_stage2b_temporal_features(
@@ -1435,17 +1541,27 @@ def _blend_pairwise_loss(
 
 
 def _recompute_total_loss(losses: Dict[str, torch.Tensor], cfg: SSMLossConfig) -> torch.Tensor:
+    if losses:
+        zero = next(iter(losses.values())).new_tensor(0.0)
+    else:
+        zero = torch.tensor(0.0)
+
+    def _term(name: str) -> torch.Tensor:
+        value = losses.get(name)
+        return value if value is not None else zero
+
     return (
-        losses["gt"]
-        + cfg.lambda_flicker * losses["flicker_mc"]
-        + cfg.lambda_temp * losses["temp"]
-        + cfg.lambda_anchor * losses["anchor"]
-        + cfg.lambda_res_gate * losses["res_gate"]
-        + cfg.lambda_drift * losses["drift"]
-        + cfg.lambda_smooth * losses["smooth"]
-        + cfg.lambda_edge_align * losses["edge_align"]
-        + cfg.lambda_edge_static * losses["edge_static"]
-        + cfg.lambda_static * losses["static"]
+        cfg.lambda_gt * _term("gt")
+        + cfg.lambda_flicker * _term("flicker_mc")
+        + cfg.lambda_temp * _term("temp")
+        + cfg.lambda_anchor * _term("anchor")
+        + cfg.lambda_res_gate * _term("res_gate")
+        + cfg.lambda_drift * _term("drift")
+        + cfg.lambda_smooth * _term("smooth")
+        + cfg.lambda_dyn_spatial * _term("dyn_spatial")
+        + cfg.lambda_edge_align * _term("edge_align")
+        + cfg.lambda_edge_static * _term("edge_static")
+        + cfg.lambda_static * _term("static")
     )
 
 
@@ -1533,15 +1649,18 @@ def _apply_boundary_temporal_losses(
         b_covis = _as_bt_hw(batch.get("b_covis"), name="b_covis")
         err_u = _as_bt_hw(batch.get("err_u"), name="err_u")
         f_flicker = _as_bt_hw(batch.get("f_flicker"), name="f_flicker")
+        m_dyn = _as_bt_hw(batch.get("m_dyn"), name="m_dyn")
         flicker_boundary = loss_flicker_mc(
             rho_final=rho_pair,
             m_prev=_pair_from_prev_curr(torch.zeros_like(m_prev[:, 0]), m_prev[:, 0]),
             f_flicker=_pair_with_dummy_prev(f_flicker[:, 0]) if f_flicker is not None else None,
             r_warp_raw_low=_pair_with_dummy_prev(r_warp_raw_low[:, 0]),
+            c_final=None,
             b_covis=_pair_with_dummy_prev(b_covis[:, 0]) if b_covis is not None else None,
             err_u=_pair_with_dummy_prev(err_u[:, 0]) if err_u is not None else None,
             u_scale=batch.get("u_scale"),
             cfg=loss_cfg,
+            m_dyn=_pair_with_dummy_prev(m_dyn[:, 0]) if m_dyn is not None else None,
         )
         losses["flicker_mc"] = _blend_pairwise_loss(
             losses["flicker_mc"], base_pairs=base_pairs, boundary_loss=flicker_boundary
@@ -1560,13 +1679,16 @@ def _apply_boundary_temporal_losses(
         if rgb.dim() != 5 or rgb.shape[2] != 3:
             raise ValueError(f"rgb must be shaped (B,T,3,H,W), got {tuple(rgb.shape)}.")
         b_covis = _as_bt_hw(batch.get("b_covis"), name="b_covis")
+        m_dyn = _as_bt_hw(batch.get("m_dyn"), name="m_dyn")
         edge_boundary = loss_edge_static(
             rho_final=rho_pair,
             rgb=_pair_from_prev_curr(prev_ctx["rgb_last"], rgb[:, 0]),
             m_prev=_pair_from_prev_curr(torch.zeros_like(m_prev[:, 0]), m_prev[:, 0]),
             b_covis=_pair_with_dummy_prev(b_covis[:, 0]) if b_covis is not None else None,
             r_warp_raw_low=_pair_with_dummy_prev(r_warp_raw_low[:, 0]),
+            c_final=None,
             cfg=loss_cfg,
+            m_dyn=_pair_with_dummy_prev(m_dyn[:, 0]) if m_dyn is not None else None,
         )
         losses["edge_static"] = _blend_pairwise_loss(
             losses["edge_static"], base_pairs=base_pairs, boundary_loss=edge_boundary
@@ -1692,11 +1814,13 @@ def main() -> None:
         stage2b_pose_model = _load_stage2b_pose_model(args.stage2b_pose_ckpt, device=device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr)
     base_loss_cfg = SSMLossConfig(
+        lambda_gt=args.lambda_gt,
         lambda_temp=args.lambda_temp,
         lambda_anchor=args.lambda_anchor,
         lambda_res_gate=args.lambda_res_gate,
         lambda_drift=args.lambda_drift,
         lambda_smooth=args.lambda_smooth,
+        lambda_dyn_spatial=args.lambda_dyn_spatial,
         lambda_edge_align=args.lambda_edge_align,
         lambda_edge_static=args.lambda_edge_static,
         lambda_static=args.lambda_static,
@@ -1706,6 +1830,17 @@ def main() -> None:
         gamma=args.gamma,
         w_max=args.w_max,
     )
+    if bool(args.curriculum_enable):
+        phase2_len = _CURRICULUM_PHASE2_END - _CURRICULUM_PHASE1_END
+        if (
+            int(args.curriculum_warmup_epochs) != _CURRICULUM_PHASE1_END
+            or int(args.curriculum_temporal_epochs) != phase2_len
+        ):
+            print(
+                "Curriculum note: using hard-coded phase boundaries "
+                f"(warmup={_CURRICULUM_PHASE1_END}, temporal={phase2_len}) and "
+                "ignoring curriculum_warmup_epochs/curriculum_temporal_epochs overrides."
+            )
     use_amp = args.amp and device.type == "cuda"
     amp_dtype = torch.bfloat16 if args.amp_dtype == "bf16" else torch.float16
     scaler = torch.cuda.amp.GradScaler(enabled=use_amp and amp_dtype == torch.float16)
@@ -1792,6 +1927,7 @@ def main() -> None:
             K=batch.get("K"),
             cfg=loss_cfg,
             transition_valid=transition_valid,
+            m_dyn=batch.get("m_dyn"),
         )
 
         losses = _apply_boundary_temporal_losses(
@@ -2018,6 +2154,7 @@ def main() -> None:
             warmup_epochs=int(args.curriculum_warmup_epochs),
             temporal_epochs=int(args.curriculum_temporal_epochs),
         )
+        print(_curriculum_log_line(stage_name, epoch_loss_cfg, epoch))
         in_progress_path = _write_in_progress(
             args.save_dir,
             epoch + 1,
