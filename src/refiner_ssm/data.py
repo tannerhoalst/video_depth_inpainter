@@ -87,6 +87,11 @@ class SSMClipDatasetConfig:
     pose_scale_search_radius_log: float = 0.7
     pose_scale_num_candidates: int = 9
     use_precomputed_ssm: bool = False
+    anchor_median_half_window: int = 5
+    pose_noise_enable: bool = False
+    pose_noise_rot_deg: float = 0.0
+    pose_noise_trans: float = 0.0
+    pose_noise_seed: int = 0
     device: Optional[torch.device] = None
 
 
@@ -94,6 +99,7 @@ class SSMClipDatasetConfig:
 class SSMStreamingDatasetConfig:
     window_len: int = 16
     stride: int = 1
+    window_overlap: int = 0
     max_samples: Optional[int] = None
     confidence_subdir: str = "labels"
     confidence_prefix: str = "mono"
@@ -131,7 +137,13 @@ class SSMStreamingDatasetConfig:
     pose_scale_search_radius_log: float = 0.7
     pose_scale_num_candidates: int = 9
     use_precomputed_ssm: bool = False
+    anchor_median_half_window: int = 5
+    pose_noise_enable: bool = False
+    pose_noise_rot_deg: float = 0.0
+    pose_noise_trans: float = 0.0
+    pose_noise_seed: int = 0
     device: Optional[torch.device] = None
+
 
 def _ray_norm_map(K_inv: np.ndarray, height: int, width: int) -> np.ndarray:
     u, v = np.meshgrid(np.arange(width, dtype=np.float32), np.arange(height, dtype=np.float32))
@@ -255,6 +267,8 @@ class SSMClipDataset(Dataset):
             start = int(self.starts[idx])
         end = min(start + self.clip_len, self.n_frames)
         ids = list(range(start, end))
+        poses_override = self._resolve_poses_for_ids(ids)
+        force_online_r_warp = bool(self.cfg.pose_noise_enable and self.cfg.compute_r_warp)
 
         rho_pro = []
         conf_depth = []
@@ -268,10 +282,12 @@ class SSMClipDataset(Dataset):
         m_gt = []
         m_covis_prev = []
         m_prev = []
+        m_next = []
         r_warp_feat = []
         r_warp_raw = []
         m_dyn = []
         f_flicker = []
+        rho_pro_median = []
 
         for i, frame_idx in enumerate(ids):
             rho_pro.append(self._load_invdepth(frame_idx))
@@ -299,7 +315,13 @@ class SSMClipDataset(Dataset):
 
             if self.cfg.include_masks:
                 m_covis_prev.append(self._load_m_covis_prev(frame_idx, rho_pro[-1].shape[-2:]))
-                m_prev.append(self._load_m_prev(frame_idx, rho_pro[-1].shape[-2:]))
+                m_prev_map = self._load_m_prev(frame_idx, rho_pro[-1].shape[-2:])
+                m_next_map = self._load_m_next(frame_idx, rho_pro[-1].shape[-2:])
+                if bool(self.cfg.pose_noise_enable):
+                    m_prev_map = self._jitter_correspondence_map(m_prev_map, frame_idx=frame_idx)
+                    m_next_map = self._jitter_correspondence_map(m_next_map, frame_idx=frame_idx)
+                m_prev.append(m_prev_map)
+                m_next.append(m_next_map)
 
             m_dyn.append(self._load_ssm("m_dyn", frame_idx))
             if self.cfg.compute_r_warp:
@@ -307,6 +329,7 @@ class SSMClipDataset(Dataset):
                 r_warp_raw.append(self._load_ssm("r_warp_raw", frame_idx))
             if self.cfg.compute_f_flicker:
                 f_flicker.append(self._load_ssm("f_flicker", frame_idx))
+            rho_pro_median.append(self._load_ssm("rho_pro_median", frame_idx))
 
         rho_pro_t = torch.stack(rho_pro, dim=0)  # TxHxW
         conf_depth_t = torch.stack(conf_depth, dim=0)
@@ -324,6 +347,8 @@ class SSMClipDataset(Dataset):
             pose_rel,
             r_warp_feat,
             r_warp_raw,
+            poses_override=poses_override,
+            force_online_geometry=force_online_r_warp,
         )
         m_dyn_t = self._resolve_m_dyn(
             ids,
@@ -332,6 +357,7 @@ class SSMClipDataset(Dataset):
             conf_covis_sharp_t,
             m_dyn,
         )
+        rho_pro_median_t = self._resolve_rho_anchor_target(ids, rho_pro_t, rho_pro_median)
 
         sample: Dict[str, torch.Tensor] = {
             "rho_pro": rho_pro_t,
@@ -345,6 +371,7 @@ class SSMClipDataset(Dataset):
             "r_warp_feat": r_warp_feat_t,
             "r_warp_feat_low": r_warp_feat_low_t,
             "m_dyn": m_dyn_t,
+            "rho_pro_median": rho_pro_median_t,
             "index_start": torch.tensor(start, dtype=torch.int32),
         }
         if any(v is not None for v in r_warp_hat):
@@ -385,11 +412,15 @@ class SSMClipDataset(Dataset):
             sample["m_covis_prev"] = torch.stack(m_covis_prev, dim=0)
         if self.cfg.include_masks and m_prev:
             sample["M_prev"] = torch.stack(m_prev, dim=0)
+        if self.cfg.include_masks and m_next:
+            sample["M_next"] = torch.stack(m_next, dim=0)
 
         if self._K_torch is not None:
             sample["K"] = self._K_torch.clone()
         if self._poses_torch is not None:
-            sample["poses"] = self._poses_torch[ids]
+            sample["poses"] = (
+                poses_override if poses_override is not None else self._poses_torch[ids]
+            )
 
         if self.cfg.device is not None:
             sample = {
@@ -599,6 +630,24 @@ class SSMClipDataset(Dataset):
             raise ValueError(f"M_prev shape {arr.shape[:2]} does not match expected {shape}")
         return _to_tensor(arr)
 
+    def _load_m_next(self, idx: int, shape: Tuple[int, int]) -> torch.Tensor:
+        if self.geometry_dir is None:
+            raise FileNotFoundError("geometry_dir is required for M_next.")
+        maps_dir = self.geometry_dir / "maps"
+        path = maps_dir / f"{self.seq.prefix}_M_next_{idx:06d}.npy"
+        if path.exists():
+            arr = np.load(path).astype(np.float32)
+            if arr.ndim != 3 or arr.shape[-1] != 3:
+                raise ValueError(f"Expected M_next shaped (H,W,3) at {path}, got {arr.shape}")
+            if arr.shape[:2] != shape:
+                raise ValueError(f"M_next shape {arr.shape[:2]} does not match expected {shape}")
+            return _to_tensor(arr)
+        # Backward-compatible fallback: invalid correspondence map.
+        arr = np.zeros((shape[0], shape[1], 3), dtype=np.float32)
+        arr[..., 0] = -1.0
+        arr[..., 1] = -1.0
+        return _to_tensor(arr)
+
     def _resolve_ssm_dir(self, seq: SSMSequence) -> Optional[Path]:
         if seq.ssm_dir is None:
             raise FileNotFoundError(
@@ -629,6 +678,97 @@ class SSMClipDataset(Dataset):
                 raise ValueError(f"u_scale must be finite and > 0 at {path}, got {value}.")
             return value
         raise FileNotFoundError(f"Missing u_scale at {path}")
+
+    def _resolve_poses_for_ids(self, ids: List[int]) -> Optional[torch.Tensor]:
+        if self._poses_torch is None:
+            return None
+        poses = self._poses_torch[ids].clone()
+        if not bool(self.cfg.pose_noise_enable):
+            return poses
+        rot_std = abs(float(self.cfg.pose_noise_rot_deg))
+        trans_std = abs(float(self.cfg.pose_noise_trans))
+        if rot_std <= 0.0 and trans_std <= 0.0:
+            return poses
+        seed = int(self.cfg.pose_noise_seed) ^ (int(ids[0]) * 73856093) ^ (len(ids) * 19349663)
+        generator = torch.Generator(device=poses.device)
+        generator.manual_seed(seed)
+        for t in range(poses.shape[0]):
+            noise = self._sample_small_pose_noise(
+                device=poses.device,
+                dtype=poses.dtype,
+                generator=generator,
+            )
+            poses[t] = poses[t] @ noise
+        return poses
+
+    def _sample_small_pose_noise(
+        self,
+        *,
+        device: torch.device,
+        dtype: torch.dtype,
+        generator: torch.Generator,
+    ) -> torch.Tensor:
+        rot_std_rad = math.radians(abs(float(self.cfg.pose_noise_rot_deg)))
+        trans_std = abs(float(self.cfg.pose_noise_trans))
+        rot = torch.randn((3,), generator=generator, device=device, dtype=dtype) * rot_std_rad
+        tx, ty, tz = torch.randn((3,), generator=generator, device=device, dtype=dtype) * trans_std
+        rx, ry, rz = rot[0], rot[1], rot[2]
+
+        cx, sx = torch.cos(rx), torch.sin(rx)
+        cy, sy = torch.cos(ry), torch.sin(ry)
+        cz, sz = torch.cos(rz), torch.sin(rz)
+        rx_mat = torch.tensor(
+            [[1.0, 0.0, 0.0], [0.0, cx, -sx], [0.0, sx, cx]],
+            device=device,
+            dtype=dtype,
+        )
+        ry_mat = torch.tensor(
+            [[cy, 0.0, sy], [0.0, 1.0, 0.0], [-sy, 0.0, cy]],
+            device=device,
+            dtype=dtype,
+        )
+        rz_mat = torch.tensor(
+            [[cz, -sz, 0.0], [sz, cz, 0.0], [0.0, 0.0, 1.0]],
+            device=device,
+            dtype=dtype,
+        )
+        rot_mat = rz_mat @ ry_mat @ rx_mat
+        T = torch.eye(4, device=device, dtype=dtype)
+        T[:3, :3] = rot_mat
+        T[:3, 3] = torch.stack([tx, ty, tz], dim=0)
+        return T
+
+    def _jitter_correspondence_map(self, m_map: torch.Tensor, *, frame_idx: int) -> torch.Tensor:
+        if m_map.ndim != 3 or m_map.shape[0] != 3:
+            return m_map
+        rot_std = abs(float(self.cfg.pose_noise_rot_deg))
+        trans_std = abs(float(self.cfg.pose_noise_trans))
+        if rot_std <= 0.0 and trans_std <= 0.0:
+            return m_map
+        _, height, width = m_map.shape
+        jitter_px = max(0.0, trans_std * 120.0 + rot_std * 0.08)
+        if jitter_px <= 0.0:
+            return m_map
+        seed = int(self.cfg.pose_noise_seed) ^ (int(frame_idx) * 2654435761)
+        generator = torch.Generator(device=m_map.device)
+        generator.manual_seed(seed)
+        out = m_map.clone()
+        valid = out[2] > 0.0
+        noise_u = torch.randn(out[0].shape, device=out.device, generator=generator) * jitter_px
+        noise_v = torch.randn(out[1].shape, device=out.device, generator=generator) * jitter_px
+        out[0] = torch.where(valid, out[0] + noise_u, out[0])
+        out[1] = torch.where(valid, out[1] + noise_v, out[1])
+        in_bounds = (
+            (out[0] >= 0.0)
+            & (out[0] <= float(width - 1))
+            & (out[1] >= 0.0)
+            & (out[1] <= float(height - 1))
+        )
+        new_valid = valid & in_bounds
+        out[2] = new_valid.to(dtype=out.dtype)
+        out[0] = torch.where(new_valid, out[0], out[0].new_full(out[0].shape, -1.0))
+        out[1] = torch.where(new_valid, out[1], out[1].new_full(out[1].shape, -1.0))
+        return out
 
     def _resolve_f_flicker(
         self,
@@ -709,6 +849,39 @@ class SSMClipDataset(Dataset):
         flicker = torch.clamp(diffs / scale, 0.0, 1.0)
         return flicker * c_covis
 
+    def _resolve_rho_anchor_target(
+        self,
+        ids: List[int],
+        rho_seq: torch.Tensor,
+        precomputed: List[Optional[torch.Tensor]],
+    ) -> torch.Tensor:
+        expected_hw = (int(rho_seq.shape[-2]), int(rho_seq.shape[-1]))
+        self._validate_precomputed_shape("rho_pro_median", ids, precomputed, expected_hw)
+        if all(v is not None for v in precomputed):
+            return torch.stack([cast(torch.Tensor, v) for v in precomputed], dim=0)
+
+        half_window = max(0, int(getattr(self.cfg, "anchor_median_half_window", 0)))
+        if half_window == 0:
+            return rho_seq.clone()
+
+        cache: Dict[int, torch.Tensor] = {}
+
+        def _rho_at(frame_idx: int) -> torch.Tensor:
+            if frame_idx not in cache:
+                cache[frame_idx] = self._load_invdepth(frame_idx).to(
+                    dtype=rho_seq.dtype,
+                    device=rho_seq.device,
+                )
+            return cache[frame_idx]
+
+        medians: List[torch.Tensor] = []
+        for frame_idx in ids:
+            lo = max(0, int(frame_idx) - half_window)
+            hi = min(self.n_frames - 1, int(frame_idx) + half_window)
+            window = [_rho_at(i) for i in range(lo, hi + 1)]
+            medians.append(torch.median(torch.stack(window, dim=0), dim=0).values)
+        return torch.stack(medians, dim=0)
+
     @staticmethod
     def _validate_precomputed_shape(
         name: str,
@@ -740,6 +913,9 @@ class SSMClipDataset(Dataset):
         pose_rel: List[Optional[torch.Tensor]],
         precomputed_feat: List[Optional[torch.Tensor]],
         precomputed_raw: List[Optional[torch.Tensor]],
+        *,
+        poses_override: Optional[torch.Tensor] = None,
+        force_online_geometry: bool = False,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         if not self.cfg.compute_r_warp:
             height_low, width_low = self._lowres_size(rho_seq.shape[-2], rho_seq.shape[-1])
@@ -751,7 +927,7 @@ class SSMClipDataset(Dataset):
         self._validate_precomputed_shape("r_warp_raw", ids, precomputed_raw, expected_hw)
         self._validate_precomputed_shape("r_warp_hat", ids, proxy_raw, expected_hw)
         mode = str(self.cfg.r_warp_downsample).lower()
-        if self.cfg.use_precomputed_ssm:
+        if self.cfg.use_precomputed_ssm and not force_online_geometry:
             missing_raw = [ids[i] for i in range(len(ids)) if precomputed_raw[i] is None]
             if missing_raw:
                 missing = sorted(set(missing_raw))
@@ -772,7 +948,9 @@ class SSMClipDataset(Dataset):
             )
             r_warp_raw_low = None
         else:
-            has_geometry = self.K is not None and self.poses is not None
+            has_geometry = self.K is not None and (
+                poses_override is not None or self.poses is not None
+            )
             height, width = rho_seq.shape[-2], rho_seq.shape[-1]
             height_low, width_low = self._lowres_size(height, width)
             if has_geometry:
@@ -783,6 +961,7 @@ class SSMClipDataset(Dataset):
                     rho_seq,
                     conf_depth=conf_depth,
                     c_covis=c_covis,
+                    poses_override=poses_override,
                 )
                 r_warp_raw_low = None
             else:
@@ -841,7 +1020,13 @@ class SSMClipDataset(Dataset):
         if r_warp_raw_low is None:
             r_warp_raw_low = self._downsample_r_warp(r_warp_raw_full, height_low, width_low)
         if mode == "multiscale" and not self.cfg.use_precomputed_ssm:
-            r_warp_low_alt = self._compute_r_warp_low(ids, rho_seq, height_low, width_low)
+            r_warp_low_alt = self._compute_r_warp_low(
+                ids,
+                rho_seq,
+                height_low,
+                width_low,
+                poses_override=poses_override,
+            )
             r_warp_raw_low = torch.maximum(r_warp_raw_low, r_warp_low_alt)
             r_warp_raw_full = self._resize_hw(r_warp_raw_low, (height, width))
 
@@ -988,13 +1173,16 @@ class SSMClipDataset(Dataset):
         *,
         conf_depth: torch.Tensor,
         c_covis: torch.Tensor,
+        poses_override: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         r_warp = torch.zeros_like(rho_seq)
 
-        if self._K_torch is None or self._poses_torch is None:
+        if self._K_torch is None or (self._poses_torch is None and poses_override is None):
             raise FileNotFoundError("r_warp requires K.npy and poses.npy.")
         K = self._K_torch
-        poses = self._poses_torch[ids]
+        poses = poses_override if poses_override is not None else self._poses_torch[ids]
+        if poses is None:
+            raise FileNotFoundError("r_warp requires poses for the current window.")
         if len(ids) > 0 and int(ids[0]) > 0:
             prev_idx = int(ids[0]) - 1
             rho_prev = self._load_invdepth(prev_idx).to(dtype=rho_seq.dtype, device=rho_seq.device)
@@ -1153,19 +1341,23 @@ class SSMClipDataset(Dataset):
         rho_seq: torch.Tensor,
         height_low: int,
         width_low: int,
+        *,
+        poses_override: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         r_warp = torch.zeros((rho_seq.shape[0], height_low, width_low), dtype=rho_seq.dtype)
         height, width = rho_seq.shape[-2], rho_seq.shape[-1]
         rho_low = self._resize_hw(rho_seq, (height_low, width_low))
 
-        if self._K_torch is None or self._poses_torch is None:
+        if self._K_torch is None or (self._poses_torch is None and poses_override is None):
             raise FileNotFoundError("r_warp requires K.npy and poses.npy.")
         K = self._K_torch
         if (height_low, width_low) != (height, width):
             scale_y = height_low / float(height)
             scale_x = width_low / float(width)
             K = scale_intrinsics(K, scale_y=scale_y, scale_x=scale_x, align_corners=False)
-        poses = self._poses_torch[ids]
+        poses = poses_override if poses_override is not None else self._poses_torch[ids]
+        if poses is None:
+            raise FileNotFoundError("r_warp requires poses for the current window.")
         if len(ids) > 0 and int(ids[0]) > 0:
             prev_idx = int(ids[0]) - 1
             rho_prev = self._load_invdepth(prev_idx).to(dtype=rho_seq.dtype, device=rho_seq.device)
@@ -1283,12 +1475,26 @@ class SSMClipDataset(Dataset):
             raise ValueError(f"Unsupported pool mode: {mode}")
         return pooled.squeeze(1)
 
+
 class SSMStreamingDataset(SSMClipDataset):
     """Returns sequential windows with sequence metadata for streaming training."""
 
     def __init__(self, seq: SSMSequence, cfg: SSMStreamingDatasetConfig) -> None:
-        if cfg.stride != cfg.window_len:
-            raise ValueError("SSMStreamingDataset requires stride == window_len for state carry.")
+        if cfg.window_len < 1:
+            raise ValueError("window_len must be >= 1.")
+        if cfg.window_overlap < 0 or cfg.window_overlap >= cfg.window_len:
+            raise ValueError(
+                "window_overlap must be in [0, window_len), "
+                f"got overlap={cfg.window_overlap}, window_len={cfg.window_len}."
+            )
+        window_stride = int(cfg.window_len - cfg.window_overlap)
+        if window_stride < 1:
+            raise ValueError("window stride resolved to < 1.")
+        if int(cfg.stride) > 0 and int(cfg.stride) != window_stride:
+            raise ValueError(
+                "SSMStreamingDataset stride must equal (window_len - window_overlap); "
+                f"got stride={cfg.stride}, expected={window_stride}."
+            )
         if not cfg.use_precomputed_ssm and (cfg.compute_f_flicker or cfg.compute_r_warp):
             raise ValueError(
                 "SSMStreamingDataset requires precomputed temporal features when "
@@ -1296,9 +1502,10 @@ class SSMStreamingDataset(SSMClipDataset):
                 "windowed streaming mode is boundary-inconsistent."
             )
         self.streaming_cfg = cfg
+        self.window_stride = window_stride
         clip_cfg = SSMClipDatasetConfig(
             clip_len=cfg.window_len,
-            stride=cfg.stride,
+            stride=self.window_stride,
             random_start=False,
             max_samples=cfg.max_samples,
             confidence_subdir=cfg.confidence_subdir,
@@ -1337,14 +1544,30 @@ class SSMStreamingDataset(SSMClipDataset):
             pose_scale_search_radius_log=cfg.pose_scale_search_radius_log,
             pose_scale_num_candidates=cfg.pose_scale_num_candidates,
             use_precomputed_ssm=cfg.use_precomputed_ssm,
+            anchor_median_half_window=cfg.anchor_median_half_window,
+            pose_noise_enable=cfg.pose_noise_enable,
+            pose_noise_rot_deg=cfg.pose_noise_rot_deg,
+            pose_noise_trans=cfg.pose_noise_trans,
+            pose_noise_seed=cfg.pose_noise_seed,
             device=cfg.device,
         )
         super().__init__(seq, clip_cfg)
         self._validate_streaming_precomputed_coverage()
         self.sequence_id = seq.name
         self.window_len = self.clip_len
-        # Cover full sequences in streaming mode, including tail frames.
-        self.starts = list(range(0, self.n_frames, self.window_len))
+        # Cover full sequences in windowed mode (with optional overlap), including tail frames.
+        starts: List[int] = []
+        cursor = 0
+        while cursor < self.n_frames:
+            starts.append(cursor)
+            if cursor + self.window_len >= self.n_frames:
+                break
+            cursor += self.window_stride
+            if cursor + self.window_len > self.n_frames:
+                cursor = max(0, self.n_frames - self.window_len)
+                if starts and starts[-1] == cursor:
+                    break
+        self.starts = starts
         if cfg.max_samples is not None:
             self.starts = self.starts[: cfg.max_samples]
 

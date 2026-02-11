@@ -63,12 +63,18 @@ _DEFAULTS = {
     "batch_size": 1,
     "lr": 2e-4,
     "chunk_len": 0,
+    "window_overlap": 0,
     "amp": False,
     "amp_dtype": "bf16",
     "save_dir": Path("checkpoints/refiner_ssm"),
     "device": "cuda",
     "no_checkpoint_temporal": False,
     "low_res_factor": _MODEL_DEFAULTS.low_res_factor,
+    "rho_input_mode": _MODEL_DEFAULTS.rho_input_mode,
+    "rho_log_mean": _MODEL_DEFAULTS.rho_log_mean,
+    "rho_log_std": _MODEL_DEFAULTS.rho_log_std,
+    "rho_log_eps": _MODEL_DEFAULTS.rho_log_eps,
+    "rho_log_stats_from_data": True,
     "c_final_floor": _MODEL_DEFAULTS.c_final_floor,
     "c_final_floor_max_clamp_fraction": 0.5,
     "confidence_subdir": "pred",
@@ -93,6 +99,11 @@ _DEFAULTS = {
     "pose_scale_search_radius_log": 0.7,
     "pose_scale_num_candidates": 9,
     "state_dropout_prob": 0.0,
+    "anchor_median_half_window": 5,
+    "pose_noise_enable": False,
+    "pose_noise_rot_deg": 0.0,
+    "pose_noise_trans": 0.0,
+    "pose_noise_seed": 0,
     "state_decay": 0.05,
     "state_decay_interval": 256,
     "state_decay_interval_seconds": 25.6,
@@ -106,6 +117,9 @@ _DEFAULTS = {
     "pose_conditioning_dim": _MODEL_DEFAULTS.pose_conditioning_dim,
     "pose_conditioning_hidden": _MODEL_DEFAULTS.pose_conditioning_hidden,
     "pose_conditioning_gain": _MODEL_DEFAULTS.pose_conditioning_gain,
+    "bidirectional_enabled": _MODEL_DEFAULTS.bidirectional_enabled,
+    "bidirectional_use_backward_in_streaming": True,
+    "bidirectional_merge_residual": _MODEL_DEFAULTS.bidirectional_merge_residual,
     "stage2b_enable": False,
     "stage2b_teacher_prob": 0.5,
     "stage2b_pose_ckpt": None,
@@ -288,6 +302,40 @@ def _require_geometry_backed_sequences(sequences: Sequence[SSMSequence], *, stag
             )
 
 
+def _compute_rho_log_stats(
+    sequences: Sequence[SSMSequence],
+    *,
+    eps: float,
+) -> tuple[float, float]:
+    total_count = 0
+    total_sum = 0.0
+    total_sumsq = 0.0
+    eps = max(float(eps), 1e-8)
+    for seq in sequences:
+        inv_dir = seq.depthpro_dir / "invdepth"
+        pattern = f"{seq.prefix}_invdepth_*.npy"
+        files = sorted(inv_dir.glob(pattern))
+        if not files:
+            raise FileNotFoundError(f"No invdepth files found for stats: {inv_dir}/{pattern}")
+        for path in files:
+            arr = np.load(path).astype(np.float32, copy=False)
+            valid = np.isfinite(arr) & (arr > 0.0)
+            if not np.any(valid):
+                continue
+            vals = np.log(arr[valid] + eps).astype(np.float64, copy=False)
+            total_count += int(vals.size)
+            total_sum += float(vals.sum(dtype=np.float64))
+            total_sumsq += float(np.square(vals, dtype=np.float64).sum(dtype=np.float64))
+    if total_count <= 0:
+        raise ValueError(
+            "Unable to compute rho log stats: "
+            "no valid positive inverse-depth samples."
+        )
+    mean = total_sum / float(total_count)
+    var = max(total_sumsq / float(total_count) - mean * mean, 1e-8)
+    return float(mean), float(np.sqrt(var))
+
+
 def _slice_batch_time(
     batch: Dict[str, torch.Tensor], start: int, end: int
 ) -> Dict[str, torch.Tensor]:
@@ -422,12 +470,15 @@ def _make_streaming_cfg(
     window_len: int,
     low_res_factor: int,
 ) -> SSMStreamingDatasetConfig:
+    window_overlap = int(getattr(args, "window_overlap", 0))
+    stride = max(1, int(window_len) - window_overlap)
     rho_diff_scale = float(getattr(args, "rho_diff_scale", 0.1))
     rho_diff_scale_per_second = getattr(args, "rho_diff_scale_per_second", None)
     input_fps = getattr(args, "input_fps", None)
     return SSMStreamingDatasetConfig(
         window_len=window_len,
-        stride=max(1, window_len),
+        stride=stride,
+        window_overlap=window_overlap,
         include_depth_gt=True,
         confidence_subdir=args.confidence_subdir,
         confidence_prefix=args.confidence_prefix,
@@ -458,6 +509,11 @@ def _make_streaming_cfg(
         pose_scale_max=float(getattr(args, "pose_scale_max", 4.0)),
         pose_scale_search_radius_log=float(getattr(args, "pose_scale_search_radius_log", 0.7)),
         pose_scale_num_candidates=int(getattr(args, "pose_scale_num_candidates", 9)),
+        anchor_median_half_window=int(getattr(args, "anchor_median_half_window", 5)),
+        pose_noise_enable=bool(getattr(args, "pose_noise_enable", False)),
+        pose_noise_rot_deg=float(getattr(args, "pose_noise_rot_deg", 0.0)),
+        pose_noise_trans=float(getattr(args, "pose_noise_trans", 0.0)),
+        pose_noise_seed=int(getattr(args, "pose_noise_seed", 0)),
     )
 
 
@@ -1653,6 +1709,7 @@ def _apply_boundary_temporal_losses(
         flicker_boundary = loss_flicker_mc(
             rho_final=rho_pair,
             m_prev=_pair_from_prev_curr(torch.zeros_like(m_prev[:, 0]), m_prev[:, 0]),
+            m_next=None,
             f_flicker=_pair_with_dummy_prev(f_flicker[:, 0]) if f_flicker is not None else None,
             r_warp_raw_low=_pair_with_dummy_prev(r_warp_raw_low[:, 0]),
             c_final=None,
@@ -1799,14 +1856,36 @@ def main() -> None:
     if val_sequences:
         _require_geometry_backed_sequences(val_sequences, stage="SSM validation")
 
+    rho_log_mean = float(args.rho_log_mean)
+    rho_log_std = float(args.rho_log_std)
+    if (
+        str(args.rho_input_mode).strip().lower() == "log_zscore"
+        and bool(args.rho_log_stats_from_data)
+    ):
+        rho_log_mean, rho_log_std = _compute_rho_log_stats(
+            sequences,
+            eps=float(args.rho_log_eps),
+        )
+        print(
+            "Computed training rho log stats: "
+            f"mean={rho_log_mean:.6f}, std={rho_log_std:.6f}"
+        )
+
     model_cfg = SSMRefinerConfig(
         temporal_checkpoint=not args.no_checkpoint_temporal,
         low_res_factor=args.low_res_factor,
+        rho_input_mode=str(args.rho_input_mode),
+        rho_log_mean=rho_log_mean,
+        rho_log_std=max(float(rho_log_std), 1e-6),
+        rho_log_eps=float(args.rho_log_eps),
         c_final_floor=args.c_final_floor,
         pose_conditioning_enabled=bool(args.pose_conditioning_enabled),
         pose_conditioning_dim=int(args.pose_conditioning_dim),
         pose_conditioning_hidden=int(args.pose_conditioning_hidden),
         pose_conditioning_gain=float(args.pose_conditioning_gain),
+        bidirectional_enabled=bool(args.bidirectional_enabled),
+        bidirectional_use_backward_in_streaming=bool(args.bidirectional_use_backward_in_streaming),
+        bidirectional_merge_residual=bool(args.bidirectional_merge_residual),
     )
     model = SSMRefiner(model_cfg).to(device)
     stage2b_pose_model: Optional[MambaRGBDPose] = None
@@ -1915,9 +1994,11 @@ def main() -> None:
             delta_rho_up=delta_rho_up,
             rgb=batch["rgb"],
             c_final=c_final,
+            rho_anchor_target=batch.get("rho_pro_median"),
             m_gt=batch.get("m_gt"),
             m_covis_prev=batch.get("m_covis_prev"),
             m_prev=batch.get("M_prev"),
+            m_next=batch.get("M_next"),
             b_covis=b_covis,
             err_u=batch.get("err_u"),
             u_scale=batch.get("u_scale"),

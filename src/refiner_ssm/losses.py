@@ -253,6 +253,18 @@ def _split_m_prev(m_prev: Tensor) -> Tuple[Tensor, Tensor, Tensor]:
     return u, v, vflag
 
 
+def _split_m_next(m_next: Tensor) -> Tuple[Tensor, Tensor, Tensor]:
+    if m_next.ndim != 5 or int(m_next.shape[2]) != 3:
+        raise ValueError(
+            "Expected M_next shaped (B,T,3,H,W) with channel-first layout; "
+            f"got {tuple(m_next.shape)}."
+        )
+    u = m_next[:, :, 0]
+    v = m_next[:, :, 1]
+    vflag = m_next[:, :, 2]
+    return u, v, vflag
+
+
 def _sample_prev_map(value_prev: Tensor, m_prev: Tensor) -> Tuple[Tensor, Tensor]:
     u_prev, v_prev, vflag = _split_m_prev(m_prev)
     u_prev = u_prev[:, 1:]
@@ -274,6 +286,29 @@ def _sample_prev_map(value_prev: Tensor, m_prev: Tensor) -> Tuple[Tensor, Tensor
     )
     warped = warped.reshape(bsz, time, height, width)
     return warped, vflag
+
+
+def _sample_next_map(value_next: Tensor, m_next: Tensor) -> Tuple[Tensor, Tensor]:
+    u_next, v_next, vflag_next = _split_m_next(m_next)
+    u_next = u_next[:, :-1]
+    v_next = v_next[:, :-1]
+    vflag_next = vflag_next[:, :-1]
+
+    bsz, time, height, width = value_next.shape
+    denom_x = max(width - 1, 1)
+    denom_y = max(height - 1, 1)
+    grid_x = 2.0 * u_next / float(denom_x) - 1.0
+    grid_y = 2.0 * v_next / float(denom_y) - 1.0
+    grid = torch.stack([grid_x, grid_y], dim=-1)
+    grid = torch.where(vflag_next.unsqueeze(-1) > 0, grid, grid.new_full(grid.shape, 2.0))
+
+    value_next = value_next.reshape(bsz * time, 1, height, width)
+    grid = grid.reshape(bsz * time, height, width, 2)
+    warped = F.grid_sample(
+        value_next, grid, mode="bilinear", padding_mode="zeros", align_corners=True
+    )
+    warped = warped.reshape(bsz, time, height, width)
+    return warped, vflag_next
 
 
 def _ssim_map(x: Tensor, y: Tensor, window: int) -> Tensor:
@@ -377,9 +412,13 @@ def loss_temp(
 
 
 def loss_anchor(
-    rho_final: Tensor, rho_pro: Tensor, c_final: Tensor, m_gt: Optional[Tensor], cfg: SSMLossConfig
+    rho_final: Tensor,
+    rho_target: Tensor,
+    c_final: Tensor,
+    m_gt: Optional[Tensor],
+    cfg: SSMLossConfig,
 ) -> Tensor:
-    diff = (rho_final - rho_pro).abs()
+    diff = (rho_final - rho_target).abs()
     w = c_final.detach()
     if m_gt is not None:
         w = w * m_gt
@@ -505,6 +544,7 @@ def loss_edge_static(
 def loss_flicker_mc(
     rho_final: Tensor,
     m_prev: Tensor,
+    m_next: Optional[Tensor],
     f_flicker: Optional[Tensor],
     r_warp_raw_low: Optional[Tensor],
     c_final: Optional[Tensor],
@@ -518,37 +558,64 @@ def loss_flicker_mc(
     if rho_final.shape[1] < 2:
         return rho_final.new_tensor(0.0)
     rho_prev = rho_final[:, :-1]
-    rho_curr = rho_final[:, 1:]
     rho_prev_warp, vflag = _sample_prev_map(rho_prev, m_prev)
-
-    weight = vflag
     spatial_size = (int(rho_final.shape[-2]), int(rho_final.shape[-1]))
     if r_warp_raw_low is None:
         raise ValueError("loss_flicker_mc requires r_warp_raw_low.")
+    if m_next is not None:
+        r_warp_map = _strip_channel(r_warp_raw_low, name="r_warp_raw_low")
+        if r_warp_map is None:
+            raise ValueError("r_warp_raw_low is required for bidirectional flicker weighting.")
+        if r_warp_map.shape[-2:] != spatial_size:
+            r_warp_map = _upsample_weight(r_warp_map, spatial_size)
+            if r_warp_map is None:
+                raise RuntimeError("Failed to upsample r_warp_raw_low for bidirectional flicker.")
+        r_warp_bi = r_warp_map.clone()
+        r_warp_bi[:, :-1] = torch.minimum(r_warp_map[:, :-1], r_warp_map[:, 1:])
+        r_warp_for_weight: Tensor = r_warp_bi
+    else:
+        r_warp_for_weight = r_warp_raw_low
     w_geo, w_dyn, _ = _resolve_dynamic_terms(
-        r_warp_raw_low=r_warp_raw_low,
+        r_warp_raw_low=r_warp_for_weight,
         size=spatial_size,
         c_final=c_final,
         cfg=cfg,
         m_dyn=m_dyn,
     )
-    weight = weight * w_geo[:, 1:] * w_dyn[:, 1:]
+    inf = torch.full_like(rho_final, float("inf"))
+    e_prev = (rho_final[:, 1:] - rho_prev_warp).abs()
+    e_prev_eff = inf.clone()
+    e_prev_eff[:, 1:] = torch.where(vflag > 0, e_prev, inf[:, 1:])
+    v_prev = torch.zeros_like(rho_final)
+    v_prev[:, 1:] = vflag
+
+    if m_next is not None:
+        rho_next = rho_final[:, 1:]
+        rho_next_warp, vflag_next = _sample_next_map(rho_next, m_next)
+        e_next = (rho_final[:, :-1] - rho_next_warp).abs()
+        e_next_eff = inf.clone()
+        e_next_eff[:, :-1] = torch.where(vflag_next > 0, e_next, inf[:, :-1])
+        e_bi = torch.minimum(e_prev_eff, e_next_eff)
+    else:
+        e_bi = e_prev_eff
+    valid = torch.isfinite(e_bi).to(dtype=rho_final.dtype)
+    weight = valid * w_geo * w_dyn
     if b_covis is not None:
         b_map = _strip_channel(b_covis, name="b_covis")
         if b_map is not None:
-            weight = weight * torch.clamp(1.0 - cfg.beta * b_map[:, 1:], 0.0, 1.0)
+            weight = weight * torch.clamp(1.0 - cfg.beta * b_map, 0.0, 1.0)
     err_norm = _normalize_err_u(err_u, u_scale)
     if err_norm is not None:
-        weight = weight * torch.clamp(1.0 - err_norm[:, 1:], 0.0, 1.0)
+        weight = weight * torch.clamp(1.0 - err_norm, 0.0, 1.0)
     if f_flicker is not None:
         f_map = _strip_channel(f_flicker, name="f_flicker")
         if f_map is not None:
-            weight = weight * torch.clamp(1.0 + cfg.gamma * f_map[:, 1:], 1.0, cfg.w_max)
+            weight = weight * torch.clamp(1.0 + cfg.gamma * f_map, 1.0, cfg.w_max)
     transition_weight = _resolve_transition_weight(transition_valid, spatial_size)
     if transition_weight is not None:
-        weight = weight * transition_weight[:, 1:]
+        weight = weight * transition_weight
 
-    diff = (rho_curr - rho_prev_warp).abs()
+    diff = torch.where(torch.isfinite(e_bi), e_bi, torch.zeros_like(e_bi))
     return _masked_mean(diff, weight)
 
 
@@ -645,6 +712,8 @@ def compute_supervised_losses(
     poses: Optional[Tensor],
     K: Optional[Tensor],
     cfg: SSMLossConfig,
+    rho_anchor_target: Optional[Tensor] = None,
+    m_next: Optional[Tensor] = None,
     transition_valid: Optional[Tensor] = None,
     m_dyn: Optional[Tensor] = None,
 ) -> Dict[str, Tensor]:
@@ -680,6 +749,7 @@ def compute_supervised_losses(
         losses["flicker_mc"] = loss_flicker_mc(
             rho_final,
             m_prev,
+            m_next,
             f_flicker,
             r_warp_raw_low,
             c_final,
@@ -693,7 +763,8 @@ def compute_supervised_losses(
     else:
         losses["flicker_mc"] = rho_final.new_tensor(0.0)
     if cfg.lambda_anchor > 0:
-        losses["anchor"] = loss_anchor(rho_final, rho_pro, c_final, m_gt, cfg)
+        anchor_target = rho_pro if rho_anchor_target is None else rho_anchor_target
+        losses["anchor"] = loss_anchor(rho_final, anchor_target, c_final, m_gt, cfg)
     else:
         losses["anchor"] = rho_final.new_tensor(0.0)
     if cfg.lambda_res_gate > 0:

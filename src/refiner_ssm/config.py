@@ -23,9 +23,16 @@ class SSMRefinerConfig:
     fused_add_norm: bool = False
     residual_in_fp32: bool = True
     bimamba: bool = True
+    bidirectional_enabled: bool = True
+    bidirectional_use_backward_in_streaming: bool = False
+    bidirectional_merge_residual: bool = True
 
     clamp_scale: float = 0.1
     flicker_bias: float = 0.3
+    rho_input_mode: str = "log_zscore"  # "log_zscore" | "tanh"
+    rho_log_mean: float = 0.0
+    rho_log_std: float = 1.0
+    rho_log_eps: float = 1e-6
     rho_input_scale: float = 2.0
     err_u_clip: float = 10.0
     flicker_clip: float = 1.0

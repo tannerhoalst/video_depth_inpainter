@@ -36,6 +36,8 @@ class PrecomputeSSMInputsConfig:
     compute_f_flicker: bool = False
     compute_c_final: bool = False
     compute_m_dyn: bool = True
+    compute_rho_pro_median: bool = True
+    rho_median_half_window: int = 5
     save_r_warp_raw: bool = True
     m_dyn_tau: float = 1.0
     m_dyn_k: float = 8.0
@@ -175,6 +177,14 @@ def precompute_sequence(seq_dir: Path, cfg: PrecomputeSSMInputsConfig) -> Path:
         poses = apply_camera_convention(poses)
 
     rho_prev = None
+    rho_cache: dict[int, np.ndarray] = {}
+
+    def _rho_at(frame_idx: int) -> np.ndarray:
+        value = rho_cache.get(frame_idx)
+        if value is None:
+            value = load_invdepth(depthpro_dir, cfg.prefix, frame_idx)
+            rho_cache[frame_idx] = value
+        return value
     align_cfg = PoseScaleAlignmentConfig(
         enabled=bool(cfg.pose_scale_align),
         align_external_poses=bool(cfg.pose_scale_align_on_external),
@@ -194,7 +204,20 @@ def precompute_sequence(seq_dir: Path, cfg: PrecomputeSSMInputsConfig) -> Path:
         name="rho_diff_scale",
     )
     for idx in range(n):
-        rho = load_invdepth(depthpro_dir, cfg.prefix, idx)
+        rho = _rho_at(idx)
+        if bool(cfg.compute_rho_pro_median):
+            half = max(0, int(cfg.rho_median_half_window))
+            if half <= 0:
+                rho_median = rho
+            else:
+                lo = max(0, idx - half)
+                hi = min(n - 1, idx + half)
+                window = np.stack([_rho_at(j) for j in range(lo, hi + 1)], axis=0)
+                rho_median = np.median(window, axis=0).astype(np.float32, copy=False)
+            np.save(
+                out_dir / f"{cfg.prefix}_rho_pro_median_{idx:06d}.npy",
+                rho_median.astype(np.float32),
+            )
         pose_scale = 1.0
         r_warp_raw_curr: Optional[np.ndarray] = None
         if cfg.compute_f_flicker:

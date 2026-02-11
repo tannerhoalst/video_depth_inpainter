@@ -1,4 +1,4 @@
-"""Precompute dense prev-frame correspondence maps (M_prev) for covisibility."""
+"""Precompute dense correspondence maps (M_prev/M_next) for covisibility."""
 
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ from tqdm import tqdm
 
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(
-        description="Precompute M_prev maps using GT depth + poses + intrinsics."
+        description="Precompute M_prev/M_next maps using GT depth + poses + intrinsics."
     )
     targets = p.add_mutually_exclusive_group(required=True)
     targets.add_argument(
@@ -322,11 +322,11 @@ def precompute_geometry(
     H, W = load_depth(depth_files[0]).shape
     pixel_grid = _pixel_grid(H, W)
 
-    total = max(0, len(depth_files) - 1)
+    total = max(0, len(depth_files))
     if progress is None:
         desc = progress_desc or f"{depth_dir.parent.name}"
-        frame_iter = tqdm(
-            range(1, len(depth_files)),
+        progress = tqdm(
+            total=total,
             desc=desc,
             unit="frame",
             position=0,
@@ -338,39 +338,60 @@ def precompute_geometry(
         if progress_desc:
             progress.set_description(progress_desc)
         progress.reset(total=total)
-        frame_iter = range(1, len(depth_files))
         owns_progress = False
 
     try:
-        # frame 0: no previous frame
-        if len(depth_files) > 0:
-            depth0 = load_depth(depth_files[0]).astype(np.float32)
-            H0, W0 = depth0.shape
-            M0 = np.zeros((H0, W0, 3), dtype=np.float32)
-            np.save(out_maps / f"{prefix}_M_prev_000000.npy", M0)
-            np.save(
-                out_masks / f"{prefix}_m_covis_prev_000000.npy", np.zeros((H0, W0), dtype=np.uint8)
-            )
-
-        for i in frame_iter:
+        for i in range(len(depth_files)):
             depth_curr = load_depth(depth_files[i]).astype(np.float32)
-            depth_prev = load_depth(depth_files[i - 1]).astype(np.float32)
-            if depth_curr.shape != (H, W) or depth_prev.shape != (H, W):
+            if depth_curr.shape != (H, W):
                 raise ValueError("All depth frames must have the same resolution.")
-            T_curr_to_prev = compute_rel(poses[i], poses[i - 1])
 
-            M_prev, vflag = compute_m_prev(
-                depth_curr,
-                depth_prev,
-                T_curr_to_prev,
-                K,
-                K_inv,
-                min_depth=min_depth,
-                occlusion_tol=occlusion_tol,
-                pixel_grid=pixel_grid,
-            )
+            if i == 0:
+                M_prev = np.zeros((H, W, 3), dtype=np.float32)
+                M_prev[..., 0] = -1.0
+                M_prev[..., 1] = -1.0
+                vflag_prev = np.zeros((H, W), dtype=np.uint8)
+            else:
+                depth_prev = load_depth(depth_files[i - 1]).astype(np.float32)
+                if depth_prev.shape != (H, W):
+                    raise ValueError("All depth frames must have the same resolution.")
+                T_curr_to_prev = compute_rel(poses[i], poses[i - 1])
+                M_prev, vflag_prev = compute_m_prev(
+                    depth_curr,
+                    depth_prev,
+                    T_curr_to_prev,
+                    K,
+                    K_inv,
+                    min_depth=min_depth,
+                    occlusion_tol=occlusion_tol,
+                    pixel_grid=pixel_grid,
+                )
+
+            if i == len(depth_files) - 1:
+                M_next = np.zeros((H, W, 3), dtype=np.float32)
+                M_next[..., 0] = -1.0
+                M_next[..., 1] = -1.0
+                vflag_next = np.zeros((H, W), dtype=np.uint8)
+            else:
+                depth_next = load_depth(depth_files[i + 1]).astype(np.float32)
+                if depth_next.shape != (H, W):
+                    raise ValueError("All depth frames must have the same resolution.")
+                T_curr_to_next = compute_rel(poses[i], poses[i + 1])
+                M_next, vflag_next = compute_m_prev(
+                    depth_curr,
+                    depth_next,
+                    T_curr_to_next,
+                    K,
+                    K_inv,
+                    min_depth=min_depth,
+                    occlusion_tol=occlusion_tol,
+                    pixel_grid=pixel_grid,
+                )
+
             np.save(out_maps / f"{prefix}_M_prev_{i:06d}.npy", M_prev)
-            np.save(out_masks / f"{prefix}_m_covis_prev_{i:06d}.npy", vflag)
+            np.save(out_masks / f"{prefix}_m_covis_prev_{i:06d}.npy", vflag_prev)
+            np.save(out_maps / f"{prefix}_M_next_{i:06d}.npy", M_next)
+            np.save(out_masks / f"{prefix}_m_covis_next_{i:06d}.npy", vflag_next)
             if progress is not None:
                 progress.update(1)
     finally:

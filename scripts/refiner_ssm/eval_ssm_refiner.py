@@ -87,6 +87,10 @@ _DEFAULTS = {
     "scene_cut_rho_threshold": 0.5,
     "scene_cut_luma_threshold": 0.0,
     "c_final_floor": None,
+    "offline_enable": False,
+    "offline_window_len": 0,
+    "offline_window_overlap": 0,
+    "offline_blend_mode": "linear",
     "curves_out": None,
     "per_seq_out": None,
     "weight_by": "frames",
@@ -111,6 +115,8 @@ _TIME_MAJOR_KEYS = {
     "m_gt",
     "m_covis_prev",
     "M_prev",
+    "M_next",
+    "rho_pro_median",
     "poses",
 }
 
@@ -380,10 +386,12 @@ def _load_chunk(
     depth_gt = []
     m_gt = []
     m_covis_prev = []
+    m_next = []
     r_warp_feat = []
     r_warp_raw = []
     m_dyn = []
     f_flicker = []
+    rho_pro_median = []
 
     for frame_idx in ids_ctx:
         rho_pro.append(dataset._load_invdepth(frame_idx))
@@ -411,6 +419,7 @@ def _load_chunk(
 
         if dataset.cfg.include_masks:
             m_covis_prev.append(dataset._load_m_covis_prev(frame_idx, rho_pro[-1].shape[-2:]))
+            m_next.append(dataset._load_m_next(frame_idx, rho_pro[-1].shape[-2:]))
 
         m_dyn.append(dataset._load_ssm("m_dyn", frame_idx))
         if dataset.cfg.compute_r_warp:
@@ -418,6 +427,7 @@ def _load_chunk(
             r_warp_raw.append(dataset._load_ssm("r_warp_raw", frame_idx))
         if dataset.cfg.compute_f_flicker:
             f_flicker.append(dataset._load_ssm("f_flicker", frame_idx))
+        rho_pro_median.append(dataset._load_ssm("rho_pro_median", frame_idx))
 
     rho_pro_t = torch.stack(rho_pro, dim=0)
     conf_depth_t = torch.stack(conf_depth, dim=0)
@@ -443,6 +453,7 @@ def _load_chunk(
         conf_covis_sharp_t,
         m_dyn,
     )
+    rho_pro_median_t = dataset._resolve_rho_anchor_target(ids_ctx, rho_pro_t, rho_pro_median)
 
     sample: Dict[str, torch.Tensor] = {
         "rho_pro": rho_pro_t,
@@ -456,6 +467,7 @@ def _load_chunk(
         "r_warp_feat": r_warp_feat_t,
         "r_warp_feat_low": r_warp_feat_low_t,
         "m_dyn": m_dyn_t,
+        "rho_pro_median": rho_pro_median_t,
         "index_start": torch.tensor(start, dtype=torch.int32),
     }
     if any(v is not None for v in pose_rel):
@@ -472,6 +484,8 @@ def _load_chunk(
         sample["m_gt"] = torch.stack(m_gt, dim=0)
     if dataset.cfg.include_masks and m_covis_prev:
         sample["m_covis_prev"] = torch.stack(m_covis_prev, dim=0)
+    if dataset.cfg.include_masks and m_next:
+        sample["M_next"] = torch.stack(m_next, dim=0)
 
     if dataset.K is not None:
         sample["K"] = torch.from_numpy(dataset.K.copy()).float()
@@ -942,6 +956,10 @@ def _evaluate_sequence_streaming(
         scene_cut_rho_threshold=args.scene_cut_rho_threshold,
         scene_cut_luma_threshold=args.scene_cut_luma_threshold,
         streaming_chunk_len=args.streaming_chunk_len,
+        offline_enable=bool(getattr(args, "offline_enable", False)),
+        offline_window_len=int(getattr(args, "offline_window_len", 0)),
+        offline_window_overlap=int(getattr(args, "offline_window_overlap", 0)),
+        offline_blend_mode=str(getattr(args, "offline_blend_mode", "linear")),
     )
 
     chunk_len = (
@@ -1236,6 +1254,10 @@ def _evaluate_sequence(
             scene_cut_rho_threshold=args.scene_cut_rho_threshold,
             scene_cut_luma_threshold=args.scene_cut_luma_threshold,
             streaming_chunk_len=args.streaming_chunk_len,
+            offline_enable=bool(getattr(args, "offline_enable", False)),
+            offline_window_len=int(getattr(args, "offline_window_len", 0)),
+            offline_window_overlap=int(getattr(args, "offline_window_overlap", 0)),
+            offline_blend_mode=str(getattr(args, "offline_blend_mode", "linear")),
         )
         batch = {k: (v.to(device) if isinstance(v, torch.Tensor) else v) for k, v in batch.items()}
         inputs = build_inputs_from_batch(batch)
@@ -1498,6 +1520,10 @@ def main() -> None:
             "scene_cut_rho_threshold": args.scene_cut_rho_threshold,
             "scene_cut_luma_threshold": args.scene_cut_luma_threshold,
             "streaming_chunk_len": args.streaming_chunk_len,
+            "offline_enable": bool(getattr(args, "offline_enable", False)),
+            "offline_window_len": int(getattr(args, "offline_window_len", 0)),
+            "offline_window_overlap": int(getattr(args, "offline_window_overlap", 0)),
+            "offline_blend_mode": str(getattr(args, "offline_blend_mode", "linear")),
         },
         "model": {
             "c_final_floor": float(model_cfg.c_final_floor),

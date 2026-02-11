@@ -508,7 +508,7 @@ def test_model_pack_inputs_requires_positive_u_scale() -> None:
         _ = model._pack_inputs(inputs)  # noqa: SLF001
 
 
-def test_model_pack_inputs_normalizes_rho_with_tanh_scale() -> None:
+def test_model_pack_inputs_normalizes_rho_with_log_zscore() -> None:
     model = SSMRefiner(
         SSMRefinerConfig(
             spatial_channels=8,
@@ -519,7 +519,10 @@ def test_model_pack_inputs_normalizes_rho_with_tanh_scale() -> None:
             ssm_cfg={"d_state": 4, "d_conv": 2, "expand": 1},
             guided_upsample_mode="bilinear",
             low_res_factor=1,
-            rho_input_scale=2.0,
+            rho_input_mode="log_zscore",
+            rho_log_mean=0.0,
+            rho_log_std=1.0,
+            rho_log_eps=1e-6,
         )
     )
     rho = torch.tensor(
@@ -539,7 +542,7 @@ def test_model_pack_inputs_normalizes_rho_with_tanh_scale() -> None:
         u_scale=torch.tensor(1.0, dtype=torch.float32),
     )
     x_low, _ = model._pack_inputs(inputs)  # noqa: SLF001
-    expected = torch.tanh(rho / 2.0)
+    expected = torch.log(rho + 1e-6)
     torch.testing.assert_close(x_low[:, :, 0], expected, rtol=0.0, atol=1e-6)
 
 

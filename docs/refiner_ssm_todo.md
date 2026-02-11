@@ -1,4 +1,4 @@
-# refiner_ssm_todo.md — Depth Pro → Video Metric Depth (Stateful VideoMamba Refiner, Supervised Simulated)
+# refiner_ssm_todo.md — Depth Pro → Video Metric Depth (Bidirectional VideoMamba Refiner, Supervised Simulated)
 
 A residual, motion-aware, metric-preserving temporal refiner for VR video depth.
 
@@ -6,9 +6,9 @@ Core approach:
 - Depth Pro provides strong per-frame metric depth.
 - We refine temporally to reduce flicker and correct errors, while keeping a do-no-harm posture via confidence-weighted soft anchoring in the loss.
 - Supervised training uses TartanAir v2 GT depth with motion-compensated temporal losses.
-- Long-video consistency uses streaming state carry + scene-cut/state-interval hygiene (decay + optional resets).
+- Long-video consistency uses high-fidelity offline restoration with overlapping sliding windows, bidirectional temporal context, and seam-aware blending.
 
-We use VideoMamba as the temporal SSM backbone, and modify it to support true streaming by carrying SSM + conv state across frames.
+We use bidirectional VideoMamba (Bi-Mamba) as the temporal SSM backbone: one forward SSM (0→T) and one backward SSM (T→0), fused per frame.
 
 ---
 
@@ -18,7 +18,7 @@ Goals:
 1) Reduce flicker without ghosting.
 2) Correct errors where temporal evidence supports it.
 3) Preserve metric scale and avoid low-frequency drift (breathing).
-4) Streaming inference on long videos with continuous state carry (frame-by-frame or fixed chunk sizes), no overlap or automatic mid-sequence hard resets in the core path.
+4) High-fidelity offline restoration on long videos with overlapping windows and bidirectional context; prioritize quality and seam-free temporal behavior over live latency.
 5) Improve VR warping quality downstream (fewer artifacts, less edge boiling).
 
 Constraints:
@@ -51,6 +51,8 @@ Confidence (from confidence_todo_updated.md):
 - T̂_{t-1→t}: predicted relative camera pose (MambaPose, used when external poses are unavailable)
 - T_raw_{t-1→t}: pose source used before scale alignment (external pose or T̂)
 - T_aligned_{t-1→t}: pose after translation-scale alignment to Depth Pro geometry
+- r_warp_prev(x,t): reprojection disagreement from warping frame t-1 into t (aligned pose)
+- r_warp_next(x,t): reprojection disagreement from warping frame t+1 into t (aligned pose)
 - r_warp_hat(x,t): reprojection disagreement from warping with T̂_{t-1→t}
 - f_flicker(x,t): flicker likelihood proxy from Depth Pro temporal diffs
 - c_covis_sharp(x,t) = clamp( ĉ_covis − β · b̂_covis, 0, 1 ): sharpened covisibility mask
@@ -62,14 +64,18 @@ Masks:
 - m_gt(x,t): valid GT depth mask (1 if GT depth is valid)
 - m_covis_{t-1→t}(x): covisible mask for warping/temporal consistency (1 if visible in t-1)
 - M_prev(x,t) = (u_prev, v_prev, vflag): dense prev-frame correspondence map
+- M_next(x,t) = (u_next, v_next, vflag_next): dense next-frame correspondence map (maps frame t+1 into frame t)
 - m_static_high_conf(x,t): high-confidence static support mask for pose-scale alignment
-- vflag: validity flag in M_prev (1 if in-FOV and non-occluded, 0 otherwise)
+- vflag / vflag_next: validity flags in M_prev / M_next (1 if in-FOV and non-occluded, 0 otherwise)
 
 Refiner output:
 - Δρ_low(x,t): low-res residual
 - Δρ_up(x,t): learned-upsampled residual (full-res)
 - ρ_final = ρ_pro + Δρ_up  (no hard confidence gate in forward pass)
 - D_final = 1/(ρ_final+ε)
+
+Offline anchor target:
+- ρ_target(x,t): temporal-median Depth Pro inverse depth used by anchor loss (e.g., median over `[t-k, ..., t+k]`)
 
 ---
 
@@ -84,6 +90,7 @@ Per frame:
 
 Precompute:
 - ρ_pro_t (Depth Pro)
+- ρ_pro_median_t (offline temporal-median Depth Pro target for anchor, e.g. k=5)
 - confidence predictions ĉ_depth_t, ĉ_covis_t, b̂_covis_t, ê_u_t, c_covis_sharp_t (from ConfidenceNet, typically under `pred/`)
 - derived SSM inputs:
   - r_temporal_t:
@@ -96,13 +103,14 @@ Precompute:
 - m_gt_t: valid GT depth mask (1 where GT depth is valid, 0 otherwise)
 - m_covis_{t-1→t} masks
 - M_prev_t maps (u_prev, v_prev, vflag)
+- M_next_t maps (u_next, v_next, vflag_next)
 
 Scripts:
 - scripts/confidence/precompute_dataset_depthpro.py (Depth Pro)
-- scripts/confidence/precompute_dataset_geometry.py (M_prev + m_covis)
+- scripts/confidence/precompute_dataset_geometry.py (M_prev + M_next + m_covis)
 - scripts/confidence/precompute_dataset_confidence_labels.py (confidence training labels under `labels/`)
 - scripts/confidence/precompute_confidence_predictions_splits.py (ConfidenceNet predictions for SSM under `pred/`)
-- scripts/refiner_ssm/precompute_ssm_corpus.py (required precompute of SSM-derived inputs like f_flicker/r_warp)
+- scripts/refiner_ssm/precompute_ssm_corpus.py (required precompute of SSM-derived inputs like f_flicker/r_warp and optional `ρ_pro_median`)
 Recommended precompute order (must be consistent with manifest contracts):
 1) `scripts/confidence/build_confidence_manifest.py`
 2) `scripts/confidence/precompute_confidence_predictions_splits.py`
@@ -110,37 +118,44 @@ Recommended precompute order (must be consistent with manifest contracts):
 4) `scripts/refiner_ssm/precompute_ssm_corpus.py`
 Mode note:
 - this pipeline assumes offline precomputed confidence predictions (ConfidenceNet uses t-1/t/t+1 context)
-- SSM refinement itself is streaming with continuous causal state carry once inputs are prepared
+- SSM refinement runs in offline bidirectional windows with overlap and center-weighted blending
 - Calibration is offline-only: SSM does not apply runtime confidence/e_u calibration and consumes `confidence/pred/` artifacts as-is.
 
 ---
 
-## 3. Data loader design (stream-safe)
+## 3. Data loader design (overlapping offline windows)
 
-True streaming (Stage 1; required)
-- iterate trajectories in order (per-sequence streaming)
-- process frame-by-frame or in fixed chunk sizes for throughput; carry state across boundaries without overlap or mid-sequence reset
-- maintain per-trajectory state dict:
-  state[trajectory_id] = ssm_state
-- detach state only at trajectory boundaries or TBPTT boundaries (do not hard-reset on chunk boundaries)
-- reset state on trajectory boundary
-- optional hard reset triggers inside a trajectory: scene cut/discontinuity/manual override (not default)
+High-fidelity offline windowing (required):
+- iterate trajectories in order; never mix state across unrelated sequences
+- process with overlapping sliding windows, e.g. `[0:100], [80:180], [160:260]`
+- choose overlap so each frame used for metrics/output has both past and future context (center-valid strategy)
+- maintain per-trajectory forward state dict:
+  `state_fwd[trajectory_id] = (conv_state_fwd, ssm_state_fwd)`
+- initialize forward pass for first window with zeros; for later windows, warm-start from carried forward state
+- initialize backward pass at each window end with zeros (or learned query state) as a soft reset
+- blend predictions in overlap regions (linear or raised-cosine weights) to eliminate seams
 - load M_prev and m_covis_prev for every frame; these are required for L_flicker_mc and L_edge_static
+- load M_next for every frame (except last), required for future-aware L_flicker_mc
 - use r_warp_low_t for flicker/edge weighting in training
-- implementation: `SSMStreamingDataset` + `scripts/refiner_ssm/train_ssm_refiner_streaming.py` (auto-sized windows)
-- auto window sizing: probe GPU memory and pick the largest window that fits (caps at sequence length)
+- pose-noise injection (training-only sim-to-real hardening):
+  - apply small random SE(3) perturbations to GT poses before computing `r_warp` and `M_prev/M_next`
+  - tune jitter to approximate COLMAP residual reprojection error (~0.5-1.0 px)
+  - run as online augmentation (preferred) or sample from a precomputed jittered-geometry bank
+- implementation target: extend `SSMStreamingDataset` + `scripts/refiner_ssm/train_ssm_refiner_streaming.py` with overlap + bidirectional mode
+- auto window sizing: probe GPU memory and pick largest `window_size` that fits, then derive overlap as a fraction (for example 20-30%)
 
-Key requirement:
-- never mix state across unrelated sequences.
+Key requirements:
+- never evaluate/export raw boundary frames without overlap blending
+- keep forward carry per trajectory only; never leak state across trajectories.
 
 ---
 
-## 4. Model architecture (residual inverse depth + temporal VideoMamba)
+## 4. Model architecture (residual inverse depth + bidirectional VideoMamba)
 
 High-level:
 - build low-res per-frame input X_low_t
 - spatial encoder -> features F_t
-- temporal VideoMamba core integrates over time with streaming state
+- bidirectional VideoMamba core integrates over time with forward + backward state streams
 - residual head predicts Δρ_low_t
 - learned convex upsampling produces Δρ_up_t
 - output ρ_final_t = ρ_pro_t + Δρ_up_t
@@ -168,7 +183,8 @@ X_low_t = concat[
 
 Definitions:
 - ρ_in_low_t: normalized model input derived from ρ_pro_low_t (feature scaling only)
-  - ρ_in_low_t = tanh(ρ_pro_low_t / 2.0)
+  - ρ_in_low_t = (log(ρ_pro_low_t + ε) - μ_train) / σ_train
+  - `μ_train, σ_train` are dataset statistics computed on training split only (store in manifest/config for deterministic reuse).
   - Apply in FeatureBuilder/Dataset at runtime; keep stored ρ_pro artifacts in metric units.
   - Keep all losses/warps/drift statistics in raw metric ρ-space (do not use ρ_in in supervision).
 - ê_u_low_t: normalize/clamp to [0,1] using percentile scaling
@@ -223,8 +239,8 @@ Contract:
 - small conv stack producing F_t (B, C_feat, H_low, W_low)
 - C_feat ~ 64
 
-### 4.3 Temporal core: VideoMamba over time
-Recommendation: patchify spatially, then apply Mamba along T per patch token.
+### 4.3 Temporal core: Bidirectional VideoMamba (Bi-Mamba) over time
+Recommendation: patchify spatially, then apply two temporal Mamba passes along T per patch token (forward and backward).
 Note: state size scales with N_patches × C, so prefer larger patches (e.g., 16×16 or 32×32) to keep memory bounded.
 
 Pipeline:
@@ -234,9 +250,27 @@ Pipeline:
    tokens: (B, T, N_patches, C_feat)
 3) Reshape:
    (B*N_patches, T, C_feat)
-4) Run temporal Mamba with state carry across frames/chunks:
-   (y_tokens, state_out) = VideoMamba(tokens, state=(conv_state, ssm_state), return_state=True)
-5) Reshape back to per-frame feature maps.
+4) Forward pass (0→T):
+   - init `state_fwd = carried_state_fwd` (or zeros at trajectory start)
+   - `(y_fwd, state_fwd_out) = VideoMamba(tokens, state=state_fwd, return_state=True)`
+5) Backward pass (T→0):
+   - reverse tokens along time: `tokens_rev = reverse_t(tokens)`
+   - init `state_bwd = zeros` (or learned query) at the current window end
+   - `(y_bwd_rev, _) = VideoMamba(tokens_rev, state=state_bwd, return_state=True)`
+   - unreverse: `y_bwd = reverse_t(y_bwd_rev)`
+6) Gated fusion (smart stitch):
+   - predict soft reliability gate `G = sigmoid(GateHead(concat[y_fwd, y_bwd]))`, with `G in [0,1]`
+   - interpret `y_fwd` as past-supported features and `y_bwd` as future-supported features
+   - `y_fused = G * y_fwd + (1 - G) * y_bwd`
+   - optional residual merge for extra capacity:
+     - `y_bi = y_fused + MergeMLP(concat[y_fwd, y_bwd])`
+   - if merge branch is disabled, use `y_bi = y_fused`
+7) Reshape back to per-frame feature maps and feed residual head.
+
+Why Bi-Mamba:
+- disocclusions get future evidence from the backward stream
+- backward stream stabilizes jittery forward estimates under rapid camera motion.
+- gated fusion can suppress the wrong directional branch locally (for example, past-occluded pixels at disocclusions).
 
 ### 4.4 Residual head and safety clamp
 Per frame:
@@ -328,24 +362,44 @@ Curriculum schedule (loss staging):
 ### 5.1 Ground truth accuracy
 L_gt = mean( m_gt · |ρ_final − ρ_gt| )
 
-### 5.2 Motion-compensated flicker loss (primary stability)
-Use dense prev-frame correspondence M_prev(x,t) = (u_prev, v_prev, vflag) computed from GT geometry.
-Sample ρ_final_{t-1} at (u_prev, v_prev) with bilinear sampling:
-ρ_prev_warp(x,t) = sample(ρ_final_{t-1}, u_prev, v_prev)
+### 5.2 Motion-compensated flicker loss (primary stability, future-aware occlusion handling)
+Use both past and future correspondences computed from GT geometry:
+- `M_prev(x,t) = (u_prev, v_prev, vflag_prev)` for `t-1 -> t`
+- `M_next(x,t) = (u_next, v_next, vflag_next)` for `t+1 -> t`
+
+Warp both neighbors into frame `t`:
+- `ρ_prev_warp(x,t) = sample(ρ_final_{t-1}, u_prev, v_prev)`
+- `ρ_next_warp(x,t) = sample(ρ_final_{t+1}, u_next, v_next)`
+
+Directional errors:
+- `e_prev = |ρ_final_t − ρ_prev_warp|`
+- `e_next = |ρ_final_t − ρ_next_warp|`
+
+Occlusion-robust bidirectional error:
+- `e_prev_eff = where(vflag_prev == 1, e_prev, +inf)`
+- `e_next_eff = where(vflag_next == 1, e_next, +inf)`
+- `e_bi = min(e_prev_eff, e_next_eff)`
+- `v_bi = 1[e_bi < +inf]`
+
+Practical boundary fallback:
+- if only one side is valid (window boundary / first-last frame), use that side
+- if neither side is valid, pixel is excluded by `v_bi = 0`.
 
 Separate geometric disagreement from dynamic motion:
-- r_geo = min(r_warp, r_cap), with r_cap as a robust percentile cap (e.g., p95)
+- `r_geo_prev = min(r_warp_prev, r_cap)`
+- `r_geo_next = min(r_warp_next, r_cap)`
+- `r_geo = min(r_geo_prev, r_geo_next)` on pixels where both are valid; otherwise use available side
 - m_dyn = stopgrad(
     clamp(
-      sigmoid(k_dyn · (r_warp_norm − τ_dyn)) · ĉ_depth · c_covis_sharp,
+      sigmoid(k_dyn · (r_warp_bi_norm − τ_dyn)) · ĉ_depth · c_covis_sharp,
       0, 1
     )
   )
-  where r_warp_norm is percentile-normalized per sequence/window.
+  where `r_warp_bi_norm` is percentile-normalized from `min(r_warp_prev, r_warp_next)` per sequence/window.
 - w_dyn_gate = clamp(1 − m_dyn + η_dyn, η_dyn, 1)
 
 Define visibility-aware weights:
-w_flicker = vflag
+w_flicker = v_bi
          · exp(−r_geo / τ_warp)
          · w_dyn_gate
          · clamp(1 − β · b̂_covis, 0, 1)
@@ -354,15 +408,17 @@ w_flicker = vflag
 
 Suggested: τ_warp ≈ 0.02 in ρ-space, β ≈ 0.5, γ ≈ 0.5, w_max ≈ 2, η_dyn ≈ 0.1.
 Notes:
-- vflag enforces in-FOV and non-occluded correspondences.
+- v_bi enforces valid correspondence from either temporal side.
 - r_geo keeps camera-motion weighting robust without letting extreme outliers dominate.
 - m_dyn captures moving-object pixels so they are not misinterpreted as pure geometry failure.
 - w_dyn_gate avoids fully disabling temporal supervision on dynamic pixels.
 - b̂_covis guards occlusion boundaries.
 - ê_u_norm is ê_u normalized to [0,1] using u_scale.
+- If a pixel is newly revealed at `t` (occluded at `t-1`), the `t+1` warp can still stabilize it.
+- A pixel is rarely occluded in both directions except fleeting noise; `min(prev,next)` reduces boundary artifacts.
 
 Flicker loss:
-L_flicker_mc = mean( w_flicker · |ρ_final_t − ρ_prev_warp| )
+`L_flicker_mc = mean( w_flicker · e_bi )`
 
 ### 5.3 Motion-compensated temporal correctness (GT residual match)
 Avoid naive per-pixel temporal diffs; match temporal residuals to GT.
@@ -377,18 +433,22 @@ w_temp = m_covis
 Temporal loss (match GT temporal behavior; requires poses/intrinsics already used for warps):
 L_temp = mean( w_temp · |(ρ_final_t − ρ_prev_warp) − (ρ_gt_t − ρ_gt_prev_warp)| )
 
-### 5.4 Confidence-weighted teacher anchor (do no harm)
-Preserve Depth Pro where it is likely correct.
+### 5.4 Confidence-weighted median anchor (global stability, do no harm)
+Preserve stable Depth Pro structure while avoiding per-frame jitter chasing.
 
 Let w_anchor = stopgrad(c_final_full).
 
+Offline target:
+- `ρ_target(x,t) = median(ρ_pro(x, t-k ... t+k))`, recommended `k = 5` (11-frame window)
+- at sequence boundaries, use clipped window and require at least 3 valid frames.
+
 Soft anchor (no forward hard gate):
-- L_anchor = mean( m_gt · w_anchor · |ρ_final − ρ_pro| )
+- `L_anchor = mean( m_gt · w_anchor · |ρ_final − ρ_target| )`
 
 Why this fixes high-confidence jitter:
 - high c_final still penalizes unnecessary corrections
-- but temporal losses can overcome the anchor when frame-to-frame jitter is harmful
-- this lets static surfaces smooth over time without being mathematically locked by the forward equation
+- temporal median target pulls predictions toward the stable center of Depth Pro noise instead of framewise flicker
+- temporal losses can still overcome the anchor when motion evidence supports correction.
 
 ### 5.5 No residual hard-gate in the base recipe
 The base recipe intentionally omits residual magnitude gating terms (for example `L_res_gate`) to avoid recreating the hard-gating paradox in optimization form.
@@ -468,15 +528,18 @@ Suggested start:
 
 ---
 
-## 7. Long-video consistency (VDA-like behavior, low scope)
+## 7. Long-video consistency (high-fidelity offline restoration)
 
-### 7.1 Streaming inference with state carry (inference)
-Process long videos by carrying state frame-by-frame or in fixed chunk sizes for throughput:
-- state is continuous across the full sequence by default (no overlap or automatic hard reset in the core path)
-- chunking is a throughput detail only; it must not change state semantics
+### 7.1 Overlapping bidirectional window inference
+Process long videos with overlapping windows (not strict causal streaming):
+- chunking is part of model semantics, not just throughput
+- every exported frame should be center-supported by both past and future context
+- blend overlap predictions with deterministic weights (linear or raised-cosine) for zero seams
 - default runtime posture:
-  - `state_reset_interval = 0`
-  - rely on soft decay + optional scene-cut detection for drift control
+  - `window_overlap > 0` (recommended 20-30% of window size)
+  - forward state carry enabled per trajectory
+  - backward state initialized per window end (zeros or learned query)
+  - optional soft decay and scene-cut handling remain available for robustness
 
 ---
 
@@ -499,28 +562,29 @@ Why this phased switch is preferred over generic warmup schedulers:
 - Standard linear warmup utilities typically target learning rate, not multi-term loss weighting.
 - Explicit phase boundaries are easier to debug than continuous lambda ramps because each phase has a clear objective and expected visual behavior.
 
-Stage 1: Supervised streaming training (TBPTT)
-Intent: teach true streaming behavior on clean GT data using truncated backpropagation through time.
+Stage 1: Supervised bidirectional window training (TBPTT)
+Intent: teach high-fidelity offline restoration using overlap-aware bidirectional temporal context.
 Dataset assumption: TartanAir v2 only, with valid intrinsics + poses for every sequence (no proxy fallback in training).
 
 The TBPTT Loop:
 - Data Loading: load a long trajectory (e.g., 200 frames).
-- Initialization: initialize SSM state S = 0 (zeros) at frame 0.
-- Chunking: iterate through the trajectory in chunks of T frames (e.g., T = 32 or T = 64).
-- Dead State Edge Case: detach the carried state at the start of each new chunk loop (state = state.detach()).
-  - Correct: detach before the next chunk forward pass so gradients still flow within the current chunk.
-  - Incorrect: detaching inside the model forward pass (breaks backprop for the current chunk).
-  - Timing: detach after optimizer.step() / zero_grad() for the current chunk.
+- Initialization:
+  - forward state `S_fwd = 0` (zeros) at trajectory start
+  - backward state `S_bwd_init = 0` (or learned query) at each window end
+- Chunking: iterate with overlap (for example `T = 96`, `overlap = 24`).
+- Forward State Edge Case: detach carried forward state at each new window loop (`S_fwd = S_fwd.detach()`) to bound graph growth.
+  - Correct: detach after optimizer.step() / zero_grad() of current window, before next window forward pass.
+  - Incorrect: detaching inside the model forward path (breaks gradients within current window).
 - Forward Pass:
-  - output, new_state = model(chunk_input, old_state)
-  - loss = criterion(output, gt)
+  - `output, new_state_fwd = model(window_input, state_fwd=S_fwd, state_bwd_init=S_bwd_init)`
+  - compute main loss on full window and optionally upweight center-valid region
 - Backward Pass:
   - loss.backward()
   - optimizer.step()
   - optimizer.zero_grad()
 - State Detachment (CRITICAL):
-  - old_state = new_state.detach()
-  - this prevents the gradient graph from growing infinitely while preserving video context.
+  - `S_fwd = new_state_fwd.detach()`
+  - this preserves long-range forward context without unbounded graph growth.
 
 Hyperparameters:
 - State Decay: β = 0.05 every R = 256 frames.
@@ -549,8 +613,9 @@ Precompute per frame:
 - confidence predictions ĉ_depth, ĉ_covis, b̂_covis, ê_u, c_covis_sharp (via ConfidenceNet)
 - pose prediction T̂_{t-1→t} (MambaPose)
 - SSM-derived inputs f_flicker, c_final, and m_dyn (computed from Depth Pro diffs + confidence outputs)
+- temporal-median anchor target `ρ_pro_median`
 - temporal disagreement input: true r_warp (teacher) and/or r_warp_hat (predicted pose branch)
-- m_covis_{t-1→t} masks, M_prev maps, and any warp inputs needed for r_warp/r_warp_hat/L_temp/L_flicker_mc
+- m_covis_{t-1→t} masks, M_prev/M_next maps, and any warp inputs needed for r_warp/r_warp_hat/L_temp/L_flicker_mc
 
 L_temp + L_flicker_mc enforce motion-compensated temporal consistency; L_dyn_spatial covers dynamic regions where warp consistency is weak.
 f_flicker is a derived soft cue (not a ConfidenceNet head output) and is always combined with soft anchoring and temporal geometry terms.
@@ -562,7 +627,7 @@ Stage 2 losses (poses available):
 - L_gt = mean( m_gt · |ρ_final − ρ_gt| )
 - L_flicker_mc as in Stage 1
 - L_temp (motion-compensated) as in Stage 1
-- L_anchor = mean( stopgrad(c_final) · |ρ_final − ρ_pro| )
+- L_anchor = mean( stopgrad(c_final) · |ρ_final − ρ_pro_median| )
 - L_edge_static (visibility-aware edges) as in Section 6
 - L_drift (trusted mean stability)
 - L_dyn_spatial (dynamic-region spatial fallback) as in Section 5.9
@@ -584,7 +649,7 @@ Goal:
 
 ---
 
-## 9. Runtime inference (streaming)
+## 9. Runtime inference (high-fidelity offline restoration)
 
 Per frame:
 - RGB_t
@@ -597,16 +662,48 @@ Per frame:
   - otherwise r_warp_hat_t computed with T̂_{t-1→t}
 
 Loop:
-- process in fixed chunk sizes with continuous state carry (no per-frame Python loops)
+- process with overlapping windows and bidirectional passes (no per-frame Python loops in hot path)
+- fuse overlap outputs with deterministic blending weights
+
+### 9.1 Formal weighted overlap blending (required)
+For window length `W` and overlap `O`, use stride `S = W - O`.
+
+Example schedules:
+- aggressive seam suppression: `[0:100], [50:150], [100:200], ...` (`O = 50`)
+- production default: `W = 100`, `O = 20-30` for lower overhead and still smooth seams
+
+Per-window weighted accumulation:
+1) Predict depth for each window `k`: `D_k[t]`
+2) Compute deterministic blending weight `w_k[t]`:
+   - linear ramp at window boundaries (or raised-cosine)
+   - center frames have near-1 weight, overlap edges taper to 0
+3) Accumulate:
+   - `D_acc[t] += w_k[t] * D_k[t]`
+   - `W_acc[t] += w_k[t]`
+4) Normalize:
+   - `D_out[t] = D_acc[t] / (W_acc[t] + eps)`
+
+Recommended default linear ramp:
+- for global frame index `t` in window `[s_k, s_k + W)`:
+  - `left = clamp((t - s_k) / max(O, 1), 0, 1)`
+  - `right = clamp((s_k + W - 1 - t) / max(O, 1), 0, 1)`
+  - `w_k[t] = min(left, right)` in overlap zones; `1` in the center-valid interior
+
+Compute tradeoff:
+- overlap introduces extra windows; with `O/W ≈ 0.2-0.3`, overhead is typically about `20-40%`
+- larger overlaps (for example 50%) further suppress seams but increase compute materially.
 
 State hygiene:
-- periodic soft state decay every R frames:
-  ssm_state ← (1−β)·ssm_state
+- forward carry (between adjacent windows of same trajectory):
+  `ssm_state_fwd ← (1−β)·ssm_state_fwd` (optional soft decay)
   β ~ 0.05, R ~ 256–512
+- backward initialization:
+  - `ssm_state_bwd_init = 0` (default) or learned query
+  - treat each window end as soft reset for backward stream; overlap mitigates boundary effects
 
 Hard reset policy (enabled only when needed):
 - always reset at sequence boundaries
-- allow resets on detected scene cut/discontinuity/manual override
+- allow forward-carry resets on detected scene cut/discontinuity/manual override
 - optional safety reset by interval for unstable deployments
   - optional runtime scene-cut detectors:
     - `scene_cut_rho_threshold`: reset when mean |Δρ_pro| between consecutive frames exceeds threshold
@@ -617,22 +714,32 @@ Hard reset policy (enabled only when needed):
 ## 10. VideoMamba state plumbing plan (implementation)
 
 Goal:
-- VideoMamba.forward(x, state=(conv_state, ssm_state), return_state=True) carries conv + SSM state
-- streaming inference (chunked) matches full-sequence inference
+- Bi-Mamba forward path carries conv + SSM state across windows within one trajectory
+- Bi-Mamba backward path is initialized per window end (zeros or learned query)
+- overlapping-window inference matches full-sequence bidirectional inference in center-valid regions
 
 Steps:
-1) pass explicit state=(conv_state, ssm_state) through wrapper blocks
+0) Class hierarchy (wrapper strategy):
+   - do not modify the internal VideoMamba CUDA/SSM implementation
+   - create a new `BiVideoMambaBlock` class that wraps two distinct `VideoMamba` instances (`mamba_fwd`, `mamba_bwd`)
+   - wrapper owns time-reversal, per-direction state wiring, and gated fusion; inner VideoMamba blocks own SSM math only
+1) pass explicit `state_fwd=(conv_state_fwd, ssm_state_fwd)` through forward wrapper blocks
 2) ensure state shape matches token batching:
    - if using (B*N_patches, T, C) tokens, state is per token stream
-3) detach state at trajectory boundaries during training; if memory forces chunking, use the Future extensions plan
-4) determinism test:
+3) backward branch:
+   - reverse tokens over time
+   - initialize `state_bwd_init` per window end
+   - unreverse outputs before fusion
+4) detach forward carry at window boundaries during training; hard reset at trajectory boundaries
+5) consistency test:
    - run a sequence in one shot
-   - run same sequence streamed with chunked state carry
-   - outputs match within tolerance
+   - run same sequence as overlapping windows with blending
+   - compare center-valid frames: outputs match within tolerance
    - script: `scripts/refiner_ssm/check_ssm_streaming_determinism.py`
 Notes:
-- Ensure conv_state is cached and restored alongside ssm_state; missing conv_state causes chunk-boundary glitches.
-- On the first chunk of a stream, explicitly initialize the state to zeros; do not pass None.
+- Ensure conv_state is cached/restored alongside ssm_state for forward carry; missing conv_state causes boundary glitches.
+- On trajectory start, initialize forward state to zeros explicitly; do not pass None.
+- On each window end, initialize backward state explicitly (zeros default) for reproducible behavior.
 
 ---
 
@@ -661,8 +768,8 @@ Confidence alignment:
 - verify high c_final regions stay close to Depth Pro on average, but can move when temporal evidence is strong
 
 ## 12. Future extensions (only if needed)
-- Overlap blending + L_overlap to suppress chunk boundary artifacts when chunked training is used
-- Chunk boundary error metric for overlap-based training runs
+- Learned boundary fusion weights instead of fixed linear/cosine blending
+- Bidirectional confidence-adaptive fusion (weight forward/backward streams using c_final + b̂_covis)
 - Cut/discontinuity detection to trigger automatic state resets
 - Flicker-biased residual boost: Δρ_low_t = Δρ_low_t · (1 + κ · f_flicker_low_t), κ ~ 0.3-0.5
 
@@ -672,6 +779,7 @@ Confidence alignment:
 
 Data
 - [ ] Precompute Depth Pro outputs (ρ_pro)
+- [ ] Precompute temporal-median Depth Pro target (ρ_pro_median over ±k frames, default k=5)
 - [ ] Precompute confidence predictions (ĉ_depth, ĉ_covis, b̂_covis, ê_u, c_covis_sharp)
 - [ ] Compute SSM-derived inputs (f_flicker, c_final, m_dyn) from Depth Pro + confidence outputs
 - [ ] Produce temporal disagreement input (`r_temporal`):
@@ -679,21 +787,22 @@ Data
   - [ ] MambaPose + r_warp_hat branch (inference fallback from predicted T̂)
 - [ ] Compute m_gt and m_covis masks
 - [ ] Precompute M_prev maps (u_prev, v_prev, vflag)
+- [ ] Precompute M_next maps (u_next, v_next, vflag_next)
 
 Model
 - [ ] Feature builder X_low_t (9ch pack, includes m_dyn)
-- [ ] Add ρ input normalization (ρ_in = tanh(ρ_pro / 2.0); keep supervision in raw ρ)
+- [ ] Add log-inverse ρ input normalization (ρ_in = (log(ρ_pro+ε) - μ_train)/σ_train; keep supervision in raw ρ)
 - [ ] Spatial encoder
-- [ ] Patchify + temporal VideoMamba core (stateful)
+- [ ] Patchify + bidirectional VideoMamba core (Bi-Mamba with gated forward/backward fusion)
 - [ ] Residual head with clamp
 - [ ] Learned convex upsampling (RAFT-style)
 - [x] Geometry correction gate with pose conditioning token (Section 4.6)
 
 Losses
 - [ ] L_gt (ρ-space)
-- [ ] motion-compensated L_flicker_mc (M_prev + vflag + r_warp)
+- [ ] motion-compensated L_flicker_mc (future-aware: min error from M_prev and M_next warps)
 - [ ] motion-compensated L_temp (GT warp + covisibility)
-- [ ] confidence-weighted soft anchor L_anchor (no forward hard gate)
+- [ ] confidence-weighted median anchor L_anchor (target ρ_pro_median; no forward hard gate)
 - [ ] low-frequency drift loss L_drift
 - [ ] edge-aware residual smoothness L_smooth
 - [ ] dynamic-region fallback smoothness L_dyn_spatial
@@ -701,13 +810,14 @@ Losses
 - [ ] stable-edge loss L_edge_static (long-sequence critical)
 
 Training
-- [ ] Stage 1 supervised (streaming, continuous state carry)
+- [ ] Stage 1 supervised (overlapping bidirectional windows with forward carry + backward per-window init)
 - [x] Stage 2 long-sequence stability + predicted-pose adaptation (TartanAir v2; mixed teacher/fallback branch with optional frozen pose checkpoint)
 - [ ] Add state dropout during training to harden state recovery
 
 Runtime
-- [x] streaming state carry (chunked, continuous state)
-- [x] periodic state decay + interval-based resets
+- [ ] overlapping sliding-window inference + weighted overlap blending (offline restoration path)
+- [ ] forward carry + backward per-window initialization state policy
+- [x] periodic state decay + interval-based resets (forward carry only)
 
 Evaluation
 - [x] motion-compensated temporal stability metric + baseline comparisons (Depth Pro, EMA)
@@ -717,6 +827,7 @@ Evaluation
 - [ ] Resolution & Upsampler Verification: plot Δρ_low alongside Δρ_up; Δρ_up should track RGB edges sharply; if Δρ_up is blurry, keep stride at 4 and re-check
 
 Engineering
-- [x] VideoMamba stateful conv + SSM streaming (chunked)
-- [x] streamed vs full-sequence determinism test (stateful)
+- [ ] VideoMamba Bi-Mamba state plumbing (forward carry + backward per-window init)
+- [ ] one-shot vs overlapping-window center-region consistency test
+- [ ] train-time pose-noise injection path (SE(3) jitter targeting ~0.5-1.0px reprojection noise)
 - [ ] Cap ê_u input (e.g., 10 px) before scaling to avoid outlier skew

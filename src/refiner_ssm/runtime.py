@@ -29,6 +29,10 @@ class SSMRuntimeConfig:
     scene_cut_luma_threshold: float = 0.0
     streaming_chunk_len: int = 0
     reference_fps: Optional[float] = None
+    offline_enable: bool = False
+    offline_window_len: int = 0
+    offline_window_overlap: int = 0
+    offline_blend_mode: str = "linear"  # "linear" | "raised_cosine"
 
 
 def refine_sequence(
@@ -40,6 +44,15 @@ def refine_sequence(
     ssm_state: Optional[Sequence[Any]] = None,
     start_frame_idx: int = 0,
 ) -> Tuple[Tensor, Optional[Sequence[Any]]]:
+    if bool(cfg.offline_enable) or int(cfg.offline_window_overlap) > 0:
+        return refine_sequence_offline(
+            model,
+            inputs,
+            cfg,
+            c_final=c_final,
+            ssm_state=ssm_state,
+            start_frame_idx=start_frame_idx,
+        )
     return refine_sequence_streaming(
         model,
         inputs,
@@ -48,6 +61,174 @@ def refine_sequence(
         ssm_state=ssm_state,
         start_frame_idx=start_frame_idx,
     )
+
+
+def _window_starts(time: int, window_len: int, overlap: int) -> list[int]:
+    if time <= 0:
+        return []
+    starts: list[int] = []
+    stride = max(1, window_len - overlap)
+    cursor = 0
+    while cursor < time:
+        starts.append(cursor)
+        if cursor + window_len >= time:
+            break
+        cursor += stride
+        if cursor + window_len > time:
+            cursor = max(0, time - window_len)
+            if starts and starts[-1] == cursor:
+                break
+    return starts
+
+
+def _window_weights(
+    length: int,
+    overlap: int,
+    *,
+    is_first: bool,
+    is_last: bool,
+    mode: str,
+    device: torch.device,
+    dtype: torch.dtype,
+) -> Tensor:
+    w = torch.ones((length,), device=device, dtype=dtype)
+    if overlap <= 0 or length <= 1:
+        return w
+    n = min(overlap, length)
+    mode_key = mode.strip().lower()
+    if mode_key == "raised_cosine":
+        ramp = torch.linspace(0.0, 1.0, steps=n, device=device, dtype=dtype)
+        ramp_up = 0.5 - 0.5 * torch.cos(torch.pi * ramp)
+        ramp_down = torch.flip(ramp_up, dims=[0])
+    elif mode_key == "linear":
+        ramp_up = torch.linspace(0.0, 1.0, steps=n, device=device, dtype=dtype)
+        ramp_down = torch.linspace(1.0, 0.0, steps=n, device=device, dtype=dtype)
+    else:
+        raise ValueError(f"Unsupported offline_blend_mode={mode!r}.")
+    if not is_first:
+        w[:n] = torch.minimum(w[:n], ramp_up)
+    if not is_last:
+        w[-n:] = torch.minimum(w[-n:], ramp_down)
+    return w
+
+
+def refine_sequence_offline(
+    model: Any,
+    inputs: SSMInputs,
+    cfg: SSMRuntimeConfig,
+    *,
+    c_final: Optional[Tensor] = None,
+    ssm_state: Optional[Sequence[Any]] = None,
+    start_frame_idx: int = 0,
+) -> Tuple[Tensor, Optional[Sequence[Any]]]:
+    state_decay_interval = resolve_interval_frames(
+        interval_frames=int(cfg.state_decay_interval),
+        interval_seconds=cfg.state_decay_interval_seconds,
+        fps=cfg.reference_fps,
+        name="state_decay_interval",
+    )
+    state_reset_interval = resolve_interval_frames(
+        interval_frames=int(cfg.state_reset_interval),
+        interval_seconds=cfg.state_reset_interval_seconds,
+        fps=cfg.reference_fps,
+        name="state_reset_interval",
+    )
+    validate_state_controls(
+        state_decay=cfg.state_decay,
+        state_decay_interval=state_decay_interval,
+        state_reset_interval=state_reset_interval,
+        scene_cut_rho_threshold=cfg.scene_cut_rho_threshold,
+        scene_cut_luma_threshold=cfg.scene_cut_luma_threshold,
+    )
+    was_training = model.training
+    model.eval()
+    try:
+        rho_pro = _flatten_temporal_input("rho_pro", inputs.rho_pro)
+        time = rho_pro.shape[1]
+        if time == 0:
+            if ssm_state is None:
+                ssm_state = _init_streaming_state(
+                    model,
+                    inputs,
+                    device=rho_pro.device,
+                    dtype=rho_pro.dtype,
+                )
+            return rho_pro[:, :0], ssm_state
+
+        if c_final is None and inputs.c_final is not None:
+            c_final = inputs.c_final
+        if c_final is None:
+            c_final = _compute_c_final_from_inputs(model, inputs, time)
+        else:
+            c_final = _flatten_temporal_input("c_final", c_final)
+            _validate_time_axis("c_final", c_final, time)
+            require_prob_map("c_final", c_final)
+        inputs_for_model = replace(inputs, c_final=c_final)
+
+        if ssm_state is None:
+            ssm_state = _init_streaming_state(
+                model,
+                inputs,
+                device=rho_pro.device,
+                dtype=rho_pro.dtype,
+            )
+
+        window_len = int(cfg.offline_window_len)
+        if window_len <= 0:
+            window_len = int(cfg.streaming_chunk_len) if int(cfg.streaming_chunk_len) > 0 else time
+        window_len = max(1, min(window_len, time))
+        overlap = max(0, int(cfg.offline_window_overlap))
+        if overlap >= window_len:
+            raise ValueError(
+                "offline_window_overlap must be < offline_window_len, "
+                f"got overlap={overlap}, window_len={window_len}."
+            )
+        starts = _window_starts(time, window_len, overlap)
+        if not starts:
+            return rho_pro[:, :0], ssm_state
+
+        acc = torch.zeros_like(rho_pro)
+        weight_sum = torch.zeros_like(rho_pro)
+        with torch.no_grad():
+            for i, start in enumerate(starts):
+                end = min(time, start + window_len)
+                chunk_inputs = inputs_for_model.slice_time(start, end)
+                if hasattr(model, "forward_offline_window"):
+                    out, ssm_state = model.forward_offline_window(chunk_inputs, ssm_state)
+                else:
+                    out, ssm_state = model.forward_streaming(chunk_inputs, ssm_state)
+                rho_chunk = out.rho_final
+                w = _window_weights(
+                    end - start,
+                    overlap,
+                    is_first=(i == 0),
+                    is_last=(i == len(starts) - 1),
+                    mode=str(cfg.offline_blend_mode),
+                    device=rho_chunk.device,
+                    dtype=rho_chunk.dtype,
+                ).view(1, -1, 1, 1)
+                acc[:, start:end] = acc[:, start:end] + rho_chunk * w
+                weight_sum[:, start:end] = weight_sum[:, start:end] + w
+
+                global_end = int(start_frame_idx) + end
+                if state_reset_interval > 0 and global_end % state_reset_interval == 0:
+                    ssm_state = _init_streaming_state(
+                        model,
+                        inputs,
+                        device=rho_pro.device,
+                        dtype=rho_pro.dtype,
+                    )
+                elif (
+                    state_decay_interval > 0
+                    and cfg.state_decay > 0.0
+                    and global_end % state_decay_interval == 0
+                ):
+                    decay_streaming_state(ssm_state, cfg.state_decay)
+        rho_out = acc / torch.clamp(weight_sum, min=1e-8)
+        return rho_out, ssm_state
+    finally:
+        if was_training:
+            model.train()
 
 
 def _low_res_shape(model: Any, inputs: SSMInputs) -> Tuple[int, int]:
@@ -234,4 +415,9 @@ def refine_sequence_streaming(
             model.train()
 
 
-__all__ = ["SSMRuntimeConfig", "refine_sequence", "refine_sequence_streaming"]
+__all__ = [
+    "SSMRuntimeConfig",
+    "refine_sequence",
+    "refine_sequence_offline",
+    "refine_sequence_streaming",
+]

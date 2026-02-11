@@ -341,6 +341,84 @@ class TemporalMambaCore(nn.Module):
         return cast(torch.Tensor, hidden_states), cast(Optional[Sequence[Any]], ssm_state)
 
 
+class BiVideoMambaBlock(nn.Module):
+    """Wrapper strategy: two distinct VideoMamba cores + gated bidirectional fusion."""
+
+    def __init__(
+        self,
+        *,
+        embed_dim: int,
+        depth: int,
+        ssm_cfg: dict,
+        drop_path_rate: float,
+        rms_norm: bool,
+        fused_add_norm: bool,
+        residual_in_fp32: bool,
+        bimamba: bool,
+        merge_residual: bool,
+    ) -> None:
+        super().__init__()
+        self.mamba_fwd = TemporalMambaCore(
+            embed_dim=embed_dim,
+            depth=depth,
+            ssm_cfg=ssm_cfg,
+            drop_path_rate=drop_path_rate,
+            rms_norm=rms_norm,
+            fused_add_norm=fused_add_norm,
+            residual_in_fp32=residual_in_fp32,
+            bimamba=bimamba,
+        )
+        self.mamba_bwd = TemporalMambaCore(
+            embed_dim=embed_dim,
+            depth=depth,
+            ssm_cfg=ssm_cfg,
+            drop_path_rate=drop_path_rate,
+            rms_norm=rms_norm,
+            fused_add_norm=fused_add_norm,
+            residual_in_fp32=residual_in_fp32,
+            bimamba=bimamba,
+        )
+        self.gate_proj = nn.Linear(embed_dim * 2, embed_dim)
+        self.merge_proj = nn.Linear(embed_dim * 2, embed_dim) if merge_residual else None
+
+    def init_ssm_state(
+        self,
+        batch_size: int,
+        device: Optional[torch.device] = None,
+        dtype: Optional[torch.dtype] = None,
+    ) -> Sequence[Any]:
+        # Carry only the forward stream state across windows/chunks.
+        return self.mamba_fwd.init_ssm_state(batch_size=batch_size, device=device, dtype=dtype)
+
+    def forward(
+        self,
+        tokens: torch.Tensor,
+        *,
+        ssm_state: Optional[Sequence[Any]] = None,
+        inference_params: Optional[object] = None,
+        use_backward: bool = True,
+    ) -> Tuple[torch.Tensor, Optional[Sequence[Any]]]:
+        y_fwd, state_fwd = self.mamba_fwd(
+            tokens,
+            ssm_state=ssm_state,
+            inference_params=inference_params,
+        )
+        if not use_backward:
+            return y_fwd, state_fwd
+
+        # Backward branch is window-local (no carried state).
+        tokens_rev = torch.flip(tokens, dims=[1])
+        y_bwd_rev, _ = self.mamba_bwd(tokens_rev, ssm_state=None, inference_params=None)
+        y_bwd = torch.flip(y_bwd_rev, dims=[1])
+
+        cat = torch.cat([y_fwd, y_bwd], dim=-1)
+        gate = torch.sigmoid(self.gate_proj(cat))
+        y_fused = gate * y_fwd + (1.0 - gate) * y_bwd
+        if self.merge_proj is not None:
+            y_fused = y_fused + self.merge_proj(cat)
+        return y_fused, state_fwd
+
+
 class ResidualHead(nn.Module):
     def __init__(
         self,
@@ -430,7 +508,7 @@ class SSMRefiner(nn.Module):
             embed_dim=config.temporal_embed_dim,
             patch_size=config.patch_size,
         )
-        self.temporal_core = TemporalMambaCore(
+        self.temporal_core = BiVideoMambaBlock(
             embed_dim=config.temporal_embed_dim,
             depth=config.temporal_depth,
             ssm_cfg=config.ssm_cfg,
@@ -439,6 +517,7 @@ class SSMRefiner(nn.Module):
             fused_add_norm=config.fused_add_norm,
             residual_in_fp32=config.residual_in_fp32,
             bimamba=config.bimamba,
+            merge_residual=bool(config.bidirectional_merge_residual),
         )
         upsample_mode = config.guided_upsample_mode
         mask_channels = 0
@@ -507,9 +586,15 @@ class SSMRefiner(nn.Module):
         ssm_state: Optional[Sequence[Any]] = None,
         return_state: bool = False,
         inference_params: Optional[object] = None,
+        use_backward: Optional[bool] = None,
     ) -> SSMRefinerOutput | Tuple[SSMRefinerOutput, Optional[Sequence[Any]]]:
         if inference_params is not None and (return_state or ssm_state is not None):
             raise ValueError("inference_params is mutually exclusive with ssm_state/return_state.")
+        if use_backward is None:
+            use_backward = bool(self.config.bidirectional_enabled)
+        # Inference-params mode is strictly forward-only.
+        if inference_params is not None:
+            use_backward = False
         x_low, pack = self._pack_inputs(inputs)
         rho_full = self._ensure_5d(inputs.rho_pro, name="rho_pro")
         _, _, _, height, width = rho_full.shape
@@ -540,11 +625,21 @@ class SSMRefiner(nn.Module):
             and inference_params is None
         )
         if use_checkpoint:
-            tokens = self._checkpoint(lambda x: self.temporal_core(x, ssm_state=None)[0], tokens)
+            tokens = self._checkpoint(
+                lambda x: self.temporal_core(
+                    x,
+                    ssm_state=None,
+                    use_backward=use_backward,
+                )[0],
+                tokens,
+            )
             state = None
         else:
             tokens, state = self.temporal_core(
-                tokens, ssm_state=state, inference_params=inference_params
+                tokens,
+                ssm_state=state,
+                inference_params=inference_params,
+                use_backward=use_backward,
             )
         tokens = tokens.reshape(bsz, num_tokens, time, embed_dim).permute(0, 2, 1, 3)
         features = self.patchify.unpatchify(tokens, meta)
@@ -619,9 +714,24 @@ class SSMRefiner(nn.Module):
         inputs: SSMInputs,
         state: Optional[Sequence[Any]] = None,
     ) -> Tuple[SSMRefinerOutput, Optional[Sequence[Any]]]:
-        out = self.forward(inputs, ssm_state=state, return_state=True)
+        out = self.forward(
+            inputs,
+            ssm_state=state,
+            return_state=True,
+            use_backward=bool(self.config.bidirectional_use_backward_in_streaming),
+        )
         if not isinstance(out, tuple):
             raise RuntimeError("Expected tuple output in streaming mode.")
+        return out
+
+    def forward_offline_window(
+        self,
+        inputs: SSMInputs,
+        state_fwd: Optional[Sequence[Any]] = None,
+    ) -> Tuple[SSMRefinerOutput, Optional[Sequence[Any]]]:
+        out = self.forward(inputs, ssm_state=state_fwd, return_state=True, use_backward=True)
+        if not isinstance(out, tuple):
+            raise RuntimeError("Expected tuple output in offline-window mode.")
         return out
 
     def _pack_inputs(self, inputs: SSMInputs) -> Tuple[torch.Tensor, dict]:
@@ -818,8 +928,17 @@ class SSMRefiner(nn.Module):
         return x_low, pack
 
     def _normalize_rho_input(self, rho_low: torch.Tensor) -> torch.Tensor:
-        scale = max(float(self.config.rho_input_scale), 1e-6)
-        return torch.tanh(rho_low / scale)
+        mode = str(getattr(self.config, "rho_input_mode", "log_zscore")).strip().lower()
+        if mode == "tanh":
+            scale = max(float(self.config.rho_input_scale), 1e-6)
+            return torch.tanh(rho_low / scale)
+        if mode == "log_zscore":
+            eps = max(float(self.config.rho_log_eps), 1e-8)
+            rho_log = torch.log(torch.clamp(rho_low, min=0.0) + eps)
+            mean = float(self.config.rho_log_mean)
+            std = max(float(self.config.rho_log_std), 1e-6)
+            return (rho_log - mean) / std
+        raise ValueError(f"Unsupported rho_input_mode={self.config.rho_input_mode!r}.")
 
     def _derive_m_dyn_low(
         self,
