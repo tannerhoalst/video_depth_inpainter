@@ -41,11 +41,13 @@ Per pixel x and time t:
 - RGB_t, Y_t
 - gY_t = |∇Y_t| (image edge magnitude)
 - gρ_final_t = |∇ρ_final_t| (depth edge magnitude)
-- gΔρ_t = |∇Δρ_up_t| (residual edge magnitude)
+- gΔρ_t = |∇Δρ_up_t| (residual edge magnitude), where Δρ_up_t = ρ_final_t - ρ_pro_t
 
 Confidence (from confidence_todo_updated.md):
 - ĉ_depth(x,t): Depth Pro accuracy confidence at pixel x,t
-- ĉ_covis(x,t): covisibility confidence (warpable, not occluded/out-of-FOV)
+- ĉ_covis_prev(x,t): visibility confidence for t-1 -> t
+- ĉ_covis_next(x,t): visibility confidence for t+1 -> t
+- covis_bi(x,t) = max(ĉ_covis_prev, ĉ_covis_next): bidirectional temporal support
 - b̂_covis(x,t): occlusion boundary probability (geometric edge prior)
 - ê_u(x,t): expected reprojection error in pixels (geometry reliability)
 - T̂_{t-1→t}: predicted relative camera pose (MambaPose, used when external poses are unavailable)
@@ -54,9 +56,13 @@ Confidence (from confidence_todo_updated.md):
 - r_warp_prev(x,t): reprojection disagreement from warping frame t-1 into t (aligned pose)
 - r_warp_next(x,t): reprojection disagreement from warping frame t+1 into t (aligned pose)
 - r_warp_hat(x,t): reprojection disagreement from warping with T̂_{t-1→t}
+- r_temporal(x,t): temporal disagreement channel consumed by the refiner (use r_warp when external pose is available, else r_warp_hat)
+- q_pose(x,t): pose reliability from MambaPose in [0,1] (separate trust signal; does not scale r_temporal)
 - f_flicker(x,t): flicker likelihood proxy from Depth Pro temporal diffs
-- c_covis_sharp(x,t) = clamp( ĉ_covis − β · b̂_covis, 0, 1 ): sharpened covisibility mask
-- c_final(x,t) = ĉ_depth · c_covis_sharp: final confidence for soft anchoring/reliability weighting
+- c_covis_sharp_prev(x,t) = clamp(ĉ_covis_prev − β · b̂_covis, 0, 1)
+- c_covis_sharp_next(x,t) = clamp(ĉ_covis_next − β · b̂_covis, 0, 1)
+- c_covis_sharp_bi(x,t) = max(c_covis_sharp_prev, c_covis_sharp_next)
+- c_final(x,t) = ĉ_depth · c_covis_sharp_bi: final confidence for temporal-support weighting
 - r_geo(x,t): robust geometric disagreement used for temporal weighting (camera-motion reliability term)
 - m_dyn(x,t): dynamic-object probability mask (high disagreement + high depth confidence)
 
@@ -69,13 +75,23 @@ Masks:
 - vflag / vflag_next: validity flags in M_prev / M_next (1 if in-FOV and non-occluded, 0 otherwise)
 
 Refiner output:
-- Δρ_low(x,t): low-res residual
-- Δρ_up(x,t): learned-upsampled residual (full-res)
-- ρ_final = ρ_pro + Δρ_up  (no hard confidence gate in forward pass)
+- d_log_ρ_low(x,t): low-res log-residual
+- d_log_ρ_up(x,t): learned-upsampled log-residual (full-res)
+- ρ_final = ρ_pro * exp(d_log_ρ_up)  (multiplicative correction, strictly positive)
 - D_final = 1/(ρ_final+ε)
 
+Warp operator contracts (canonical):
+- warp_depth_to_target(D_src, T_{src->t}, K):
+  - Uses forward splat + z-buffer in depth units (meters).
+  - Returns D_t (depth in camera-t coordinates), valid_t (0/1, filled + in-bounds + z>0).
+- warp_invdepth_to_target(ρ_src, T_{src->t}, K):
+  - D_src = 1/(ρ_src + eps)
+  - D_t, valid_t = warp_depth_to_target(D_src, T_{src->t}, K)
+  - ρ_t = 1/(D_t + eps)
+  - Returns ρ_t, valid_t.
+
 Offline anchor target:
-- ρ_target(x,t): temporal-median Depth Pro inverse depth used by anchor loss (e.g., median over `[t-k, ..., t+k]`)
+- ρ_target_mv(x,t): motion-compensated multi-view anchor target from warped neighboring frames
 
 ---
 
@@ -85,32 +101,46 @@ Offline anchor target:
 Per frame:
 - RGB_t (image/)
 - D_gt_t (depth/)
-- intrinsics K, baseline B (fixed virtual constant)
+- intrinsics K
 - poses (required for m_covis)
 
 Precompute:
 - ρ_pro_t (Depth Pro)
-- ρ_pro_median_t (offline temporal-median Depth Pro target for anchor, e.g. k=5)
-- confidence predictions ĉ_depth_t, ĉ_covis_t, b̂_covis_t, ê_u_t, c_covis_sharp_t (from ConfidenceNet, typically under `pred/`)
+- ρ_target_mv_t (motion-compensated anchor target; minimal version uses t-1, t, t+1 only)
+- confidence predictions ĉ_depth_t, ĉ_covis_prev_t, ĉ_covis_next_t, b̂_covis_t, ê_u_t, c_covis_sharp_bi_t (from ConfidenceNet, typically under `pred/`)
 - derived SSM inputs:
   - r_temporal_t:
     - build from aligned pose `T_aligned_{t-1→t}` (Section 4.1b), regardless of pose source
     - training/eval teacher branch: start from poses+intrinsics as `T_raw`, align -> `T_aligned`, then compute `r_temporal`
     - inference fallback: start from MambaPose `T̂_{t-1→t}` as `T_raw`, align -> `T_aligned`, then compute `r_temporal`
-  - f_flicker_t from temporal Depth Pro diffs gated by c_covis_sharp (computed by SSM data/precompute)
-  - c_final_t = ĉ_depth_t * c_covis_sharp_t (computed by SSM runtime/model)
+    - keep `r_temporal` as raw disagreement magnitude (do not multiply by `q_pose`)
+  - q_pose_t from MambaPose (reliability side-channel used to modulate trust in `r_temporal`)
+  - f_flicker_t from temporal Depth Pro diffs gated by c_covis_sharp_bi (computed by SSM data/precompute)
+  - c_final_t = ĉ_depth_t * c_covis_sharp_bi_t (computed by SSM runtime/model)
   - m_dyn_t from robust disagreement + confidence cues (computed by SSM data/precompute)
 - m_gt_t: valid GT depth mask (1 where GT depth is valid, 0 otherwise)
 - m_covis_{t-1→t} masks
 - M_prev_t maps (u_prev, v_prev, vflag)
 - M_next_t maps (u_next, v_next, vflag_next)
 
+Motion-compensated anchor target definition:
+- For each neighbor s in [t-k, ..., t+k], s != t:
+  - warp neighbor depth into frame t using forward splat + z-buffer:
+    - D_{s->t}(x), valid_{s->t}(x) = warp_depth_to_target(D_pro(s), T_{s->t}, K)
+  - convert into frame-t inverse depth:
+    - ρ_{s->t}(x) = 1 / (D_{s->t}(x) + eps)
+- Define:
+  - ρ_target_mv(x,t) = median({ρ_pro(x,t)} U {ρ_{s->t}(x) where valid_{s->t}(x)=1})
+- Optional weighted variant:
+  - weights w_{s->t}(x) = ĉ_depth_{s->t}(x) * c_covis_sharp_bi_{s->t}(x) * exp(-ê_u_{s->t}(x))
+  - use weighted_median with those weights
+
 Scripts:
 - scripts/confidence/precompute_dataset_depthpro.py (Depth Pro)
 - scripts/confidence/precompute_dataset_geometry.py (M_prev + M_next + m_covis)
 - scripts/confidence/precompute_dataset_confidence_labels.py (confidence training labels under `labels/`)
 - scripts/confidence/precompute_confidence_predictions_splits.py (ConfidenceNet predictions for SSM under `pred/`)
-- scripts/refiner_ssm/precompute_ssm_corpus.py (required precompute of SSM-derived inputs like f_flicker/r_warp and optional `ρ_pro_median`)
+- scripts/refiner_ssm/precompute_ssm_corpus.py (required precompute of SSM-derived inputs like f_flicker/r_warp and motion-compensated `ρ_target_mv`)
 Recommended precompute order (must be consistent with manifest contracts):
 1) `scripts/confidence/build_confidence_manifest.py`
 2) `scripts/confidence/precompute_confidence_predictions_splits.py`
@@ -135,7 +165,7 @@ High-fidelity offline windowing (required):
 - initialize backward pass at each window end with zeros (or learned query state) as a soft reset
 - blend predictions in overlap regions (linear or raised-cosine weights) to eliminate seams
 - load M_prev and m_covis_prev for every frame; these are required for L_flicker_mc and L_edge_static
-- load M_next for every frame (except last), required for future-aware L_flicker_mc
+- load M_next for every frame (except last), required for future-aware L_flicker_mc and bidirectional L_edge_static
 - use r_warp_low_t for flicker/edge weighting in training
 - pose-noise injection (training-only sim-to-real hardening):
   - apply small random SE(3) perturbations to GT poses before computing `r_warp` and `M_prev/M_next`
@@ -156,11 +186,11 @@ High-level:
 - build low-res per-frame input X_low_t
 - spatial encoder -> features F_t
 - bidirectional VideoMamba core integrates over time with forward + backward state streams
-- residual head predicts Δρ_low_t
-- learned convex upsampling produces Δρ_up_t
-- output ρ_final_t = ρ_pro_t + Δρ_up_t
+- residual head predicts d_log_ρ_low_t
+- learned convex upsampling produces d_log_ρ_up_t
+- output ρ_final_t = ρ_pro_t * exp(d_log_ρ_up_t)
 
-### 4.1 Low-res input pack (9ch) & Stride Strategy
+### 4.1 Low-res input pack (10ch) & Stride Strategy
 
 Stride Strategy:
 - Default: Stride 4 (input 640x640 → feature map 160x160).
@@ -172,14 +202,15 @@ Input Features:
 X_low_t = concat[
   ρ_in_low_t,
   ĉ_depth_low_t (avg-pooled),
-  ĉ_covis_low_t (min-pooled),
+  c_covis_sharp_bi_low_t (min-pooled),
   ê_u_low_t,
   r_temporal_low_t,
+  q_pose_low_t,
   m_dyn_low_t,
   Y_low_t,
   gY_low_t,
   f_flicker_low_t
-]  -> (B,9,H_low,W_low)
+]  -> (B,10,H_low,W_low)
 
 Definitions:
 - ρ_in_low_t: normalized model input derived from ρ_pro_low_t (feature scaling only)
@@ -196,8 +227,11 @@ Definitions:
     - inference fallback branch: predicted pose `T̂_{t-1→t}`
   - run Scale Alignment Logic (Section 4.1b) to produce `T_aligned_{t-1→t}`
   - compute SSM disagreement only from aligned pose:
-    - `r_temporal_low_t = r_warp_aligned_low_t = |ρ_pro_low_t − W_{t-1→t}(ρ_pro_low_{t-1}; T_aligned_{t-1→t})|`
+    - `ρ_prev_to_t_low, valid_prev_to_t_low = warp_invdepth_to_target(ρ_pro_low_{t-1}, T_aligned_{t-1→t}, K_low)`
+    - `r_temporal_low_t = where(valid_prev_to_t_low==1, |ρ_pro_low_t − ρ_prev_to_t_low|, 0)`
+  - keep reliability separate: do not multiply `r_temporal_low_t` by `q_pose_low_t`
   - keep any unaligned `r_warp`/`r_warp_hat` artifacts only for diagnostics or teacher-only comparisons; they are not the SSM temporal input channel.
+- q_pose_low_t: low-res pose reliability map/scalar channel in [0,1] from MambaPose; used to learn trust in `r_temporal_low_t`.
 - m_dyn_low_t: low-res dynamic-object probability map from precompute (stop-grad in losses)
 - use r_temporal_low_t for flicker/edge weighting to stay consistent with model inputs
 - f_flicker_low_t: normalize/clamp to [0,1] (flicker likelihood)
@@ -211,7 +245,7 @@ Given raw pose:
 
 Build a robust static support mask (low-res):
 - `m_static_high_conf = 1[ĉ_depth_low > τ_depth]`
-                    `· 1[c_covis_sharp_low > τ_covis]`
+                    `· 1[c_covis_sharp_bi_low > τ_covis]`
                     `· 1[m_dyn_low < τ_dyn]`
                     `· 1[r_temporal_raw_low < τ_r]`
                     `· 1[||u_flow_raw_low|| < τ_flow]`
@@ -272,16 +306,24 @@ Why Bi-Mamba:
 - backward stream stabilizes jittery forward estimates under rapid camera motion.
 - gated fusion can suppress the wrong directional branch locally (for example, past-occluded pixels at disocclusions).
 
-### 4.4 Residual head and safety clamp
+### 4.4 Residual head and safety clamp (multiplicative log parameterization)
 Per frame:
-- Δρ_low_t = Head(F_temporal_t) -> (B,1,H_low,W_low)
+- d_log_ρ_low_t = Head(F_temporal_t) -> (B,1,H_low,W_low)
 
-Clamp to prevent catastrophic corrections:
-- Δρ_low_t = tanh(Δρ_low_t / s) * s
-Choose s based on expected max correction in ρ-space.
+Upsample and clamp in log space:
+- d_log_ρ_up_t = Upsample(d_log_ρ_low_t)
+- d_log_ρ_up_t = tanh(d_log_ρ_up_t / s) * s
+Choose s as the max allowed log correction magnitude.
+
+Final inverse depth:
+- ρ_final_t = ρ_pro_t * exp(d_log_ρ_up_t)
+
+Why this parameterization:
+- naturally bounds relative correction size across depth ranges
+- guarantees ρ_final_t > 0 without post-hoc clipping
 
 ### 4.5 Learned convex upsampling (RAFT-style)
-Goal: recover full-res Δρ_up without texture-copy artifacts from fixed guided filters.
+Goal: recover full-res d_log_ρ_up without texture-copy artifacts from fixed guided filters.
 
 Inputs:
 - F_temporal_t (low-res features, H_low x W_low)
@@ -302,7 +344,7 @@ Mask predictor head:
 - Input change (critical):
   - before: `F_temporal_t` (`C=64`)
   - now: `F_mask_in_t = concat[ F_temporal_t, HF_low_t ]` (optionally append `b̂_covis_low_t` as an additional geometric prior channel)
-- Output 1: Δρ_low_t (1 x H_low x W_low) — coarse residual
+- Output 1: d_log_ρ_low_t (1 x H_low x W_low) — coarse log-residual
 - Output 2: upsample_mask_t ((s*s*9) x H_low x W_low), where s = 4 (for Stride 4)
   - Each low-res cell predicts an s x s grid of 3x3 mixing weights (16 high-res pixels per low-res cell)
   - Channel count is 16*9 = 144
@@ -312,15 +354,15 @@ Mask predictor head:
 
 Convex combination (differentiable op):
 - Softmax the 9 weights for each high-res pixel so they sum to 1
-- Unfold Δρ_low_t into 3x3 neighborhoods
+- Unfold d_log_ρ_low_t into 3x3 neighborhoods
 - For each high-res pixel p, take the weighted sum of its 3x3 low-res neighbors
-- Δρ_up_t[p] = sum_i (weights_i * neighbor_i)
+- d_log_ρ_up_t[p] = sum_i (weights_i * neighbor_i)
 
 Notes:
 - Guarantees local-range outputs (no extreme hallucinations).
 - Sharp edges are possible by concentrating weight on a single neighbor.
 - Use `unfold` or a small custom CUDA kernel; unfold is fast enough for inference.
-- If thin structures (fences/wires) disappear after increasing stride, revert to stride 4 and re-check Δρ_up edge recall.
+- If thin structures (fences/wires) disappear after increasing stride, revert to stride 4 and re-check d_log_ρ_up edge recall.
 
 ### 4.6 Geometry correction gate (VGGSfM principle)
 Goal: let the refiner correct depth using explicit camera-motion context instead of treating temporal disagreement as texture-only noise.
@@ -347,7 +389,7 @@ Total:
 L_total = λ_gt L_gt
         + λ_flicker L_flicker_mc
         + λ_temp L_temp
-        + λ_anchor L_anchor
+        + λ_anchor L_anchor_total
         + λ_drift L_drift
         + λ_smooth L_smooth
         + λ_dyn_spatial L_dyn_spatial
@@ -355,7 +397,7 @@ L_total = λ_gt L_gt
         + λ_edge_static L_edge_static
 
 Curriculum schedule (loss staging):
-- Epoch 0–4: L_gt + L_anchor only (stabilize residual scale without hard gating).
+- Epoch 0–4: L_gt + L_anchor_total only (stabilize residual scale without hard gating).
 - Epoch 5–9: add L_flicker_mc + L_temp (introduce temporal stability).
 - Epoch 10+: add L_smooth + L_drift + L_dyn_spatial (gentle regularization + dynamic fallback).
 
@@ -367,17 +409,19 @@ Use both past and future correspondences computed from GT geometry:
 - `M_prev(x,t) = (u_prev, v_prev, vflag_prev)` for `t-1 -> t`
 - `M_next(x,t) = (u_next, v_next, vflag_next)` for `t+1 -> t`
 
-Warp both neighbors into frame `t`:
-- `ρ_prev_warp(x,t) = sample(ρ_final_{t-1}, u_prev, v_prev)`
-- `ρ_next_warp(x,t) = sample(ρ_final_{t+1}, u_next, v_next)`
+Warp both neighbors into frame `t` using the depth warp operator:
+- `D_prev_to_t(x,t), valid_prev_to_t(x,t) = warp_depth_to_target(D_final_{t-1}, T_{t-1→t}, K)` (forward splat + z-buffer)
+- `D_next_to_t(x,t), valid_next_to_t(x,t) = warp_depth_to_target(D_final_{t+1}, T_{t+1→t}, K)` (forward splat + z-buffer)
+- `ρ_prev_to_t(x,t) = 1 / (D_prev_to_t(x,t) + eps)`
+- `ρ_next_to_t(x,t) = 1 / (D_next_to_t(x,t) + eps)`
 
 Directional errors:
-- `e_prev = |ρ_final_t − ρ_prev_warp|`
-- `e_next = |ρ_final_t − ρ_next_warp|`
+- `e_prev_raw = |ρ_final_t − ρ_prev_to_t|`
+- `e_next_raw = |ρ_final_t − ρ_next_to_t|`
 
 Occlusion-robust bidirectional error:
-- `e_prev_eff = where(vflag_prev == 1, e_prev, +inf)`
-- `e_next_eff = where(vflag_next == 1, e_next, +inf)`
+- `e_prev_eff = where(valid_prev_to_t == 1, e_prev_raw, +inf)`
+- `e_next_eff = where(valid_next_to_t == 1, e_next_raw, +inf)`
 - `e_bi = min(e_prev_eff, e_next_eff)`
 - `v_bi = 1[e_bi < +inf]`
 
@@ -391,7 +435,7 @@ Separate geometric disagreement from dynamic motion:
 - `r_geo = min(r_geo_prev, r_geo_next)` on pixels where both are valid; otherwise use available side
 - m_dyn = stopgrad(
     clamp(
-      sigmoid(k_dyn · (r_warp_bi_norm − τ_dyn)) · ĉ_depth · c_covis_sharp,
+      sigmoid(k_dyn · (r_warp_bi_norm − τ_dyn)) · ĉ_depth · c_covis_sharp_bi,
       0, 1
     )
   )
@@ -399,8 +443,7 @@ Separate geometric disagreement from dynamic motion:
 - w_dyn_gate = clamp(1 − m_dyn + η_dyn, η_dyn, 1)
 
 Define visibility-aware weights:
-w_flicker = v_bi
-         · exp(−r_geo / τ_warp)
+w_flicker = exp(−r_geo / τ_warp)
          · w_dyn_gate
          · clamp(1 − β · b̂_covis, 0, 1)
          · clamp(1 − ê_u_norm, 0, 1)
@@ -418,7 +461,7 @@ Notes:
 - A pixel is rarely occluded in both directions except fleeting noise; `min(prev,next)` reduces boundary artifacts.
 
 Flicker loss:
-`L_flicker_mc = mean( w_flicker · e_bi )`
+`L_flicker_mc = mean( w_flicker · v_bi · e_bi )`
 
 ### 5.3 Motion-compensated temporal correctness (GT residual match)
 Avoid naive per-pixel temporal diffs; match temporal residuals to GT.
@@ -433,22 +476,28 @@ w_temp = m_covis
 Temporal loss (match GT temporal behavior; requires poses/intrinsics already used for warps):
 L_temp = mean( w_temp · |(ρ_final_t − ρ_prev_warp) − (ρ_gt_t − ρ_gt_prev_warp)| )
 
-### 5.4 Confidence-weighted median anchor (global stability, do no harm)
-Preserve stable Depth Pro structure while avoiding per-frame jitter chasing.
+### 5.4 Split anchoring (do-no-harm per-frame + temporal multi-view stability)
+Preserve stable Depth Pro structure while still using temporal support when available.
 
-Let w_anchor = stopgrad(c_final_full).
+A) Per-frame do-no-harm anchor:
+- weight: w_anchor_frame = stopgrad(ĉ_depth)
+- target: ρ_pro
+- loss:
+  L_anchor_frame = mean(m_gt * w_anchor_frame * abs(ρ_final - ρ_pro))
 
-Offline target:
-- `ρ_target(x,t) = median(ρ_pro(x, t-k ... t+k))`, recommended `k = 5` (11-frame window)
-- at sequence boundaries, use clipped window and require at least 3 valid frames.
+B) Temporal multi-view anchor:
+- weight: w_anchor_mv = stopgrad(ĉ_depth * covis_bi)
+- target: ρ_target_mv from Section 2.1
+- loss:
+  L_anchor_mv = mean(m_gt * w_anchor_mv * abs(ρ_final - ρ_target_mv))
 
-Soft anchor (no forward hard gate):
-- `L_anchor = mean( m_gt · w_anchor · |ρ_final − ρ_target| )`
+Combined anchor:
+- L_anchor_total = L_anchor_frame + λ_mv * L_anchor_mv
 
-Why this fixes high-confidence jitter:
-- high c_final still penalizes unnecessary corrections
-- temporal median target pulls predictions toward the stable center of Depth Pro noise instead of framewise flicker
-- temporal losses can still overcome the anchor when motion evidence supports correction.
+Why split anchoring:
+- per-frame anchor stays conservative even when temporal covisibility is low
+- multi-view anchor stabilizes predictions when valid temporal support exists
+- avoids over-freeing occluded/out-of-FOV pixels from all anchoring pressure
 
 ### 5.5 No residual hard-gate in the base recipe
 The base recipe intentionally omits residual magnitude gating terms (for example `L_res_gate`) to avoid recreating the hard-gating paradox in optimization form.
@@ -504,23 +553,35 @@ Notes:
 
 ## 6. Visibility-aware edge stability (edge boiling control)
 
-Goal: stabilize depth edges only where the previous-frame correspondence is valid.
+Goal: stabilize depth edges only where motion-compensated correspondence is valid.
 
 Define edge mask:
 m_edge = 1 where gY_t > τ_edge, else 0
 
-Sample previous-frame depth edges using M_prev:
-gρ_prev_warp(x,t) = sample(gρ_final_{t-1}, u_prev, v_prev)
+Warp both neighbors into frame t, then compute gradients:
+- `D_prev_to_t(x,t), valid_prev_to_t(x,t) = warp_depth_to_target(D_final_{t-1}, T_{t-1→t}, K)`
+- `D_next_to_t(x,t), valid_next_to_t(x,t) = warp_depth_to_target(D_final_{t+1}, T_{t+1→t}, K)`
+- `ρ_prev_to_t(x,t) = 1 / (D_prev_to_t(x,t) + eps)`
+- `ρ_next_to_t(x,t) = 1 / (D_next_to_t(x,t) + eps)`
+- `gρ_prev_to_t = |grad(ρ_prev_to_t)|` (compute gradient after warp)
+- `gρ_next_to_t = |grad(ρ_next_to_t)|` (compute gradient after warp)
+
+Directional edge errors:
+- `e_edge_prev = |gρ_final_t − gρ_prev_to_t|`
+- `e_edge_next = |gρ_final_t − gρ_next_to_t|`
+- `e_edge_prev_eff = where(valid_prev_to_t==1, e_edge_prev, +inf)`
+- `e_edge_next_eff = where(valid_next_to_t==1, e_edge_next, +inf)`
+- `e_edge_bi = min(e_edge_prev_eff, e_edge_next_eff)`
+- `v_edge_bi = 1[e_edge_bi < +inf]`
 
 Edge weight:
-w_edge = vflag
-       · m_edge
+w_edge = m_edge
        · exp(−r_geo / τ_warp)
        · w_dyn_gate
        · clamp(1 − β · b̂_covis, 0, 1)
 
 Edge stability loss:
-L_edge_static = mean( w_edge · |gρ_final_t − gρ_prev_warp| )
+L_edge_static = mean( w_edge · v_edge_bi · e_edge_bi )
 
 Suggested start:
 - τ_edge = 0.05
@@ -546,7 +607,7 @@ Process long videos with overlapping windows (not strict causal streaming):
 ## 8. Training plan (staged)
 
 Curriculum Schedule (Hard-Coded Safety):
-- Warmup (epoch index 0-4; checkpoints 1-5): `L_gt + L_anchor` only.
+- Warmup (epoch index 0-4; checkpoints 1-5): `L_gt + L_anchor_total` only.
   Goal: force the VideoMamba refiner to learn an identity mapping first. It must prove it can reproduce stable input depth before learning aggressive temporal correction.
 - Stability (epoch index 5-9; checkpoints 6-10): add `L_flicker_mc + L_temp`.
   Goal: learn hidden-state temporal smoothing with motion-compensated consistency, while reducing direct GT pressure.
@@ -610,10 +671,10 @@ Stage 2b (predicted-pose adaptation, frozen MambaPose):
 
 Precompute per frame:
 - Depth Pro ρ_pro
-- confidence predictions ĉ_depth, ĉ_covis, b̂_covis, ê_u, c_covis_sharp (via ConfidenceNet)
+- confidence predictions ĉ_depth, ĉ_covis_prev, ĉ_covis_next, b̂_covis, ê_u, c_covis_sharp_bi (via ConfidenceNet)
 - pose prediction T̂_{t-1→t} (MambaPose)
 - SSM-derived inputs f_flicker, c_final, and m_dyn (computed from Depth Pro diffs + confidence outputs)
-- temporal-median anchor target `ρ_pro_median`
+- motion-compensated multi-view anchor target `ρ_target_mv`
 - temporal disagreement input: true r_warp (teacher) and/or r_warp_hat (predicted pose branch)
 - m_covis_{t-1→t} masks, M_prev/M_next maps, and any warp inputs needed for r_warp/r_warp_hat/L_temp/L_flicker_mc
 
@@ -627,7 +688,9 @@ Stage 2 losses (poses available):
 - L_gt = mean( m_gt · |ρ_final − ρ_gt| )
 - L_flicker_mc as in Stage 1
 - L_temp (motion-compensated) as in Stage 1
-- L_anchor = mean( stopgrad(c_final) · |ρ_final − ρ_pro_median| )
+- L_anchor_frame = mean(m_gt * stopgrad(ĉ_depth) * |ρ_final − ρ_pro|)
+- L_anchor_mv = mean(m_gt * stopgrad(ĉ_depth * covis_bi) * |ρ_final − ρ_target_mv|)
+- L_anchor_total = L_anchor_frame + λ_mv * L_anchor_mv
 - L_edge_static (visibility-aware edges) as in Section 6
 - L_drift (trusted mean stability)
 - L_dyn_spatial (dynamic-region spatial fallback) as in Section 5.9
@@ -636,7 +699,7 @@ Total Stage 2 loss:
 L_stage2 = λ_gt L_gt
         + λ_flicker L_flicker_mc
         + λ_temp L_temp
-        + λ_anchor L_anchor
+        + λ_anchor L_anchor_total
         + λ_edge_static L_edge_static
         + λ_drift L_drift
         + λ_dyn_spatial L_dyn_spatial
@@ -654,7 +717,7 @@ Goal:
 Per frame:
 - RGB_t
 - Depth Pro output ρ_pro_t
-- confidence predictions ĉ_depth_t, ĉ_covis_t, b̂_covis_t, ê_u_t, c_covis_sharp_t
+- confidence predictions ĉ_depth_t, ĉ_covis_prev_t, ĉ_covis_next_t, b̂_covis_t, ê_u_t, c_covis_sharp_bi_t
 - predicted pose T̂_{t-1→t} from MambaPose (only when external poses are unavailable)
 - derived inputs f_flicker_t, c_final_t, and m_dyn_t
 - temporal disagreement input r_temporal_t:
@@ -764,14 +827,14 @@ Downstream VR proxy:
 - visual checks: thin structures, disocclusions, speculars, screens
 
 Confidence alignment:
-- verify high ĉ_depth / ĉ_covis regions get small |Δρ|
+- verify high ĉ_depth / covis_bi regions get small |Δρ|
 - verify high c_final regions stay close to Depth Pro on average, but can move when temporal evidence is strong
 
 ## 12. Future extensions (only if needed)
 - Learned boundary fusion weights instead of fixed linear/cosine blending
 - Bidirectional confidence-adaptive fusion (weight forward/backward streams using c_final + b̂_covis)
 - Cut/discontinuity detection to trigger automatic state resets
-- Flicker-biased residual boost: Δρ_low_t = Δρ_low_t · (1 + κ · f_flicker_low_t), κ ~ 0.3-0.5
+- Flicker-biased residual boost: d_log_ρ_low_t = d_log_ρ_low_t · (1 + κ · f_flicker_low_t), κ ~ 0.3-0.5
 
 ---
 
@@ -779,9 +842,9 @@ Confidence alignment:
 
 Data
 - [ ] Precompute Depth Pro outputs (ρ_pro)
-- [ ] Precompute temporal-median Depth Pro target (ρ_pro_median over ±k frames, default k=5)
-- [ ] Precompute confidence predictions (ĉ_depth, ĉ_covis, b̂_covis, ê_u, c_covis_sharp)
-- [ ] Compute SSM-derived inputs (f_flicker, c_final, m_dyn) from Depth Pro + confidence outputs
+- [ ] Precompute motion-compensated anchor target ρ_target_mv (warped multi-view median)
+- [ ] Precompute confidence predictions (ĉ_depth, ĉ_covis_prev, ĉ_covis_next, b̂_covis, ê_u, c_covis_sharp_bi)
+- [ ] Compute SSM-derived inputs (r_temporal, q_pose, f_flicker, c_final, m_dyn) from Depth Pro + confidence outputs
 - [ ] Produce temporal disagreement input (`r_temporal`):
   - [ ] true r_warp branch (geometry; required for training/eval)
   - [ ] MambaPose + r_warp_hat branch (inference fallback from predicted T̂)
@@ -790,11 +853,11 @@ Data
 - [ ] Precompute M_next maps (u_next, v_next, vflag_next)
 
 Model
-- [ ] Feature builder X_low_t (9ch pack, includes m_dyn)
+- [ ] Feature builder X_low_t (10ch pack, includes q_pose + m_dyn)
 - [ ] Add log-inverse ρ input normalization (ρ_in = (log(ρ_pro+ε) - μ_train)/σ_train; keep supervision in raw ρ)
 - [ ] Spatial encoder
 - [ ] Patchify + bidirectional VideoMamba core (Bi-Mamba with gated forward/backward fusion)
-- [ ] Residual head with clamp
+- [ ] Residual head with multiplicative d_log_rho parameterization and log-space clamp
 - [ ] Learned convex upsampling (RAFT-style)
 - [x] Geometry correction gate with pose conditioning token (Section 4.6)
 
@@ -802,7 +865,7 @@ Losses
 - [ ] L_gt (ρ-space)
 - [ ] motion-compensated L_flicker_mc (future-aware: min error from M_prev and M_next warps)
 - [ ] motion-compensated L_temp (GT warp + covisibility)
-- [ ] confidence-weighted median anchor L_anchor (target ρ_pro_median; no forward hard gate)
+- [ ] split anchors: L_anchor_frame (target ρ_pro) + L_anchor_mv (target ρ_target_mv)
 - [ ] low-frequency drift loss L_drift
 - [ ] edge-aware residual smoothness L_smooth
 - [ ] dynamic-region fallback smoothness L_dyn_spatial
@@ -824,7 +887,7 @@ Evaluation
 - [x] per-frame Depth Pro vs refined quality curves (and EMA)
 - [x] curves plotting + dataset summary (regression tracking)
 - [ ] qualitative stability review on held-out simulated sequences
-- [ ] Resolution & Upsampler Verification: plot Δρ_low alongside Δρ_up; Δρ_up should track RGB edges sharply; if Δρ_up is blurry, keep stride at 4 and re-check
+- [ ] Resolution & Upsampler Verification: plot d_log_ρ_low alongside d_log_ρ_up; d_log_ρ_up should track RGB edges sharply; if blurry, keep stride at 4 and re-check
 
 Engineering
 - [ ] VideoMamba Bi-Mamba state plumbing (forward carry + backward per-window init)

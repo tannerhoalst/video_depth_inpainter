@@ -19,7 +19,8 @@ Goals:
 2) Remove scale ambiguity by using Depth Pro inverse depth together with RGB.
 3) Improve temporal stability by carrying state through a Mamba temporal core.
 4) Provide robust fallback geometry (`r_warp_hat`) when external poses are unavailable.
-5) Keep runtime efficient for streaming VR pipelines.
+5) Predict a pose reliability scalar `q̂_pose` to suppress damage from bad pose estimates.
+6) Keep runtime efficient for streaming VR pipelines.
 
 Constraints:
 - Must run in streaming mode with low latency.
@@ -40,10 +41,14 @@ Pose:
 - `T_{wc,t}`: world-from-camera pose at frame `t`
 - `T_{t-1→t} = inv(T_{wc,t}) @ T_{wc,t-1}`: relative transform
 - `ξ = [tx, ty, tz, rx, ry, rz]`: translation + axis-angle rotation vector
+- `q̂_pose(t) in [0,1]`: predicted reliability of `T̂_{t-1→t}`
+- `q_pose_star(t) in [0,1]`: teacher reliability target from reprojection quality
 
 Warp disagreement:
 - `ρ̂_{t-1→t} = W(ρ_{t-1}; T̂_{t-1→t}, K)`
 - `r_warp_hat = |ρ_t - ρ̂_{t-1→t}|` with visibility/frustum masking
+- `r_temporal = r_warp_hat` (disagreement magnitude; do not shrink by reliability)
+- `q_pose = q̂_pose` (separate reliability channel consumed by the refiner)
 
 ---
 
@@ -66,6 +71,7 @@ Core design:
 1) Spatial encoder: strided conv stack to compact global motion cues.
 2) Temporal core: Mamba block over per-step features (stateful in streaming).
 3) Pose head: linear projection to 6-DoF vector `ξ̂_{t-1→t}`.
+4) Pose-quality head: scalar sigmoid output `q̂_pose`.
 
 Recommended output parameterization:
 - translation in meters
@@ -94,7 +100,7 @@ Augmentation guidance:
 ## 4. Losses
 
 Total:
-`L_pose_total = λ_trans L_trans + λ_rot L_rot + λ_warp L_warp (+ λ_photo L_photo optional)`
+`L_pose_total = λ_trans L_trans + λ_rot L_rot + λ_warp L_warp + λ_q L_q (+ λ_cycle L_cycle optional) (+ λ_photo L_photo optional)`
 
 ### 4.1 Translation regression
 - `L_trans = SmoothL1(t̂, t_gt)`
@@ -112,6 +118,20 @@ Total:
 - SSIM/L1 blend between `I_t` and warped `I_{t-1}`
 - use as auxiliary consistency signal, not the only supervisory term
 
+### 4.5 Pose-quality supervision (required for robust fallback)
+- build teacher pose reprojection error on static/high-confidence pixels:
+  - `E_u_pose(x)`: pixel reprojection error from predicted pose vs GT pose
+- define scalar teacher target:
+  - `q_pose_star = exp(-median(E_u_pose(x)) / q_scale)`
+- supervise:
+  - `L_q = BCE(q̂_pose, q_pose_star)` (or SmoothL1)
+
+### 4.6 Optional cycle consistency
+If both directions are predicted:
+- `T_hat_{t-1→t}` and `T_hat_{t→t-1}`
+- enforce near-identity composition:
+  - `L_cycle = norm(logSE3(T_hat_{t-1→t} * T_hat_{t→t-1}))`
+
 ---
 
 ## 5. Inference and integration contracts
@@ -120,14 +140,22 @@ At runtime per frame pair:
 1) run MambaPose to get `pose_rel = ξ̂_{t-1→t}`
 2) convert `ξ̂` to transform `T̂_{t-1→t}`
 3) compute `r_warp_hat` from inverse-depth warp
-4) emit artifacts:
+4) emit fallback temporal disagreement `r_temporal = r_warp_hat` and reliability `q_pose = q̂_pose`
+5) emit artifacts:
    - `<prefix>_pose_rel_<frame>.npy`
+   - `<prefix>_q_pose_<frame>.npy`
    - `<prefix>_r_warp_hat_<frame>.npy`
 
 SSM integration:
 - if external poses are available: use geometry-derived `r_warp`
-- else: use `r_warp_hat` fallback from MambaPose
+- else: use fallback pair from MambaPose:
+  - `r_temporal = r_warp_hat`
+  - `q_pose = q̂_pose`
 - keep SSM input interface stable through unified `r_temporal`
+
+ConfidenceNet MC-feature integration:
+- In addition to producing `r_warp_hat` for the SSM refiner, `T̂_{t-1→t}` can be used to build
+  motion-compensated residual feature maps for ConfidenceNet when external poses are unavailable.
 
 ---
 
@@ -186,11 +214,15 @@ Losses
 - [x] Add supervised translation + rotation losses in PoseSSM training
 - [x] Add explicit warp-consistency loss term in PoseSSM training loop
 - [x] Add optional photometric reprojection auxiliary term
+- [ ] Add pose-quality head + supervision (`q̂_pose`, `L_q`)
+- [ ] Add optional cycle-consistency loss (`L_cycle`)
 
 Pipeline
 - [x] Add dedicated PoseSSM manifest builder + schema
 - [x] Emit `pose_rel` and `r_warp_hat` in pose_ssm precompute outputs
+- [ ] Emit `q_pose` artifact in pose_ssm precompute outputs
 - [x] Migrate SSM fallback contract from `r_warp_proxy` to `r_warp_hat`
+- [ ] Update fallback contract to emit both `r_temporal = r_warp_hat` and `q_pose`
 - [x] Add strict checks for missing `pose_rel`/`r_warp_hat` artifacts in precompute validation
 
 Evaluation
