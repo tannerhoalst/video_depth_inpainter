@@ -2,7 +2,7 @@
 
 Shared encoder-decoder trunk with four heads:
  - c_depth   : sigmoid
- - c_covis   : sigmoid
+ - c_covis_prev / c_covis_next : sigmoid directional covisibility
  - b_covis   : sigmoid
  - e_u       : raw log-space output (log(E_u + eps))
 
@@ -140,7 +140,8 @@ class ConfidenceNet(nn.Module):
         # Head layer definitions
         head_in = C
         self.head_depth = nn.Conv2d(head_in, 1, kernel_size=1)
-        self.head_covis = nn.Conv2d(head_in, 1, kernel_size=1)
+        self.head_covis_prev = nn.Conv2d(head_in, 1, kernel_size=1)
+        self.head_covis_next = nn.Conv2d(head_in, 1, kernel_size=1)
         self.head_boundary = nn.Conv2d(head_in, 1, kernel_size=1)
         self.head_eu = nn.Conv2d(head_in, 1, kernel_size=1)
 
@@ -176,13 +177,20 @@ class ConfidenceNet(nn.Module):
 
         # heads at full resolution
         c_depth = torch.sigmoid(self.head_depth(x))
-        c_covis = torch.sigmoid(self.head_covis(x))
+        c_covis_prev = torch.sigmoid(self.head_covis_prev(x))
+        c_covis_next = torch.sigmoid(self.head_covis_next(x))
+        c_covis_bi = torch.maximum(c_covis_prev, c_covis_next)
         b_covis = torch.sigmoid(self.head_boundary(x))
         # e_u is log(E_u + eps) in pixel-units; apply exp() downstream to recover E_u.
         e_u = self.head_eu(x)
         return {
             "c_depth": c_depth,
-            "c_covis": c_covis,
+            # Canonical directional outputs.
+            "c_covis_prev": c_covis_prev,
+            "c_covis_next": c_covis_next,
+            "c_covis_bi": c_covis_bi,
+            # Compatibility alias consumed by older scripts.
+            "c_covis": c_covis_bi,
             "b_covis": b_covis,
             "e_u": e_u,
         }

@@ -23,7 +23,7 @@ from confidence.config_io import load_config
 from confidence.network.confidence_net import ConfidenceNet, ConfidenceNetConfig
 from confidence.utils.conf_calibration import apply_calibration
 from confidence.utils.conf_features import build_confidence_feature_stack, grad_mag
-from confidence.utils.runtime_gating import compute_c_covis_sharp
+from confidence.utils.runtime_gating import compute_c_covis_sharp_bidirectional
 from confidence.utils.u_scale import resolve_u_scale_value
 from pose_ssm.checkpoint_io import load_pose_checkpoint, resolve_pose_model_config
 from pose_ssm.model import MambaRGBDPose
@@ -387,11 +387,17 @@ def _load_confidence_model(
     else:
         cfg = ConfidenceNetConfig()
     model = ConfidenceNet(cfg).to(device)
-    load_result = model.load_state_dict(ckpt["model"], strict=True)
-    if load_result.unexpected_keys or load_result.missing_keys:
+    state = dict(ckpt["model"])
+    if "head_covis.weight" in state and "head_covis_prev.weight" not in state:
+        state["head_covis_prev.weight"] = state["head_covis.weight"]
+        state["head_covis_next.weight"] = state["head_covis.weight"]
+    if "head_covis.bias" in state and "head_covis_prev.bias" not in state:
+        state["head_covis_prev.bias"] = state["head_covis.bias"]
+        state["head_covis_next.bias"] = state["head_covis.bias"]
+    load_result = model.load_state_dict(state, strict=False)
+    if load_result.unexpected_keys:
         raise RuntimeError(
             "Confidence checkpoint/model mismatch: "
-            f"missing={load_result.missing_keys[:8]}, "
             f"unexpected={load_result.unexpected_keys[:8]}"
         )
     model.eval()
@@ -402,11 +408,12 @@ def _load_pose_model(device: torch.device, ckpt_path: Path) -> MambaRGBDPose:
     ckpt = load_pose_checkpoint(ckpt_path, require_optimizer=False)
     cfg = resolve_pose_model_config(ckpt)
     model = MambaRGBDPose(cfg).to(device)
-    load_result = model.load_state_dict(ckpt["model"], strict=True)
-    if load_result.unexpected_keys or load_result.missing_keys:
+    load_result = model.load_state_dict(ckpt["model"], strict=False)
+    missing = [k for k in load_result.missing_keys if not k.startswith("q_head.")]
+    if load_result.unexpected_keys or missing:
         raise RuntimeError(
             "Pose checkpoint/model mismatch: "
-            f"missing={load_result.missing_keys[:8]}, "
+            f"missing={missing[:8]}, "
             f"unexpected={load_result.unexpected_keys[:8]}"
         )
     model.eval()
@@ -764,18 +771,28 @@ def main() -> None:
             )
 
             c_depth = conf["c_depth"]
-            c_covis = conf["c_covis"]
+            c_covis_prev = conf.get("c_covis_prev", conf["c_covis"])
+            c_covis_next = conf.get("c_covis_next", conf["c_covis"])
             b_covis = conf.get("b_covis")
             if b_covis is None:
                 raise ValueError("b_covis is required to compute c_covis_sharp.")
-            c_covis_sharp = compute_c_covis_sharp(c_covis, b_covis, beta=args.covis_sharp_beta)
+            _, _, c_covis_sharp = compute_c_covis_sharp_bidirectional(
+                c_covis_prev,
+                c_covis_next,
+                b_covis,
+                beta=args.covis_sharp_beta,
+            )
             e_u = conf["e_u"]
-            pose_rel = pose_model(
+            pose_out = pose_model(
                 prev.rgb_float.unsqueeze(0),
                 prev.invdepth.unsqueeze(0).unsqueeze(0),
                 curr.rgb_float.unsqueeze(0),
                 curr.invdepth.unsqueeze(0).unsqueeze(0),
             )
+            if isinstance(pose_out, tuple):
+                pose_rel, _q_pose = pose_out
+            else:
+                pose_rel = pose_out
 
             rho = curr.invdepth
             if prev_rho is None:

@@ -16,7 +16,7 @@ from confidence.manifest_schema import load_manifest_sequences
 from confidence.network.confidence_net import ConfidenceNet, ConfidenceNetConfig
 from confidence.utils.conf_calibration import apply_calibration
 from confidence.utils.conf_features import build_confidence_feature_stack
-from confidence.utils.runtime_gating import compute_c_covis_sharp
+from confidence.utils.runtime_gating import compute_c_covis_sharp_bidirectional
 from PIL import Image
 from pose_ssm.checkpoint_io import load_pose_checkpoint, resolve_pose_model_config
 from pose_ssm.geometry import pose_vec_to_matrix_np
@@ -170,14 +170,23 @@ def _save_outputs(
 ) -> None:
     paths = {
         "c_depth": out_dir / f"{prefix}_c_depth_{frame_idx:06d}.npy",
+        "c_covis_prev": out_dir / f"{prefix}_c_covis_prev_{frame_idx:06d}.npy",
+        "c_covis_next": out_dir / f"{prefix}_c_covis_next_{frame_idx:06d}.npy",
+        "c_covis_bi": out_dir / f"{prefix}_c_covis_bi_{frame_idx:06d}.npy",
+        # Legacy compatibility aliases.
         "c_covis": out_dir / f"{prefix}_c_covis_{frame_idx:06d}.npy",
         "b_covis": out_dir / f"{prefix}_b_covis_{frame_idx:06d}.npy",
+        "c_covis_sharp_prev": out_dir / f"{prefix}_c_covis_sharp_prev_{frame_idx:06d}.npy",
+        "c_covis_sharp_next": out_dir / f"{prefix}_c_covis_sharp_next_{frame_idx:06d}.npy",
+        "c_covis_sharp_bi": out_dir / f"{prefix}_c_covis_sharp_bi_{frame_idx:06d}.npy",
+        # Legacy compatibility alias.
         "c_covis_sharp": out_dir / f"{prefix}_c_covis_sharp_{frame_idx:06d}.npy",
         "e_u": out_dir / f"{prefix}_e_u_{frame_idx:06d}.npy",
     }
     if include_pose_artifacts:
         paths["pose_rel"] = out_dir / f"{prefix}_pose_rel_{frame_idx:06d}.npy"
         paths["r_warp_hat"] = out_dir / f"{prefix}_r_warp_hat_{frame_idx:06d}.npy"
+        paths["q_pose"] = out_dir / f"{prefix}_q_pose_{frame_idx:06d}.npy"
     for key, path in paths.items():
         value = outputs[key].float().detach().cpu().numpy().astype(np.float32)
         np.save(path, value)
@@ -290,23 +299,54 @@ def _process_sequence(
             with autocast_ctx:
                 out = model(feats)
                 pose_rel = None
+                q_pose = None
                 if pose_model is not None:
-                    pose_rel = pose_model(rgb_prev, inv_prev, rgb_curr, inv_curr)
+                    pose_out = pose_model(rgb_prev, inv_prev, rgb_curr, inv_curr)
+                    if isinstance(pose_out, tuple):
+                        pose_rel, q_pose = pose_out
+                    else:
+                        pose_rel = pose_out
+                        q_pose = torch.ones(
+                            (pose_rel.shape[0],),
+                            dtype=pose_rel.dtype,
+                            device=pose_rel.device,
+                        )
         out = apply_calibration(out, calib)
         for b, frame_idx in enumerate(pending_ids):
-            c_covis = out["c_covis"][b, 0]
+            c_covis_prev = out["c_covis_prev"][b, 0]
+            c_covis_next = out["c_covis_next"][b, 0]
+            c_covis_bi = out.get("c_covis_bi", None)
+            if c_covis_bi is None:
+                c_covis_bi = torch.maximum(c_covis_prev, c_covis_next)
+            else:
+                c_covis_bi = c_covis_bi[b, 0]
             b_covis = out["b_covis"][b, 0]
-            c_covis_sharp = compute_c_covis_sharp(c_covis, b_covis, beta=args.covis_sharp_beta)
+            c_covis_sharp_prev, c_covis_sharp_next, c_covis_sharp_bi = (
+                compute_c_covis_sharp_bidirectional(
+                    c_covis_prev,
+                    c_covis_next,
+                    b_covis,
+                    beta=args.covis_sharp_beta,
+                )
+            )
             outputs = {
                 "c_depth": out["c_depth"][b, 0],
-                "c_covis": c_covis,
+                "c_covis_prev": c_covis_prev,
+                "c_covis_next": c_covis_next,
+                "c_covis_bi": c_covis_bi,
+                "c_covis": c_covis_bi,
                 "b_covis": b_covis,
-                "c_covis_sharp": c_covis_sharp,
+                "c_covis_sharp_prev": c_covis_sharp_prev,
+                "c_covis_sharp_next": c_covis_sharp_next,
+                "c_covis_sharp_bi": c_covis_sharp_bi,
+                "c_covis_sharp": c_covis_sharp_bi,
                 "e_u": out["e_u"][b, 0],
             }
             if args.emit_pose_artifacts:
                 if pose_rel is None:
                     raise RuntimeError("emit_pose_artifacts=True requires a loaded pose model.")
+                if q_pose is None:
+                    raise RuntimeError("emit_pose_artifacts=True requires q_pose from pose model.")
                 pose_vec = pose_rel[b].detach().float().cpu().numpy().astype(np.float32)
                 if frame_idx == 0:
                     r_warp_hat = np.zeros_like(
@@ -331,6 +371,8 @@ def _process_sequence(
                     r_warp_hat = np.where(warp_mask > 0, r_warp_hat, 0.0).astype(np.float32)
                 outputs["pose_rel"] = torch.from_numpy(pose_vec)
                 outputs["r_warp_hat"] = torch.from_numpy(r_warp_hat)
+                q_val = q_pose[b]
+                outputs["q_pose"] = torch.full_like(out["c_depth"][b, 0], float(q_val.item()))
             _save_outputs(
                 out_dir,
                 spec.prefix,
@@ -478,11 +520,18 @@ def main() -> None:
     else:
         conf_cfg = ConfidenceNetConfig()
     model = ConfidenceNet(conf_cfg).to(device)
-    load_result = model.load_state_dict(ckpt["model"], strict=True)
-    if load_result.missing_keys or load_result.unexpected_keys:
+    state = dict(ckpt["model"])
+    # Backward-compatible conversion from legacy single covis head.
+    if "head_covis.weight" in state and "head_covis_prev.weight" not in state:
+        state["head_covis_prev.weight"] = state["head_covis.weight"]
+        state["head_covis_next.weight"] = state["head_covis.weight"]
+    if "head_covis.bias" in state and "head_covis_prev.bias" not in state:
+        state["head_covis_prev.bias"] = state["head_covis.bias"]
+        state["head_covis_next.bias"] = state["head_covis.bias"]
+    load_result = model.load_state_dict(state, strict=False)
+    if load_result.unexpected_keys:
         raise RuntimeError(
             "Confidence checkpoint/model mismatch: "
-            f"missing={load_result.missing_keys[:8]}, "
             f"unexpected={load_result.unexpected_keys[:8]}"
         )
     model.eval()
@@ -492,11 +541,12 @@ def main() -> None:
         pose_ckpt = load_pose_checkpoint(args.pose_ckpt, require_optimizer=False)
         pose_cfg = resolve_pose_model_config(pose_ckpt)
         pose_model = MambaRGBDPose(pose_cfg).to(device)
-        load_result = pose_model.load_state_dict(pose_ckpt["model"], strict=True)
-        if load_result.missing_keys or load_result.unexpected_keys:
+        load_result = pose_model.load_state_dict(pose_ckpt["model"], strict=False)
+        missing = [k for k in load_result.missing_keys if not k.startswith("q_head.")]
+        if missing or load_result.unexpected_keys:
             raise RuntimeError(
                 "Pose checkpoint/model mismatch: "
-                f"missing={load_result.missing_keys[:8]}, "
+                f"missing={missing[:8]}, "
                 f"unexpected={load_result.unexpected_keys[:8]}"
             )
         pose_model.eval()

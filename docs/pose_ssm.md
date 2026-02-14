@@ -1,4 +1,4 @@
-# pose_ssm_todo.md — MambaPose (RGB-D Visual Odometry for Geometry Grounding)
+# pose_ssm.md — MambaPose (RGB-D Visual Odometry for Geometry Grounding)
 
 A lightweight, stateful RGB-D pose estimator that predicts relative camera motion and provides
 geometry-grounded temporal disagreement to the depth refinement pipeline.

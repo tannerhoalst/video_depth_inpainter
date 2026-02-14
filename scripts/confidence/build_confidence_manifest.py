@@ -93,8 +93,6 @@ def _sequence_entry(
             return None
         if not mcovis_dir.exists():
             return None
-        if not sigma_rho.exists():
-            return None
         if not u_scale.exists():
             return None
         if not poses.exists():
@@ -105,13 +103,17 @@ def _sequence_entry(
             (invdepth_dir, "mono_invdepth_*.npy"),
             (mgt_dir, "mono_m_gt_*.npy"),
             (labels_dir, "mono_c_depth_*.npy"),
-            (labels_dir, "mono_c_covis_*.npy"),
             (labels_dir, "mono_covis_boundary_*.npy"),
             (labels_dir, "mono_covis_dist_*.npy"),
             (labels_dir, "mono_e_u_*.npy"),
             (labels_dir, "mono_r_warp_teacher_*.npy"),
             (mcovis_dir, "mono_m_covis_prev_*.npy"),
         ]
+        has_covis = any(labels_dir.glob("mono_c_covis_bi_*.npy")) or any(
+            labels_dir.glob("mono_c_covis_*.npy")
+        )
+        if not has_covis:
+            return None
         for base_dir, pattern in required_patterns:
             if not any(base_dir.glob(pattern)):
                 return None
@@ -126,7 +128,7 @@ def _sequence_entry(
         except ValueError as exc:
             raise SystemExit(f"Invalid baseline in {baseline_path}: {raw[0]!r}") from exc
 
-    return {
+    entry = {
         "dataset": "tartanairv2",
         "name": seq_dir.name,
         "rgb_dir": str(rgb_dir),
@@ -139,10 +141,12 @@ def _sequence_entry(
         "intrinsics_npy": str(intr),
         "poses_npy": str(poses),
         "baseline": baseline,
-        "sigma_rho": str(sigma_rho),
         "u_scale": str(u_scale),
         "prefix": "mono",
     }
+    if sigma_rho.exists():
+        entry["sigma_rho"] = str(sigma_rho)
+    return entry
 
 
 def _load_splits(split_json: Optional[Path], split_dir: Optional[Path]) -> Dict[str, List[str]]:

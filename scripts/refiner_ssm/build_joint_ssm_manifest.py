@@ -160,9 +160,9 @@ def _tartanair_entries(root: Path) -> Tuple[List[Dict[str, Any]], Dict[str, List
                 ("depthpro/invdepth/", depthpro_dir / "invdepth", "mono_invdepth_{idx:06d}.npy"),
                 ("depthpro/m_gt/", depthpro_m_gt_dir, "mono_m_gt_{idx:06d}.npy"),
                 ("confidence/pred/", confidence_pred_dir, "mono_c_depth_{idx:06d}.npy"),
-                ("confidence/pred/", confidence_pred_dir, "mono_c_covis_{idx:06d}.npy"),
+                ("confidence/pred/", confidence_pred_dir, "mono_c_covis_bi_{idx:06d}.npy"),
                 ("confidence/pred/", confidence_pred_dir, "mono_b_covis_{idx:06d}.npy"),
-                ("confidence/pred/", confidence_pred_dir, "mono_c_covis_sharp_{idx:06d}.npy"),
+                ("confidence/pred/", confidence_pred_dir, "mono_c_covis_sharp_bi_{idx:06d}.npy"),
                 ("confidence/pred/", confidence_pred_dir, "mono_e_u_{idx:06d}.npy"),
                 (
                     "geometry/masks/",

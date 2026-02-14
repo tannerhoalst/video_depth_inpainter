@@ -109,6 +109,7 @@ _TIME_MAJOR_KEYS = {
     "r_warp_raw_low",
     "r_warp_feat",
     "r_warp_feat_low",
+    "q_pose",
     "pose_rel",
     "rgb",
     "depth_gt",
@@ -258,6 +259,7 @@ def _move_inputs_to_device(inputs: SSMInputs, device: torch.device) -> SSMInputs
         r_warp_feat_low=_move_optional(inputs.r_warp_feat_low),
         r_warp_raw=_move_optional(inputs.r_warp_raw),
         r_warp_raw_low=_move_optional(inputs.r_warp_raw_low),
+        q_pose=_move_optional(inputs.q_pose),
         pose_rel=_move_optional(inputs.pose_rel),
         u_scale=_move_optional(inputs.u_scale),
     )
@@ -382,6 +384,7 @@ def _load_chunk(
     err_u = []
     r_warp_hat = []
     pose_rel = []
+    q_pose = []
     rgb = []
     depth_gt = []
     m_gt = []
@@ -402,6 +405,7 @@ def _load_chunk(
             err_u_i,
             r_warp_hat_i,
             pose_rel_i,
+            q_pose_i,
         ) = dataset._load_confidence_bundle(frame_idx)
         conf_depth.append(conf_depth_i)
         conf_covis_sharp.append(conf_covis_sharp_i)
@@ -409,6 +413,7 @@ def _load_chunk(
         err_u.append(err_u_i)
         r_warp_hat.append(r_warp_hat_i)
         pose_rel.append(pose_rel_i)
+        q_pose.append(q_pose_i)
 
         if dataset.cfg.include_rgb:
             rgb.append(dataset._load_rgb(frame_idx))
@@ -474,6 +479,10 @@ def _load_chunk(
         if any(v is None for v in pose_rel):
             raise FileNotFoundError("Incomplete pose_rel coverage for eval chunk.")
         sample["pose_rel"] = torch.stack([cast(torch.Tensor, v) for v in pose_rel], dim=0)
+    if any(v is not None for v in q_pose):
+        if any(v is None for v in q_pose):
+            raise FileNotFoundError("Incomplete q_pose coverage for eval chunk.")
+        sample["q_pose"] = torch.stack([cast(torch.Tensor, v) for v in q_pose], dim=0)
     if dataset.u_scale is not None:
         sample["u_scale"] = torch.tensor(dataset.u_scale, dtype=torch.float32)
 

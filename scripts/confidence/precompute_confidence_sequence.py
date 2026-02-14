@@ -271,6 +271,8 @@ def precompute_sequence(
             mgt_dir=depthpro_dir / "m_gt",
             mcovis_dir=mcovis_dir,
             mprev_dir=geometry_out / "maps",
+            mnext_dir=geometry_out / "maps",
+            poses=poses,
             out_dir=labels_out,
             prefix=cfg.prefix,
             baseline=baseline,

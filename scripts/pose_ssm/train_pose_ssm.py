@@ -200,8 +200,12 @@ def _run_epoch(
                     batch["rgb_curr"],
                     batch["invdepth_curr"].unsqueeze(1),
                 )
+                if isinstance(pred, tuple):
+                    pred_pose = pred[0]
+                else:
+                    pred_pose = pred
                 losses = compute_pose_losses(
-                    pred_pose_rel=pred,
+                    pred_pose_rel=pred_pose,
                     target_pose_rel=batch["pose_prev_to_curr"],
                     rho_prev=batch["invdepth_prev"].unsqueeze(1),
                     rho_curr=batch["invdepth_curr"].unsqueeze(1),
@@ -268,11 +272,12 @@ def main() -> None:
     start_epoch = 0
     if args.resume is not None and Path(args.resume).exists():
         ckpt = load_pose_checkpoint(Path(args.resume), require_optimizer=True)
-        load_result = model.load_state_dict(ckpt["model"], strict=True)
-        if load_result.missing_keys or load_result.unexpected_keys:
+        load_result = model.load_state_dict(ckpt["model"], strict=False)
+        missing = [k for k in load_result.missing_keys if not k.startswith("q_head.")]
+        if missing or load_result.unexpected_keys:
             raise RuntimeError(
                 "Resume checkpoint/model mismatch: "
-                f"missing={load_result.missing_keys[:8]}, "
+                f"missing={missing[:8]}, "
                 f"unexpected={load_result.unexpected_keys[:8]}"
             )
         optimizer.load_state_dict(ckpt["optimizer"])

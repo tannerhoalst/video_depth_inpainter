@@ -43,11 +43,12 @@ def _load_model(path: Path, device: torch.device) -> MambaRGBDPose:
     cfg = resolve_pose_model_config(ckpt)
 
     model = MambaRGBDPose(cfg).to(device)
-    load_result = model.load_state_dict(ckpt["model"], strict=True)
-    if load_result.missing_keys or load_result.unexpected_keys:
+    load_result = model.load_state_dict(ckpt["model"], strict=False)
+    missing = [k for k in load_result.missing_keys if not k.startswith("q_head.")]
+    if missing or load_result.unexpected_keys:
         raise RuntimeError(
             "Pose checkpoint/model mismatch: "
-            f"missing={load_result.missing_keys[:8]}, "
+            f"missing={missing[:8]}, "
             f"unexpected={load_result.unexpected_keys[:8]}"
         )
     model.eval()
@@ -108,7 +109,8 @@ def main() -> None:
                     curr_rgb.unsqueeze(0),
                     curr_inv.unsqueeze(0).unsqueeze(0),
                 )
-            preds.append(pose_rel[0].detach().cpu().numpy().astype(np.float32))
+            pose_rel_t = pose_rel[0] if isinstance(pose_rel, tuple) else pose_rel
+            preds.append(pose_rel_t[0].detach().cpu().numpy().astype(np.float32))
             prev_rgb, prev_inv = curr_rgb, curr_inv
 
         pose_seq = np.stack(preds, axis=0) if preds else np.zeros((0, 6), dtype=np.float32)

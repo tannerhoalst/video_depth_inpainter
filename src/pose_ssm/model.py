@@ -64,6 +64,7 @@ class MambaRGBDPose(nn.Module):
             expand=cfg.expand,
         )
         self.head = nn.Linear(cfg.d_model, 6)
+        self.q_head = nn.Linear(cfg.d_model, 1)
 
     @staticmethod
     def _ensure_chw_depth(x: torch.Tensor) -> torch.Tensor:
@@ -98,7 +99,7 @@ class MambaRGBDPose(nn.Module):
         invdepth_prev: torch.Tensor,
         rgb_curr: torch.Tensor,
         invdepth_curr: torch.Tensor,
-    ) -> torch.Tensor:
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         if rgb_prev.device.type != "cuda":
             raise RuntimeError(
                 "MambaRGBDPose requires CUDA execution; got "
@@ -146,7 +147,10 @@ class MambaRGBDPose(nn.Module):
         feat = self.encoder(x).flatten(1)  # (B, d_model)
         seq = feat.unsqueeze(1)  # (B, 1, d_model)
         seq_out = self.pose_mamba(seq)
-        return self.head(seq_out[:, -1, :])  # (B, 6)
+        final = seq_out[:, -1, :]
+        pose_rel = self.head(final)  # (B, 6)
+        q_pose = torch.sigmoid(self.q_head(final)).squeeze(-1)  # (B,)
+        return pose_rel, q_pose
 
 
 __all__ = ["MambaRGBDPose", "MambaRGBDPoseConfig"]

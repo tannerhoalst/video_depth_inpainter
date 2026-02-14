@@ -56,6 +56,7 @@ def build_inputs_from_batch(batch: Dict[str, Tensor]) -> SSMInputs:
         r_warp_feat_low=batch.get("r_warp_feat_low"),
         r_warp_raw=batch.get("r_warp_raw"),
         r_warp_raw_low=batch.get("r_warp_raw_low"),
+        q_pose=batch.get("q_pose"),
         pose_rel=batch.get("pose_rel"),
         u_scale=batch.get("u_scale"),
     )

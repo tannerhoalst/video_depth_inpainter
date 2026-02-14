@@ -406,11 +406,12 @@ def _load_stage2b_pose_model(
     ckpt = load_pose_checkpoint(ckpt_path, require_optimizer=False)
     pose_cfg = resolve_pose_model_config(ckpt)
     pose_model = MambaRGBDPose(pose_cfg).to(device)
-    load_result = pose_model.load_state_dict(ckpt["model"], strict=True)
-    if load_result.missing_keys or load_result.unexpected_keys:
+    load_result = pose_model.load_state_dict(ckpt["model"], strict=False)
+    missing = [k for k in load_result.missing_keys if not k.startswith("q_head.")]
+    if missing or load_result.unexpected_keys:
         raise RuntimeError(
             "Stage2b pose checkpoint/model mismatch: "
-            f"missing={load_result.missing_keys[:8]}, "
+            f"missing={missing[:8]}, "
             f"unexpected={load_result.unexpected_keys[:8]}"
         )
     pose_model.eval()
@@ -447,12 +448,16 @@ def _infer_stage2b_pose_branch(
         return pose_rel, r_warp_hat
     with torch.inference_mode():
         for t in range(1, time):
-            pose_step = pose_model(
+            pose_step_out = pose_model(
                 rgb[:, t - 1],
                 rho_pro[:, t - 1].unsqueeze(1),
                 rgb[:, t],
                 rho_pro[:, t].unsqueeze(1),
             )
+            if isinstance(pose_step_out, tuple):
+                pose_step, _q_pose_step = pose_step_out
+            else:
+                pose_step = pose_step_out
             r_step, _ = compute_r_warp_hat(
                 rho_prev=rho_pro[:, t - 1].unsqueeze(1),
                 rho_curr=rho_pro[:, t].unsqueeze(1),
@@ -1698,10 +1703,19 @@ def _apply_boundary_temporal_losses(
     if loss_cfg.lambda_flicker > 0:
         m_prev = batch.get("M_prev")
         r_warp_raw_low = _as_bt_hw(batch.get("r_warp_raw_low"), name="r_warp_raw_low")
+        poses = batch.get("poses")
+        K = batch.get("K")
         if m_prev is None or r_warp_raw_low is None:
             raise ValueError("Boundary L_flicker_mc requires M_prev and r_warp_raw_low.")
         if m_prev.dim() != 5 or m_prev.shape[2] != 3:
             raise ValueError(f"M_prev must be shaped (B,T,3,H,W), got {tuple(m_prev.shape)}.")
+        poses_pair = None
+        K_pair = None
+        if poses is not None and K is not None and "pose_last" in prev_ctx:
+            poses_pair = _pair_from_prev_curr(prev_ctx["pose_last"], poses[:, 0])
+            K_pair = K
+            if K_pair.dim() == 2:
+                K_pair = K_pair.unsqueeze(0).expand(rho_pair.shape[0], -1, -1)
         b_covis = _as_bt_hw(batch.get("b_covis"), name="b_covis")
         err_u = _as_bt_hw(batch.get("err_u"), name="err_u")
         f_flicker = _as_bt_hw(batch.get("f_flicker"), name="f_flicker")
@@ -1710,6 +1724,8 @@ def _apply_boundary_temporal_losses(
             rho_final=rho_pair,
             m_prev=_pair_from_prev_curr(torch.zeros_like(m_prev[:, 0]), m_prev[:, 0]),
             m_next=None,
+            poses=poses_pair,
+            K=K_pair,
             f_flicker=_pair_with_dummy_prev(f_flicker[:, 0]) if f_flicker is not None else None,
             r_warp_raw_low=_pair_with_dummy_prev(r_warp_raw_low[:, 0]),
             c_final=None,
@@ -1729,18 +1745,29 @@ def _apply_boundary_temporal_losses(
         m_prev = batch.get("M_prev")
         r_warp_raw_low = _as_bt_hw(batch.get("r_warp_raw_low"), name="r_warp_raw_low")
         rgb = batch.get("rgb")
+        poses = batch.get("poses")
+        K = batch.get("K")
         if m_prev is None or r_warp_raw_low is None or rgb is None:
             raise ValueError("Boundary L_edge_static requires M_prev, r_warp_raw_low, and rgb.")
         if m_prev.dim() != 5 or m_prev.shape[2] != 3:
             raise ValueError(f"M_prev must be shaped (B,T,3,H,W), got {tuple(m_prev.shape)}.")
         if rgb.dim() != 5 or rgb.shape[2] != 3:
             raise ValueError(f"rgb must be shaped (B,T,3,H,W), got {tuple(rgb.shape)}.")
+        poses_pair = None
+        K_pair = None
+        if poses is not None and K is not None and "pose_last" in prev_ctx:
+            poses_pair = _pair_from_prev_curr(prev_ctx["pose_last"], poses[:, 0])
+            K_pair = K
+            if K_pair.dim() == 2:
+                K_pair = K_pair.unsqueeze(0).expand(rho_pair.shape[0], -1, -1)
         b_covis = _as_bt_hw(batch.get("b_covis"), name="b_covis")
         m_dyn = _as_bt_hw(batch.get("m_dyn"), name="m_dyn")
         edge_boundary = loss_edge_static(
             rho_final=rho_pair,
             rgb=_pair_from_prev_curr(prev_ctx["rgb_last"], rgb[:, 0]),
             m_prev=_pair_from_prev_curr(torch.zeros_like(m_prev[:, 0]), m_prev[:, 0]),
+            poses=poses_pair,
+            K=K_pair,
             b_covis=_pair_with_dummy_prev(b_covis[:, 0]) if b_covis is not None else None,
             r_warp_raw_low=_pair_with_dummy_prev(r_warp_raw_low[:, 0]),
             c_final=None,

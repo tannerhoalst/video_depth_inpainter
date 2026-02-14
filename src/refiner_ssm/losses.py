@@ -311,6 +311,81 @@ def _sample_next_map(value_next: Tensor, m_next: Tensor) -> Tuple[Tensor, Tensor
     return warped, vflag_next
 
 
+def _prepare_intrinsics_batch(K: Tensor, batch_size: int) -> Tensor:
+    if K.dim() == 2:
+        K = K.unsqueeze(0)
+    if K.dim() != 3 or K.shape[1:] != (3, 3):
+        raise ValueError(f"K must be shaped (B,3,3), got {tuple(K.shape)}.")
+    if K.shape[0] == 1 and batch_size > 1:
+        K = K.expand(batch_size, -1, -1)
+    if K.shape[0] != batch_size:
+        raise ValueError(f"K batch mismatch: expected {batch_size}, got {K.shape[0]}.")
+    return K
+
+
+def _warp_neighbors_to_target(
+    rho_final: Tensor,
+    poses: Tensor,
+    K: Tensor,
+    *,
+    occlusion_tol: float,
+    min_depth: float,
+) -> Tuple[Tensor, Tensor, Tensor, Tensor]:
+    """Warp t-1 and t+1 inverse depth maps into frame-t coordinates."""
+    bsz, time, height, width = rho_final.shape
+    if poses.dim() != 4 or poses.shape[1] != time or poses.shape[2:] != (4, 4):
+        raise ValueError(
+            "poses must be shaped (B,T,4,4) and aligned to rho_final; "
+            f"got poses={tuple(poses.shape)} vs rho_final={tuple(rho_final.shape)}."
+        )
+    K = _prepare_intrinsics_batch(K, bsz).to(device=rho_final.device, dtype=rho_final.dtype)
+
+    rho_prev_to_t = torch.zeros_like(rho_final)
+    valid_prev_to_t = torch.zeros_like(rho_final)
+    rho_next_to_t = torch.zeros_like(rho_final)
+    valid_next_to_t = torch.zeros_like(rho_final)
+
+    for t in range(1, time):
+        rho_prev = rho_final[:, t - 1 : t]
+        depth_prev = torch.where(
+            rho_prev > 0,
+            1.0 / torch.clamp(rho_prev, min=1e-8),
+            torch.zeros_like(rho_prev),
+        )
+        T_prev_to_t = relative_transform(poses[:, t - 1], poses[:, t])
+        warp_prev, mask_prev = forward_warp(
+            rho_prev,
+            depth_prev,
+            T_prev_to_t,
+            K,
+            occlusion_tol=occlusion_tol,
+            min_depth=min_depth,
+        )
+        rho_prev_to_t[:, t] = warp_prev[:, 0]
+        valid_prev_to_t[:, t] = mask_prev[:, 0]
+
+    for t in range(0, time - 1):
+        rho_next = rho_final[:, t + 1 : t + 2]
+        depth_next = torch.where(
+            rho_next > 0,
+            1.0 / torch.clamp(rho_next, min=1e-8),
+            torch.zeros_like(rho_next),
+        )
+        T_next_to_t = relative_transform(poses[:, t + 1], poses[:, t])
+        warp_next, mask_next = forward_warp(
+            rho_next,
+            depth_next,
+            T_next_to_t,
+            K,
+            occlusion_tol=occlusion_tol,
+            min_depth=min_depth,
+        )
+        rho_next_to_t[:, t] = warp_next[:, 0]
+        valid_next_to_t[:, t] = mask_next[:, 0]
+
+    return rho_prev_to_t, valid_prev_to_t, rho_next_to_t, valid_next_to_t
+
+
 def _ssim_map(x: Tensor, y: Tensor, window: int) -> Tensor:
     if x.dim() == 3:
         x = x.unsqueeze(1)
@@ -500,6 +575,8 @@ def loss_edge_static(
     rho_final: Tensor,
     rgb: Tensor,
     m_prev: Tensor,
+    poses: Optional[Tensor],
+    K: Optional[Tensor],
     b_covis: Optional[Tensor],
     r_warp_raw_low: Optional[Tensor],
     c_final: Optional[Tensor],
@@ -512,12 +589,6 @@ def loss_edge_static(
     g_y = _grad_mag(_luma_from_rgb(rgb))
     g_rho = _grad_mag(rho_final)
     m_edge = (g_y > cfg.edge_tau).float()
-
-    g_rho_prev = g_rho[:, :-1]
-    g_rho_prev_warp, vflag = _sample_prev_map(g_rho_prev, m_prev)
-    g_rho_curr = g_rho[:, 1:]
-
-    weight = vflag * m_edge[:, 1:]
     spatial_size = (int(g_rho.shape[-2]), int(g_rho.shape[-1]))
     if r_warp_raw_low is None:
         raise ValueError("loss_edge_static requires r_warp_raw_low.")
@@ -528,23 +599,51 @@ def loss_edge_static(
         cfg=cfg,
         m_dyn=m_dyn,
     )
-    weight = weight * w_geo[:, 1:] * w_dyn[:, 1:]
+    if poses is not None and K is not None:
+        rho_prev_to_t, valid_prev_to_t, rho_next_to_t, valid_next_to_t = _warp_neighbors_to_target(
+            rho_final,
+            poses,
+            K,
+            occlusion_tol=cfg.occlusion_tol,
+            min_depth=cfg.min_depth,
+        )
+        g_rho_prev_to_t = _grad_mag(rho_prev_to_t)
+        g_rho_next_to_t = _grad_mag(rho_next_to_t)
+        e_prev = (g_rho - g_rho_prev_to_t).abs()
+        e_next = (g_rho - g_rho_next_to_t).abs()
+        inf = torch.full_like(e_prev, float("inf"))
+        e_prev_eff = torch.where(valid_prev_to_t > 0, e_prev, inf)
+        e_next_eff = torch.where(valid_next_to_t > 0, e_next, inf)
+        e_bi = torch.minimum(e_prev_eff, e_next_eff)
+        valid = torch.isfinite(e_bi).to(dtype=rho_final.dtype)
+        diff = torch.where(valid > 0, e_bi, torch.zeros_like(e_bi))
+        weight = valid * m_edge * w_geo * w_dyn
+    else:
+        g_rho_prev = g_rho[:, :-1]
+        g_rho_prev_warp, vflag = _sample_prev_map(g_rho_prev, m_prev)
+        g_rho_curr = g_rho[:, 1:]
+        diff = torch.zeros_like(g_rho)
+        diff[:, 1:] = (g_rho_curr - g_rho_prev_warp).abs()
+        weight = torch.zeros_like(g_rho)
+        weight[:, 1:] = vflag * m_edge[:, 1:] * w_geo[:, 1:] * w_dyn[:, 1:]
+
     if b_covis is not None:
         b_map = _strip_channel(b_covis, name="b_covis")
         if b_map is not None:
-            weight = weight * torch.clamp(1.0 - cfg.beta * b_map[:, 1:], 0.0, 1.0)
+            weight = weight * torch.clamp(1.0 - cfg.beta * b_map, 0.0, 1.0)
     transition_weight = _resolve_transition_weight(transition_valid, spatial_size)
     if transition_weight is not None:
-        weight = weight * transition_weight[:, 1:]
+        weight = weight * transition_weight
 
-    delta = (g_rho_curr - g_rho_prev_warp).abs()
-    return _masked_mean(delta, weight)
+    return _masked_mean(diff, weight)
 
 
 def loss_flicker_mc(
     rho_final: Tensor,
     m_prev: Tensor,
     m_next: Optional[Tensor],
+    poses: Optional[Tensor],
+    K: Optional[Tensor],
     f_flicker: Optional[Tensor],
     r_warp_raw_low: Optional[Tensor],
     c_final: Optional[Tensor],
@@ -557,8 +656,6 @@ def loss_flicker_mc(
 ) -> Tensor:
     if rho_final.shape[1] < 2:
         return rho_final.new_tensor(0.0)
-    rho_prev = rho_final[:, :-1]
-    rho_prev_warp, vflag = _sample_prev_map(rho_prev, m_prev)
     spatial_size = (int(rho_final.shape[-2]), int(rho_final.shape[-1]))
     if r_warp_raw_low is None:
         raise ValueError("loss_flicker_mc requires r_warp_raw_low.")
@@ -583,21 +680,34 @@ def loss_flicker_mc(
         m_dyn=m_dyn,
     )
     inf = torch.full_like(rho_final, float("inf"))
-    e_prev = (rho_final[:, 1:] - rho_prev_warp).abs()
-    e_prev_eff = inf.clone()
-    e_prev_eff[:, 1:] = torch.where(vflag > 0, e_prev, inf[:, 1:])
-    v_prev = torch.zeros_like(rho_final)
-    v_prev[:, 1:] = vflag
-
-    if m_next is not None:
-        rho_next = rho_final[:, 1:]
-        rho_next_warp, vflag_next = _sample_next_map(rho_next, m_next)
-        e_next = (rho_final[:, :-1] - rho_next_warp).abs()
-        e_next_eff = inf.clone()
-        e_next_eff[:, :-1] = torch.where(vflag_next > 0, e_next, inf[:, :-1])
+    if poses is not None and K is not None:
+        rho_prev_to_t, valid_prev_to_t, rho_next_to_t, valid_next_to_t = _warp_neighbors_to_target(
+            rho_final,
+            poses,
+            K,
+            occlusion_tol=cfg.occlusion_tol,
+            min_depth=cfg.min_depth,
+        )
+        e_prev_raw = (rho_final - rho_prev_to_t).abs()
+        e_next_raw = (rho_final - rho_next_to_t).abs()
+        e_prev_eff = torch.where(valid_prev_to_t > 0, e_prev_raw, inf)
+        e_next_eff = torch.where(valid_next_to_t > 0, e_next_raw, inf)
         e_bi = torch.minimum(e_prev_eff, e_next_eff)
     else:
-        e_bi = e_prev_eff
+        rho_prev = rho_final[:, :-1]
+        rho_prev_warp, vflag = _sample_prev_map(rho_prev, m_prev)
+        e_prev = (rho_final[:, 1:] - rho_prev_warp).abs()
+        e_prev_eff = inf.clone()
+        e_prev_eff[:, 1:] = torch.where(vflag > 0, e_prev, inf[:, 1:])
+        if m_next is not None:
+            rho_next = rho_final[:, 1:]
+            rho_next_warp, vflag_next = _sample_next_map(rho_next, m_next)
+            e_next = (rho_final[:, :-1] - rho_next_warp).abs()
+            e_next_eff = inf.clone()
+            e_next_eff[:, :-1] = torch.where(vflag_next > 0, e_next, inf[:, :-1])
+            e_bi = torch.minimum(e_prev_eff, e_next_eff)
+        else:
+            e_bi = e_prev_eff
     valid = torch.isfinite(e_bi).to(dtype=rho_final.dtype)
     weight = valid * w_geo * w_dyn
     if b_covis is not None:
@@ -736,8 +846,8 @@ def compute_supervised_losses(
     else:
         losses["temp"] = rho_final.new_tensor(0.0)
     if cfg.lambda_flicker > 0:
-        if m_prev is None:
-            raise ValueError("L_flicker_mc requires M_prev.")
+        if m_prev is None and (poses is None or K is None):
+            raise ValueError("L_flicker_mc requires poses+K or fallback M_prev.")
         if r_warp_raw_low is None:
             raise ValueError("L_flicker_mc requires r_warp_raw_low.")
         if err_u is None:
@@ -746,10 +856,16 @@ def compute_supervised_losses(
             raise ValueError("L_flicker_mc requires u_scale.")
         if f_flicker is None:
             raise ValueError("L_flicker_mc requires f_flicker.")
+        fallback_m_prev = torch.zeros(
+            (rho_final.shape[0], rho_final.shape[1], 3, 1, 1),
+            device=rho_final.device,
+        )
         losses["flicker_mc"] = loss_flicker_mc(
             rho_final,
-            m_prev,
+            m_prev if m_prev is not None else fallback_m_prev,
             m_next,
+            poses,
+            K,
             f_flicker,
             r_warp_raw_low,
             c_final,
@@ -784,14 +900,20 @@ def compute_supervised_losses(
     else:
         losses["edge_align"] = rho_final.new_tensor(0.0)
     if cfg.lambda_edge_static > 0:
-        if m_prev is None:
-            raise ValueError("L_edge_static requires M_prev.")
+        if m_prev is None and (poses is None or K is None):
+            raise ValueError("L_edge_static requires poses+K or fallback M_prev.")
         if r_warp_raw_low is None:
             raise ValueError("L_edge_static requires r_warp_raw_low.")
+        fallback_m_prev = torch.zeros(
+            (rho_final.shape[0], rho_final.shape[1], 3, 1, 1),
+            device=rho_final.device,
+        )
         losses["edge_static"] = loss_edge_static(
             rho_final,
             rgb,
-            m_prev,
+            m_prev if m_prev is not None else fallback_m_prev,
+            poses,
+            K,
             b_covis,
             r_warp_raw_low,
             c_final,

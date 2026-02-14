@@ -173,6 +173,8 @@ def main() -> None:
                     gt_depth_dir=depth_dir,
                     mcovis_dir=geometry_out / "masks",
                     mprev_dir=geometry_out / "maps",
+                    mnext_dir=geometry_out / "maps",
+                    poses=poses,
                     out_dir=d / "confidence",
                     baseline=baseline,
                     prefix=args.prefix,

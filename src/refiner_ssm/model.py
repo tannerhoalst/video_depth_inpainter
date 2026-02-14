@@ -53,6 +53,7 @@ class SSMInputs:
     r_warp_feat_low: Optional[torch.Tensor] = None
     r_warp_raw: Optional[torch.Tensor] = None
     r_warp_raw_low: Optional[torch.Tensor] = None
+    q_pose: Optional[torch.Tensor] = None
     pose_rel: Optional[torch.Tensor] = None
     u_scale: Optional[torch.Tensor] = None
 
@@ -81,6 +82,7 @@ class SSMInputs:
             r_warp_feat_low=_slice_optional(self.r_warp_feat_low),
             r_warp_raw=_slice_optional(self.r_warp_raw),
             r_warp_raw_low=_slice_optional(self.r_warp_raw_low),
+            q_pose=_slice_optional(self.q_pose),
             pose_rel=_slice_optional(self.pose_rel),
             u_scale=self.u_scale,
         )
@@ -743,6 +745,11 @@ class SSMRefiner(nn.Module):
         )
         err_u = self._ensure_5d(inputs.err_u, name="err_u")
         f_flicker = self._ensure_5d(inputs.f_flicker, name="f_flicker")
+        q_pose = (
+            self._ensure_5d(inputs.q_pose, name="q_pose")
+            if inputs.q_pose is not None
+            else None
+        )
         pose_rel_t: Optional[torch.Tensor] = None
         require_prob_map("conf_depth", conf_depth[:, :, 0])
         require_prob_map("conf_covis_sharp", conf_covis_sharp[:, :, 0])
@@ -781,6 +788,11 @@ class SSMRefiner(nn.Module):
         )
         err_u_low = self._resize_tensor(err_u, (height_low, width_low))
         f_flicker_low = self._resize_tensor(f_flicker, (height_low, width_low))
+        if q_pose is not None:
+            q_pose_low = self._resize_tensor(q_pose, (height_low, width_low))
+        else:
+            q_pose_low = torch.ones_like(f_flicker_low)
+        q_pose_low = torch.clamp(q_pose_low, 0.0, 1.0)
 
         if self.config.err_u_clip > 0:
             err_u_low = torch.clamp(err_u_low, max=self.config.err_u_clip)
@@ -897,14 +909,29 @@ class SSMRefiner(nn.Module):
             g_y_low,
             f_flicker_low,
         ]
+        upgraded_features = [
+            rho_in_low,
+            conf_depth_low,
+            conf_covis_sharp_low,
+            err_u_low,
+            r_warp_low,
+            q_pose_low,
+            m_dyn_low,
+            luma_low,
+            g_y_low,
+            f_flicker_low,
+        ]
         if int(self.config.in_channels) == 8:
             features_cat = legacy_features
         elif int(self.config.in_channels) == 9:
             features_cat = full_features
+        elif int(self.config.in_channels) == 10:
+            features_cat = upgraded_features
         else:
             raise ValueError(
                 "Unsupported in_channels for SSM input pack; "
-                f"expected 8 (legacy) or 9 (default), got {self.config.in_channels}."
+                f"expected 8 (legacy), 9 (legacy+mdyn), or 10 (upgraded), "
+                f"got {self.config.in_channels}."
             )
         x_low = torch.cat(features_cat, dim=2)
         if x_low.shape[2] != int(self.config.in_channels):
@@ -918,6 +945,7 @@ class SSMRefiner(nn.Module):
             "luma_full": luma_full,
             "luma_low": luma_low,
             "f_flicker_low": f_flicker_low,
+            "q_pose_low": q_pose_low,
             "m_dyn_low": m_dyn_low,
             "b_covis_full": b_covis_full,
             "b_covis_low": b_covis_low,

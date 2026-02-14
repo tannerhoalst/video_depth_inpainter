@@ -1,4 +1,4 @@
-"""Precompute PoseSSM artifacts (pose_rel, r_warp_hat) for prepared sequences."""
+"""Precompute PoseSSM artifacts (pose_rel, q_pose, r_warp_hat) for prepared sequences."""
 
 from __future__ import annotations
 
@@ -29,7 +29,9 @@ def _load_invdepth(depthpro_dir: Path, prefix: str, idx: int, device: torch.devi
 
 
 def parse_args() -> argparse.Namespace:
-    p = argparse.ArgumentParser(description="Precompute pose_rel and r_warp_hat with PoseSSM.")
+    p = argparse.ArgumentParser(
+        description="Precompute pose_rel, q_pose and r_warp_hat with PoseSSM."
+    )
     p.add_argument("--manifest", type=Path, required=True)
     p.add_argument("--ckpt", type=Path, required=True)
     p.add_argument("--out-subdir", type=str, default="pred")
@@ -58,12 +60,15 @@ def _load_pose_model(ckpt_path: Path, device: torch.device) -> MambaRGBDPose:
     cfg = resolve_pose_model_config(ckpt)
 
     model = MambaRGBDPose(cfg).to(device)
-    load_result = model.load_state_dict(ckpt["model"], strict=True)
-    if load_result.missing_keys or load_result.unexpected_keys:
+    state = dict(ckpt["model"])
+    load_result = model.load_state_dict(state, strict=False)
+    unexpected = list(load_result.unexpected_keys)
+    missing = [k for k in load_result.missing_keys if not k.startswith("q_head.")]
+    if missing or unexpected:
         raise RuntimeError(
             "Pose checkpoint/model mismatch: "
-            f"missing={load_result.missing_keys[:8]}, "
-            f"unexpected={load_result.unexpected_keys[:8]}"
+            f"missing={missing[:8]}, "
+            f"unexpected={unexpected[:8]}"
         )
     model.eval()
     return model
@@ -75,10 +80,12 @@ def _save_artifacts(
     prefix: str,
     frame_idx: int,
     pose_rel: np.ndarray,
+    q_pose: np.ndarray,
     r_warp_hat: np.ndarray,
 ) -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
     np.save(out_dir / f"{prefix}_pose_rel_{frame_idx:06d}.npy", pose_rel.astype(np.float32))
+    np.save(out_dir / f"{prefix}_q_pose_{frame_idx:06d}.npy", q_pose.astype(np.float32))
     np.save(out_dir / f"{prefix}_r_warp_hat_{frame_idx:06d}.npy", r_warp_hat.astype(np.float32))
 
 
@@ -118,6 +125,7 @@ def _process_sequence(
                 prefix=seq.prefix,
                 frame_idx=idx,
                 pose_rel=np.zeros((6,), dtype=np.float32),
+                q_pose=np.ones((h, w), dtype=np.float32),
                 r_warp_hat=np.zeros((h, w), dtype=np.float32),
             )
         else:
@@ -136,12 +144,14 @@ def _process_sequence(
                 min_depth=min_depth,
             )
             pose_rel = output.pose_rel[0].detach().float().cpu().numpy().astype(np.float32)
+            q_pose_scalar = float(output.q_pose[0].detach().float().cpu().item())
             r_warp_hat = output.r_warp_hat[0].detach().float().cpu().numpy().astype(np.float32)
             _save_artifacts(
                 out_dir,
                 prefix=seq.prefix,
                 frame_idx=idx,
                 pose_rel=pose_rel,
+                q_pose=np.full_like(r_warp_hat, q_pose_scalar, dtype=np.float32),
                 r_warp_hat=r_warp_hat,
             )
 

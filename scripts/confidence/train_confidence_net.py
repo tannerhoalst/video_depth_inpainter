@@ -190,20 +190,26 @@ def forward_loss(
     guide_g = torch.sqrt(guide_gx.pow(2) + guide_gy.pow(2) + 1e-12).unsqueeze(1)  # Bx1xHxW
 
     labels_covis = batch["labels_c_covis"]
+    labels_covis_prev = batch.get("labels_c_covis_prev", labels_covis)
+    labels_covis_next = batch.get("labels_c_covis_next", labels_covis)
     labels_b_covis = batch["labels_b_covis"]
     labels_covis_dist = batch["labels_covis_dist"]
     labels_depth = batch["labels_c_depth"]
+    m_eu = batch.get("labels_m_eu", torch.ones_like(m_gt))
+    mask_depth_eu = m_gt * m_eu
 
     if args.depth_loss == "bce":
-        loss_depth = masked_bce(out["c_depth"], labels_depth, m_gt)
+        loss_depth = masked_bce(out["c_depth"], labels_depth, mask_depth_eu)
     elif args.depth_loss == "huber":
-        loss_depth = masked_huber(out["c_depth"], labels_depth, m_gt, delta=args.depth_huber_delta)
+        loss_depth = masked_huber(
+            out["c_depth"], labels_depth, mask_depth_eu, delta=args.depth_huber_delta
+        )
     else:
-        loss_depth = masked_l1(out["c_depth"], labels_depth, m_gt)
+        loss_depth = masked_l1(out["c_depth"], labels_depth, mask_depth_eu)
 
-    loss_covis = weighted_covis_bce(
-        out["c_covis"],
-        labels_covis,
+    loss_covis_prev = weighted_covis_bce(
+        out["c_covis_prev"],
+        labels_covis_prev,
         m_gt,
         batch["m_covis_prev"],
         labels_covis_dist,
@@ -211,15 +217,27 @@ def forward_loss(
         lambda_bnd=args.lambda_bnd,
         sigma_bnd=args.sigma_bnd,
     )
+    m_covis_next = batch.get("m_covis_next", batch["m_covis_prev"])
+    loss_covis_next = weighted_covis_bce(
+        out["c_covis_next"],
+        labels_covis_next,
+        m_gt,
+        m_covis_next,
+        labels_covis_dist,
+        w_pos=args.w_pos,
+        lambda_bnd=args.lambda_bnd,
+        sigma_bnd=args.sigma_bnd,
+    )
+    loss_covis = 0.5 * (loss_covis_prev + loss_covis_next)
     loss_boundary = masked_bce(out["b_covis"], labels_b_covis, m_gt)
     labels_eu = batch["labels_e_u"]
     pred_eu = out["e_u"]
     target_eu = torch.log(labels_eu + args.eu_log_eps)
-    loss_eu = masked_huber(pred_eu, target_eu, m_gt, delta=1.0)
+    loss_eu = masked_huber(pred_eu, target_eu, mask_depth_eu, delta=1.0)
 
     loss_smooth = edge_aware_smoothness(
         out["c_depth"], guide_g, alpha=args.alpha_smooth
-    ) + edge_aware_smoothness(out["c_covis"], guide_g, alpha=args.alpha_smooth)
+    ) + edge_aware_smoothness(out["c_covis_bi"], guide_g, alpha=args.alpha_smooth)
 
     loss_prior = prior_reg(out["c_depth"], args.p0_depth, m_gt, torch.ones_like(m_gt))
 
@@ -340,11 +358,18 @@ def _load_confidence_state_dict(
     model: ConfidenceNet,
     state_dict: Dict[str, torch.Tensor],
 ) -> None:
-    result = model.load_state_dict(state_dict, strict=True)
-    if result.missing_keys or result.unexpected_keys:
+    patched = dict(state_dict)
+    if "head_covis.weight" in patched and "head_covis_prev.weight" not in patched:
+        patched["head_covis_prev.weight"] = patched["head_covis.weight"]
+        patched["head_covis_next.weight"] = patched["head_covis.weight"]
+    if "head_covis.bias" in patched and "head_covis_prev.bias" not in patched:
+        patched["head_covis_prev.bias"] = patched["head_covis.bias"]
+        patched["head_covis_next.bias"] = patched["head_covis.bias"]
+    result = model.load_state_dict(patched, strict=False)
+    if result.unexpected_keys:
         raise RuntimeError(
             "Confidence checkpoint/model mismatch: "
-            f"missing={result.missing_keys[:8]}, unexpected={result.unexpected_keys[:8]}"
+            f"unexpected={result.unexpected_keys[:8]}"
         )
 
 

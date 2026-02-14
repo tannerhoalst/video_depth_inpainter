@@ -76,7 +76,18 @@ def load_invdepth(depthpro_dir: Path, prefix: str, idx: int) -> np.ndarray:
 
 
 def load_conf(conf_dir: Path, prefix: str, name: str, idx: int) -> np.ndarray:
-    path = conf_dir / f"{prefix}_{name}_{idx:06d}.npy"
+    candidates = [conf_dir / f"{prefix}_{name}_{idx:06d}.npy"]
+    if name == "c_covis":
+        candidates.insert(0, conf_dir / f"{prefix}_c_covis_bi_{idx:06d}.npy")
+    if name == "c_covis_sharp":
+        candidates.insert(0, conf_dir / f"{prefix}_c_covis_sharp_bi_{idx:06d}.npy")
+    path = None
+    for cand in candidates:
+        if cand.exists():
+            path = cand
+            break
+    if path is None:
+        path = candidates[0]
     if not path.exists():
         if name == "c_covis_sharp":
             raise FileNotFoundError(

@@ -13,7 +13,7 @@ from torch.nn import functional as F
 from torch.utils.data import Dataset
 
 from .confidence_contract import require_finite, require_non_negative, require_prob_map
-from .geometry import compute_r_warp, relative_transform, scale_intrinsics
+from .geometry import compute_r_warp, forward_warp, relative_transform, scale_intrinsics
 from .io_common import (
     apply_camera_convention,
     list_rgb_frames,
@@ -277,6 +277,7 @@ class SSMClipDataset(Dataset):
         err_u = []
         r_warp_hat = []
         pose_rel = []
+        q_pose = []
         rgb = []
         depth_gt = []
         m_gt = []
@@ -298,6 +299,7 @@ class SSMClipDataset(Dataset):
                 err_u_i,
                 r_warp_hat_i,
                 pose_rel_i,
+                q_pose_i,
             ) = self._load_confidence_bundle(frame_idx)
             conf_depth.append(conf_depth_i)
             conf_covis_sharp.append(conf_covis_sharp_i)
@@ -305,6 +307,7 @@ class SSMClipDataset(Dataset):
             err_u.append(err_u_i)
             r_warp_hat.append(r_warp_hat_i)
             pose_rel.append(pose_rel_i)
+            q_pose.append(q_pose_i)
 
             if self.cfg.include_rgb:
                 rgb.append(self._load_rgb(frame_idx))
@@ -400,6 +403,19 @@ class SSMClipDataset(Dataset):
                 [cast(torch.Tensor, v) for v in pose_rel],
                 dim=0,
             )
+        if any(v is not None for v in q_pose):
+            if any(v is None for v in q_pose):
+                missing = [ids[i] for i, v in enumerate(q_pose) if v is None]
+                preview = ", ".join(str(i) for i in missing[:8])
+                suffix = " ..." if len(missing) > 8 else ""
+                raise FileNotFoundError(
+                    "Incomplete q_pose coverage in confidence maps; "
+                    f"missing frame indices: {preview}{suffix}"
+                )
+            sample["q_pose"] = torch.stack(
+                [cast(torch.Tensor, v) for v in q_pose],
+                dim=0,
+            )
         if self.u_scale is not None:
             sample["u_scale"] = torch.tensor(self.u_scale, dtype=torch.float32)
 
@@ -484,19 +500,33 @@ class SSMClipDataset(Dataset):
         torch.Tensor,
         Optional[torch.Tensor],
         Optional[torch.Tensor],
+        Optional[torch.Tensor],
     ]:
         c_depth = self._load_conf_array("c_depth", idx, required=True)
-        c_covis = self._load_conf_array("c_covis", idx, required=True)
+        c_covis_prev = self._load_conf_array("c_covis_prev", idx, required=False)
+        c_covis_next = self._load_conf_array("c_covis_next", idx, required=False)
+        c_covis_bi = self._load_conf_array("c_covis_bi", idx, required=False)
+        c_covis = self._load_conf_array("c_covis", idx, required=False)
         b_covis = self._load_conf_array("b_covis", idx, required=True)
+        c_covis_sharp_bi_pre = self._load_conf_array("c_covis_sharp_bi", idx, required=False)
         c_covis_sharp_pre = self._load_conf_array("c_covis_sharp", idx, required=False)
         e_u = self._load_conf_array("e_u", idx, required=True)
         r_warp_hat = self._load_conf_array("r_warp_hat", idx, required=False)
+        q_pose = self._load_conf_array("q_pose", idx, required=False)
         pose_rel = self._load_conf_array("pose_rel", idx, required=False)
-        if c_depth is None or c_covis is None or b_covis is None or e_u is None:
+        if c_depth is None or b_covis is None or e_u is None:
             raise FileNotFoundError(f"Missing required confidence maps for frame {idx}.")
+        if c_covis_bi is None:
+            if c_covis_prev is not None and c_covis_next is not None:
+                c_covis_bi = np.maximum(c_covis_prev, c_covis_next).astype(np.float32, copy=False)
+            else:
+                c_covis_bi = c_covis
+        if c_covis_bi is None:
+            expected = self.conf_dir / f"{self.cfg.confidence_prefix}_c_covis_{idx:06d}.npy"
+            raise FileNotFoundError(f"Missing confidence map: {expected}")
 
         c_depth_t = _to_tensor(c_depth).float()
-        c_covis_t = _to_tensor(c_covis).float()
+        c_covis_t = _to_tensor(c_covis_bi).float()
         b_covis_t = _to_tensor(b_covis).float()
         e_u_t = _to_tensor(e_u).float()
         if c_depth_t.shape != c_covis_t.shape or c_depth_t.shape != b_covis_t.shape:
@@ -537,21 +567,43 @@ class SSMClipDataset(Dataset):
                     f"pose_rel must have 6 values, got shape {tuple(pose_rel.shape)}."
                 )
             pose_rel_t = torch.from_numpy(pose_flat)
+        q_pose_t: Optional[torch.Tensor] = None
+        if q_pose is not None:
+            q_pose_t = _to_tensor(q_pose).float()
+            if q_pose_t.shape != c_depth_t.shape:
+                raise ValueError(
+                    "Confidence map shape mismatch: "
+                    f"c_depth={tuple(c_depth_t.shape)} vs q_pose={tuple(q_pose_t.shape)}."
+                )
+            require_prob_map("q_pose", q_pose_t)
 
         # Strict `pred` contract: consume precomputed c_covis_sharp directly to avoid
         # train/eval/runtime beta drift.
         if self._is_pred_conf_subdir:
-            if c_covis_sharp_pre is None:
+            sharp_src = (
+                c_covis_sharp_bi_pre
+                if c_covis_sharp_bi_pre is not None
+                else c_covis_sharp_pre
+            )
+            if sharp_src is None:
                 expected = (
-                    self.conf_dir / f"{self.cfg.confidence_prefix}_c_covis_sharp_{idx:06d}.npy"
+                    self.conf_dir
+                    / f"{self.cfg.confidence_prefix}_c_covis_sharp_{idx:06d}.npy"
                 )
                 raise FileNotFoundError(
                     "Missing confidence map required by strict SSM pred schema: "
                     f"{expected}"
                 )
-            c_covis_sharp_t = _to_tensor(c_covis_sharp_pre).float()
-        elif self.cfg.prefer_precomputed_covis_sharp and c_covis_sharp_pre is not None:
-            c_covis_sharp_t = _to_tensor(c_covis_sharp_pre).float()
+            c_covis_sharp_t = _to_tensor(cast(np.ndarray, sharp_src)).float()
+        elif self.cfg.prefer_precomputed_covis_sharp and (
+            c_covis_sharp_bi_pre is not None or c_covis_sharp_pre is not None
+        ):
+            sharp_src = (
+                c_covis_sharp_bi_pre
+                if c_covis_sharp_bi_pre is not None
+                else c_covis_sharp_pre
+            )
+            c_covis_sharp_t = _to_tensor(cast(np.ndarray, sharp_src)).float()
         else:
             c_covis_sharp_t = compute_c_covis_sharp(
                 c_covis_t,
@@ -572,7 +624,7 @@ class SSMClipDataset(Dataset):
                 f"use_pose_rel=True requires pose_rel artifact for frame {idx}: {expected}"
             )
 
-        return c_depth_t, c_covis_sharp_t, b_covis_t, e_u_t, r_warp_hat_t, pose_rel_t
+        return c_depth_t, c_covis_sharp_t, b_covis_t, e_u_t, r_warp_hat_t, pose_rel_t, q_pose_t
 
     def _load_depth_gt(self, idx: int) -> torch.Tensor:
         if self.seq.depth_gt_dir is None:
@@ -873,8 +925,50 @@ class SSMClipDataset(Dataset):
                     device=rho_seq.device,
                 )
             return cache[frame_idx]
+        # Upgraded path: median over motion-compensated neighbor inverse depths in frame-t coords.
+        if self._K_torch is not None and self._poses_torch is not None:
+            K = self._K_torch.unsqueeze(0).to(device=rho_seq.device, dtype=rho_seq.dtype)
+            medians: List[torch.Tensor] = []
+            for local_idx, frame_idx in enumerate(ids):
+                lo = max(0, int(frame_idx) - half_window)
+                hi = min(self.n_frames - 1, int(frame_idx) + half_window)
+                target = rho_seq[local_idx]
+                samples = [target]
+                valids = [target > 0]
+                T_twc = self._poses_torch[frame_idx].to(device=rho_seq.device, dtype=rho_seq.dtype)
+                for nbr_idx in range(lo, hi + 1):
+                    if nbr_idx == frame_idx:
+                        continue
+                    rho_src = _rho_at(nbr_idx)
+                    depth_src = torch.where(
+                        rho_src > 0,
+                        1.0 / torch.clamp(rho_src, min=1e-8),
+                        torch.zeros_like(rho_src),
+                    )
+                    T_srcwc = self._poses_torch[nbr_idx].to(
+                        device=rho_seq.device, dtype=rho_seq.dtype
+                    )
+                    T_src_to_t = relative_transform(T_srcwc.unsqueeze(0), T_twc.unsqueeze(0))
+                    rho_src_warp, valid_src_warp = forward_warp(
+                        rho_src.unsqueeze(0).unsqueeze(0),
+                        depth_src.unsqueeze(0).unsqueeze(0),
+                        T_src_to_t,
+                        K,
+                        occlusion_tol=float(self.cfg.occlusion_tol),
+                        min_depth=float(self.cfg.min_depth),
+                    )
+                    samples.append(rho_src_warp[0, 0])
+                    valids.append(valid_src_warp[0, 0] > 0)
+                stack = torch.stack(samples, dim=0)
+                valid_stack = torch.stack(valids, dim=0)
+                nan_stack = torch.where(valid_stack, stack, torch.full_like(stack, float("nan")))
+                median = torch.nanmedian(nan_stack, dim=0).values
+                median = torch.where(torch.isfinite(median), median, target)
+                medians.append(median)
+            return torch.stack(medians, dim=0)
 
-        medians: List[torch.Tensor] = []
+        # Fallback path when geometry is unavailable.
+        medians = []
         for frame_idx in ids:
             lo = max(0, int(frame_idx) - half_window)
             hi = min(self.n_frames - 1, int(frame_idx) + half_window)

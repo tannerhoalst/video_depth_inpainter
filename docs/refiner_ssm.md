@@ -1,4 +1,4 @@
-# refiner_ssm_todo.md — Depth Pro → Video Metric Depth (Bidirectional VideoMamba Refiner, Supervised Simulated)
+# refiner_ssm.md — Depth Pro → Video Metric Depth (Bidirectional VideoMamba Refiner, Supervised Simulated)
 
 A residual, motion-aware, metric-preserving temporal refiner for VR video depth.
 

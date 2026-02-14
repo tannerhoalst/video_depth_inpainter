@@ -3,12 +3,12 @@
 Given inverse depth and RGB for frames (t-1, t, t+1), produce the 10-channel tensor:
 1) rho_norm_t
 2) g_rho_t
-3) rho_diff_prev (abs, normalized)
-4) rho_diff_next (abs, normalized)
+3) rho_resid_prev_mc (preferred) or normalized abs diff fallback
+4) rho_resid_next_mc (preferred) or normalized abs diff fallback
 5) Y_t
 6) gY_t
-7) Y_diff_prev
-8) Y_diff_next
+7) Y_resid_prev_mc (preferred) or local-norm abs diff fallback
+8) Y_resid_next_mc (preferred) or local-norm abs diff fallback
 9) g_rho_prev
 10) g_rho_next
 """
@@ -85,6 +85,10 @@ def build_confidence_feature_stack(
     rgb_prev: torch.Tensor,
     rgb_t: torch.Tensor,
     rgb_next: torch.Tensor,
+    rho_resid_prev_mc: torch.Tensor | None = None,
+    rho_resid_next_mc: torch.Tensor | None = None,
+    y_resid_prev_mc: torch.Tensor | None = None,
+    y_resid_next_mc: torch.Tensor | None = None,
     rho_scale: float = 2.0,
     local_norm_ksize: int = 5,
 ) -> torch.Tensor:
@@ -96,9 +100,13 @@ def build_confidence_feature_stack(
     g_rho_next = g_inv_next
 
     eps = 1e-8
-    rho_denom = inv_t.abs() + eps
-    rho_diff_prev = (inv_t - inv_prev).abs() / rho_denom
-    rho_diff_next = (inv_next - inv_t).abs() / rho_denom
+    if rho_resid_prev_mc is not None and rho_resid_next_mc is not None:
+        rho_diff_prev = torch.clamp(rho_resid_prev_mc, min=0.0)
+        rho_diff_next = torch.clamp(rho_resid_next_mc, min=0.0)
+    else:
+        rho_denom = inv_t.abs() + eps
+        rho_diff_prev = (inv_t - inv_prev).abs() / rho_denom
+        rho_diff_next = (inv_next - inv_t).abs() / rho_denom
 
     Y_prev = luminance(rgb_prev)
     Y_t = luminance(rgb_t)
@@ -110,8 +118,12 @@ def build_confidence_feature_stack(
     Y_t_n = local_contrast_normalize(Y_t, ksize=local_norm_ksize)
     Y_next_n = local_contrast_normalize(Y_next, ksize=local_norm_ksize)
 
-    Y_diff_prev = (Y_t_n - Y_prev_n).abs()
-    Y_diff_next = (Y_next_n - Y_t_n).abs()
+    if y_resid_prev_mc is not None and y_resid_next_mc is not None:
+        Y_diff_prev = torch.clamp(y_resid_prev_mc, min=0.0)
+        Y_diff_next = torch.clamp(y_resid_next_mc, min=0.0)
+    else:
+        Y_diff_prev = (Y_t_n - Y_prev_n).abs()
+        Y_diff_next = (Y_next_n - Y_t_n).abs()
 
     features = torch.stack(
         [

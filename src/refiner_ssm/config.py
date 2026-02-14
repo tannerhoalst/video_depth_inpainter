@@ -8,7 +8,7 @@ from typing import Dict, Tuple
 class SSMRefinerConfig:
     """Configuration for the VideoMamba-based SSM refiner."""
 
-    in_channels: int = 9
+    in_channels: int = 10
     low_res_factor: int = 4
     spatial_channels: int = 64
     spatial_layers: int = 2

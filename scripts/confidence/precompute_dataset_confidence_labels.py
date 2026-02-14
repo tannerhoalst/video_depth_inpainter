@@ -2,26 +2,31 @@
 
 Outputs (per frame t):
 - labels/{prefix}_c_depth_XXXXXX.npy      : calibrated depth accuracy target c*_depth
-- labels/{prefix}_c_covis_XXXXXX.npy      : covisibility target c*_covis (from geometry masks)
+- labels/{prefix}_c_covis_prev_XXXXXX.npy : directional covisibility target (t-1 -> t support)
+- labels/{prefix}_c_covis_next_XXXXXX.npy : directional covisibility target (t+1 -> t support)
+- labels/{prefix}_c_covis_bi_XXXXXX.npy   : bidirectional covisibility target
+- labels/{prefix}_c_covis_XXXXXX.npy      : legacy alias of c_covis_bi
 - labels/{prefix}_covis_boundary_XXXXXX.npy : occlusion boundary target b*_covis
 - labels/{prefix}_covis_dist_XXXXXX.npy   : distance-to-boundary map d_covis
-- labels/{prefix}_e_u_XXXXXX.npy          : reprojection error proxy E_u
+- labels/{prefix}_e_u_XXXXXX.npy          : validity-gated bidirectional reprojection error E_u_bi
+- labels/{prefix}_m_eu_XXXXXX.npy         : valid E_u supervision mask
 - labels/{prefix}_r_warp_teacher_XXXXXX.npy : geometry teacher for proxy r_warp prediction
-- meta/{prefix}_sigma_rho.npy             : scalar σ_ρ used (same for all frames; saved once)
+- meta/{prefix}_sigma_rho.npy             : legacy σ_ρ metadata (kept for compatibility)
 - meta/{prefix}_u_scale.npy               : fixed scale for E_u normalization (saved once)
 
 Assumptions:
 - DepthPro depth maps were precomputed as {prefix}_depth_XXXXXX.npy.
 - GT depth available per frame.
-- Intrinsics fx, fy, cx, cy and baseline B are known.
+- Intrinsics fx, fy, cx, cy are known.
+- GT poses T_wc are available (required for true pose-conditioned E_u labels).
 - Geometry maps stored as {prefix}_M_prev_XXXXXX.npy or m_covis_prev masks.
 Root mode expects the prepared layout:
-  <seq>/{image,depth,depthpro,geometry/} plus K.npy and baseline.txt.
+  <seq>/{image,depth,depthpro,geometry/} plus K.npy and poses.npy.
 """
 
 import argparse
 from pathlib import Path
-from typing import List, Optional, Tuple
+from typing import List, Optional, Tuple, cast
 
 import numpy as np
 from confidence.manifest_schema import load_manifest_sequences
@@ -156,6 +161,40 @@ def load_baseline(path: Path, default: float) -> float:
     if not raw:
         raise ValueError(f"Baseline file is empty: {path}")
     return float(raw[0])
+
+
+def load_poses_file(path: Path) -> np.ndarray:
+    if not path.exists():
+        raise FileNotFoundError(f"Poses file not found: {path}")
+    if path.suffix.lower() in {".npy", ".npz"}:
+        poses = np.load(path)
+        if isinstance(poses, np.lib.npyio.NpzFile):
+            poses = poses[list(poses.files)[0]]
+    else:
+        rows = []
+        for line in path.read_text().splitlines():
+            tokens = line.strip().split()
+            if not tokens:
+                continue
+            vals = [float(v) for v in tokens]
+            if len(vals) == 16:
+                mat = np.asarray(vals, dtype=np.float32).reshape(4, 4)
+            elif len(vals) == 12:
+                mat = np.asarray(vals, dtype=np.float32).reshape(3, 4)
+                mat = np.vstack([mat, np.array([0, 0, 0, 1], dtype=np.float32)])
+            else:
+                raise ValueError(f"Unsupported pose row with {len(vals)} values in {path}")
+            rows.append(mat)
+        poses = np.stack(rows, axis=0).astype(np.float32)
+    poses = poses.astype(np.float32)
+    if poses.ndim == 2 and poses.shape == (4, 4):
+        poses = poses[None]
+    if poses.ndim == 3 and poses.shape[1:] == (3, 4):
+        pad = np.array([0, 0, 0, 1], dtype=np.float32).reshape(1, 1, 4)
+        poses = np.concatenate([poses, np.repeat(pad, poses.shape[0], axis=0)], axis=1)
+    if poses.ndim != 3 or poses.shape[1:] != (4, 4):
+        raise ValueError(f"Expected poses shaped (N,4,4), got {poses.shape} from {path}")
+    return poses
 
 
 class ScalarReservoir:
@@ -355,6 +394,84 @@ def _compute_erho(
     return E_rho
 
 
+def _compute_rel(curr_twc: np.ndarray, nbr_twc: np.ndarray) -> np.ndarray:
+    """Return T_curr_to_nbr = inv(T_nbr_wc) @ T_curr_wc."""
+    return np.linalg.inv(nbr_twc) @ curr_twc
+
+
+def _project_depth_under_transform(
+    depth: np.ndarray,
+    K: np.ndarray,
+    T_curr_to_nbr: np.ndarray,
+    *,
+    min_depth: float = 1e-4,
+    eps: float = 1e-8,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Project per-pixel depth from frame t into neighbor frame coordinates."""
+    if depth.ndim != 2:
+        raise ValueError(f"Expected depth as (H,W), got {depth.shape}.")
+    H, W = depth.shape
+    fx = float(K[0, 0])
+    fy = float(K[1, 1])
+    cx = float(K[0, 2])
+    cy = float(K[1, 2])
+
+    u, v = np.meshgrid(np.arange(W, dtype=np.float32), np.arange(H, dtype=np.float32))
+    z = depth.astype(np.float32, copy=False)
+    valid_z = np.isfinite(z) & (z > min_depth)
+    z_safe = np.where(valid_z, z, 1.0)
+    x = (u - cx) / max(fx, eps) * z_safe
+    y = (v - cy) / max(fy, eps) * z_safe
+    xyz = np.stack([x, y, z_safe], axis=-1).reshape(-1, 3).T  # 3xN
+
+    R = T_curr_to_nbr[:3, :3].astype(np.float32)
+    t = T_curr_to_nbr[:3, 3:4].astype(np.float32)
+    xyz_nbr = (R @ xyz) + t
+    z_nbr = xyz_nbr[2]
+    valid_nbr_z = np.isfinite(z_nbr) & (z_nbr > min_depth)
+    z_nbr_safe = np.where(valid_nbr_z, z_nbr, 1.0)
+    x_nbr = xyz_nbr[0] / z_nbr_safe
+    y_nbr = xyz_nbr[1] / z_nbr_safe
+    u_nbr = (fx * x_nbr + cx).reshape(H, W)
+    v_nbr = (fy * y_nbr + cy).reshape(H, W)
+    in_bounds = (
+        valid_z
+        & valid_nbr_z.reshape(H, W)
+        & np.isfinite(u_nbr)
+        & np.isfinite(v_nbr)
+        & (u_nbr >= 0.0)
+        & (u_nbr <= float(W - 1))
+        & (v_nbr >= 0.0)
+        & (v_nbr <= float(H - 1))
+    )
+    return u_nbr.astype(np.float32), v_nbr.astype(np.float32), in_bounds
+
+
+def _compute_directional_eu_raw(
+    *,
+    depth_gt: np.ndarray,
+    depth_pro: np.ndarray,
+    K: np.ndarray,
+    T_curr_to_nbr: np.ndarray,
+    eps: float,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Return raw Euclidean pixel reprojection error and in-bounds masks."""
+    u_gt, v_gt, in_gt = _project_depth_under_transform(
+        depth_gt,
+        K,
+        T_curr_to_nbr,
+        eps=eps,
+    )
+    u_pro, v_pro, in_pro = _project_depth_under_transform(
+        depth_pro,
+        K,
+        T_curr_to_nbr,
+        eps=eps,
+    )
+    e_raw = np.sqrt((u_pro - u_gt) ** 2 + (v_pro - v_gt) ** 2).astype(np.float32)
+    return e_raw, in_gt, in_pro
+
+
 def _load_manifest_sequences(path: Path) -> List[dict]:
     return load_manifest_sequences(path)
 
@@ -402,8 +519,13 @@ def estimate_eu_clip_from_manifest(
         if not mgt_dir.exists():
             mgt_dir = None
         K = _resolve_intrinsics_from_entry(entry)
-        fx_val = float(K[0, 0])
-        baseline = float(entry.get("baseline", baseline_default))
+        poses_path = Path(entry.get("poses_npy") or (rgb_dir.parent / "poses.npy"))
+        if not poses_path.exists():
+            raise FileNotFoundError(f"Missing poses for E_u clipping: {poses_path}")
+        poses = load_poses_file(poses_path)
+        maps_dir = rgb_dir.parent / "geometry" / "maps"
+        if not maps_dir.exists():
+            raise FileNotFoundError(f"Missing geometry maps for E_u clipping: {maps_dir}")
 
         rgb_paths = list_rgb(rgb_dir)
         frame_iter = tqdm(
@@ -420,9 +542,50 @@ def estimate_eu_clip_from_manifest(
                 depthpro_dir, gt_depth_dir, rgb_path, idx, entry_prefix
             )
             m_gt = _load_m_gt(mgt_dir, entry_prefix, idx, depth_gt)
-            E_rho = _compute_erho(depth_pro, depth_gt, m_gt, eps)
-            E_u = (fx_val * baseline) * E_rho
-            sampler.update(E_u[m_gt > 0.5])
+            e_prev_eff = np.full_like(depth_gt, np.inf, dtype=np.float32)
+            e_next_eff = np.full_like(depth_gt, np.inf, dtype=np.float32)
+            if idx > 0:
+                m_prev = np.load(
+                    maps_dir / f"{entry_prefix}_M_prev_{idx:06d}.npy"
+                ).astype(np.float32)
+                T_curr_to_prev = _compute_rel(poses[idx], poses[idx - 1])
+                e_prev_raw, in_gt_prev, in_pro_prev = _compute_directional_eu_raw(
+                    depth_gt=depth_gt,
+                    depth_pro=depth_pro,
+                    K=K,
+                    T_curr_to_nbr=T_curr_to_prev,
+                    eps=eps,
+                )
+                valid_prev = (
+                    (m_prev[..., 2] > 0.5)
+                    & in_gt_prev
+                    & in_pro_prev
+                    & (m_gt > 0.5)
+                )
+                e_prev_eff = np.where(valid_prev, e_prev_raw, np.inf).astype(np.float32)
+            if idx + 1 < len(rgb_paths):
+                m_next = np.load(
+                    maps_dir / f"{entry_prefix}_M_next_{idx:06d}.npy"
+                ).astype(np.float32)
+                T_curr_to_next = _compute_rel(poses[idx], poses[idx + 1])
+                e_next_raw, in_gt_next, in_pro_next = _compute_directional_eu_raw(
+                    depth_gt=depth_gt,
+                    depth_pro=depth_pro,
+                    K=K,
+                    T_curr_to_nbr=T_curr_to_next,
+                    eps=eps,
+                )
+                valid_next = (
+                    (m_next[..., 2] > 0.5)
+                    & in_gt_next
+                    & in_pro_next
+                    & (m_gt > 0.5)
+                )
+                e_next_eff = np.where(valid_next, e_next_raw, np.inf).astype(np.float32)
+            e_bi = np.minimum(e_prev_eff, e_next_eff)
+            valid = np.isfinite(e_bi)
+            if np.any(valid):
+                sampler.update(e_bi[valid])
     if sampler.size == 0:
         return None
     return float(np.quantile(sampler.values[: sampler.size], pct / 100.0))
@@ -531,6 +694,8 @@ def precompute_labels(
     gt_depth_dir: Path,
     mcovis_dir: Path,
     mprev_dir: Optional[Path] = None,
+    mnext_dir: Optional[Path] = None,
+    poses: Optional[np.ndarray] = None,
     out_dir: Path,
     baseline: float,
     prefix: str = "mono",
@@ -567,6 +732,15 @@ def precompute_labels(
         cx=cx,
         cy=cy,
     )
+    use_pose_eu = poses is not None
+    poses_arr: Optional[np.ndarray] = None
+    if use_pose_eu:
+        poses_arr = cast(np.ndarray, poses).astype(np.float32)
+        if poses_arr.ndim != 3 or poses_arr.shape[1:] != (4, 4):
+            raise ValueError(f"Expected poses shaped (N,4,4), got {poses_arr.shape}.")
+        if poses_arr.shape[0] < n:
+            raise ValueError(f"Poses count {poses_arr.shape[0]} < frame count {n}.")
+
     fx_val = float(K[0, 0])
     B = float(baseline)
 
@@ -581,8 +755,10 @@ def precompute_labels(
 
     labels_dir = out_dir / "labels"
     meta_dir = out_dir / "meta"
+    mc_dir = out_dir / "mc"
     labels_dir.mkdir(parents=True, exist_ok=True)
     meta_dir.mkdir(parents=True, exist_ok=True)
+    mc_dir.mkdir(parents=True, exist_ok=True)
 
     np.save(meta_dir / f"{prefix}_sigma_rho.npy", np.array([sigma_rho], dtype=np.float32))
 
@@ -590,6 +766,8 @@ def precompute_labels(
         candidate = mcovis_dir.parent / "maps"
         if candidate.exists():
             mprev_dir = candidate
+    if mnext_dir is None:
+        mnext_dir = mprev_dir
 
     if progress is None:
         desc = progress_desc or f"{rgb_dir.parent.name}"
@@ -623,9 +801,63 @@ def precompute_labels(
                     depth_pro_dir, gt_depth_dir, rgb_path, idx, prefix
                 )
                 m_gt = _load_m_gt(mgt_dir, prefix, idx, depth_gt)
-                E_rho = _compute_erho(depth_pro, depth_gt, m_gt, eps)
-                E_u = (fx_val * B) * E_rho
-                sampler.update(E_u[m_gt > 0.5])
+                if use_pose_eu:
+                    e_prev_eff = np.full_like(depth_gt, np.inf, dtype=np.float32)
+                    e_next_eff = np.full_like(depth_gt, np.inf, dtype=np.float32)
+                    if idx > 0:
+                        if mprev_dir is None:
+                            raise FileNotFoundError("mprev_dir is required for E_u clipping.")
+                        m_prev = np.load(
+                            mprev_dir / f"{prefix}_M_prev_{idx:06d}.npy"
+                        ).astype(np.float32)
+                        if poses_arr is None:
+                            raise RuntimeError("Internal error: poses_arr is required.")
+                        T_curr_to_prev = _compute_rel(poses_arr[idx], poses_arr[idx - 1])
+                        e_prev_raw, in_gt_prev, in_pro_prev = _compute_directional_eu_raw(
+                            depth_gt=depth_gt,
+                            depth_pro=depth_pro,
+                            K=K,
+                            T_curr_to_nbr=T_curr_to_prev,
+                            eps=eps,
+                        )
+                        valid_prev = (
+                            (m_prev[..., 2] > 0.5)
+                            & in_gt_prev
+                            & in_pro_prev
+                            & (m_gt > 0.5)
+                        )
+                        e_prev_eff = np.where(valid_prev, e_prev_raw, np.inf).astype(np.float32)
+                    if idx + 1 < n:
+                        if mnext_dir is None:
+                            raise FileNotFoundError("mnext_dir is required for E_u clipping.")
+                        m_next = np.load(
+                            mnext_dir / f"{prefix}_M_next_{idx:06d}.npy"
+                        ).astype(np.float32)
+                        if poses_arr is None:
+                            raise RuntimeError("Internal error: poses_arr is required.")
+                        T_curr_to_next = _compute_rel(poses_arr[idx], poses_arr[idx + 1])
+                        e_next_raw, in_gt_next, in_pro_next = _compute_directional_eu_raw(
+                            depth_gt=depth_gt,
+                            depth_pro=depth_pro,
+                            K=K,
+                            T_curr_to_nbr=T_curr_to_next,
+                            eps=eps,
+                        )
+                        valid_next = (
+                            (m_next[..., 2] > 0.5)
+                            & in_gt_next
+                            & in_pro_next
+                            & (m_gt > 0.5)
+                        )
+                        e_next_eff = np.where(valid_next, e_next_raw, np.inf).astype(np.float32)
+                    e_bi = np.minimum(e_prev_eff, e_next_eff)
+                    valid = np.isfinite(e_bi)
+                    if np.any(valid):
+                        sampler.update(e_bi[valid])
+                else:
+                    e_rho = _compute_erho(depth_pro, depth_gt, m_gt, eps)
+                    e_u_legacy = (fx_val * B) * e_rho
+                    sampler.update(e_u_legacy[m_gt > 0.5])
             if sampler.size > 0:
                 eu_clip_value = float(np.quantile(sampler.values[: sampler.size], pct / 100.0))
                 np.save(
@@ -642,14 +874,10 @@ def precompute_labels(
             # m_gt mask (valid gt)
             m_gt = _load_m_gt(mgt_dir, prefix, idx, depth_gt)
 
-            E_rho = _compute_erho(depth_pro, depth_gt, m_gt, eps)
-
-            c_depth = np.exp(-(E_rho**2) / (2 * (sigma_rho**2) + eps)).astype(np.float32)
-            c_depth *= m_gt
-
-            E_u = (fx_val * B) * E_rho
-            if eu_clip_value is not None:
-                E_u = np.minimum(E_u, eu_clip_value)
+            e_prev_eff = np.full_like(depth_gt, np.inf, dtype=np.float32)
+            e_next_eff = np.full_like(depth_gt, np.inf, dtype=np.float32)
+            covis_prev_base = np.zeros_like(depth_gt, dtype=np.float32)
+            covis_next_base = np.zeros_like(depth_gt, dtype=np.float32)
 
             m_prev = None
             mprev_path: Optional[Path] = None
@@ -668,15 +896,99 @@ def precompute_labels(
                     "Missing or invalid M_prev map required for r_warp teacher labels. "
                     f"Expected {expected_map} with shape (H,W,3)."
                 )
-            covis_base = m_prev[..., 2]
-            if covis_base.shape != depth_pro.shape:
+            covis_prev_base = m_prev[..., 2]
+            if covis_prev_base.shape != depth_pro.shape:
                 raise ValueError(
                     f"M_prev covis shape mismatch at frame {idx}: "
-                    f"got {covis_base.shape}, expected {depth_pro.shape}."
+                    f"got {covis_prev_base.shape}, expected {depth_pro.shape}."
                 )
+            if idx > 0 and use_pose_eu:
+                if poses_arr is None:
+                    raise RuntimeError("Internal error: poses_arr is required.")
+                T_curr_to_prev = _compute_rel(poses_arr[idx], poses_arr[idx - 1])
+                e_prev_raw, in_gt_prev, in_pro_prev = _compute_directional_eu_raw(
+                    depth_gt=depth_gt,
+                    depth_pro=depth_pro,
+                    K=K,
+                    T_curr_to_nbr=T_curr_to_prev,
+                    eps=eps,
+                )
+                valid_prev = (
+                    (m_prev[..., 2] > 0.5)
+                    & in_gt_prev
+                    & in_pro_prev
+                    & (m_gt > 0.5)
+                )
+                e_prev_eff = np.where(valid_prev, e_prev_raw, np.inf).astype(np.float32)
 
-            c_covis, b_covis, d_covis = compute_covis_targets(
-                covis_base,
+            m_next = None
+            mnext_path: Optional[Path] = None
+            if mnext_dir is not None:
+                mnext_path = mnext_dir / f"{prefix}_M_next_{idx:06d}.npy"
+                if mnext_path.exists():
+                    m_next = np.load(mnext_path).astype(np.float32)
+            if m_next is None and use_pose_eu:
+                expected_map = (
+                    str(mnext_path)
+                    if mnext_path is not None
+                    else str(mcovis_dir.parent / "maps" / f"{prefix}_M_next_{idx:06d}.npy")
+                )
+                raise FileNotFoundError(
+                    "Missing or invalid M_next map required for upgraded E_u labels. "
+                    f"Expected {expected_map} with shape (H,W,3)."
+                )
+            if m_next is None:
+                m_next = np.zeros_like(m_prev)
+                m_next[..., 0] = -1.0
+                m_next[..., 1] = -1.0
+            covis_next_base = m_next[..., 2]
+            if covis_next_base.shape != depth_pro.shape:
+                raise ValueError(
+                    f"M_next covis shape mismatch at frame {idx}: "
+                    f"got {covis_next_base.shape}, expected {depth_pro.shape}."
+                )
+            if idx + 1 < n and use_pose_eu:
+                if poses_arr is None:
+                    raise RuntimeError("Internal error: poses_arr is required.")
+                T_curr_to_next = _compute_rel(poses_arr[idx], poses_arr[idx + 1])
+                e_next_raw, in_gt_next, in_pro_next = _compute_directional_eu_raw(
+                    depth_gt=depth_gt,
+                    depth_pro=depth_pro,
+                    K=K,
+                    T_curr_to_nbr=T_curr_to_next,
+                    eps=eps,
+                )
+                valid_next = (
+                    (m_next[..., 2] > 0.5)
+                    & in_gt_next
+                    & in_pro_next
+                    & (m_gt > 0.5)
+                )
+                e_next_eff = np.where(valid_next, e_next_raw, np.inf).astype(np.float32)
+
+            if use_pose_eu:
+                e_bi = np.minimum(e_prev_eff, e_next_eff).astype(np.float32)
+                m_eu = (np.isfinite(e_bi) & (m_gt > 0.5)).astype(np.float32)
+                E_u = np.where(np.isfinite(e_bi), e_bi, 0.0).astype(np.float32)
+                if eu_clip_value is not None:
+                    E_u = np.where(
+                        m_eu > 0.5,
+                        np.minimum(E_u, eu_clip_value),
+                        0.0,
+                    ).astype(np.float32)
+                c_depth = np.exp(-(E_u**2) / (2 * (delta_u_tol**2) + eps)).astype(np.float32)
+                c_depth *= m_eu
+            else:
+                E_rho = _compute_erho(depth_pro, depth_gt, m_gt, eps)
+                c_depth = np.exp(-(E_rho**2) / (2 * (sigma_rho**2) + eps)).astype(np.float32)
+                c_depth *= m_gt
+                E_u = (fx_val * B) * E_rho
+                if eu_clip_value is not None:
+                    E_u = np.minimum(E_u, eu_clip_value)
+                m_eu = m_gt.astype(np.float32)
+
+            c_covis_prev, _b_prev, _d_prev = compute_covis_targets(
+                covis_prev_base,
                 covis_band_px,
                 covis_smooth_eps,
                 depth_gt,
@@ -684,6 +996,26 @@ def precompute_labels(
                 covis_depth_edge_quantile,
                 eps,
             )
+            c_covis_next, _b_next, _d_next = compute_covis_targets(
+                covis_next_base,
+                covis_band_px,
+                covis_smooth_eps,
+                depth_gt,
+                m_gt,
+                covis_depth_edge_quantile,
+                eps,
+            )
+            c_covis_bi = np.maximum(c_covis_prev, c_covis_next).astype(np.float32)
+            _c_bi_aux, b_covis, d_covis = compute_covis_targets(
+                np.maximum(covis_prev_base, covis_next_base),
+                covis_band_px,
+                covis_smooth_eps,
+                depth_gt,
+                m_gt,
+                covis_depth_edge_quantile,
+                eps,
+            )
+            c_covis = c_covis_bi
 
             rho_t = _load_depthpro_invdepth(depth_pro_dir, prefix, idx, eps)
             if rho_t.shape != depth_pro.shape:
@@ -691,6 +1023,10 @@ def precompute_labels(
                     f"DepthPro invdepth shape mismatch at frame {idx}: "
                     f"got {rho_t.shape}, expected {depth_pro.shape}."
                 )
+            rho_resid_prev_mc = np.zeros_like(rho_t, dtype=np.float32)
+            rho_resid_next_mc = np.zeros_like(rho_t, dtype=np.float32)
+            valid_prev_mc = np.zeros_like(rho_t, dtype=np.float32)
+            valid_next_mc = np.zeros_like(rho_t, dtype=np.float32)
             if idx > 0:
                 rho_prev = _load_depthpro_invdepth(depth_pro_dir, prefix, idx - 1, eps)
                 if rho_prev.shape != rho_t.shape:
@@ -707,15 +1043,48 @@ def precompute_labels(
                 r_warp_teacher[teacher_valid] = np.abs(
                     rho_t[teacher_valid] - rho_prev_warp[teacher_valid]
                 )
+                rho_resid_prev_mc[teacher_valid] = np.abs(
+                    rho_t[teacher_valid] - rho_prev_warp[teacher_valid]
+                )
+                valid_prev_mc[teacher_valid] = 1.0
             else:
                 r_warp_teacher = np.zeros_like(rho_t, dtype=np.float32)
+            if idx + 1 < n:
+                rho_next = _load_depthpro_invdepth(depth_pro_dir, prefix, idx + 1, eps)
+                if rho_next.shape != rho_t.shape:
+                    raise ValueError(
+                        f"DepthPro invdepth shape mismatch at frame {idx + 1}: "
+                        f"got {rho_next.shape}, expected {rho_t.shape}."
+                    )
+                u_next = m_next[..., 0].astype(np.float32)
+                v_next = m_next[..., 1].astype(np.float32)
+                vflag_next = m_next[..., 2] > 0.5
+                rho_next_warp, next_valid = _sample_map_bilinear(
+                    rho_next,
+                    u_next,
+                    v_next,
+                    vflag_next,
+                )
+                next_valid = next_valid & np.isfinite(rho_t)
+                rho_resid_next_mc[next_valid] = np.abs(
+                    rho_t[next_valid] - rho_next_warp[next_valid]
+                )
+                valid_next_mc[next_valid] = 1.0
 
             np.save(labels_dir / f"{prefix}_c_depth_{idx:06d}.npy", c_depth)
+            np.save(labels_dir / f"{prefix}_c_covis_prev_{idx:06d}.npy", c_covis_prev)
+            np.save(labels_dir / f"{prefix}_c_covis_next_{idx:06d}.npy", c_covis_next)
+            np.save(labels_dir / f"{prefix}_c_covis_bi_{idx:06d}.npy", c_covis_bi)
             np.save(labels_dir / f"{prefix}_c_covis_{idx:06d}.npy", c_covis)
             np.save(labels_dir / f"{prefix}_covis_boundary_{idx:06d}.npy", b_covis)
             np.save(labels_dir / f"{prefix}_covis_dist_{idx:06d}.npy", d_covis)
             np.save(labels_dir / f"{prefix}_e_u_{idx:06d}.npy", E_u.astype(np.float32))
+            np.save(labels_dir / f"{prefix}_m_eu_{idx:06d}.npy", m_eu.astype(np.float32))
             np.save(labels_dir / f"{prefix}_r_warp_teacher_{idx:06d}.npy", r_warp_teacher)
+            np.save(mc_dir / f"{prefix}_rho_resid_prev_mc_{idx:06d}.npy", rho_resid_prev_mc)
+            np.save(mc_dir / f"{prefix}_rho_resid_next_mc_{idx:06d}.npy", rho_resid_next_mc)
+            np.save(mc_dir / f"{prefix}_valid_prev_mc_{idx:06d}.npy", valid_prev_mc)
+            np.save(mc_dir / f"{prefix}_valid_next_mc_{idx:06d}.npy", valid_next_mc)
 
             if progress is not None:
                 progress.update(1)
@@ -782,6 +1151,7 @@ def main() -> None:
                 mcovis_dir = seq_dir / "geometry" / "masks"
                 mprev_dir = seq_dir / "geometry" / "maps"
                 intr_path = seq_dir / "K.npy"
+                poses_path = seq_dir / "poses.npy"
 
                 missing = []
                 if not depth_pro_dir.exists():
@@ -803,6 +1173,7 @@ def main() -> None:
                     mprev_dir = None
 
                 K = load_intrinsics_file(intr_path)
+                poses = load_poses_file(poses_path) if poses_path.exists() else None
                 baseline = load_baseline(seq_dir / "baseline.txt", args.baseline_default)
 
                 precompute_labels(
@@ -811,6 +1182,8 @@ def main() -> None:
                     gt_depth_dir=gt_depth_dir,
                     mcovis_dir=mcovis_dir,
                     mprev_dir=mprev_dir,
+                    mnext_dir=mprev_dir,
+                    poses=poses,
                     out_dir=seq_dir / "confidence",
                     baseline=float(baseline),
                     prefix=args.prefix,

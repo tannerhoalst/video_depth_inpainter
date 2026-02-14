@@ -20,7 +20,7 @@ from confidence.manifest_schema import load_manifest_sequences
 from confidence.network.confidence_net import ConfidenceNet, ConfidenceNetConfig
 from confidence.utils.conf_calibration import apply_calibration
 from confidence.utils.conf_metrics import ause, sparsification_curve
-from confidence.utils.runtime_gating import compute_c_covis_sharp
+from confidence.utils.runtime_gating import compute_c_covis_sharp_bidirectional
 from confidence.utils.u_scale import parse_u_scale_spec, resolve_u_scale
 from torch.utils.data import DataLoader
 from tqdm import tqdm
@@ -660,7 +660,19 @@ def main() -> None:
     else:
         conf_cfg = ConfidenceNetConfig(in_channels=10)
     model = ConfidenceNet(conf_cfg).to(device)
-    model.load_state_dict(ckpt["model"])
+    state = dict(ckpt["model"])
+    if "head_covis.weight" in state and "head_covis_prev.weight" not in state:
+        state["head_covis_prev.weight"] = state["head_covis.weight"]
+        state["head_covis_next.weight"] = state["head_covis.weight"]
+    if "head_covis.bias" in state and "head_covis_prev.bias" not in state:
+        state["head_covis_prev.bias"] = state["head_covis.bias"]
+        state["head_covis_next.bias"] = state["head_covis.bias"]
+    load_result = model.load_state_dict(state, strict=False)
+    if load_result.unexpected_keys:
+        raise RuntimeError(
+            "Confidence checkpoint/model mismatch: "
+            f"unexpected={load_result.unexpected_keys[:8]}"
+        )
     model.eval()
 
     calib = None
@@ -794,11 +806,30 @@ def main() -> None:
             outputs = apply_calibration(outputs, calib)
 
             c_depth = outputs["c_depth"].squeeze(1)
-            c_covis = outputs["c_covis"].squeeze(1)
+            c_covis_prev = outputs.get("c_covis_prev")
+            c_covis_next = outputs.get("c_covis_next")
+            c_covis_bi = outputs.get("c_covis_bi")
+            if c_covis_prev is None or c_covis_next is None:
+                c_covis = outputs["c_covis"].squeeze(1)
+                c_covis_prev = c_covis
+                c_covis_next = c_covis
+                c_covis_bi = c_covis
+            else:
+                c_covis_prev = c_covis_prev.squeeze(1)
+                c_covis_next = c_covis_next.squeeze(1)
+                if c_covis_bi is None:
+                    c_covis_bi = torch.maximum(c_covis_prev, c_covis_next)
+                else:
+                    c_covis_bi = c_covis_bi.squeeze(1)
             b_covis = outputs["b_covis"].squeeze(1)
             e_u = outputs["e_u"].squeeze(1)
-            c_covis_sharp = compute_c_covis_sharp(c_covis, b_covis, beta=args.covis_sharp_beta)
-            c_final = c_depth * c_covis_sharp
+            _, _, c_covis_sharp_bi = compute_c_covis_sharp_bidirectional(
+                c_covis_prev,
+                c_covis_next,
+                b_covis,
+                beta=args.covis_sharp_beta,
+            )
+            c_final = c_depth * c_covis_sharp_bi
 
             m_gt = batch["m_gt"].squeeze(1) if batch["m_gt"].dim() == 4 else batch["m_gt"]
             mask = (m_gt > 0.5).detach().cpu().numpy()
@@ -808,10 +839,13 @@ def main() -> None:
                 if batch["labels_c_depth"].dim() == 4
                 else batch["labels_c_depth"]
             )
+            labels_c_covis_key = (
+                "labels_c_covis_bi" if "labels_c_covis_bi" in batch else "labels_c_covis"
+            )
             labels_c_covis = (
-                batch["labels_c_covis"].squeeze(1)
-                if batch["labels_c_covis"].dim() == 4
-                else batch["labels_c_covis"]
+                batch[labels_c_covis_key].squeeze(1)
+                if batch[labels_c_covis_key].dim() == 4
+                else batch[labels_c_covis_key]
             )
             labels_b_covis = (
                 batch["labels_b_covis"].squeeze(1)
@@ -825,7 +859,7 @@ def main() -> None:
             )
 
             c_depth_np = c_depth.detach().cpu().numpy()
-            c_covis_np = c_covis.detach().cpu().numpy()
+            c_covis_np = c_covis_bi.detach().cpu().numpy()
             e_u_np = e_u.detach().cpu().numpy()
             labels_c_depth_np = labels_c_depth.detach().cpu().numpy()
             labels_c_covis_np = labels_c_covis.detach().cpu().numpy()

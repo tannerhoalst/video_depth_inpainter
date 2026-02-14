@@ -6,9 +6,9 @@ covisibility masks, and confidence supervision labels produced by
 
 Outputs per sample include:
 - feature stack (10ch) for frame t
-- labels: c_depth, c_covis, b_covis, d_covis, e_u, r_warp_teacher
+- labels: c_depth, c_covis_prev, c_covis_next, c_covis_bi, b_covis, d_covis, e_u
 - masks: m_gt, m_covis_prev (optional)
-- metadata: intrinsics K (fx, fy, cx, cy), baseline B, sigma_rho
+- metadata: intrinsics K (fx, fy, cx, cy), baseline B, sigma_rho (legacy compatibility)
 - optional raw RGB / invdepth sequences for debugging or auxiliary losses
 """
 
@@ -20,6 +20,7 @@ from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 import torch
+import torch.nn.functional as F
 from PIL import Image
 from torch.utils.data import Dataset
 
@@ -53,13 +54,16 @@ class ConfidenceDatasetConfig:
     rgb_dir: Path
     depthpro_dir: Path
     labels_dir: Path
-    baseline: float
+    baseline: float = 0.065
     intrinsics: Optional[Sequence[float]] = None  # (fx, fy, cx, cy)
     intrinsics_path: Optional[Path] = None
     invdepth_dir: Optional[Path] = None
     ginvdepth_dir: Optional[Path] = None
     mgt_dir: Optional[Path] = None
     mcovis_dir: Optional[Path] = None
+    mc_dir: Optional[Path] = None
+    mprev_dir: Optional[Path] = None
+    mnext_dir: Optional[Path] = None
     prefix: str = "mono"
     rho_scale: float = 2.0  # normalization clamp for inv depth
     include_rgb_seq: bool = True
@@ -89,6 +93,7 @@ class ConfidenceDataset(Dataset):
         self.K = self._load_intrinsics()
         self.sigma_rho = self._load_sigma_rho()
         self.u_scale = self._load_u_scale()
+        self.mprev_dir, self.mnext_dir = self._resolve_motion_map_dirs()
         self.device = cfg.device
 
     def __len__(self) -> int:
@@ -112,6 +117,11 @@ class ConfidenceDataset(Dataset):
         m_covis_prev = self._load_mask(
             self.cfg.mcovis_dir, t, name="m_covis_prev", default_shape=mask_shape
         )
+        m_eu = labels["m_eu"]
+        if m_eu.shape != m_gt.shape:
+            raise ValueError(
+                f"m_eu shape must match m_gt, got {tuple(m_eu.shape)} vs {tuple(m_gt.shape)}."
+            )
 
         feats = build_confidence_feature_stack(
             inv_prev=inv_seq[0],
@@ -123,6 +133,10 @@ class ConfidenceDataset(Dataset):
             rgb_prev=rgb_seq[0],
             rgb_t=rgb_seq[1],
             rgb_next=rgb_seq[2],
+            rho_resid_prev_mc=self._load_optional_mc_map("rho_resid_prev_mc", t),
+            rho_resid_next_mc=self._load_optional_mc_map("rho_resid_next_mc", t),
+            y_resid_prev_mc=self._resolve_y_resid_prev_mc(rgb_seq, t),
+            y_resid_next_mc=self._resolve_y_resid_next_mc(rgb_seq, t),
             rho_scale=self.cfg.rho_scale,
             local_norm_ksize=self.cfg.local_norm_ksize,
         )
@@ -130,10 +144,15 @@ class ConfidenceDataset(Dataset):
         sample: Dict[str, torch.Tensor] = {
             "features": feats,
             "labels_c_depth": labels["c_depth"],
-            "labels_c_covis": labels["c_covis"],
+            "labels_c_covis_prev": labels["c_covis_prev"],
+            "labels_c_covis_next": labels["c_covis_next"],
+            "labels_c_covis_bi": labels["c_covis_bi"],
+            # Compatibility alias for older training/eval paths.
+            "labels_c_covis": labels["c_covis_bi"],
             "labels_b_covis": labels["covis_boundary"],
             "labels_covis_dist": labels["covis_dist"],
             "labels_e_u": labels["e_u"],
+            "labels_m_eu": m_eu,
             "labels_r_warp_teacher": labels["r_warp_teacher"],
             "m_gt": m_gt,
             "m_covis_prev": m_covis_prev,
@@ -201,15 +220,175 @@ class ConfidenceDataset(Dataset):
             raise FileNotFoundError(f"Missing g_invdepth for frame {idx}: {path}")
         return _to_tensor(np.load(path).astype(np.float32))
 
+    def _load_optional_mc_map(self, name: str, idx: int) -> Optional[torch.Tensor]:
+        root = self.cfg.mc_dir
+        if root is None:
+            candidate = self.cfg.labels_dir.parent / "mc"
+            if not candidate.exists():
+                return None
+            root = candidate
+        path = root / f"{self.cfg.prefix}_{name}_{idx:06d}.npy"
+        if not path.exists():
+            return None
+        return _to_tensor(np.load(path).astype(np.float32))
+
+    def _resolve_motion_map_dirs(self) -> Tuple[Optional[Path], Optional[Path]]:
+        explicit_prev = self.cfg.mprev_dir
+        explicit_next = self.cfg.mnext_dir
+        if explicit_prev is not None and not explicit_prev.exists():
+            raise FileNotFoundError(f"mprev_dir not found: {explicit_prev}")
+        if explicit_next is not None and not explicit_next.exists():
+            raise FileNotFoundError(f"mnext_dir not found: {explicit_next}")
+        if explicit_prev is not None or explicit_next is not None:
+            return explicit_prev, explicit_next
+
+        candidates: List[Path] = []
+        if self.cfg.mcovis_dir is not None:
+            candidates.append(self.cfg.mcovis_dir.parent / "maps")
+        candidates.append(self.cfg.labels_dir.parent.parent / "geometry" / "maps")
+        candidates.append(self.cfg.labels_dir.parent / "maps")
+
+        for candidate in candidates:
+            if candidate.exists():
+                return candidate, candidate
+        return None, None
+
+    @staticmethod
+    def _luma_from_rgb(rgb: torch.Tensor) -> torch.Tensor:
+        if rgb.dim() != 3 or rgb.shape[0] != 3:
+            raise ValueError(f"RGB tensor must be CxHxW with C=3, got {tuple(rgb.shape)}.")
+        return 0.2989 * rgb[0] + 0.5870 * rgb[1] + 0.1140 * rgb[2]
+
+    @staticmethod
+    def _sample_map_bilinear(
+        src: torch.Tensor,
+        u: torch.Tensor,
+        v: torch.Tensor,
+        valid_hint: torch.Tensor,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        if src.dim() != 2:
+            raise ValueError(f"src must be HxW, got {tuple(src.shape)}.")
+        if u.shape != src.shape or v.shape != src.shape or valid_hint.shape != src.shape:
+            raise ValueError(
+                "Sampling tensors must share HxW shape: "
+                f"src={tuple(src.shape)} u={tuple(u.shape)} "
+                f"v={tuple(v.shape)} valid={tuple(valid_hint.shape)}."
+            )
+        h, w = src.shape
+        if w > 1:
+            grid_x = 2.0 * (u / float(w - 1)) - 1.0
+        else:
+            grid_x = torch.zeros_like(u)
+        if h > 1:
+            grid_y = 2.0 * (v / float(h - 1)) - 1.0
+        else:
+            grid_y = torch.zeros_like(v)
+        grid = torch.stack([grid_x, grid_y], dim=-1).unsqueeze(0)
+        sampled = F.grid_sample(
+            src.unsqueeze(0).unsqueeze(0),
+            grid,
+            mode="bilinear",
+            padding_mode="zeros",
+            align_corners=True,
+        )[0, 0]
+        in_bounds = (u >= 0.0) & (u <= float(w - 1)) & (v >= 0.0) & (v <= float(h - 1))
+        finite = torch.isfinite(u) & torch.isfinite(v) & torch.isfinite(src)
+        valid = (valid_hint > 0.5) & in_bounds & finite
+        return sampled, valid
+
+    def _load_motion_map(
+        self,
+        name: str,
+        idx: int,
+        shape: Tuple[int, int],
+    ) -> Optional[torch.Tensor]:
+        root = self.mprev_dir if name == "M_prev" else self.mnext_dir
+        if root is None:
+            return None
+        path = root / f"{self.cfg.prefix}_{name}_{idx:06d}.npy"
+        if not path.exists():
+            return None
+        arr = np.load(path).astype(np.float32)
+        if arr.ndim != 3 or arr.shape[-1] != 3:
+            raise ValueError(f"{name} map must be HxWx3, got {arr.shape} at {path}")
+        if tuple(arr.shape[:2]) != shape:
+            raise ValueError(
+                f"{name} shape mismatch at frame {idx}: got {arr.shape[:2]}, expected {shape}."
+            )
+        return torch.from_numpy(arr).float()
+
+    def _compute_y_resid_from_motion_map(
+        self,
+        y_src: torch.Tensor,
+        y_t: torch.Tensor,
+        motion_map: Optional[torch.Tensor],
+    ) -> Optional[torch.Tensor]:
+        if motion_map is None:
+            return None
+        u = motion_map[..., 0]
+        v = motion_map[..., 1]
+        valid_hint = motion_map[..., 2]
+        y_src_warp, valid = self._sample_map_bilinear(y_src, u, v, valid_hint)
+        resid = torch.zeros_like(y_t)
+        resid[valid] = (y_t[valid] - y_src_warp[valid]).abs()
+        return resid
+
+    def _resolve_y_resid_prev_mc(
+        self,
+        rgb_seq: List[torch.Tensor],
+        idx: int,
+    ) -> Optional[torch.Tensor]:
+        y_resid = self._load_optional_mc_map("Y_resid_prev_mc", idx)
+        if self.mprev_dir is None and self.cfg.appearance_augment is None:
+            return y_resid
+        y_prev = self._luma_from_rgb(rgb_seq[0])
+        y_t = self._luma_from_rgb(rgb_seq[1])
+        motion_map = self._load_motion_map("M_prev", idx, shape=tuple(y_t.shape))
+        online = self._compute_y_resid_from_motion_map(y_prev, y_t, motion_map)
+        return online if online is not None else y_resid
+
+    def _resolve_y_resid_next_mc(
+        self,
+        rgb_seq: List[torch.Tensor],
+        idx: int,
+    ) -> Optional[torch.Tensor]:
+        y_resid = self._load_optional_mc_map("Y_resid_next_mc", idx)
+        if self.mnext_dir is None and self.cfg.appearance_augment is None:
+            return y_resid
+        y_next = self._luma_from_rgb(rgb_seq[2])
+        y_t = self._luma_from_rgb(rgb_seq[1])
+        motion_map = self._load_motion_map("M_next", idx, shape=tuple(y_t.shape))
+        online = self._compute_y_resid_from_motion_map(y_next, y_t, motion_map)
+        return online if online is not None else y_resid
+
     def _load_labels(self, idx: int) -> Dict[str, torch.Tensor]:
         L = {}
         prefix = self.cfg.prefix
-        names = ["c_depth", "c_covis", "covis_boundary", "covis_dist", "e_u", "r_warp_teacher"]
+        required = ["c_depth", "covis_boundary", "covis_dist", "e_u", "r_warp_teacher"]
+        optional = ["c_covis_prev", "c_covis_next", "c_covis_bi", "c_covis", "m_eu"]
+        names = required + optional
         for n in names:
             path = self.cfg.labels_dir / f"{prefix}_{n}_{idx:06d}.npy"
             if not path.exists():
-                raise FileNotFoundError(f"Label file missing: {path}")
+                if n in required:
+                    raise FileNotFoundError(f"Label file missing: {path}")
+                continue
             L[n] = _to_tensor(np.load(path).astype(np.float32))
+
+        # New directional covis labels preferred; fallback to legacy single map.
+        if "c_covis_prev" not in L or "c_covis_next" not in L or "c_covis_bi" not in L:
+            if "c_covis" not in L:
+                raise FileNotFoundError(
+                    "Missing covis labels. Provide directional "
+                    "c_covis_prev/c_covis_next/c_covis_bi or legacy c_covis."
+                )
+            c_bi = L["c_covis"]
+            L["c_covis_prev"] = c_bi
+            L["c_covis_next"] = c_bi
+            L["c_covis_bi"] = c_bi
+        if "m_eu" not in L:
+            shape = tuple(int(v) for v in L["c_depth"].shape)
+            L["m_eu"] = torch.ones(shape, dtype=torch.float32)
         return L
 
     def _load_mask(

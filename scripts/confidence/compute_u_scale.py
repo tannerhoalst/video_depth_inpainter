@@ -144,55 +144,27 @@ def _collect_samples(
     rng: np.random.Generator,
     eps: float = 1e-8,
 ) -> List[np.ndarray]:
+    _ = baseline_default  # legacy arg retained for CLI compatibility
+    _ = eps
+    labels_dir = seq_dir / "confidence" / "labels"
+    if not labels_dir.exists():
+        raise FileNotFoundError(f"Missing {labels_dir}")
     rgb_dir = seq_dir / "image"
-    depthpro_dir = seq_dir / "depthpro"
-    gt_depth_dir = seq_dir / "depth"
-    intr_path = seq_dir / "K.npy"
-
-    if not rgb_dir.exists():
-        raise FileNotFoundError(f"Missing {rgb_dir}")
-    if not depthpro_dir.exists():
-        raise FileNotFoundError(f"Missing {depthpro_dir}")
-    if not gt_depth_dir.exists():
-        raise FileNotFoundError(f"Missing {gt_depth_dir}")
-    if not intr_path.exists():
-        raise FileNotFoundError(f"Missing {intr_path}")
-
-    K = labels.load_intrinsics_file(intr_path)
-    fx_val = float(K[0, 0])
-    baseline = labels.load_baseline(seq_dir / "baseline.txt", baseline_default)
-    scale = float(fx_val * baseline)
-
-    mgt_dir = depthpro_dir / "m_gt"
     rgb_paths = labels.list_rgb(rgb_dir)
 
     samples: List[np.ndarray] = []
     for idx, rgb_path in enumerate(rgb_paths):
-        depth_pro_path = depthpro_dir / f"{prefix}_depth_{idx:06d}.npy"
-        if not depth_pro_path.exists():
-            raise FileNotFoundError(f"Missing DepthPro depth: {depth_pro_path}")
-        depth_pro = labels.load_depth(depth_pro_path)
-
-        gt_path = _gt_path_for_frame(rgb_path, gt_depth_dir, prefix, idx)
-        depth_gt = labels.load_depth(gt_path)
-
-        m_gt = None
-        if mgt_dir.exists():
-            mgt_path = mgt_dir / f"{prefix}_m_gt_{idx:06d}.npy"
-            m_gt = labels.load_mask(mgt_path)
-        if m_gt is None:
-            m_gt = (np.isfinite(depth_gt) & (depth_gt > 0)).astype(np.uint8)
-
-        rho_pro = np.zeros_like(depth_pro, dtype=np.float32)
-        rho_gt = np.zeros_like(depth_gt, dtype=np.float32)
-        valid_pro = np.isfinite(depth_pro) & (depth_pro > 0)
-        valid_gt = np.isfinite(depth_gt) & (depth_gt > 0)
-        rho_pro[valid_pro] = 1.0 / (depth_pro[valid_pro] + eps)
-        rho_gt[valid_gt] = 1.0 / (depth_gt[valid_gt] + eps)
-
-        e_rho = np.abs(rho_pro - rho_gt) * m_gt
-        e_u = scale * e_rho
-        valid_eu = e_u[m_gt > 0]
+        _ = rgb_path
+        e_u_path = labels_dir / f"{prefix}_e_u_{idx:06d}.npy"
+        if not e_u_path.exists():
+            raise FileNotFoundError(f"Missing E_u label: {e_u_path}")
+        e_u = np.load(e_u_path).astype(np.float32)
+        m_eu_path = labels_dir / f"{prefix}_m_eu_{idx:06d}.npy"
+        if m_eu_path.exists():
+            m_eu = np.load(m_eu_path).astype(np.float32) > 0.5
+        else:
+            m_eu = np.isfinite(e_u) & (e_u > 0.0)
+        valid_eu = e_u[m_eu]
         if valid_eu.size == 0:
             continue
         samples.append(_sample_values(valid_eu, samples_per_frame, rng))
