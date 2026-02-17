@@ -1,28 +1,43 @@
-# confidence.md — Temporal ConfidenceNet (Depth Accuracy + Covisibility + Reprojection Error, Calibrated)
+# confidence.md — Temporal ConfidenceNet (Dual Depth Confidence + Covisibility + Reprojection Error)
 
 A lightweight offline temporal CNN that ingests Depth Pro outputs across 3 frames (t-1, t, t+1) plus cheap appearance/difference features, and predicts confidence signals used for temporal refinement and warp gating. A geometry-grounded Mamba pose branch predicts relative camera motion when external poses are unavailable.
 
 Outputs:
-- ĉ_depth(x,t) in [0,1]: is Depth Pro accurate here
-- ĉ_covis_prev(x,t) in [0,1]: is this pixel in frame t visible in frame t-1
-- ĉ_covis_next(x,t) in [0,1]: is this pixel in frame t visible in frame t+1
-- c_covis_bi(x,t) = max(ĉ_covis_prev, ĉ_covis_next): any temporal support indicator
+- ĉ_warp(x,t) in [0,1]: warp-safety confidence (temporal reprojection reliability under camera motion)
+- ĉ_metric(x,t) in [0,1]: per-frame metric confidence (Depth Pro metric accuracy at frame `t`)
+- ĉ_covis_prev(x,t) in [0,1]: probability that the 3D point at pixel `x` in frame `t` is visible when reprojected into frame `t-1`
+- ĉ_covis_next(x,t) in [0,1]: probability that the 3D point at pixel `x` in frame `t` is visible when reprojected into frame `t+1`
+- c_covis_sharp_prev(x,t), c_covis_sharp_next(x,t): direction-aware boundary-sharpened covis 
+- c_covis_sharp_bi(x,t) = max(c_covis_sharp_prev, c_covis_sharp_next)
 - b̂_covis(x,t) in [0,1]: occlusion boundary probability (used to sharpen covis heads)
 - ê_u(x,t) >= 0: expected reprojection error in pixels (aux regression, improves calibration)
 - T̂_{t-1->t} = (R̂, t̂): estimated relative camera pose from MambaPose
 - q̂_pose(t) in [0,1]: scalar reliability of the predicted pose
-- r̂_warp(x,t) >= 0: geometry-grounded warp disagreement computed from T̂_{t-1->t}
+- r̂_warp_prev(x,t) >= 0: disagreement from warping t-1 into t with predicted pose
+- r̂_warp_next(x,t) >= 0: disagreement from warping t+1 into t with predicted pose
+- r̂_temporal(x,t) >= 0: occlusion-robust disagreement `min(prev,next)` with validity-aware masking
+- r̂_temporal_max(x,t) >= 0: dynamic-sensitive disagreement `max(prev,next)` with validity-aware masking
+- valid_prev(x,t), valid_next(x,t) in {0,1}: directional temporal validity masks
 
 Runtime usage:
-- Default gating uses sharpened covis:
-  c_final(x,t) = ĉ_depth(x,t) * c_covis_sharp_bi(x,t)
+- Default gating uses logit-space fusion (not raw product):
+  - `z_final = w_d * logit(ĉ_warp) + w_c * logit(c_covis_sharp_bi) - w_u * ê_u_norm + b`
+  - `c_final = sigmoid(z_final)`
+  - defaults: `w_d=w_c=w_u=1, b=0` (or learn via 1x1 fusion head)
+- Downstream weighting contract:
+  - temporal weighting / multi-view weighting: `w_temporal ≈ stopgrad(ĉ_warp * covis_bi)`
+  - per-frame do-no-harm anchor: `w_anchor_frame ≈ stopgrad(ĉ_metric)`
 
 Notes:
-- Calibrate depth confidence using an acceptable pixel reprojection tolerance δu_tol (not a guessed sigma).
-- Covisibility is temporal (t-1 -> t and t+1 -> t), not left-right stereo visibility.
+- Confidence semantics are split by design (not optional):
+  - `ĉ_warp`: temporal warp reliability, supervised from reprojection error (`E_u_bi`)
+  - `ĉ_metric`: per-frame metric correctness, supervised from metric depth error (`E_ρ` or scale-normalized relative error)
+- Calibrate warp confidence using an acceptable pixel reprojection tolerance `δu_tol` (not a guessed sigma).
+- Covisibility is temporal (prev/next time neighbors), not left-right stereo visibility.
+  - Direction convention: both covis heads are defined on pixels in frame `t`; they differ only by which neighbor frame is queried (`t-1` vs `t+1`).
   - If you want higher confidence mass, increase δu_tol (less strict) and/or increase covis_band_px.
 - Auxiliary reprojection regression (ê_u) is the primary geometry-violation severity signal for SSM gating.
-- Depth confidence labels should be generated directly from true pixel reprojection error under GT pose, not from a virtual-baseline proxy.
+- `ĉ_warp` labels should be generated directly from true pixel reprojection error under GT pose, not from a virtual-baseline proxy.
 - Pipeline mode is offline-only: this model uses future context (t+1) and is intended for precompute before SSM.
 - When runtime poses are unavailable (in-the-wild video), estimate T̂_{t-1->t} with MambaPose and compute r̂_warp via explicit reprojection.
 
@@ -74,36 +89,48 @@ Warp operator contracts (canonical):
 
 Masks:
 - m_gt(x,t): valid GT depth mask
-- m_covis_prev(x,t): covisible mask for t-1 -> t (GT geometry based)
-- m_covis_next(x,t): covisible mask for t+1 -> t (GT geometry based)
+- m_covis_prev(x,t): GT binary target for "pixel `x` in frame `t` is visible in frame `t-1`"
+- m_covis_next(x,t): GT binary target for "pixel `x` in frame `t` is visible in frame `t+1`"
 - M_prev(x,t) = (u_prev, v_prev, vflag): dense prev-frame correspondence map, vflag in {0,1}
 - M_next(x,t) = (u_next, v_next, vflag_next): dense next-frame correspondence map, vflag_next in {0,1}
 
 Targets:
-- c*_depth(x,t): depth accuracy confidence target
-- c*_covis_prev(x,t): covisibility target for t-1 -> t
-- c*_covis_next(x,t): covisibility target for t+1 -> t
+- c*_warp(x,t): warp-safety confidence target
+- c*_metric(x,t): per-frame metric confidence target
+- c*_covis_prev(x,t): covisibility target for the prev query (`t` pixel visible in `t-1`)
+- c*_covis_next(x,t): covisibility target for the next query (`t` pixel visible in `t+1`)
 - b*_covis(x,t): occlusion boundary target (binary or thin band)
 - d_covis(x,t): distance-to-boundary map (for loss weighting)
 - E_u(x,t): reprojection error regression target (usually E_u_bi)
 
-### Inference (in-the-wild) — clip-level focal lock (zoom rare)
+### Inference (in-the-wild) — focal lock + zoom-aware piecewise focal
 
-If Depth Pro provides a per-frame focal estimate `f_pred(t)` (or FOV-derived focal), lock a single
-focal for the whole clip using a robust log-median:
+If Depth Pro provides a per-frame focal estimate `f_pred(t)` (or FOV-derived focal), use robust
+log-median locking as the default, and switch to piecewise-constant lock when zoom is detected.
 
+Base (zoom-rare content):
 - `focal_clip = exp( median_t( log(f_pred(t)) ) )` over frames where `f_pred(t) > 0`
-- (optional) clamp: `focal_clip ∈ [0.5*W, 2.0*W]`, then round to int pixels
+- optional clamp: `focal_clip ∈ [0.5*W, 2.0*W]`, then round to int pixels
 
 Then enforce consistent metric scaling across frames by rescaling Depth Pro depth:
-S
 - `D_pro_scaled(x,t) = D_pro(x,t) * ( focal_clip / (f_pred(t) + eps) )`
 - `ρ_pro_scaled(x,t) = 1 / (D_pro_scaled(x,t) + eps)`
+
+Zoom/change-point handling (required when focal drift is persistent):
+- `l_t = log(max(f_pred(t), eps))`
+- compute robust local baseline `l_med_win(t)` in a centered window
+- mark candidate zoom frames where `|l_t - l_med_win(t)| > τ_zoom`
+- keep only persistent runs (minimum duration `N_persist`) to reject one-frame spikes
+- split clip into segments at persistent change points
+- lock one focal per segment:
+  - `focal_seg(k) = exp( median_{t in segment k}(l_t) )`
+- use segment-specific intrinsics and depth scaling for all warps/MC features inside each segment
 
 Contract:
 - For in-the-wild inference, any warps / MC residual features / reprojection disagreement should use:
   - `ρ_pro_scaled` (not raw `ρ_pro`)
-  - `K_clip = [[focal_clip, 0, W/2], [0, focal_clip, H/2], [0, 0, 1]]`WS
+  - `K_clip = [[focal_clip, 0, W/2], [0, focal_clip, H/2], [0, 0, 1]]` in no-zoom mode
+  - `K_seg = [[focal_seg(k), 0, W/2], [0, focal_seg(k), H/2], [0, 0, 1]]` in segmented zoom mode
 
 ---
 
@@ -121,7 +148,6 @@ Required folders per sequence (prepared):
 - depth/ (GT depth)
 - K.npy (3x3 intrinsics; fixed for TartanAir v2, used for geometry/labels)
 - poses.npy (T_wc per frame; required for covisibility masks)
-- baseline B is optional legacy metadata and is not required for E_u labels in the upgraded pipeline
 
 After preprocessing, each sequence also contains:
 - geometry/maps/ (M_prev and M_next dense correspondence maps with validity flags)
@@ -208,8 +234,8 @@ Inputs per frame t (online dataloader path for photometric MC channels):
 - same relative transforms T_{t-1->t}, T_{t+1->t}
 
 Outputs per frame t (at feature resolution, for example 160x160):
-- mc/rho_resid_prev_t.npy     (abs(rho_t - rho_{t-1->t}))
-- mc/rho_resid_next_t.npy     (abs(rho_t - rho_{t+1->t}))
+- mc/rho_resid_prev_filled_t.npy  (depth MC residual with explicit invalid fill)
+- mc/rho_resid_next_filled_t.npy  (depth MC residual with explicit invalid fill)
 - mc/valid_prev_t.npy         (valid mask for prev warp)
 - mc/valid_next_t.npy         (valid mask for next warp)
 
@@ -228,10 +254,12 @@ Let:
 - valid_prev_depth(x) = 1 if D_{t-1->t}(x) is filled else 0
 
 Then:
-- rho_resid_prev(x,t) = valid_prev_depth(x) * abs(rho_t(x) - rho_{t-1->t}(x))
+- rho_resid_prev_raw(x,t) = abs(rho_t(x) - rho_{t-1->t}(x))
+- rho_resid_prev_filled(x,t) = where(valid_prev_depth(x)==1, rho_resid_prev_raw(x,t), rho_invalid_fill)
+  where rho_invalid_fill is a high clipped value in normalized space (recommended: 1.0)
 
 Similarly for next:
-- rho_{t+1->t}, valid_next_depth, rho_resid_next
+- rho_{t+1->t}, valid_next_depth, rho_resid_next_raw, rho_resid_next_filled
 
 (2) Image warp (backward/pull warp, using Depth Pro depth at target frame)
 Compute Y'_{t-1->t}(x) as:
@@ -245,10 +273,12 @@ Validity:
 - valid_prev_img(x) = 1 if (u_prev, v_prev) is in bounds and projected depth > 0
 
 Then:
-- Y_resid_prev(x,t) = valid_prev_img(x) * abs(Y'_t(x) - Y'_{t-1->t}(x))
+- Y_resid_prev_raw(x,t) = abs(Y'_t(x) - Y'_{t-1->t}(x))
+- Y_resid_prev_filled(x,t) = where(valid_prev_img(x)==1, Y_resid_prev_raw(x,t), Y_invalid_fill)
+  where Y_invalid_fill is a high clipped value in normalized space (recommended: 1.0)
 
 Similarly for next:
-- Y'_{t+1->t}, valid_next_img, Y_resid_next
+- Y'_{t+1->t}, valid_next_img, Y_resid_next_raw, Y_resid_next_filled
 
 (3) Final validity masks to store:
 - valid_prev(x) = valid_prev_depth(x) * valid_prev_img(x)
@@ -257,17 +287,18 @@ Similarly for next:
 Notes:
 - These MC features use GT pose but Depth Pro depth, so residuals still spike when Depth Pro is wrong.
 - This is not optical flow; it is rigid reprojection from pose + depth.
+- Invalid warp itself is informative; do not silently encode invalid as zero residual.
 - Recommended sim-to-real hardening: add small SE(3) noise during MC feature precompute:
   T_noisy = exp(SE3_noise) * T_gt
 
 MC feature compute policy (updated for augmentation consistency):
 - Precompute offline (always valid):
-  - rho_resid_prev_mc, rho_resid_next_mc
+  - rho_resid_prev_filled_mc, rho_resid_next_filled_mc
   - valid_prev_mc, valid_next_mc
 - Compute online in the dataloader after temporally-consistent RGB augmentation:
   - Y_t, gY_t
   - Y'_t, Y'_{t-1}, Y'_{t+1}
-  - Y_resid_prev_mc, Y_resid_next_mc (same pose+depth warp logic)
+  - Y_resid_prev_filled_mc, Y_resid_next_filled_mc (same pose+depth warp logic)
 - Rationale:
   - Photometric augmentation changes Y/Y', so precomputed Y_resid_* would become inconsistent with augmented inputs.
 
@@ -277,7 +308,7 @@ MC feature compute policy (updated for augmentation consistency):
 
 Script: scripts/confidence/precompute_dataset_confidence_labels.py
 
-### 4.1 Depth accuracy target c*_depth(x,t) from true pose-conditioned pixel reprojection (validity-gated)
+### 4.1 Warp-safety target c*_warp(x,t) from true pose-conditioned reprojection (validity-gated)
 
 For each pixel x at frame t, compute GT- and DepthPro-implied correspondences under GT poses:
 - (u_gt_prev, v_gt_prev) = project(T_{t->t-1} * backproject(x, D_gt(x,t), K), K)
@@ -308,26 +339,56 @@ Bidirectional label:
 - E_u_bi(x,t) = min(E_u_prev_eff(x,t), E_u_next_eff(x,t))
 - m_eu(x,t) = 1[E_u_bi(x,t) < +inf]
 
-Depth confidence target directly in pixel space:
-- c*_depth(x,t) = exp(-(E_u_bi(x,t)^2) / (2 * δu_tol^2))
+Texture-disambiguation gate for depth-confidence supervision (required):
+- gY_t(x) = |∇Y_t(x)| (compute from luminance with Sobel/Scharr)
+- choose texture noise floor τ_tex from training statistics (recommended: robust low-percentile + margin)
+- m_tex(x,t) = 1[gY_t(x) >= τ_tex]
+- optional soft variant for smoother weighting:
+  - w_tex(x,t) = clamp((gY_t(x) - τ_tex) / (τ_tex_hi - τ_tex + eps), 0, 1)
+
+Warp-safety confidence target directly in pixel space:
+- c*_warp(x,t) = exp(-(E_u_bi(x,t)^2) / (2 * δu_tol^2))
 
 Training mask:
-- use (m_gt * m_eu) for supervising c*_depth (recommended)
+- hard-gated default: use (m_gt * m_eu * m_tex) for supervising c*_warp
+- optional soft weighting: use (m_gt * m_eu * w_tex)
 
 Notes:
 - this prevents out-of-FOV pixels from receiving incorrect high depth-confidence labels.
-- if c*_depth must be defined everywhere, add a fallback label policy for pixels with m_eu=0.
+- this avoids aperture-problem supervision on textureless regions where reprojection-like cues are ambiguous.
+- if c*_warp must be defined everywhere, add a fallback label policy for pixels with m_eu=0 or m_tex=0.
+- preferred training implementation: write ignore-index (or mask=0) where m_tex=0 so these pixels are "unknown", not forced high-confidence.
 
 Save:
-- labels/c_depth_t.npy
+- labels/c_warp_t.npy
 - meta/delta_u_tol.npy
+
+### 4.1b Metric target c*_metric(x,t) from per-frame depth error
+
+Build a per-frame metric accuracy target that does not depend on temporal reprojection validity.
+
+Recommended target definitions (choose one and keep fixed across train/eval):
+- inverse-depth error form:
+  - `E_ρ(x,t) = |ρ_pro(x,t) - ρ_gt(x,t)|`
+  - `c*_metric(x,t) = exp(-(E_ρ(x,t)^2) / (2 * δρ_tol^2))`
+- scale-normalized relative-depth form:
+  - `E_rel(x,t) = |log(D_pro(x,t)+eps) - log(D_gt(x,t)+eps)|`
+  - `c*_metric(x,t) = exp(-(E_rel(x,t)^2) / (2 * δrel_tol^2))`
+
+Training mask:
+- `m_metric = m_gt` (metric head is per-frame; do not require temporal validity)
+
+Save:
+- labels/c_metric_t.npy
 
 ### 4.2 Covisibility target(s) c*_covis_prev(x,t), c*_covis_next(x,t)
 
 Use dense neighboring-frame correspondence maps:
-- Base binary mask is vflag from M_prev(x,t):
+- Prev-query target (is frame-`t` pixel visible in `t-1`):
+  Base binary mask is vflag from M_prev(x,t):
   c*_covis_prev(x,t) = M_prev(x,t).vflag
-- Base binary mask is vflag_next from M_next(x,t):
+- Next-query target (is frame-`t` pixel visible in `t+1`):
+  Base binary mask is vflag_next from M_next(x,t):
   c*_covis_next(x,t) = M_next(x,t).vflag_next
 
 Softening near boundaries (thin-structure aware):
@@ -362,41 +423,44 @@ Save:
 
 File naming convention (labels + masks):
 - <prefix>_<name>_<frame>.npy
-- example: view_c_depth_000123.npy
+- example: view_c_warp_000123.npy
 
 All features are per-pixel channels computed at the target resolution for each frame.
 Motion-compensated residual features are mandatory in this pipeline.
 
-Recommended features (C_in = 14):
+Recommended features (base C_in = 14):
 1) ρ_norm_t  (normalized inverse depth at t -> gives the model the current geometric scale)
 2) gρ_t = |∇ρ_t|  (depth gradients at t -> strong occlusion/boundary cues)
-3) rho_resid_prev_mc = |ρ_t - ρ_{t-1->t}|  (from Phase 3.5)
-4) rho_resid_next_mc = |ρ_t - ρ_{t+1->t}|  (from Phase 3.5)
+3) rho_resid_prev_filled_mc  (filled depth MC residual from Phase 3.5)
+4) rho_resid_next_filled_mc  (filled depth MC residual from Phase 3.5)
 5) Y_t  (current luminance -> texture/flatness context)
 6) gY_t = |∇Y_t|  (image gradients -> boundary alignment cues)
-7) Y_resid_prev_mc = |Y'_t - Y'_{t-1->t}|  (computed online after augmentation, using Phase 3.5 warp logic)
-8) Y_resid_next_mc = |Y'_t - Y'_{t+1->t}|  (computed online after augmentation, using Phase 3.5 warp logic)
+7) Y_resid_prev_filled_mc  (online after augmentation, with explicit invalid fill)
+8) Y_resid_next_filled_mc  (online after augmentation, with explicit invalid fill)
 9) gρ_{t-1}  (depth edges at t-1 -> prior boundary context)
 10) gρ_{t+1}  (depth edges at t+1 -> future boundary context)
 11) valid_prev_mc  (valid mask for prev MC warp)
 12) valid_next_mc  (valid mask for next MC warp)
 13) u_norm = 2 * (u / (W-1)) - 1
 14) v_norm = 2 * (v / (H-1)) - 1
+Optional 15) textureness_t = w_tex (or m_tex) from Phase 4.1 for explicit low-texture awareness (C_in = 15 if enabled)
 
 Normalization:
 - ρ_norm_t = clamp(ρ_t / ρ_scale, 0, 1), tune ρ_scale from depth range
 - For Y residuals use local contrast normalization (stabilize exposure shifts):
   Y' = (Y - μ_local) / (σ_local + ε)
-- rho_resid_*_mc: normalize by robust training scale (for example P95), then clamp to [0,1]
-- Y_resid_*_mc: clamp to [0,1] if needed
+- rho_resid_*_filled_mc: normalize by robust training scale (for example P95), then clamp to [0,1]
+- Y_resid_*_filled_mc: clamp to [0,1] if needed
 - valid_*_mc are binary {0,1}
 
 Notes:
 - MC residual channels remove expected parallax under camera motion and concentrate on inconsistency.
+- Keep residual magnitude and validity channels separate; invalid warps should remain explicit evidence.
 - Use Depth Pro inverse-depth for gρ channels at train and inference (avoid GT feature leakage).
 - Use precomputed g_invdepth for gρ channels (avoid recomputing gradients in the dataloader).
 - Treat gρ_t, gρ_{t-1}, gρ_{t+1} as explicit depth-edge cues for the covisibility head.
-- Update stem conv input channels to C_in = 14.
+- Optional textureness channel is recommended when reprojection supervision includes photometric or mixed cues in weak-texture footage.
+- Update stem conv input channels to match the configured feature count (`C_in = 14` base, `15` with textureness).
 
 ## Pose source policy for MC features
 
@@ -405,9 +469,13 @@ Training on TartanAir v2 (perfect poses):
 - Optional hardening: add small SE(3) noise during MC precompute to mimic pose error.
 
 Inference on in-the-wild video (no external poses):
-- Run MambaPose to get T_hat_{t-1->t}.
-- Build the same MC feature maps using T_hat (instead of GT pose).
-- Then run ConfidenceNet with the MC feature stack.
+- Stage 1 (pose bootstrap): run MambaPose using bootstrap static masks that do not depend on ConfidenceNet outputs
+  (for example parallax-only `m_parallax` and/or a lightweight blind dynamic heuristic).
+- Stage 2 (scale alignment): align bootstrap poses to Depth Pro geometry using the Scale Alignment Logic
+  in `refiner_ssm.md` Section 4.1b to obtain `T_aligned`.
+- Stage 3 (confidence): build MC features from `T_aligned` and run ConfidenceNet.
+- Optional Stage 4 (one refinement pass): rebuild static masks from predicted confidence and rerun MambaPose + alignment once.
+  This pass is optional and should not be required for baseline inference.
 
 Inference with external poses:
 - Use external poses to build MC features (preferred).
@@ -425,135 +493,132 @@ Shared trunk:
 - Encoder-decoder: 3-level U-Net (lightweight)
 
 Heads:
-- Head depth: 1ch sigmoid -> ĉ_depth
-- Head covis prev: 1ch sigmoid -> ĉ_covis_prev
-- Head covis next: 1ch sigmoid -> ĉ_covis_next
-- Head boundary: 1ch sigmoid -> b̂_covis  (occlusion boundary)
+- Head warp confidence: 1ch sigmoid -> ĉ_warp
+- Head metric confidence: 1ch sigmoid -> ĉ_metric
+- Boundary feature branch: lightweight conv head producing boundary-aware features for covis heads
+- Head covis prev: 1ch sigmoid -> c_covis_sharp_prev (direction-aware, boundary-aware)
+- Head covis next: 1ch sigmoid -> c_covis_sharp_next (direction-aware, boundary-aware)
+- Head boundary (aux): 1ch sigmoid -> b̂_covis  (occlusion boundary regularizer + refiner cue)
 - Head error: 1ch linear -> log(ê_u + ε) (train in log-space)
 
-Post-processing (not a learned head):
-- c_covis_sharp_prev = clamp( ĉ_covis_prev - β * b̂_covis, 0, 1 )
-- c_covis_sharp_next = clamp( ĉ_covis_next - β * b̂_covis, 0, 1 )
+Post-processing:
+- no fixed posthoc subtraction (`ĉ_covis - β*b̂_covis`) in the upgraded recipe
+- covis sharpness is learned inside directional covis heads with boundary-weighted supervision
 - c_covis_sharp_bi = max(c_covis_sharp_prev, c_covis_sharp_next)
-  - Suggested β = 0.5 (tune); small runtime cost, improves edge behavior.
 
 ---
 
-## Phase 6b — Downstream SSM input pack (low-res, 10ch total; ConfidenceNet provides 9/10)
+## Phase 6b — Downstream SSM input pack (low-res, 11ch total; optimized)
 
-ConfidenceNet provides 9 channels:
-- ρ_pro, ĉ_depth, c_covis_sharp_bi, ê_u, r_temporal, Y, gY, f_flicker, q_pose
+Compute per frame `t` at SSM low resolution. This pack condenses reliability, geometry, and dynamics into the most orthogonal signals possible to save VRAM and improve training convergence.
 
-The refiner/SSM pipeline adds 1 derived channel:
-- m_dyn (dynamic probability; computed in refiner precompute from r_temporal + confidence cues)
+Input Features (11 channels):
 
-Compute per frame t at the SSM's low resolution:
-1) ρ_pro_low(t)  (raw geometry estimate the SSM will refine)
-2) ĉ_depth_low(t)  (how accurate Depth Pro is at this pixel; use Average Pooling, not Nearest, to preserve uncertainty)
-3) ĉ_covis_low(t) or c_covis_sharp_bi_low(t)  (is temporal warping valid from either side)
-4) ê_u_low(t)  (expected reprojection error -> reliability weight, normalize/clamp to [0,1])
-5) r_temporal_low(t) (direction-specific + inf-masking):
-      - if poses+intrinsics are available:
-        Prev direction:
-        rho_prev_to_t_low(x,t) = warp_invdepth_to_target(ρ_pro_low(t-1), T_{t-1->t}; K_low) at x
-        valid_prev_to_t_low(x,t) = warp validity at x (filled + in-bounds + z>0)
-        r_prev_low_raw(x,t) = abs(ρ_pro_low(x,t) - rho_prev_to_t_low(x,t))
-        r_prev_low(x,t) = valid_prev_to_t_low(x,t) * c_covis_sharp_prev_low(x,t) * r_prev_low_raw(x,t)
-        Next direction:
-        rho_next_to_t_low(x,t) = warp_invdepth_to_target(ρ_pro_low(t+1), T_{t+1->t}; K_low) at x
-        valid_next_to_t_low(x,t) = warp validity at x
-        r_next_low_raw(x,t) = abs(ρ_pro_low(x,t) - rho_next_to_t_low(x,t))
-        r_next_low(x,t) = valid_next_to_t_low(x,t) * c_covis_sharp_next_low(x,t) * r_next_low_raw(x,t)
-        Bidirectional combine:
-        r_prev_eff(x,t) = where(valid_prev_to_t_low==1, r_prev_low, +inf)
-        r_next_eff(x,t) = where(valid_next_to_t_low==1, r_next_low, +inf)
-        r_temporal_low(x,t) = min(r_prev_eff(x,t), r_next_eff(x,t))
-        valid_bi_low(x,t) = 1[r_temporal_low(x,t) < +inf]
-        r_temporal_low(x,t) = where(valid_bi_low==1, r_temporal_low(x,t), 0)
-      - if poses are unavailable:
-        - predict T̂_{t-1->t} with MambaPose
-        - compute r_temporal_low(t) = r_warp_hat_low(t) (keep q_pose as a separate reliability channel)
-6) Y_low(t)  (appearance context for texture/lighting shifts)
-7) gY_low(t) (luminance gradient magnitude -> boundary cue)
-8) f_flicker_low(t) = c_covis_sharp_bi_low(t) * min(1, |rho_resid_prev_mc_low| / rhoresid_scale)
-      - (flicker proxy from depth changes, gated by covisibility)
-9) q_pose_low(t)  (pose reliability side-channel; from MambaPose, or set to 1 when trusted external poses are used)
+1) `ρ_in_low(t)`: normalized inverse depth (raw geometry).
+   - preprocessing: `(log(ρ_pro_low + ε) - μ) / σ`
 
-Notes:
-- r_warp uses poses + intrinsics; compute at low-res for speed when geometry is available.
-- r_warp must ignore pixels that violate the t-1 -> t frustum/in-bounds check even if the z-buffer passes.
-- Keep an unweighted r_warp_raw for debugging and for supervising MambaPose-derived r_warp_hat.
-- Runtime SSM should consume a unified channel name (`r_temporal`) even if the source differs (`r_warp` vs `r_warp_hat`).
-- Normalize e_u by a percentile or fixed scale, then clamp to [0,1].
-- Lock u_scale at train time (e.g., 95th percentile of E_u) and reuse at inference.
-- Set rhoresid_scale from a training percentile of |rho_resid_prev_mc_low|.
-- f_flicker_low is derived for SSM from temporal depth differences and covisibility gating; it is not a ConfidenceNet head output.
-- Confidence precompute artifact contract for SSM (`confidence/pred/`):
-  - `<prefix>_c_depth_<frame>.npy`
-  - `<prefix>_c_covis_prev_<frame>.npy`
-  - `<prefix>_c_covis_next_<frame>.npy`
-  - `<prefix>_c_covis_bi_<frame>.npy`
+2) `ê_u_norm_low(t)`: expected reprojection error (Safety Signal).
+   - why: replaces `ĉ_warp` in the Refiner SSM input. A regression target (`ê_u`) provides a more linear signal than sigmoid-saturated confidence; the SSM can learn any squashing internally if it needs it.
+   - normalization: percentile-normalized to [0,1] (lock `u_scale` at train time and reuse at inference).
+
+3) `c_covis_sharp_bi_low(t)`: bidirectional temporal support (Visibility Signal).
+   - pooling: average pooling (preserves partial visibility).
+
+4) `r_temporal_low(t)`: occlusion-robust disagreement (`min(prev, next)` with validity-aware +inf masking).
+   - why: primary signal for "does the geometry align?".
+
+5) `r_temporal_max_low(t)`: dynamic-sensitive disagreement (`max(prev, next)` with validity-aware +inf masking).
+   - why: replaces raw directional `r_prev/r_next` in the Refiner SSM input. If max is high but min is low, it is likely occlusion. If min is also high (or max is huge), it is likely a dynamic object.
+
+6) `valid_prev_low(t)`: validity mask (0/1).
+
+7) `valid_next_low(t)`: validity mask (0/1).
+
+8) `m_dyn_low(t)`: dynamic probability mask (heuristic precompute).
+
+9) `Y_low(t)`: appearance context (luminance).
+
+10) `gY_low(t)`: texture gradients (edges).
+
+11) `f_flicker_low(t)`: symmetric flicker proxy.
+
+Outputs passed to downstream losses (but NOT concatenated into the Refiner SSM input):
+- `ĉ_metric(t)`: used for `w_anchor_frame` (do-no-harm weighting).
+- `b̂_covis(t)`: used for convex upsampling guidance and `L_edge_align`.
+
+Directional disagreement construction (precompute logic):
+1) compute `r_prev_raw` and `r_next_raw` using aligned poses (GT/external poses, or MambaPose + scale alignment).
+2) apply validity gates:
+   - `r_prev_eff = where(valid_prev==1, r_prev_raw, +inf)`
+   - `r_next_eff = where(valid_next==1, r_next_raw, +inf)`
+3) condense to min/max channels:
+   - `r_temporal_low = min(r_prev_eff, r_next_eff)`
+   - `r_temporal_max_low = max(r_prev_eff, r_next_eff)`
+4) numeric fills for the SSM input tensor:
+   - `r_temporal_low = where(isfinite(r_temporal_low), r_temporal_low, 0)`
+   - `r_temporal_max_low = where(isfinite(r_temporal_max_low), r_temporal_max_low, 0)`
+
+Why this looks better:
+- Ortho-normalization: avoids correlated duplicates (`ĉ_warp` vs `ê_u`).
+- Explicit directionality: uses best-case (`r_min`) and worst-case (`r_max`) error plus validity flags, instead of forcing the SSM to infer directionality from redundant raw channels.
+- VRAM savings: removes dense correlated channels across time, reducing memory bandwidth and improving effective batch/window scaling.
+
+Symmetric flicker proxy (bidirectional, validity-aware):
+- `rho_resid_prev_abs = abs(rho_resid_prev_filled_mc_low)`
+- `rho_resid_next_abs = abs(rho_resid_next_filled_mc_low)`
+- `rho_resid_bi = where(valid_prev_low * valid_next_low == 1,`
+  `0.5 * (rho_resid_prev_abs + rho_resid_next_abs),`
+  `where(valid_prev_low==1, rho_resid_prev_abs, where(valid_next_low==1, rho_resid_next_abs, 0)))`
+- `f_flicker_low = c_covis_sharp_bi_low * min(1, rho_resid_bi / rhoresid_scale)`
+
+Artifact contract notes:
+- Confidence precompute artifacts for downstream SSM/losses (`confidence/pred/`) still include the full ConfidenceNet outputs (including auxiliary heads); the Refiner SSM input pack is a subset constructed from them:
+  - `<prefix>_c_warp_<frame>.npy`
+  - `<prefix>_c_metric_<frame>.npy`
   - `<prefix>_b_covis_<frame>.npy`
-  - `<prefix>_c_covis_sharp_prev_<frame>.npy`
-  - `<prefix>_c_covis_sharp_next_<frame>.npy`
   - `<prefix>_c_covis_sharp_bi_<frame>.npy`
   - `<prefix>_e_u_<frame>.npy`
-  - `<prefix>_pose_rel_<frame>.npy`  (6-DoF relative pose estimate, e.g., se(3) vector)
-  - `<prefix>_q_pose_<frame>.npy`
-  - `<prefix>_r_warp_hat_<frame>.npy`
-- Any confidence/e_u calibration must be applied before writing these artifacts; SSM runtime does not recalibrate them.
+  - `<prefix>_r_temporal_<frame>.npy`
+  - `<prefix>_r_temporal_max_<frame>.npy`
+  - `<prefix>_valid_prev_<frame>.npy`
+  - `<prefix>_valid_next_<frame>.npy`
+  - optional diagnostics/pose branch artifacts:
+    - `<prefix>_pose_rel_<frame>.npy`  (6-DoF relative pose estimate, e.g., se(3) vector)
+    - `<prefix>_q_pose_<frame>.npy`
+    - `<prefix>_r_warp_hat_prev_<frame>.npy`
+    - `<prefix>_r_warp_hat_next_<frame>.npy`
+- Any confidence/e_u calibration must be applied before writing these artifacts; the Refiner SSM does not recalibrate them.
 - MC feature precompute artifact contract for ConfidenceNet input (`confidence/mc/`):
-  - `<prefix>_rho_resid_prev_<frame>.npy`
-  - `<prefix>_rho_resid_next_<frame>.npy`
+  - `<prefix>_rho_resid_prev_filled_<frame>.npy`
+  - `<prefix>_rho_resid_next_filled_<frame>.npy`
   - `<prefix>_valid_prev_<frame>.npy`
   - `<prefix>_valid_next_<frame>.npy`
 - `Y/gY/Y_resid_*` are computed online in the dataloader after photometric augmentation.
 
 ---
 
-## Phase 6c — Mamba Pose Estimator (geometry-grounded temporal disagreement)
+## Phase 6c — Mamba Pose Integration (SSM Geometry Fallback)
 
 Goal:
-- replace the blind temporal disagreement proxy with explicit relative-pose estimation and reprojection.
+- Provide explicit relative-pose estimation (`T̂_{t-1->t}`) to drive MC features and SSM warping when external poses are unavailable.
 
-Architecture (MambaPose):
-- input per pair: concat[RGB_{t-1}, RGB_t, ρ_pro_{t-1}, ρ_pro_t]
-- spatial encoder: lightweight shared conv encoder (siamese-compatible)
-- temporal logic: Mamba block over frame-pair features with carried hidden state h_pose
-- pose head: regress 6-DoF relative motion ξ̂_{t-1->t} (translation + rotation parameterization)
-- pose-quality head: regress q̂_pose in [0,1] (scalar reliability)
+Architecture:
+- Refer to `pose_ssm.md` for the full MambaPose specification, losses, and training details.
+- This module is trained/precomputed separately but acts as a critical dependency for the ConfidenceNet inference path on in-the-wild video.
 
-Outputs:
-- T̂_{t-1->t} (relative pose estimate)
-- q̂_pose(t) in [0,1]
-- r_warp_hat(x,t) = |ρ_pro(x,t) - W_{t-1->t}(ρ_pro(x,t-1); T̂_{t-1->t})|
+In-the-wild workflow (ConfidenceNet + MambaPose):
+1) Ingest `RGB_{t-1}`, `RGB_t` and Depth Pro inverse depth `ρ_pro_{t-1}`, `ρ_pro_t`
+2) Pose bootstrap: run MambaPose with heuristic masks only (no confidence dependency) to get `T̂_raw`.
+3) Run translation-scale alignment (`refiner_ssm.md`, Section 4.1b) on `T̂_raw` to produce `T̂_aligned`.
+4) Online feature generation: use `T̂_aligned` to compute the MC feature stack (`rho_resid_filled_mc`, `valid_mc`) required by ConfidenceNet (Phase 5).
+5) SSM input generation: use `T̂_aligned` to compute directional temporal disagreement for the Refiner
+   (`r_warp_hat_prev`, `r_warp_hat_next`, `r_temporal`, `r_temporal_max`, `valid_prev`, `valid_next`).
+6) Optional refinement pass: after ConfidenceNet predicts static/high-confidence masks, rerun steps 2-5 once for tighter geometry.
 
-Supervision:
-- pose supervision (when GT poses are available):
-  `L_pose = Huber(ξ̂_{t-1->t} - ξ_{t-1->t}^{gt})`
-- reprojection consistency supervision:
-  `L_warp_hat = Huber(log(r_warp_hat + eps) - log(r_warp_teacher + eps))`
-- pose-quality supervision:
-  - `q_pose_star = exp(-median(E_u_pose(x)) / q_scale)` on static/high-confidence pixels
-  - `L_q_pose = BCE(q̂_pose, q_pose_star)` (or SmoothL1)
-- optional cycle consistency (if both directions are predicted):
-  - `L_cycle = norm(logSE3(T_hat_{t-1->t} * T_hat_{t->t-1}))`
-- apply valid temporal support masking (`m_covis_prev` / `vflag`) to avoid supervising invalid warps.
-
-In-the-wild workflow:
-1) ingest RGB_{t-1}, RGB_t and Depth Pro inverse depth ρ_pro_{t-1}, ρ_pro_t
-2) predict T̂_{t-1->t} and q̂_pose with MambaPose
-3) warp ρ_pro_{t-1} into frame t with T̂_{t-1->t}
-4) compute raw temporal disagreement and keep reliability separate:
-   r_temporal = r_warp_hat
-   q_pose = q̂_pose
-
-Runtime policy:
-- if poses+K are available: use true `r_warp`.
-- otherwise: provide fallback pair from predicted T̂_{t-1->t}:
-  - `r_temporal = r_warp_hat`
-  - `q_pose = q̂_pose`
-- keep `r_temporal` as the unified disagreement channel and pass `q_pose` as a separate reliability side-channel.
+Runtime contract:
+- If poses+K are available: use them.
+- If unavailable: use MambaPose `T̂`.
+- Always output the directional temporal set (`prev/next/min/max + validity`) to the Refiner (abstracting away the source).
 
 ---
 
@@ -567,29 +632,26 @@ Use the explicit masks below; do not assume m_gt-only masking for all terms.
 Masking policy (important):
 - m_base = m_gt
 - m_eu = 1[E_u_bi < +inf] (at least one valid temporal support direction)
-- L_depth must use mask (m_base * m_eu).
+- m_tex = 1[gY_t >= τ_tex] (from Phase 4.1)
+- m_metric = m_gt
+- L_warp must use mask (m_base * m_eu * m_tex).
+- L_metric must use mask m_metric.
 - L_eu must use mask (m_base * m_eu).
 - Temporal consistency masks:
-  - L_conf_temp_depth uses (m_base * M_prev.vflag)
+  - L_conf_temp_metric uses (m_base * M_prev.vflag)
   - L_conf_temp_bnd uses (m_base * M_prev.vflag)
   - L_conf_temp_eu uses (m_base * M_prev.vflag)
 
-Depth confidence:
-L_depth = mean( (m_base * m_eu) * BCE( ĉ_depth, c*_depth ) )  (calibrates ĉ_depth to probabilistic accuracy)
-or
-L_depth = mean( (m_base * m_eu) * Huber( ĉ_depth - c*_depth ) )  (robust regression baseline)
+Dual depth-confidence supervision (default):
+- Warp-safety head:
+  - `L_warp = mean( (m_base * m_eu * m_tex) * BCE(ĉ_warp, c*_warp) )`
+  - robust regression alternative: `Huber(ĉ_warp - c*_warp)`
+- Metric head:
+  - `L_metric = mean( m_metric * BCE(ĉ_metric, c*_metric) )`
+  - robust regression alternative: `Huber(ĉ_metric - c*_metric)`
 Notes:
-- c*_depth is probability-like; BCE improves calibration near 0/1 compared to L1.
-- L1 encourages median fitting; keep it only as a baseline if needed.
-- c*_depth is a warp-safety target. Under tiny parallax, E_u can be near-zero even for wrong metric depth; see optional dual-head upgrade below for stronger per-frame anchoring.
-
-Optional robustness upgrade (recommended for low-parallax segments):
-- Split depth confidence into two heads:
-  - ĉ_depth_warp: supervised by E_u_bi (warp-safety / temporal reliability)
-  - ĉ_depth_metric: supervised by E_ρ (or relative depth error) for per-frame metric accuracy
-- Use:
-  - temporal warp gating: ĉ_depth_warp * c_covis_sharp_bi
-  - per-frame anchor weighting: ĉ_depth_metric
+- `ĉ_warp` is the temporal reliability signal; it is not the same quantity as per-frame metric accuracy.
+- `ĉ_metric` should be used for per-frame anchoring / do-no-harm behavior.
 
 Covisibility:
 Define weights:
@@ -600,40 +662,46 @@ Define weights:
 - w_bnd = 1 + λ * exp( -d_covis / σ ), with λ = 2.0, σ = max(1, covis_band_px / 2)
 
 Weighted loss:
-L_covis_prev = mean( m_gt * w_class_prev * w_bnd * BCE( ĉ_covis_prev, c*_covis_prev ) )
-L_covis_next = mean( m_gt * w_class_next * w_bnd * BCE( ĉ_covis_next, c*_covis_next ) )
+L_covis_prev = mean( m_gt * w_class_prev * w_bnd * BCE( c_covis_sharp_prev, c*_covis_prev ) )
+L_covis_next = mean( m_gt * w_class_next * w_bnd * BCE( c_covis_sharp_next, c*_covis_next ) )
 L_covis = 0.5 * (L_covis_prev + L_covis_next)
 (teaches visibility with emphasis on occlusions and edge cases)
 
-Boundary head:
-L_boundary = BCE( b̂_covis, b*_covis )  (localizes occlusion edges for sharper covis)
+Directional-boundary upgrade:
+- feed boundary features into both covis heads (direction-specific), rather than subtracting a shared boundary map posthoc.
+- keep boundary-weighted covis loss (`w_bnd`) as the primary sharpening mechanism.
+
+Boundary head (auxiliary):
+L_boundary = BCE( b̂_covis, b*_covis )  (regularizes boundary features and provides downstream edge prior)
 
 Aux reprojection error:
 L_eu = mean( (m_base * m_eu) * Huber( log(ê_u + ε) - log(E_u + ε) ) )  (regresses error magnitude in a stable scale)
 
 Edge-aware smoothness (confidence maps):
-L_smooth = mean( |∇ĉ_depth| * exp(-α gY_t) )
+L_smooth = 0.5 * mean( |∇ĉ_warp| * exp(-α gY_t) )
+         + 0.5 * mean( |∇ĉ_metric| * exp(-α gY_t) )
          + 0.5 * mean( |∇ĉ_covis_prev| * exp(-α gY_t) )
          + 0.5 * mean( |∇ĉ_covis_next| * exp(-α gY_t) )
          (suppresses speckle while preserving edges)
 Suggested α: 10 (tune)
 Notes:
 - If α is too high, confidence can copy image texture edges (mask-like behavior on flat but textured regions).
-- Monitor grad_norm of ĉ_depth during training; if it spikes with image texture, lower α or reduce λ_smooth.
+- Monitor grad_norm of `ĉ_warp` and `ĉ_metric` during training; if they spike with image texture, lower α or reduce λ_smooth.
 
 Conservative prior regularization:
 p0_depth = 0.5
-L_prior = mean( m_gt * |ĉ_depth - p0_depth| )
+L_prior = 0.5 * mean( m_gt * |ĉ_warp - p0_depth| )
+        + 0.5 * mean( m_gt * |ĉ_metric - p0_depth| )
         (keeps confidence from saturating too early)
 Notes:
 - To avoid over-flattening or suppressing legitimate high-confidence regions, anneal λ_prior -> 0 or apply only in early epochs.
   - If c_final mass is too low, reduce λ_prior/λ_smooth or loosen label strictness (δu_tol, covis_band_px).
 
 Motion-compensated temporal consistency (apply to per-frame heads only):
-- Depth confidence temporal consistency (recommended):
-  c_prev_to_t(x,t) = sample(ĉ_depth(t-1), u_prev(x,t), v_prev(x,t))
+- Metric confidence temporal consistency (recommended):
+  c_prev_to_t(x,t) = sample(ĉ_metric(t-1), u_prev(x,t), v_prev(x,t))
   valid_prev = m_base * M_prev.vflag(x,t)
-  L_conf_temp_depth = mean(valid_prev * abs(ĉ_depth(x,t) - c_prev_to_t(x,t)))
+  L_conf_temp_metric = mean(valid_prev * abs(ĉ_metric(x,t) - c_prev_to_t(x,t)))
 - Optional boundary temporal stability:
   b_prev_to_t(x,t) = sample(b̂_covis(t-1), u_prev(x,t), v_prev(x,t))
   L_conf_temp_bnd = mean(valid_prev * abs(b̂_covis(x,t) - b_prev_to_t(x,t)))
@@ -644,18 +712,19 @@ Motion-compensated temporal consistency (apply to per-frame heads only):
 - implementation note: compute adjacent center-frame forwards (center=t and center=t-1), then warp t-1 predictions into t.
 
 Total:
-L_total = L_depth
+L_total = L_warp
+        + λ_metric L_metric
         + λ_covis L_covis
         + λ_boundary L_boundary
         + λ_eu L_eu
-        + λ_conf_temp_depth L_conf_temp_depth
+        + λ_conf_temp_metric L_conf_temp_metric
         + λ_conf_temp_bnd L_conf_temp_bnd
         + λ_conf_temp_eu L_conf_temp_eu
         + λ_smooth L_smooth
         + λ_prior L_prior
 
 Suggested start:
-- λ_covis=1.0, λ_boundary=0.25, λ_eu=0.75, λ_conf_temp_depth=0.1, λ_conf_temp_bnd=0.0, λ_conf_temp_eu=0.0, λ_smooth=0.05, λ_prior=0.05
+- λ_metric=1.0, λ_covis=1.0, λ_boundary=0.25, λ_eu=0.75, λ_conf_temp_metric=0.1, λ_conf_temp_bnd=0.0, λ_conf_temp_eu=0.0, λ_smooth=0.05, λ_prior=0.05
 
 ---
 
@@ -669,7 +738,7 @@ Suggested start:
   - exposure flicker / gain shifts
   - blur, noise
   - mild sharpening halos
-- Keep depth-based MC channels (`rho_resid_*`, `valid_*`) from offline precompute.
+- Keep depth-based MC channels (`rho_resid_*_filled`, `valid_*`) from offline precompute.
 - Use temporally consistent augments across (t-1, t, t+1), with small per-frame exposure jitter.
 - Script: scripts/confidence/train_confidence_net.py (enable --augment)
 - Log grad_norm for confidence heads; watch for texture-copied confidence maps when tuning α and λ_smooth.
@@ -682,7 +751,7 @@ Purpose: measure calibration, ranking quality, and downstream warp safety before
 
 Depth + error:
 - AUSE/sparsification on E_ρ and E_u
-- calibration: reliability diagram / ECE-style metric for ĉ_depth
+- calibration: reliability diagram / ECE-style metrics for `ĉ_warp` and `ĉ_metric`
 
 Covisibility head:
 - accuracy vs c*_covis_prev and c*_covis_next
@@ -690,7 +759,7 @@ Covisibility head:
 - boundary head: F1 / precision / recall vs b*_covis
 
 Downstream VR proxy:
-- c_final = ĉ_depth * c_covis_sharp_bi to gate warping vs no-warp
+- c_final from logit-space fusion of ĉ_warp, c_covis_sharp_bi, and ê_u to gate warping vs no-warp
 - measure hole/occlusion area and visible artifact proxy
 - visualize overlays and per-frame histograms
 Script: scripts/confidence/eval_confidence_net.py
@@ -709,14 +778,15 @@ Notes:
 Purpose: align predicted confidences with true error rates without retraining.
 
 Temperature scaling on a validation set:
-- depth head logits -> calibrated ĉ_depth
+- warp head logits -> calibrated ĉ_warp
+- metric head logits -> calibrated ĉ_metric
 - covis head logits -> calibrated ĉ_covis_prev and ĉ_covis_next
 
 Calibrate ê_u with a simple scale/bias fit.
 Script: scripts/confidence/calibrate_confidence_net.py
 Notes:
 - For covisibility overconfidence, use --covis-calibration isotonic (monotonic post-hoc mapping).
-- For depth confidence calibration drift, you can also use --depth-calibration isotonic.
+- For warp/metric confidence calibration drift, use depth-calibration isotonic per head.
 - ê_u is calibrated in log space; keep eu_log_eps consistent between training, calibration, and eval.
 
 ---
@@ -729,22 +799,23 @@ backprop; `gn` is a diagnostic.
 
 Log fields:
 - total: weighted sum of the losses used for backprop.
-- d: depth confidence loss (c_depth vs target). For your config it is BCE.
+- d_warp: warp-confidence loss (c_warp vs target).
+- d_metric: metric-confidence loss (c_metric vs target).
 - c: covisibility loss (combined prev/next heads vs targets), weighted BCE with boundary emphasis.
 - b: occlusion boundary loss (b_covis vs target), BCE.
 - eu: reprojection error regression loss on log(E_u + eps), Huber.
-- ct_depth: motion-compensated temporal consistency loss for ĉ_depth.
+- ct_metric: motion-compensated temporal consistency loss for ĉ_metric.
 - ct_bnd: optional motion-compensated temporal consistency loss for b̂_covis.
 - ct_eu: optional motion-compensated temporal consistency loss for ê_u.
-- sm: edge-aware smoothness regularizer on c_depth and covis heads.
-- pr: prior regularizer pulling c_depth toward p0_depth (annealed over prior_anneal_epochs).
-- gn: diagnostic only - mean spatial gradient magnitude of c_depth (not part of total).
+- sm: edge-aware smoothness regularizer on warp/metric/covis heads.
+- pr: prior regularizer pulling warp/metric confidences toward p0_depth (annealed over prior_anneal_epochs).
+- gn_warp, gn_metric: diagnostic only; mean spatial gradient magnitude of warp/metric heads (not part of total).
 
 Theoretical ranges and typical scales (very rough, per-batch):
-- d (depth BCE / Huber / L1)
+- d_warp / d_metric (confidence BCE / Huber / L1)
   - Theoretical range: [0, +inf)
   - Typical scale: ~0.1-1.5 for BCE on probabilistic targets
-  - Objective: push c_depth to match target c*_depth (confidence about depth accuracy).
+  - Objective: fit `c_warp` to `c*_warp` and `c_metric` to `c*_metric`.
 - c (covis weighted BCE)
   - Theoretical range: [0, +inf)
   - Typical scale: ~0.1-1.5, can be higher due to boundary/occlusion weighting
@@ -757,7 +828,7 @@ Theoretical ranges and typical scales (very rough, per-batch):
   - Theoretical range: [0, +inf)
   - Typical scale: ~0.5-3.0 in log-space (can be larger early)
   - Objective: predict log(E_u + eps) where E_u is reprojection error in pixels.
-- ct_depth / ct_bnd / ct_eu (temporal consistency)
+- ct_metric / ct_bnd / ct_eu (temporal consistency)
   - Theoretical range: [0, +inf)
   - Typical scale: ~0.01-0.5
   - Objective: reduce flicker of per-frame heads under motion-compensated warping.
@@ -766,17 +837,17 @@ Theoretical ranges and typical scales (very rough, per-batch):
   - Typical scale: ~0.001-0.1 (depends on image gradients)
   - Objective: keep confidence maps spatially smooth except at image edges.
 - pr (prior L1)
-  - Theoretical range: [0, 1] if c_depth in [0, 1]
+  - Theoretical range: [0, 1] if c_warp/c_metric in [0, 1]
   - Typical scale: ~0.1-0.6 early, decays as confidence matches prior
-  - Objective: nudge c_depth toward p0_depth (0.5 by default), annealed.
-- gn (grad norm diagnostic)
-  - Theoretical range: [0, ~1.5] if c_depth in [0, 1]
+  - Objective: nudge warp/metric heads toward p0_depth (0.5 by default), annealed.
+- gn_warp / gn_metric (grad norm diagnostic)
+  - Theoretical range: [0, ~1.5] if c_warp/c_metric in [0, 1]
   - Typical scale: ~0.0005-0.05 in typical runs
   - Objective: not optimized, just a metric.
 
 Weighted objective (from training config):
-- total = d + lambda_covis * c + lambda_boundary * b + lambda_eu * eu
-         + lambda_conf_temp_depth * ct_depth
+- total = d_warp + lambda_metric * d_metric + lambda_covis * c + lambda_boundary * b + lambda_eu * eu
+         + lambda_conf_temp_metric * ct_metric
          + lambda_conf_temp_bnd * ct_bnd
          + lambda_conf_temp_eu * ct_eu
          + lambda_smooth * sm + lambda_prior * pr * prior_weight
@@ -792,22 +863,23 @@ Data
 - [x] Build valid GT masks m_gt
 - [x] Precompute M_prev maps + m_covis_prev masks
 - [ ] Precompute M_next maps + m_covis_next masks
-- [ ] Precompute motion-compensated residual features (rho_resid_*, valid_*) from GT poses
+- [ ] Precompute motion-compensated residual features (rho_resid_*_filled, valid_*) from GT poses
 - [ ] Compute Y/gY/Y_resid_* online after photometric augmentation (dataloader path)
 - [x] Enforce strict frustum/in-bounds checks in covisibility + r_warp
 
 Labels
 - [x] Replace virtual-baseline E_u proxy with true pose-conditioned E_u labels
-- [ ] Generate c*_depth from pixel-space E_u with δu_tol
+- [ ] Generate c*_warp from pixel-space E_u with δu_tol
+- [ ] Generate c*_metric from per-frame metric depth error
 - [ ] Generate bidirectional covis targets c*_covis_prev/c*_covis_next
 - [x] Generate b*_covis boundary targets + d_covis distance maps
 
 Model
-- [ ] Add position priors (u_norm, v_norm) and bump C_in to 14
+- [ ] Add position priors (u_norm, v_norm); use C_in=14 base (or 15 with textureness channel)
 - [x] Replace unwarped temporal diff channels with mandatory MC residual channels
 - [x] Implement ConfidenceNet (+ ê_u)
 - [ ] Split covisibility into prev/next heads with bidirectional runtime fusion
-- [x] Add occlusion boundary head (b̂_covis) + inference sharpening
+- [x] Add occlusion boundary head (b̂_covis) + boundary-aware directional covis heads
 - [ ] MambaPose estimator head (predict T̂_{t-1->t}) + q_pose reliability head
 
 Train/Eval
@@ -818,6 +890,6 @@ Train/Eval
 - [x] Evaluate AUSE + calibration + downstream VR proxy
 - [x] Reliability + sparsification plots (matplotlib)
 - [x] Temperature scaling calibration
-- [ ] Integrate upgraded runtime gating: c_final = ĉ_depth * c_covis_sharp_bi
-- [x] Track grad_norm of ĉ_depth and tune α/λ_smooth to avoid texture-copy artifacts
+- [ ] Integrate upgraded runtime gating: logit-fusion c_final(ĉ_warp, c_covis_sharp_bi, ê_u)
+- [x] Track grad_norm of `ĉ_warp`/`ĉ_metric` and tune α/λ_smooth to avoid texture-copy artifacts
 - [ ] Supervise MambaPose + q_pose + r_warp_hat (+ optional cycle consistency) with geometry teacher signals

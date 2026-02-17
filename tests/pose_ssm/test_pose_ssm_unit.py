@@ -62,9 +62,11 @@ def test_pose_model_output_shape_cuda() -> None:
     rgb_curr = torch.rand((2, 3, 32, 32), dtype=torch.float32, device="cuda")
     inv_prev = torch.rand((2, 1, 32, 32), dtype=torch.float32, device="cuda")
     inv_curr = torch.rand((2, 1, 32, 32), dtype=torch.float32, device="cuda")
-    out = model(rgb_prev, inv_prev, rgb_curr, inv_curr)
-    assert tuple(out.shape) == (2, 6)
-    assert torch.isfinite(out).all()
+    pose_rel, q_pose = model(rgb_prev, inv_prev, rgb_curr, inv_curr)
+    assert tuple(pose_rel.shape) == (2, 6)
+    assert torch.isfinite(pose_rel).all()
+    assert tuple(q_pose.shape) == (2,)
+    assert torch.isfinite(q_pose).all()
 
 
 def test_pose_model_requires_coordinate_channels() -> None:
