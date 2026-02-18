@@ -29,3 +29,14 @@ ___________________________________________________________________________
   and temporally strong video depth map... that is the goal... do you think i have that? 
 
 
+
+can you also ensure that similar katex upgrades are applied to :
+
+docs/refiner_ssm.md
+docs/pose_ssm.md
+
+in the same way you did for that confidence file please
+
+please resume those changes you were working on
+
+

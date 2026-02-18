@@ -15,18 +15,18 @@ It is not a different refiner type; it is the geometry engine that conditions th
 ## 0. Goals and constraints
 
 Goals:
-1) Predict relative 6-DoF camera pose `T̂_{t-1→t}` for each frame pair.
+1) Predict relative 6-DoF camera pose $\hat{T}_{t-1\to t}$ for each frame pair.
 2) Remove scale ambiguity by using Depth Pro inverse depth together with RGB.
 3) Improve temporal stability by carrying state through a Mamba temporal core.
-4) Provide robust fallback geometry (`r_warp_hat`) when external poses are unavailable.
-5) Predict a pose reliability scalar `q̂_pose` to suppress damage from bad pose estimates.
+4) Provide robust fallback geometry ($\hat{r}_{\mathrm{warp}}$) when external poses are unavailable.
+5) Predict a pose reliability scalar $\hat{q}_{\mathrm{pose}}$ to suppress damage from bad pose estimates.
 6) Keep runtime efficient for streaming VR pipelines.
 7) Learn a robust "soft PnP" solver that remains stable when depth/features are noisy or partially missing.
 
 Constraints:
 - Must run in streaming mode with low latency.
 - Inputs are RGB + Depth Pro inverse depth + normalized coordinate channels.
-- Outputs must align with the repository geometry contracts (`r_temporal`, `valid_temporal`, `r_warp_raw`, `r_warp`).
+- Outputs must align with the repository geometry contracts ($r_{\mathrm{temporal}}$, $\mathrm{valid}_{\mathrm{temporal}}$, $r_{\mathrm{warp,raw}}$, $r_{\mathrm{warp}}$).
 - No GT leakage at inference time.
 
 ---
@@ -34,40 +34,40 @@ Constraints:
 ## 1. Notation
 
 Per frame:
-- `RGB_t`: RGB image at time `t`
-- `D_pro_t`: Depth Pro depth (meters)
-- `ρ_pro_t = 1 / (D_pro_t + ε)`: inverse depth
+- $\mathrm{RGB}_t$: RGB image at time $t$
+- $D_{\mathrm{pro},t}$: Depth Pro depth (meters)
+- $\rho_{\mathrm{pro},t} = \dfrac{1}{D_{\mathrm{pro},t} + \varepsilon}$: inverse depth
 
 Pose:
-- `T_{wc,t}`: world-from-camera pose at frame `t`
-- `T_{t-1→t} = inv(T_{wc,t}) @ T_{wc,t-1}`: relative transform
-- `ξ = [tx, ty, tz, rx, ry, rz]`: translation + axis-angle rotation vector
-- `q̂_pose(t) in [0,1]`: predicted reliability of `T̂_{t-1→t}`
-- `q_pose_star(t) in [0,1]`: teacher reliability target from reprojection quality
+- $T_{wc,t}$: world-from-camera pose at frame $t$
+- $T_{t-1\to t} = T_{wc,t}^{-1}T_{wc,t-1}$: relative transform
+- $\xi = [t_x, t_y, t_z, r_x, r_y, r_z]$: translation + axis-angle rotation vector
+- $\hat{q}_{\mathrm{pose}}(t) \in [0,1]$: predicted reliability of $\hat{T}_{t-1\to t}$
+- $q^*_{\mathrm{pose}}(t) \in [0,1]$: teacher reliability target from reprojection quality
 
 Warp disagreement:
-- `ρ̂_{t-1→t} = W(ρ_{t-1}; T̂_{t-1→t}, K)`
-- `ρ̂_{t+1→t} = W(ρ_{t+1}; T̂_{t+1→t}, K)` (when `t+1` is available)
-- `r_warp_hat_prev = |ρ_t - ρ̂_{t-1→t}|` with visibility/frustum masking
-- `r_warp_hat_next = |ρ_t - ρ̂_{t+1→t}|` with visibility/frustum masking
-- `r_prev_eff = where(valid_prev==1, r_warp_hat_prev, +inf)`
-- `r_next_eff = where(valid_next==1, r_warp_hat_next, +inf)`
-- `r_temporal = min(r_prev_eff, r_next_eff)` (occlusion-robust; falls back to available side)
-- `r_temporal_max = max(r_prev_eff, r_next_eff)` (dynamic-sensitive; falls back to available side)
-- `valid_temporal = 1[r_temporal < +inf]`
-- `r_temporal = where(valid_temporal==1, r_temporal, 0)` (numeric fill; consume with `valid_temporal`)
-- `q_pose = q̂_pose` (separate reliability channel; used for heuristics/masks, not a direct Refiner SSM input channel)
+- $\hat{\rho}_{t-1\to t} = \mathcal{W}(\rho_{t-1}; \hat{T}_{t-1\to t}, K)$
+- $\hat{\rho}_{t+1\to t} = \mathcal{W}(\rho_{t+1}; \hat{T}_{t+1\to t}, K)$ (when $t+1$ is available)
+- $\hat{r}_{\mathrm{warp,prev}} = \left|\rho_t - \hat{\rho}_{t-1\to t}\right|$ with visibility/frustum masking
+- $\hat{r}_{\mathrm{warp,next}} = \left|\rho_t - \hat{\rho}_{t+1\to t}\right|$ with visibility/frustum masking
+- $r_{\mathrm{prev,eff}} = \operatorname{where}(\mathrm{valid}_{\mathrm{prev}}=1,\hat{r}_{\mathrm{warp,prev}},+\infty)$
+- $r_{\mathrm{next,eff}} = \operatorname{where}(\mathrm{valid}_{\mathrm{next}}=1,\hat{r}_{\mathrm{warp,next}},+\infty)$
+- $r_{\mathrm{temporal}} = \min(r_{\mathrm{prev,eff}},r_{\mathrm{next,eff}})$ (occlusion-robust; falls back to available side)
+- $r_{\mathrm{temporal,max}} = \max(r_{\mathrm{prev,eff}},r_{\mathrm{next,eff}})$ (dynamic-sensitive; falls back to available side)
+- $\mathrm{valid}_{\mathrm{temporal}} = \mathbf{1}[r_{\mathrm{temporal}}<+\infty]$
+- $r_{\mathrm{temporal}} = \operatorname{where}(\mathrm{valid}_{\mathrm{temporal}}=1,r_{\mathrm{temporal}},0)$ (numeric fill; consume with $\mathrm{valid}_{\mathrm{temporal}}$)
+- $q_{\mathrm{pose}} = \hat{q}_{\mathrm{pose}}$ (separate reliability channel; used for heuristics/masks, not a direct Refiner SSM input channel)
 
 ---
 
 ## 2. Architecture (RGB-D Mamba Pose)
 
 Input tuple (required):
-- `RGB_{t-1}`: 3 channels
-- `ρ_pro_{t-1}`: 1 channel (normalized)
-- `RGB_t`: 3 channels
-- `ρ_pro_t`: 1 channel (normalized)
-- `Coords`: 2 channels (normalized pixel coordinates `u, v` in `[-1,1]`)
+- $\mathrm{RGB}_{t-1}$: 3 channels
+- $\rho_{\mathrm{pro},t-1}$: 1 channel (normalized)
+- $\mathrm{RGB}_t$: 3 channels
+- $\rho_{\mathrm{pro},t}$: 1 channel (normalized)
+- $\mathrm{Coords}$: 2 channels (normalized pixel coordinates $u, v \in [-1,1]$)
 
 Total inputs: 10 channels.
 
@@ -78,8 +78,8 @@ Why coordinates are required:
 Core design:
 1) Spatial encoder: strided conv stack to compact global motion cues.
 2) Temporal core: Mamba block over per-step features (stateful in streaming).
-3) Pose head: linear projection to 6-DoF vector `ξ̂_{t-1→t}`.
-4) Pose-quality head: scalar sigmoid output `q̂_pose`.
+3) Pose head: linear projection to 6-DoF vector $\hat{\xi}_{t-1\to t}$.
+4) Pose-quality head: scalar sigmoid output $\hat{q}_{\mathrm{pose}}$.
 
 Design rationale (VR-focused):
 - Treat pose as a learned regression task supervised by geometric consistency losses, i.e., a "soft PnP" engine.
@@ -88,7 +88,7 @@ Design rationale (VR-focused):
 
 Recommended output parameterization:
 - translation in meters
-- rotation as axis-angle (`R^3`) or continuous 6D rotation representation.
+- rotation as axis-angle ($\mathbb{R}^3$) or continuous 6D rotation representation.
 
 ---
 
@@ -119,63 +119,65 @@ Augmentation guidance:
 ## 4. Losses
 
 Total:
-`L_pose_total = λ_trans L_trans + λ_rot L_rot + λ_warp L_warp + λ_feat L_feat_warp + λ_q L_q (+ λ_cycle L_cycle optional) (+ λ_photo L_photo optional)`
+$$
+L_{\mathrm{pose,total}} = \lambda_{\mathrm{trans}}L_{\mathrm{trans}} + \lambda_{\mathrm{rot}}L_{\mathrm{rot}} + \lambda_{\mathrm{warp}}L_{\mathrm{warp}} + \lambda_{\mathrm{feat}}L_{\mathrm{feat,warp}} + \lambda_qL_q\ (+\ \lambda_{\mathrm{cycle}}L_{\mathrm{cycle}}\ \text{optional})\ (+\ \lambda_{\mathrm{photo}}L_{\mathrm{photo}}\ \text{optional})
+$$
 
 ### 4.1 Translation regression
-- `L_trans = SmoothL1(t̂, t_gt)`
+- $L_{\mathrm{trans}} = \operatorname{SmoothL1}(\hat{t}, t_{\mathrm{gt}})$
 
 ### 4.2 Rotation regression
-- axis-angle mode: `L_rot = SmoothL1(r̂, r_gt)`
-- matrix/geodesic mode (optional): angle distance between `R̂` and `R_gt`
+- axis-angle mode: $L_{\mathrm{rot}} = \operatorname{SmoothL1}(\hat{r}, r_{\mathrm{gt}})$
+- matrix/geodesic mode (optional): angle distance between $\hat{R}$ and $R_{\mathrm{gt}}$
 
 ### 4.3 Warp consistency (required)
-- compute `r_warp_hat_prev` (and `r_warp_hat_next` when future context exists) from predicted pose(s) and Depth Pro inverse depth
-- supervise against geometry teacher `r_warp_teacher` in log/robust space
+- compute $\hat{r}_{\mathrm{warp,prev}}$ (and $\hat{r}_{\mathrm{warp,next}}$ when future context exists) from predicted pose(s) and Depth Pro inverse depth
+- supervise against geometry teacher $r_{\mathrm{warp,teacher}}$ in log/robust space
 - apply covisibility/validity masks during supervision
 - static support mask for pose warping losses:
-  - `m_parallax = 1[ρ_pro_t > ρ_min]`, with recommended `ρ_min = 1 / 100 m^-1` (exclude near-infinite depth / sky)
+  - $m_{\mathrm{parallax}} = \mathbf{1}[\rho_{\mathrm{pro},t} > \rho_{\min}]$, with recommended $\rho_{\min} = 1/100\ \mathrm{m}^{-1}$ (exclude near-infinite depth / sky)
   - standard (confidence available):
-    - `m_static_base`: static/high-confidence mask from geometry-confidence cues (depth quality, covisibility, low dynamic likelihood, etc.)
-    - `m_static_high_conf = m_static_base · m_parallax`
+    - $m_{\mathrm{static,base}}$: static/high-confidence mask from geometry-confidence cues (depth quality, covisibility, low dynamic likelihood, etc.)
+    - $m_{\mathrm{static,high\_conf}} = m_{\mathrm{static,base}} \cdot m_{\mathrm{parallax}}$
   - bootstrap (confidence unavailable; required to break pose-confidence loop):
     - build a confidence-free mask, for example
-      `m_static_bootstrap = m_parallax · 1[|Δρ_pro| < τ_boot_rho] · 1[|ΔY| < τ_boot_luma]`
-    - use `m_static_high_conf = m_static_bootstrap` for the first inference pass
+      $m_{\mathrm{static,bootstrap}} = m_{\mathrm{parallax}}\cdot \mathbf{1}[|\Delta \rho_{\mathrm{pro}}| < \tau_{\mathrm{boot},\rho}] \cdot \mathbf{1}[|\Delta Y| < \tau_{\mathrm{boot},\mathrm{luma}}]$
+    - use $m_{\mathrm{static,high\_conf}} = m_{\mathrm{static,bootstrap}}$ for the first inference pass
     - after ConfidenceNet is available, switch back to the standard mask
   - rationale: points near infinity carry rotation signal but almost no translation parallax; excluding them prevents translation hallucination from sky texture/noise.
 - warp direction requirement: use backward warping (inverse compositional), not forward splatting.
-- target-driven lookup (for each target pixel `p_t`):
-  - `D_t_sg = stopgrad(D_pro_t)` (PyTorch: `D_t_sg = D_pro_t.detach()`)
-  - `X_t = Π^{-1}(p_t, D_t_sg, K)`
-  - `p_{t-1} = Π(T̂_{t-1→t}^{-1} X_t, K)`
-  - sample from frame `t-1` using differentiable bilinear `grid_sample` at `p_{t-1}`
+- target-driven lookup (for each target pixel $p_t$):
+  - $D_{t,\mathrm{sg}} = \operatorname{stopgrad}(D_{\mathrm{pro},t})$ (PyTorch: $D_{t,\mathrm{sg}} = D_{\mathrm{pro},t}.\mathrm{detach}()$)
+  - $X_t = \Pi^{-1}(p_t, D_{t,\mathrm{sg}}, K)$
+  - $p_{t-1} = \Pi(\hat{T}_{t-1\to t}^{-1}X_t, K)$
+  - sample from frame $t-1$ using differentiable bilinear `grid_sample` at $p_{t-1}$
 - objective form (depth space, backward warp):
-  - `ρ̂_{t-1→t}^{bw}(p_t) = grid_sample(ρ_pro_{t-1}, p_{t-1})`
-  - residual: `e_ρ(x) = |ρ_pro_t(x) - ρ̂_{t-1→t}^{bw}(x)|`
+  - $\hat{\rho}^{\mathrm{bw}}_{t-1\to t}(p_t) = \operatorname{grid\_sample}(\rho_{\mathrm{pro},t-1}, p_{t-1})$
+  - residual: $e_{\rho}(x) = \left|\rho_{\mathrm{pro},t}(x) - \hat{\rho}^{\mathrm{bw}}_{t-1\to t}(x)\right|$
 - add feature-metric pose supervision (first spatial encoder block, stride 4; backward warp):
-  - `F_{t-1}, F_t = EncBlock1([RGB, ρ])`
-  - `F̂_{t-1→t}^{bw}(p_t) = grid_sample(F_{t-1}, p_{t-1})`
-  - residual: `e_F(x) = mean_c(|F_t(x,c) - F̂_{t-1→t}^{bw}(x,c)|)`
+  - $F_{t-1}, F_t = \operatorname{EncBlock1}([\mathrm{RGB}, \rho])$
+  - $\hat{F}^{\mathrm{bw}}_{t-1\to t}(p_t) = \operatorname{grid\_sample}(F_{t-1}, p_{t-1})$
+  - residual: $e_F(x) = \operatorname{mean}_c\!\left(\left|F_t(x,c) - \hat{F}^{\mathrm{bw}}_{t-1\to t}(x,c)\right|\right)$
 - dynamic-outlier robustness requirement (critical for moving actors):
   - use a redescending robust kernel on warp residuals so high-error dynamic pixels stop driving global pose.
   - required robustification: Tukey biweight with robust residual normalization.
   - per batch (or per sequence chunk), compute robust scale:
-    - `sigma_ρ = median(|e_ρ - median(e_ρ)|) / 0.6745 + eps` (MAD scale)
-    - `sigma_F = median(|e_F - median(e_F)|) / 0.6745 + eps`
-    - normalized residuals: `u_ρ = e_ρ / sigma_ρ`, `u_F = e_F / sigma_F`
+    - $\sigma_{\rho} = \operatorname{median}(|e_{\rho} - \operatorname{median}(e_{\rho})|)/0.6745 + \varepsilon$ (MAD scale)
+    - $\sigma_F = \operatorname{median}(|e_F - \operatorname{median}(e_F)|)/0.6745 + \varepsilon$
+    - normalized residuals: $u_{\rho} = e_{\rho}/\sigma_{\rho}$, $u_F = e_F/\sigma_F$
   - Tukey loss (redescending):
-    - `rho_tukey(u;c) = (c^2/6) * (1 - (1 - (u/c)^2)^3)` if `|u| <= c`, else `c^2/6`
-    - gradient is exactly zero when `|u| > c` (dynamic outliers stop pulling).
+    - $\rho_{\mathrm{tukey}}(u;c)=\frac{c^2}{6}\!\left(1-\left(1-(u/c)^2\right)^3\right)$ if $|u|\le c$, else $c^2/6$
+    - gradient is exactly zero when $|u| > c$ (dynamic outliers stop pulling).
   - robust losses:
-    - `L_warp = mean( m_static_high_conf * rho_tukey(u_ρ; c_ρ) )`
-    - `L_feat_warp = mean( m_static_high_conf * rho_tukey(u_F; c_F) )`
+    - $L_{\mathrm{warp}} = \operatorname{mean}(m_{\mathrm{static,high\_conf}}\cdot \rho_{\mathrm{tukey}}(u_{\rho}; c_{\rho}))$
+    - $L_{\mathrm{feat,warp}} = \operatorname{mean}(m_{\mathrm{static,high\_conf}}\cdot \rho_{\mathrm{tukey}}(u_F; c_F))$
   - defaults:
-    - `c_ρ = c_F = 4.685` for high statistical efficiency on near-Gaussian inliers
-    - optional aggressive mode for dynamic-heavy scenes: `c = 3.0`
+    - $c_{\rho} = c_F = 4.685$ for high statistical efficiency on near-Gaussian inliers
+    - optional aggressive mode for dynamic-heavy scenes: $c = 3.0$
   - effect: prevents MambaPose from "chasing" local dynamic motion by incorrectly changing global camera pose.
 - optimization hygiene requirement:
-  - explicitly stop gradients through `D_pro_t` before warp-coordinate construction for both `L_warp` and `L_feat_warp`.
-  - goal: force optimization pressure onto pose prediction (`T̂`) rather than adapting depth pathways to satisfy pose residuals.
+  - explicitly stop gradients through $D_{\mathrm{pro},t}$ before warp-coordinate construction for both $L_{\mathrm{warp}}$ and $L_{\mathrm{feat,warp}}$.
+  - goal: force optimization pressure onto pose prediction ($\hat{T}$) rather than adapting depth pathways to satisfy pose residuals.
 - use both depth-space and feature-space warp terms during self-supervised phases (no GT poses):
   - depth anchors metric geometry
   - feature warping locks texture motion and reduces surface sliding artifacts
@@ -186,33 +188,33 @@ Total:
 
 ### 4.5 Pose-quality supervision (required for robust fallback)
 - build teacher pose reprojection error on static/high-confidence pixels:
-  - `E_u_pose(x)`: pixel reprojection error from predicted pose vs GT pose
+  - $E_{u,\mathrm{pose}}(x)$: pixel reprojection error from predicted pose vs GT pose
 - define scalar teacher target:
-  - `q_pose_star = exp(-median(E_u_pose(x)) / q_scale)`
+  - $q^*_{\mathrm{pose}} = \exp\!\left(-\operatorname{median}(E_{u,\mathrm{pose}}(x))/q_{\mathrm{scale}}\right)$
 - supervise:
-  - `L_q = BCE(q̂_pose, q_pose_star)` (or SmoothL1)
+  - $L_q = \operatorname{BCE}(\hat{q}_{\mathrm{pose}}, q^*_{\mathrm{pose}})$ (or SmoothL1)
 
 ### 4.6 Optional cycle consistency
 If both directions are predicted:
-- `T_hat_{t-1→t}` and `T_hat_{t→t-1}`
+- $\hat{T}_{t-1\to t}$ and $\hat{T}_{t\to t-1}$
 - enforce near-identity composition:
-  - `L_cycle = norm(logSE3(T_hat_{t-1→t} * T_hat_{t→t-1}))`
+  - $L_{\mathrm{cycle}} = \lVert \log\mathrm{SE3}(\hat{T}_{t-1\to t}\hat{T}_{t\to t-1})\rVert$
 
 ---
 
 ## 5. Inference and integration contracts
 
-At runtime per center frame `t`:
-1) run MambaPose bootstrap for adjacent pairs (prev direction always; next direction when available) using `m_static_bootstrap` (no confidence dependency).
-2) convert `ξ̂` to raw transforms `T̂_raw_{t-1→t}` and optional `T̂_raw_{t+1→t}`.
-3) run translation-scale alignment against Depth Pro geometry (see `refiner_ssm.md` Section 4.1b) to get `T̂_aligned`.
-4) compute `r_warp_hat_prev` and optional `r_warp_hat_next` from inverse-depth warps with `T̂_aligned` and emit their per-direction validity masks (`valid_prev`, `valid_next`).
+At runtime per center frame $t$:
+1) run MambaPose bootstrap for adjacent pairs (prev direction always; next direction when available) using $m_{\mathrm{static,bootstrap}}$ (no confidence dependency).
+2) convert $\hat{\xi}$ to raw transforms $\hat{T}_{\mathrm{raw},t-1\to t}$ and optional $\hat{T}_{\mathrm{raw},t+1\to t}$.
+3) run translation-scale alignment against Depth Pro geometry (see `refiner_ssm.md` Section 4.1b) to get $\hat{T}_{\mathrm{aligned}}$.
+4) compute $\hat{r}_{\mathrm{warp,prev}}$ and optional $\hat{r}_{\mathrm{warp,next}}$ from inverse-depth warps with $\hat{T}_{\mathrm{aligned}}$ and emit their per-direction validity masks ($\mathrm{valid}_{\mathrm{prev}}$, $\mathrm{valid}_{\mathrm{next}}$).
 5) combine with validity +inf masking to produce the Min/Max set:
-   - `r_temporal = min(r_prev_eff, r_next_eff)`
-   - `r_temporal_max = max(r_prev_eff, r_next_eff)`
+   - $r_{\mathrm{temporal}} = \min(r_{\mathrm{prev,eff}}, r_{\mathrm{next,eff}})$
+   - $r_{\mathrm{temporal,max}} = \max(r_{\mathrm{prev,eff}}, r_{\mathrm{next,eff}})$
    - boundary fallback: if only one side exists, min and max both reduce to that side.
-   - emit `valid_temporal` explicitly.
-6) emit reliability `q_pose = q̂_pose`.
+   - emit $\mathrm{valid}_{\mathrm{temporal}}$ explicitly.
+6) emit reliability $q_{\mathrm{pose}} = \hat{q}_{\mathrm{pose}}$.
 7) emit artifacts (standardized naming):
    - `<prefix>_pose_rel_<frame>.npy` (the aligned transform)
    - `<prefix>_q_pose_<frame>.npy`
@@ -226,35 +228,35 @@ At runtime per center frame `t`:
 8) optional refinement pass: once ConfidenceNet predictions are available, rerun steps 1-7 with confidence-based static masks.
 
 SSM integration:
-- if external poses are available: use geometry-derived `r_temporal` (min) and `r_temporal_max` (max).
+- if external poses are available: use geometry-derived $r_{\mathrm{temporal}}$ (min) and $r_{\mathrm{temporal,max}}$ (max).
 - else: use fallback pair from MambaPose:
-  - `r_temporal` (min) and `r_temporal_max` (max) computed from `r_warp_hat_{prev,next}` with validity-aware +inf masking
-  - `valid_prev` and `valid_next` as the direction-validity channels required by the Refiner
-  - `valid_temporal` as an explicit convenience channel (optional, derivable as `valid_prev OR valid_next`)
-  - `q_pose = q̂_pose` (optional; use for heuristics/masks, not direct SSM input)
-- keep the SSM interface stable: always provide `{r_temporal, r_temporal_max, valid_prev, valid_next}` to the Refiner (see `confidence.md` Phase 6b and `refiner_ssm.md` Section 4.1).
+  - $r_{\mathrm{temporal}}$ (min) and $r_{\mathrm{temporal,max}}$ (max) computed from $\hat{r}_{\mathrm{warp},\{\mathrm{prev,next}\}}$ with validity-aware $+\infty$ masking
+  - $\mathrm{valid}_{\mathrm{prev}}$ and $\mathrm{valid}_{\mathrm{next}}$ as the direction-validity channels required by the Refiner
+  - $\mathrm{valid}_{\mathrm{temporal}}$ as an explicit convenience channel (optional, derivable as $\mathrm{valid}_{\mathrm{prev}} \lor \mathrm{valid}_{\mathrm{next}}$)
+  - $q_{\mathrm{pose}} = \hat{q}_{\mathrm{pose}}$ (optional; use for heuristics/masks, not direct SSM input)
+- keep the SSM interface stable: always provide $\{r_{\mathrm{temporal}}, r_{\mathrm{temporal,max}}, \mathrm{valid}_{\mathrm{prev}}, \mathrm{valid}_{\mathrm{next}}\}$ to the Refiner (see `confidence.md` Phase 6b and `refiner_ssm.md` Section 4.1).
 
 ConfidenceNet MC-feature integration:
-- In addition to producing `r_warp_hat` for the SSM refiner, `T̂_{t-1→t}` can be used to build
+- In addition to producing $\hat{r}_{\mathrm{warp}}$ for the SSM refiner, $\hat{T}_{t-1\to t}$ can be used to build
   motion-compensated residual feature maps for ConfidenceNet when external poses are unavailable.
-- required ordering for loop break: `MambaPose bootstrap -> scale alignment -> MC feature generation -> ConfidenceNet`.
+- required ordering for loop break: MambaPose bootstrap $\to$ scale alignment $\to$ MC feature generation $\to$ ConfidenceNet.
 
 ---
 
 ## 6. Implementation notes
 
 - Input normalization (critical):
-  - RGB: `[0,1]`
-  - Coords: `[-1,1]`
-  - Inverse depth `ρ`: must be normalized; raw `ρ` can span very wide ranges (e.g., `0.1` to `100+`).
+  - RGB: $[0,1]$
+  - Coords: $[-1,1]$
+  - Inverse depth $\rho$: must be normalized; raw $\rho$ can span very wide ranges (e.g., $0.1$ to $100+$).
   - Valid forms:
-    - `ρ_norm = tanh(ρ_pro / scale)`
-    - `ρ_norm = ρ_pro / max_expected`
+    - $\rho_{\mathrm{norm}} = \tanh(\rho_{\mathrm{pro}}/\mathrm{scale})$
+    - $\rho_{\mathrm{norm}} = \rho_{\mathrm{pro}}/\mathrm{max\_expected}$
   - Recommended input form:
-    - `ρ_norm = clamp(ρ_pro, 0, 10.0) / 10.0`
+    - $\rho_{\mathrm{norm}} = \operatorname{clamp}(\rho_{\mathrm{pro}}, 0, 10.0)/10.0$
 - Pose output scaling:
-  - Translation targets are often small (e.g., `0.05 m`), while networks optimize more stably around `O(1)` targets.
-  - Scale translation targets during training (e.g., `×10` or `×100`), then descale at inference.
+  - Translation targets are often small (e.g., $0.05\ \mathrm{m}$), while networks optimize more stably around $O(1)$ targets.
+  - Scale translation targets during training (e.g., $\times 10$ or $\times 100$), then descale at inference.
 - Keep pose branch independent from per-pixel confidence heads.
 - Maintain strict artifact schema in `confidence/pred/` for SSM ingestion.
 
@@ -267,7 +269,7 @@ Pose metrics:
 - rotation MAE / geodesic error
 
 Geometry metrics:
-- agreement between `r_warp_hat` and `r_warp_teacher`
+- agreement between $\hat{r}_{\mathrm{warp}}$ and $r_{\mathrm{warp,teacher}}$
 - temporal stability impact in downstream SSM metrics
 
 Behavior checks:
@@ -275,8 +277,8 @@ Behavior checks:
 - robustness to thin structures, occlusions, motion blur, exposure flicker
 
 Evaluation checklist:
-- [x] Verify `r_warp_hat` (predicted) correlates with `r_warp` (true) on static scenes.
-- [ ] Verify `r_warp_hat` spikes on dynamic objects. (The Refiner relies on high `r_warp_hat` on moving people/objects to trigger `m_dyn`; if MambaPose hallucinates motion that minimizes error on dynamic actors, the Refiner will fail to mask them.)
+- [x] Verify $\hat{r}_{\mathrm{warp}}$ (predicted) correlates with $r_{\mathrm{warp}}$ (true) on static scenes.
+- [ ] Verify $\hat{r}_{\mathrm{warp}}$ spikes on dynamic objects. (The Refiner relies on high $\hat{r}_{\mathrm{warp}}$ on moving people/objects to trigger $m_{\mathrm{dyn}}$; if MambaPose hallucinates motion that minimizes error on dynamic actors, the Refiner will fail to mask them.)
 
 ---
 
@@ -296,15 +298,15 @@ Losses
 - [x] Add supervised translation + rotation losses in PoseSSM training
 - [x] Add explicit warp-consistency loss term in PoseSSM training loop
 - [x] Add optional photometric reprojection auxiliary term
-- [ ] Add pose-quality head + supervision (`q̂_pose`, `L_q`)
-- [ ] Add optional cycle-consistency loss (`L_cycle`)
+- [ ] Add pose-quality head + supervision ($\hat{q}_{\mathrm{pose}}$, $L_q$)
+- [ ] Add optional cycle-consistency loss ($L_{\mathrm{cycle}}$)
 
 Pipeline
 - [x] Add dedicated PoseSSM manifest builder + schema
 - [x] Emit `pose_rel` and `r_warp_hat` in pose_ssm precompute outputs
 - [ ] Emit `q_pose` artifact in pose_ssm precompute outputs
 - [x] Migrate SSM fallback contract from `r_warp_proxy` to `r_warp_hat`
-- [ ] Update fallback contract to emit `r_temporal` (min), `r_temporal_max` (max), `valid_temporal`, and `q_pose`
+- [ ] Update fallback contract to emit $r_{\mathrm{temporal}}$ (min), $r_{\mathrm{temporal,max}}$ (max), $\mathrm{valid}_{\mathrm{temporal}}$, and $q_{\mathrm{pose}}$
 - [x] Add strict checks for missing `pose_rel`/`r_warp_hat` artifacts in precompute validation
 
 Evaluation
