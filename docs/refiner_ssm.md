@@ -247,6 +247,10 @@ Break the `Pose <-> Confidence` dependency explicitly:
 
 High-fidelity offline windowing (required):
 - iterate trajectories in order; never mix state across unrelated sequences
+- trajectory assembly contract (required):
+  - if one logical video is stored as multiple clip files/shards, treat all shards as one continuous trajectory
+  - maintain one global frame index across shards before windowing (file boundaries are not sequence boundaries)
+  - only start a new trajectory on true discontinuities (scene cut, camera/source change, or missing-time gap beyond tolerance)
 - process with overlapping sliding windows, e.g. `[0:100], [80:180], [160:260]`
 - choose overlap so each frame used for metrics/output has both past and future context (center-valid strategy)
 - process each overlap window independently (required default for overlap mode):
@@ -854,6 +858,7 @@ Process long videos with overlapping windows (not strict causal streaming):
 - chunking is part of model semantics, not just throughput
 - every exported frame should be center-supported by both past and future context
 - blend overlap predictions with deterministic weights (linear or raised-cosine) for zero seams
+- if input arrives as multiple clips from one video, stitch to one trajectory timeline first, then run overlap windows over that full timeline
 - default runtime posture:
   - `window_overlap > 0` (recommended 20-30% of window size)
   - process overlap windows independently (no cross-window state carry)
@@ -1025,7 +1030,7 @@ State hygiene:
   - no state transfer between overlapping windows
 
 Hard reset policy (enabled only when needed):
-- always reset at sequence boundaries
+- always reset at trajectory boundaries (true discontinuities), not at storage/file shard boundaries of the same video
 - allow optional scene-cut/discontinuity resets (mostly relevant for non-overlap or non-default modes)
   - optional runtime scene-cut detectors:
     - `scene_cut_rho_threshold`: reset when mean |Δρ_pro| between consecutive frames exceeds threshold
