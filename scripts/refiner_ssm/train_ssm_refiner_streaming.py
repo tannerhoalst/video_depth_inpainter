@@ -819,7 +819,7 @@ def _luma_from_rgb_bt(rgb: torch.Tensor) -> torch.Tensor:
     if rgb.dim() != 5 or rgb.shape[2] != 3:
         raise ValueError(f"rgb must be shaped (B,T,3,H,W), got {tuple(rgb.shape)}.")
     rgb_f = rgb.float()
-    return 0.2989 * rgb_f[:, :, 0] + 0.5870 * rgb_f[:, :, 1] + 0.1140 * rgb_f[:, :, 2]
+    return 0.2126 * rgb_f[:, :, 0] + 0.7152 * rgb_f[:, :, 1] + 0.0722 * rgb_f[:, :, 2]
 
 
 def _grad_mag_bt(x: torch.Tensor) -> torch.Tensor:
@@ -1284,7 +1284,7 @@ def _resolve_batch_luma(batch: Dict[str, torch.Tensor]) -> Optional[torch.Tensor
     if rgb.dim() != 5 or rgb.shape[2] != 3:
         raise ValueError(f"rgb must be shaped (B,T,3,H,W), got {tuple(rgb.shape)}.")
     rgb_f = rgb.float()
-    return 0.2989 * rgb_f[:, :, 0] + 0.5870 * rgb_f[:, :, 1] + 0.1140 * rgb_f[:, :, 2]
+    return 0.2126 * rgb_f[:, :, 0] + 0.7152 * rgb_f[:, :, 1] + 0.0722 * rgb_f[:, :, 2]
 
 
 def _scene_cut_boundaries_for_batch(

@@ -129,7 +129,7 @@ def _luma_from_rgb(rgb: Tensor) -> Tensor:
     r = rgb[:, :, 0]
     g = rgb[:, :, 1]
     b = rgb[:, :, 2]
-    return 0.2989 * r + 0.5870 * g + 0.1140 * b
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b
 
 
 def _strip_channel(x: Optional[Tensor], *, name: str = "tensor") -> Optional[Tensor]:

@@ -324,7 +324,7 @@ def _run_streaming_manual(
                 rgb = inputs.rgb
                 if rgb.dim() == 5 and rgb.shape[2] == 3:
                     rgb = rgb.to(dtype=torch.float32)
-                    luma = 0.2989 * rgb[:, :, 0] + 0.5870 * rgb[:, :, 1] + 0.1140 * rgb[:, :, 2]
+                    luma = 0.2126 * rgb[:, :, 0] + 0.7152 * rgb[:, :, 1] + 0.0722 * rgb[:, :, 2]
             if luma is None:
                 raise ValueError(
                     "scene_cut_luma_threshold > 0 requires luma or rgb in SSMInputs; "

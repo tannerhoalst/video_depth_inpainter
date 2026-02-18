@@ -53,7 +53,7 @@ class SSMRefinerConfig:
     static_mask_mode: str = "ssim"  # "luma" | "ssim"
     static_tau_ssim: float = 0.9
     static_window: int = 7
-    luma_weights: Tuple[float, float, float] = (0.2989, 0.5870, 0.1140)
+    luma_weights: Tuple[float, float, float] = (0.2126, 0.7152, 0.0722)
     temporal_checkpoint: bool = False
     pose_conditioning_enabled: bool = False
     pose_conditioning_dim: int = 6

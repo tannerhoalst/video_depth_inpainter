@@ -38,7 +38,8 @@ Per pixel $x$ and time $t$:
 - $D_{\mathrm{gt}}(x,t)$: GT depth (m)
 - $\rho_{\mathrm{gt}}(x,t) = \frac{1}{D_{\mathrm{gt}}(x,t) + \varepsilon}$
 
-- $\mathrm{RGB}_t, Y_t$
+- $\mathrm{RGB}_t(x) \in [0,1]^3$: RGB color at pixel $x$ in frame $t$
+- $Y_t(x) \in [0,1]$: luminance derived from $\mathrm{RGB}_t(x)$, $Y_t = 0.2126\,R_t + 0.7152\,G_t + 0.0722\,B_t$
 - $gY_t = \lVert \nabla Y_t \rVert$ (image edge magnitude)
 - $g\rho_{\mathrm{final},t} = \lVert \nabla \rho_{\mathrm{final},t} \rVert$ (depth edge magnitude)
 - $g\Delta\rho_t = \lVert \nabla \Delta\rho^{\uparrow}_t \rVert,\quad \Delta\rho^{\uparrow}_t = \rho_{\mathrm{final},t} - \rho_{\mathrm{pro},t}$ (residual edge magnitude)

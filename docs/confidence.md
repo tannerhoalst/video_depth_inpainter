@@ -3,26 +3,43 @@
 A lightweight offline temporal CNN that ingests Depth Pro outputs across 3 frames (t-1, t, t+1) plus cheap appearance/difference features, and predicts confidence signals used for temporal refinement and warp gating. A geometry-grounded Mamba pose branch predicts relative camera motion when external poses are unavailable.
 
 Outputs:
-- $\hat{c}_{\mathrm{warp}}(x,t) \in [0,1]$: warp-safety confidence (temporal reprojection reliability under camera motion)
-- $\hat{c}_{\mathrm{metric}}(x,t) \in [0,1]$: per-frame metric confidence (Depth Pro metric accuracy at frame $t$)
-- $\hat{c}_{\mathrm{covis,prev}}(x,t) \in [0,1]$: probability that the 3D point at pixel $x$ in frame $t$ is visible when reprojected into frame $t-1$
-- $\hat{c}_{\mathrm{covis,next}}(x,t) \in [0,1]$: probability that the 3D point at pixel $x$ in frame $t$ is visible when reprojected into frame $t+1$
-- $c_{\mathrm{covis,sharp,prev}}(x,t),\ c_{\mathrm{covis,sharp,next}}(x,t)$: direction-aware boundary-sharpened covis
-- $c_{\mathrm{covis,sharp,bi}}(x,t) = \max\!\big(c_{\mathrm{covis,sharp,prev}}, c_{\mathrm{covis,sharp,next}}\big)$
-- $\hat{b}_{\mathrm{covis}}(x,t) \in [0,1]$: occlusion boundary probability (used to sharpen covis heads)
-- $\hat{e}_u(x,t) \ge 0$: expected reprojection error in pixels (aux regression, improves calibration)
-- $\hat{T}_{t-1 \to t} = (\hat{R}, \hat{t})$: estimated relative camera pose from MambaPose
-- $\hat{q}_{\mathrm{pose}}(t) \in [0,1]$: scalar reliability of the predicted pose
-- $\hat{r}_{\mathrm{warp,prev}}(x,t) \ge 0$: disagreement from warping $t-1$ into $t$ with predicted pose
-- $\hat{r}_{\mathrm{warp,next}}(x,t) \ge 0$: disagreement from warping $t+1$ into $t$ with predicted pose
-- $\hat{r}_{\mathrm{temporal}}(x,t) \ge 0$: occlusion-robust disagreement $\min(\mathrm{prev}, \mathrm{next})$ with validity-aware masking
-- $\hat{r}_{\mathrm{temporal,max}}(x,t) \ge 0$: dynamic-sensitive disagreement $\max(\mathrm{prev}, \mathrm{next})$ with validity-aware masking
-- $\mathrm{valid}_{\mathrm{prev}}(x,t),\ \mathrm{valid}_{\mathrm{next}}(x,t) \in \{0,1\}$: directional temporal validity masks
+- $\hat{c}_{\mathrm{warp}}(x,t) \in [0,1]$: per-pixel warp-safety confidence map (temporal reprojection reliability under camera motion)
+- $\hat{c}_{\mathrm{metric}}(x,t) \in [0,1]$: per-pixel metric confidence map (Depth Pro metric accuracy at frame $t$)
+- $\hat{c}_{\mathrm{covis,prev}}(x,t) \in [0,1]$: per-pixel probability that the 3D point at pixel $x$ in frame $t$ is visible when queried in frame $t-1$
+- $\hat{c}_{\mathrm{covis,next}}(x,t) \in [0,1]$: per-pixel probability that the 3D point at pixel $x$ in frame $t$ is visible when queried in frame $t+1$
+- $c_{\mathrm{covis,sharp,prev}}(x,t),\ c_{\mathrm{covis,sharp,next}}(x,t)$: direction-aware boundary-sharpened covisibility maps
+- $c_{\mathrm{covis,sharp,bi}}(x,t) = \max\!\big(c_{\mathrm{covis,sharp,prev}}, c_{\mathrm{covis,sharp,next}}\big)$: bidirectional covisibility support map
+- $\hat{b}_{\mathrm{covis}}(x,t) \in [0,1]$: per-pixel occlusion-boundary probability map (used to sharpen covis heads)
+- $\hat{e}_u(x,t) \ge 0$: per-pixel expected reprojection error map in pixels (aux regression, improves calibration)
+- $\hat{T}_{t-1 \to t} = (\hat{R}, \hat{t})$: estimated relative camera pose from MambaPose (one SE(3) transform for frame pair $t-1 \to t$)
+- $\hat{q}_{\mathrm{pose}}(t) \in [0,1]$: scalar reliability of the predicted pose (often broadcast to an $H\times W$ map when saved alongside per-pixel artifacts)
+- $\hat{r}_{\mathrm{warp,prev}}(x,t) \ge 0$: directional per-pixel disagreement map between frame $t$ and frame $t-1$ after warping with predicted pose
+- $\hat{r}_{\mathrm{warp,next}}(x,t) \ge 0$: directional per-pixel disagreement map between frame $t$ and frame $t+1$ after warping with predicted pose
+- $\hat{r}_{\mathrm{temporal}}(x,t) \ge 0$: occlusion-robust disagreement map $\min(\mathrm{prev}, \mathrm{next})$ with validity-aware masking
+- $\hat{r}_{\mathrm{temporal,max}}(x,t) \ge 0$: dynamic-sensitive disagreement map $\max(\mathrm{prev}, \mathrm{next})$ with validity-aware masking
+- $\mathrm{valid}_{\mathrm{prev}}(x,t),\ \mathrm{valid}_{\mathrm{next}}(x,t) \in \{0,1\}$: per-pixel directional temporal validity masks
+
+Output contract (important):
+- Pixel domain: $x=(u,v)$ indexes a pixel in the center frame $t$.
+- Map outputs (all terms above with $(x,t)$) are dense per-pixel arrays for that frame (typically float32, shape $H_t \times W_t$ per frame; batched forms add batch/time axes).
+- Pose outputs:
+  - $\hat{T}_{t-1 \to t}$ is a single relative transform for the frame pair (not per pixel).
+  - $\hat{q}_{\mathrm{pose}}(t)$ is a scalar per frame (not a per-pixel disagreement score).
+- "Disagreement" means residual after motion compensation, not a frame-level scalar:
+  - compute directional residual maps $r_{\mathrm{prev,raw}}(x,t)$ and $r_{\mathrm{next,raw}}(x,t)$ from warped neighbor-to-center comparisons.
+  - apply validity gating:
+    - $r_{\mathrm{prev,eff}} = \operatorname{where}(\mathrm{valid}_{\mathrm{prev}}=1,\ r_{\mathrm{prev,raw}},\ +\infty)$
+    - $r_{\mathrm{next,eff}} = \operatorname{where}(\mathrm{valid}_{\mathrm{next}}=1,\ r_{\mathrm{next,raw}},\ +\infty)$
+  - condense to two channels:
+    - $\hat{r}_{\mathrm{temporal}} = \min(r_{\mathrm{prev,eff}}, r_{\mathrm{next,eff}})$
+    - $\hat{r}_{\mathrm{temporal,max}} = \max(r_{\mathrm{prev,eff}}, r_{\mathrm{next,eff}})$
+- Practical note: if an implementation needs finite tensors only, fill non-finite entries after masking (for example with $0$) while keeping validity masks explicit.
 
 Runtime usage:
 - Default gating uses logit-space fusion (not raw product):
-  - $z_{\mathrm{final}} = w_d \cdot \operatorname{logit}(\hat{c}_{\mathrm{warp}}) + w_c \cdot \operatorname{logit}(c_{\mathrm{covis,sharp,bi}}) - w_u \cdot \hat{e}_{u,\mathrm{norm}} + b$
+  - $z_{\mathrm{final}} = w_d \cdot \ln\!\left(\dfrac{\hat{c}_{\mathrm{warp}}}{1-\hat{c}_{\mathrm{warp}}}\right) + w_c \cdot \ln\!\left(\dfrac{c_{\mathrm{covis,sharp,bi}}}{1-c_{\mathrm{covis,sharp,bi}}}\right) - w_u \cdot \hat{e}_{u,\mathrm{norm}} + b$
   - $c_{\mathrm{final}} = \sigma(z_{\mathrm{final}})$
+  - equivalent shorthand: $\operatorname{logit}(p) = \ln\!\left(\dfrac{p}{1-p}\right)$
   - defaults: $w_d = w_c = w_u = 1,\ b = 0$ (or learn via $1 \times 1$ fusion head)
 - Downstream weighting contract:
   - temporal weighting / multi-view weighting: $w_{\mathrm{temporal}} \approx \operatorname{stopgrad}\!\big(\hat{c}_{\mathrm{warp}} \cdot c_{\mathrm{covis,bi}}\big)$
@@ -105,7 +122,7 @@ Targets:
 
 ### Inference (in-the-wild) — focal lock + zoom-aware piecewise focal
 
-If Depth Pro provides a per-frame focal estimate $f_{\mathrm{pred}}(t)$ (or FOV-derived focal), use robust
+Depth Pro provides a per-frame focal estimate $f_{\mathrm{pred}}(t)$ (or FOV-derived focal); use robust
 log-median locking as the default, and switch to piecewise-constant lock when zoom is detected.
 
 Base (zoom-rare content):
@@ -136,7 +153,7 @@ Contract:
 
 ## Phase 1 — Data setup (TartanAir v2)
 
-Primary goal: high-quality visuals with reliable GT depth and poses. Stereo data is not required.
+Primary goal: high-quality visuals with reliable GT depth and poses.
 Use TartanAir v2 for long sequences, pose-rich supervision, and domain diversity.
 
 Use multiple scenes to reduce overfitting:

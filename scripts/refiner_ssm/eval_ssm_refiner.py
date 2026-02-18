@@ -350,7 +350,7 @@ def _batch_luma_for_scene_cut(batch: Dict[str, torch.Tensor]) -> Optional[torch.
     if rgb.dim() != 5 or rgb.shape[2] != 3:
         raise ValueError(f"rgb must be shaped (B,T,3,H,W), got {tuple(rgb.shape)}.")
     rgb_f = rgb.float()
-    return 0.2989 * rgb_f[:, :, 0] + 0.5870 * rgb_f[:, :, 1] + 0.1140 * rgb_f[:, :, 2]
+    return 0.2126 * rgb_f[:, :, 0] + 0.7152 * rgb_f[:, :, 1] + 0.0722 * rgb_f[:, :, 2]
 
 
 def _compute_c_final_for_gating(

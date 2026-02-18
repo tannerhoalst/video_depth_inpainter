@@ -295,7 +295,7 @@ def _resolve_luma_for_scene_cut(inputs: SSMInputs) -> Optional[Tensor]:
     if rgb.dim() != 5 or rgb.shape[2] != 3:
         raise ValueError("rgb must be shaped (B,T,3,H,W) when computing scene-cut luma deltas.")
     rgb = rgb.to(dtype=torch.float32)
-    luma = 0.2989 * rgb[:, :, 0] + 0.5870 * rgb[:, :, 1] + 0.1140 * rgb[:, :, 2]
+    luma = 0.2126 * rgb[:, :, 0] + 0.7152 * rgb[:, :, 1] + 0.0722 * rgb[:, :, 2]
     return luma
 
 
