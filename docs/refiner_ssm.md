@@ -121,92 +121,111 @@ Offline anchor target:
 ## 2. Data and precomputation
 
 ### 2.1 Supervised dataset: TartanAir v2
-Per frame:
-- RGB_t (image/)
-- D_gt_t (depth/)
-- intrinsics K
-- poses (required for m_covis)
+#### Inputs per frame
+- `RGB_t` (image/)
+- `D_gt_t` (depth/)
+- intrinsics `K`
+- poses (required for `m_covis`)
 
-Precompute:
-- ρ_pro_t (Depth Pro)
-- Global intrinsics lock (fixed-lens contract; required for VR stability):
-  - collect per-frame focal predictions `f_pred_t` from Depth Pro metadata for the full clip
+#### Precompute pipeline (clear step order)
+
+Step 0: choose intrinsics mode
+- Training on TartanAir v2 (default supervised path):
+  - use dataset intrinsics directly (fixed-lens, constant across frames)
+  - camera contract:
+    - `fx = fy = 320`
+    - resolution `640 x 640`
+    - `cx = cy = 320`
+    - FoV `90 deg`
+  - set `K_t = K_dataset` for all `t` (no focal re-estimation)
+  - skip focal-lock rescaling (`D_fixed = D_raw`, `ρ_fixed = ρ_raw`, per-frame scale factor = 1)
+- Inference / in-the-wild clips (variable or unknown intrinsics):
+  - apply global intrinsics lock for VR stability
+  - collect per-frame focal predictions `f_pred_t` from Depth Pro metadata
   - compute robust clip focal:
     - `f_global = exp(median_t(log(f_pred_t)))` (log-median; default)
-  - overwrite every frame intrinsics matrix to use `f_global` (keep principal point/aspect/skew policy fixed per dataset convention):
-    - `K_t <- K(f_global, c_x, c_y, ...)` for all `t` in the clip
-  - rescale raw Depth Pro depth to stay metrically consistent with locked intrinsics before any refiner/pose warp usage:
+  - overwrite intrinsics for all frames:
+    - `K_t <- K(f_global, c_x, c_y, ...)`
+  - rescale raw Depth Pro depth to preserve metric consistency:
     - `D_fixed_t = D_raw_t * (f_global / f_raw_t)`
-    - equivalent inverse-depth form used by this pipeline: `ρ_fixed_t = ρ_raw_t * (f_raw_t / f_global)`
-  - persist locked-intrinsics metadata and per-frame scale factors in precompute artifacts/manifests for deterministic reuse.
-  - zoom/change-point handling (when focal drift is persistent):
-    - define `l_t = log(max(f_pred_t, eps))`
-    - detect persistent deviations from local median baseline `l_med_win(t)` above threshold `τ_zoom`
+    - `ρ_fixed_t = ρ_raw_t * (f_raw_t / f_global)`
+  - persist locked-intrinsics metadata and per-frame scale factors in manifests/artifacts
+  - optional zoom/change-point handling when focal drift is persistent:
+    - `l_t = log(max(f_pred_t, eps))`
+    - detect persistent deviations from local median baseline `l_med_win(t)` above `τ_zoom`
     - split clip into focal segments
     - lock one focal per segment: `f_seg(k) = exp(median_{t in seg k}(l_t))`
-    - use segment-specific intrinsics `K_seg(k)` and depth scaling inside each segment
-- ρ_target_mv_t (motion-compensated anchor target; minimal version uses t-1, t, t+1 only)
-- confidence predictions ĉ_warp_t, ĉ_metric_t, ĉ_covis_prev_t, ĉ_covis_next_t, b̂_covis_t, ê_u_t, c_covis_sharp_bi_t (from ConfidenceNet, typically under `pred/`)
-- derived SSM inputs:
-  - directional temporal disagreement set:
-    - always compute both temporal directions when available (prev->t and next->t)
-    - build from aligned poses `T_aligned_{t-1→t}` and `T_aligned_{t+1→t}` (Section 4.1b), regardless of pose source
-    - training/eval teacher branch: start from poses+intrinsics as `T_raw`, align -> `T_aligned`, then compute bidirectional `r_temporal`
-    - inference fallback: start from MambaPose poses as `T_raw`, align -> `T_aligned`, then compute bidirectional `r_temporal`
-    - combine rule:
-      - `r_prev_eff = where(valid_prev==1, r_prev_raw, +inf)`
-      - `r_next_eff = where(valid_next==1, r_next_raw, +inf)`
-      - `r_temporal = min(r_prev_eff, r_next_eff)`  (occlusion-robust channel)
-      - `r_temporal_max = max(r_prev_eff, r_next_eff)`  (dynamic-sensitive channel)
-      - `valid_temporal = 1[r_temporal < +inf]`
-      - numeric fills for Refiner SSM input:
-        - `r_temporal = where(valid_temporal==1, r_temporal, 0)`
-        - `r_temporal_max = where(valid_temporal==1, r_temporal_max, 0)`
-    - boundary behavior: if only one side is valid (first/last frame or local occlusion), min/max channels reduce to the valid side
-    - keep disagreement magnitudes raw (do not multiply by any pose-reliability scalar)
-    - `r_prev`/`r_next` are intermediate signals; persist them only for debugging/diagnostics (the Refiner SSM does not consume them).
-  - optional: q_pose_t from MambaPose (in-the-wild only). Prefer using it to modulate *derived* heuristics (e.g., `m_dyn` or alignment masks), not as a direct SSM input channel.
-  - f_flicker_t from symmetric temporal Depth Pro diffs (prev+next, validity-aware) gated by c_covis_sharp_bi (computed by SSM data/precompute)
-  - c_final_t from logit-space fusion of ĉ_warp, c_covis_sharp_bi, and ê_u (computed by SSM runtime/model)
-  - m_dyn_t from dynamic-sensitive disagreement (`r_temporal_max` + both-direction evidence) and confidence cues (computed by SSM data/precompute)
-- m_gt_t: valid GT depth mask (1 where GT depth is valid, 0 otherwise)
-- m_covis_prev / m_covis_next masks
-- M_prev_t maps (u_prev, v_prev, vflag)
-- M_next_t maps (u_next, v_next, vflag_next)
+    - use `K_seg(k)` and segment-specific depth scaling
 
-Motion-compensated anchor target definition:
-- For each neighbor s in [t-k, ..., t+k], s != t:
-  - warp neighbor depth into frame t using forward splat + z-buffer:
-    - D_{s->t}(x), valid_{s->t}(x) = warp_depth_to_target(D_pro(s), T_{s->t}, K)
-  - convert into frame-t inverse depth:
-    - ρ_{s->t}(x) = 1 / (D_{s->t}(x) + eps)
-- Define:
-  - ρ_target_mv(x,t) = median({ρ_pro(x,t)} U {ρ_{s->t}(x) where valid_{s->t}(x)=1})
+Step 1: generate base artifacts
+- `ρ_pro_t` (Depth Pro)
+- confidence predictions `ĉ_warp_t`, `ĉ_metric_t`, `ĉ_covis_prev_t`, `ĉ_covis_next_t`, `b̂_covis_t`, `ê_u_t`, `c_covis_sharp_bi_t` (from ConfidenceNet, typically under `pred/`)
+- `m_gt_t` valid GT depth mask (1 where GT depth valid, else 0)
+- `m_covis_prev_t`, `m_covis_next_t`
+- `M_prev_t = (u_prev, v_prev, vflag_prev)`
+- `M_next_t = (u_next, v_next, vflag_next)`
+
+Step 2: build derived SSM inputs
+- Directional temporal disagreement set:
+  - always compute both temporal directions when available (prev->t and next->t)
+  - always use aligned poses `T_aligned_{t-1→t}` and `T_aligned_{t+1→t}` (Section 4.1b)
+  - training/eval teacher branch: poses+intrinsics -> `T_raw` -> align -> `T_aligned`
+  - inference fallback branch: MambaPose -> `T_raw` -> align -> `T_aligned`
+  - combine rule:
+    - `r_prev_eff = where(valid_prev==1, r_prev_raw, +inf)`
+    - `r_next_eff = where(valid_next==1, r_next_raw, +inf)`
+    - `r_temporal = min(r_prev_eff, r_next_eff)` (occlusion-robust)
+    - `r_temporal_max = max(r_prev_eff, r_next_eff)` (dynamic-sensitive)
+    - `valid_temporal = 1[r_temporal < +inf]`
+    - numeric fills for Refiner input:
+      - `r_temporal = where(valid_temporal==1, r_temporal, 0)`
+      - `r_temporal_max = where(valid_temporal==1, r_temporal_max, 0)`
+  - boundary behavior: if only one side is valid, min/max channels reduce to the valid side
+  - keep disagreement magnitudes raw (do not multiply by pose-reliability scalars)
+  - `r_prev` and `r_next` are intermediate signals; keep only for debugging/diagnostics
+- Additional derived channels:
+  - optional `q_pose_t` (in-the-wild only); prefer using it for derived heuristics (for example `m_dyn` or alignment masks), not as a direct SSM input channel
+  - `f_flicker_t` from symmetric temporal Depth Pro diffs (prev+next, validity-aware) gated by `c_covis_sharp_bi`
+  - `c_final_t` from logit-space fusion of `ĉ_warp`, `c_covis_sharp_bi`, and `ê_u`
+  - `m_dyn_t` from dynamic-sensitive disagreement (`r_temporal_max` + both-direction evidence) and confidence cues
+
+Step 3: build motion-compensated anchor target `ρ_target_mv`
+- Minimal temporal support uses `t-1`, `t`, `t+1` (or extend to `[t-k, ..., t+k]`)
+- For each neighbor `s != t`:
+  - warp neighbor depth into frame `t` via forward splat + z-buffer:
+    - `D_{s->t}(x), valid_{s->t}(x) = warp_depth_to_target(D_pro(s), T_{s->t}, K)`
+  - convert to frame-`t` inverse depth:
+    - `ρ_{s->t}(x) = 1 / (D_{s->t}(x) + eps)`
+- Define anchor:
+  - `ρ_target_mv(x,t) = median({ρ_pro(x,t)} U {ρ_{s->t}(x) where valid_{s->t}(x)=1})`
 - Optional weighted variant:
-  - weights w_{s->t}(x) = ĉ_warp_{s->t}(x) * c_covis_sharp_bi_{s->t}(x) * exp(-ê_u_{s->t}(x))
-  - use weighted_median with those weights
+  - `w_{s->t}(x) = ĉ_warp_{s->t}(x) * c_covis_sharp_bi_{s->t}(x) * exp(-ê_u_{s->t}(x))`
+  - use weighted median with these weights
 
-Important:
-- this forward-splat warp is for offline precompute only.
-- training losses must not use z-buffer splats:
-  - `L_flicker_mc` and `L_edge_static`: use GT correspondence-map sampling (`M_prev/M_next` + `vflag`).
-  - `L_temp`: use differentiable pull warp (`warp_invdepth_pull_train`).
+Step 4: enforce training/inference contracts
+- Forward-splat warps above are offline precompute only.
+- Training losses must not use z-buffer splats:
+  - `L_flicker_mc` and `L_edge_static`: use GT correspondence-map sampling (`M_prev/M_next` + `vflag`)
+  - `L_temp`: use differentiable pull warp (`warp_invdepth_pull_train`)
 
+#### Scripts and execution order
 Scripts:
-- scripts/confidence/precompute_dataset_depthpro.py (Depth Pro)
-- scripts/confidence/precompute_dataset_geometry.py (M_prev + M_next + m_covis)
-- scripts/confidence/precompute_dataset_confidence_labels.py (confidence training labels under `labels/`)
-- scripts/confidence/precompute_confidence_predictions_splits.py (ConfidenceNet predictions for SSM under `pred/`)
-- scripts/refiner_ssm/precompute_ssm_corpus.py (required precompute of SSM-derived inputs like f_flicker/r_warp and motion-compensated `ρ_target_mv`)
-Recommended precompute order (must be consistent with manifest contracts):
+- `scripts/confidence/precompute_dataset_depthpro.py` (Depth Pro)
+- `scripts/confidence/precompute_dataset_geometry.py` (`M_prev` + `M_next` + `m_covis`)
+- `scripts/confidence/precompute_dataset_confidence_labels.py` (confidence training labels under `labels/`)
+- `scripts/confidence/precompute_confidence_predictions_splits.py` (ConfidenceNet predictions for SSM under `pred/`)
+- `scripts/refiner_ssm/precompute_ssm_corpus.py` (required SSM-derived inputs like `f_flicker`/`r_warp` and motion-compensated `ρ_target_mv`)
+
+Recommended precompute order (must match manifest contracts):
 1) `scripts/confidence/build_confidence_manifest.py`
 2) `scripts/confidence/precompute_confidence_predictions_splits.py`
 3) `scripts/refiner_ssm/build_joint_ssm_manifest.py`
 4) `scripts/refiner_ssm/precompute_ssm_corpus.py`
+
 Mode note:
-- this pipeline assumes offline precomputed confidence predictions (ConfidenceNet uses t-1/t/t+1 context)
+- this pipeline assumes offline precomputed confidence predictions (ConfidenceNet uses `t-1`/`t`/`t+1` context)
 - SSM refinement runs in offline bidirectional windows with overlap and center-weighted blending
-- Calibration is offline-only: SSM does not apply runtime confidence/e_u calibration and consumes `confidence/pred/` artifacts as-is.
+- calibration is offline-only: SSM does not apply runtime confidence/`ê_u` calibration and consumes `confidence/pred/` artifacts as-is
 
 ### 2.2 Inference loop-break contract (required when external poses are unavailable)
 Break the `Pose <-> Confidence` dependency explicitly:
@@ -473,6 +492,7 @@ Contract:
 - Geometry-conditioning tokens/channels in Section 4.6 should also consume aligned poses (not `T_raw`).
 - in offline overlap-window mode, do not use independent per-pair scales as the default path; use the smooth window-global trajectory `S_global[t]`.
 - For trusted external metric poses, this alignment step is still run as a no-op (`S_global[t]=1`) unless explicitly enabled for calibration experiments.
+- For TartanAir-v2 supervised training (fixed known intrinsics + trusted dataset poses), default to this no-op path (`S_global[t]=1`), except when explicitly enabling pose-noise/domain-randomization experiments.
 
 ### 4.2 Spatial encoder
 - small conv stack producing F_t (B, C_feat, H_low, W_low)
