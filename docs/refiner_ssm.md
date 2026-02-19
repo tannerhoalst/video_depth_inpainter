@@ -43,14 +43,21 @@ Per pixel $x$ and time $t$:
 - $g\rho_{\mathrm{final},t} = \lVert \nabla \rho_{\mathrm{final},t} \rVert$ (depth edge magnitude)
 
 Confidence (from `docs/confidence.md`):
-- $\hat{c}_{\mathrm{warp}}(x,t)$: warp-safety confidence at pixel $x,t$ (temporal reprojection reliability)
-- $\hat{c}_{\mathrm{metric}}(x,t)$: per-frame metric confidence at pixel $x,t$ (Depth Pro metric correctness)
-- $\hat{c}_{\mathrm{covis,prev}}(x,t)$: confidence that the frame-$t$ pixel/point is visible in frame $t-1$ (prev-neighbor query)
-- $\hat{c}_{\mathrm{covis,next}}(x,t)$: confidence that the frame-$t$ pixel/point is visible in frame $t+1$ (next-neighbor query)
-- $c_{\mathrm{covis,bi}}(x,t)=\max(\hat{c}_{\mathrm{covis,prev}},\hat{c}_{\mathrm{covis,next}})$: bidirectional temporal support
+- $\hat{\mu}_u(x,t)$: predicted mean of $y_u=\log(E_u+\varepsilon_u)$
+- $\hat{\sigma}_u(x,t)$: predicted scale of $y_u$ (from $\hat{s}_u$ via softplus + floor)
+- $\hat{e}_{u,\mathrm{risk}}^{(q)}(x,t) = \exp\!\big(\hat{\mu}_u + t_{\nu}^{-1}(q)\hat{\sigma}_u\big)$: risk-quantile reprojection error
+- $\hat{e}_{u,\mathrm{risk,norm}}(x,t) = \operatorname{clamp}\!\left(\hat{e}_{u,\mathrm{risk}}^{(q)}/u_{\mathrm{scale}},0,1\right)$
+- $\hat{p}_{\mathrm{safe}}(x,t;\delta u_{\mathrm{tol}})=P(E_u<\delta u_{\mathrm{tol}})$: derived warp-safe probability
+- $\hat{\mu}_m(x,t)$: predicted mean of $y_m=\log(E_{\mathrm{rel}}+\varepsilon_m)$
+- $\hat{\sigma}_m(x,t)$: predicted scale of $y_m$ (from $\hat{s}_m$ via softplus + floor)
+- $\hat{e}_{m,\mathrm{risk}}^{(q)}(x,t)=\exp\!\big(\hat{\mu}_m+t_{\nu}^{-1}(q)\hat{\sigma}_m\big)$
+- $\hat{e}_{m,\mathrm{risk,norm}}(x,t)=\operatorname{clamp}\!\left(\hat{e}_{m,\mathrm{risk}}^{(q)}/m_{\mathrm{scale}},0,1\right)$
+- $\hat{p}_{\mathrm{metric,safe}}(x,t;\delta_{\mathrm{rel,tol}})=P(E_{\mathrm{rel}}<\delta_{\mathrm{rel,tol}})$
+- $\hat{q}_{\mathrm{pose}}(t)$: pose reliability scalar from MambaPose (broadcast to map when used in per-pixel weighting)
+- $\hat{c}_{\mathrm{covis,sharp,prev}}(x,t)$: boundary-aware covisibility for the prev query
+- $\hat{c}_{\mathrm{covis,sharp,next}}(x,t)$: boundary-aware covisibility for the next query
+- $c_{\mathrm{covis,sharp,bi}}(x,t)=\max(\hat{c}_{\mathrm{covis,sharp,prev}},\hat{c}_{\mathrm{covis,sharp,next}})$: official bidirectional temporal support
 - $\hat{b}_{\mathrm{covis}}(x,t)$: occlusion boundary probability (geometric edge prior)
-- $\hat{e}_u(x,t)$: expected reprojection error in pixels (geometry reliability)
-- $\hat{e}_{u,\mathrm{norm}}(x,t)$: normalized expected reprojection error in $[0,1]$ (from $u_{\mathrm{scale}}$ contract)
 - $T_{\mathrm{raw},t-1\to t}$: pose source used before scale alignment (external pose or $\hat{T}$)
 - $T_{\mathrm{raw},t+1\to t}$: next-direction pose source used before scale alignment (external pose or $\hat{T}$)
 - $T_{\mathrm{aligned},t-1\to t}$: pose after translation-scale alignment to Depth Pro geometry
@@ -61,15 +68,19 @@ Confidence (from `docs/confidence.md`):
 - $\hat{r}_{\mathrm{warp,next}}(x,t)$: predicted-pose disagreement from warping frame $t+1$ into $t$
 - $\mathrm{valid}_{\mathrm{prev}}(x,t)$: validity for prev-direction disagreement
 - $\mathrm{valid}_{\mathrm{next}}(x,t)$: validity for next-direction disagreement
-- $r_{\mathrm{temporal}}(x,t)$: occlusion-robust disagreement channel ($r_{\min}=\min(\mathrm{prev},\mathrm{next})$ with $+\infty$ masking)
-- $r_{\mathrm{temporal,max}}(x,t)$: dynamic-sensitive disagreement channel ($r_{\max}=\max(\mathrm{prev},\mathrm{next})$ with $+\infty$ masking)
+- $r_{\mathrm{temporal}}(x,t)$: occlusion-robust disagreement channel (min-over-valid directions with finite caps)
+- $r_{\mathrm{temporal,max}}(x,t)$: dynamic-sensitive disagreement channel (max-over-valid directions)
 - $f_{\mathrm{flicker}}(x,t)$: flicker likelihood proxy from Depth Pro temporal diffs
 - $c_{\mathrm{covis,sharp,bi}}(x,t)$: boundary-aware bidirectional covisibility support
 - $c_{\mathrm{final}}(x,t)$: fused confidence for temporal-support weighting
-  - $c_{\mathrm{final}} = \sigma\!\left(w_d\,\mathrm{logit}(\hat c_{\mathrm{warp}}) + w_c\,\mathrm{logit}(c_{\mathrm{covis\_sharp,bi}}) - w_u\,\hat e_{u,\mathrm{norm}} + b\right)$
-  - use fixed defaults ($w_d=w_c=w_u=1,\ b=0$) or learn via a 1x1 fusion head
+  - $c_{\mathrm{final}} = \sigma\!\left(w_c\,\mathrm{logit}_{\epsilon}(c_{\mathrm{covis\_sharp,bi}}) + w_s\,\mathrm{logit}_{\epsilon}(\hat p_{\mathrm{safe}}) + b\right)$
+  - $\operatorname{logit}_{\epsilon}(p)=\log\!\left(\dfrac{\operatorname{clamp}(p,\epsilon,1-\epsilon)}{1-\operatorname{clamp}(p,\epsilon,1-\epsilon)}\right),\ \epsilon=10^{-4}$
+  - use fixed defaults ($w_c=w_s=1,\ b=0$) or learn via a 1x1 fusion head
 - $r_{\mathrm{geo}}(x,t)$: robust geometric disagreement used for temporal weighting (camera-motion reliability term)
-- $m_{\mathrm{dyn}}(x,t)$: dynamic-object probability mask (high disagreement across one/both directions + high warp-safety confidence)
+- $m_{\mathrm{dyn}}(x,t)$: dynamic-object probability mask (high disagreement across one/both directions + high geometry reliability from low $\hat{e}_{u,\mathrm{risk,norm}}$)
+- $r_{\mathrm{cap}}$: finite disagreement cap used in invalid-direction sentinels (default $1.0$ in normalized residual units)
+- $e_{\mathrm{cap}}$: finite residual cap used in invalid-direction sentinels for loss terms (default $1.0$ in normalized residual units)
+- $\varepsilon_{\mathrm{red}}$: masked-reduction denominator epsilon (default $10^{-6}$)
 
 Masks:
 - $m_{\mathrm{gt}}(x,t)$: valid GT depth mask (1 if GT depth is valid)
@@ -122,13 +133,26 @@ Tradeoff:
 
 2) Base artifacts
 - Depth Pro inverse depth: $\rho_{\mathrm{pro},t}$.
-- Confidence predictions: $\hat{c}_{\mathrm{warp}},\hat{c}_{\mathrm{metric}},\hat{c}_{\mathrm{covis,prev}},\hat{c}_{\mathrm{covis,next}},\hat{b}_{\mathrm{covis}},\hat{e}_u,c_{\mathrm{covis,sharp,bi}}$.
+- Confidence predictions: $\hat{\mu}_u,\hat{s}_u,\hat{\mu}_m,\hat{s}_m,\hat{c}_{\mathrm{covis,sharp,prev}},\hat{c}_{\mathrm{covis,sharp,next}},\hat{b}_{\mathrm{covis}},\hat{e}_{u,\mathrm{risk,norm}},\hat{p}_{\mathrm{safe}},\hat{e}_{m,\mathrm{risk,norm}},\hat{p}_{\mathrm{metric,safe}},c_{\mathrm{covis,sharp,bi}}$.
 - Geometry masks/maps: $m_{\mathrm{gt}}$, $m_{\mathrm{covis,prev/next}}$, $M_{\mathrm{prev/next}}$.
+
+Resolution contract (mandatory, Option A):
+- Store canonical artifacts at full resolution only (dataset-native $H\times W$, $640\times640$ on TartanAir v2).
+- Build all warps and disagreement labels at full resolution with full-resolution intrinsics $K$.
+- Derive low-resolution SSM packs from full-resolution artifacts with one canonical downsampler:
+  - probabilities/confidences: area/average pooling
+  - residual magnitudes/errors: area/average pooling
+  - binary validity masks: max-pooling then cast to $\{0,1\}$
 
 3) Derived Refiner channels
 - Build temporal disagreement from aligned poses ($T_{\mathrm{raw}}\rightarrow T_{\mathrm{aligned}}$ via Section 4.1b):
   - $r_{\mathrm{temporal}}=\min(r_{\mathrm{prev,eff}},r_{\mathrm{next,eff}})$
-  - $r_{\mathrm{temporal,max}}=\max(r_{\mathrm{prev,eff}},r_{\mathrm{next,eff}})$
+  - $r_{\mathrm{prev,maxeff}}=\operatorname{where}(\mathrm{valid}_{\mathrm{prev}}=1,r_{\mathrm{prev,raw}},-r_{\mathrm{cap}})$
+  - $r_{\mathrm{next,maxeff}}=\operatorname{where}(\mathrm{valid}_{\mathrm{next}}=1,r_{\mathrm{next,raw}},-r_{\mathrm{cap}})$
+  - $r_{\mathrm{temporal,max}}=\max(r_{\mathrm{prev,maxeff}},r_{\mathrm{next,maxeff}})$
+  - $\mathrm{valid}_{\mathrm{temporal}}=\mathrm{valid}_{\mathrm{prev}}\lor\mathrm{valid}_{\mathrm{next}}$
+  - $r_{\mathrm{temporal}}=\operatorname{where}(\mathrm{valid}_{\mathrm{temporal}}=1,r_{\mathrm{temporal}},0)$
+  - $r_{\mathrm{temporal,max}}=\operatorname{where}(\mathrm{valid}_{\mathrm{temporal}}=1,r_{\mathrm{temporal,max}},0)$
   - $\mathrm{valid}_{\mathrm{prev/next}}$ as explicit direction-validity channels
 - Build auxiliary channels: $f_{\mathrm{flicker}}$, $c_{\mathrm{final}}$, $m_{\mathrm{dyn}}$.
 
@@ -224,7 +248,7 @@ Active SSM input pack (11ch):
 $$
 X_{\mathrm{low},t} = \operatorname{concat}\!\left[
 \rho_{\mathrm{in,low},t},
-\hat{e}_{u,\mathrm{norm,low},t},
+\hat{e}_{u,\mathrm{risk,norm,low},t},
 c_{\mathrm{covis,sharp,bi,low},t},
 r_{\mathrm{temporal,low},t},
 r_{\mathrm{temporal,max,low},t},
@@ -243,15 +267,17 @@ Stride decision:
 - Tradeoff: higher memory than stride 8 fallback.
 
 Auxiliary (not concatenated into $X_{\mathrm{low},t}$):
-- $\hat{c}_{\mathrm{metric}}$ for anchor losses.
+- $\hat{e}_{m,\mathrm{risk,norm}}$ for anchor losses (default Robust V3 Option A).
+- $\hat{p}_{\mathrm{metric,safe}}$ for anchor losses (optional Option B).
 - $\hat{b}_{\mathrm{covis,full}}$ for convex-upsample guidance.
 
 Definitions (active path):
 - $\rho_{\mathrm{in,low},t}$: normalized model input derived from $\rho_{\mathrm{pro,low},t}$ (feature scaling only)
   - $\rho_{\mathrm{in,low},t} = (\log(\rho_{\mathrm{pro,low},t} + \varepsilon) - \mu_{\mathrm{train}})/\sigma_{\mathrm{train}}$
   - keep losses/warps/drift in raw metric $\rho$-space.
-- $\hat{e}_{u,\mathrm{norm,low},t}$: normalized/clamped expected reprojection error in $[0,1]$
-  - cap before scaling (for example 10 px) to limit outlier skew.
+- $\hat{e}_{u,\mathrm{risk,norm,low},t}$: normalized/clamped risk reprojection error in $[0,1]$
+  - $\hat{e}_{u,\mathrm{risk}}^{(q)}=\exp\!\big(\hat{\mu}_u+t_{\nu}^{-1}(q)\hat{\sigma}_u\big)$ with $q=0.90$ or $0.95$.
+  - normalize with locked $u_{\mathrm{scale}}$ and clamp to $[0,1]$.
 - disagreement channels are computed from aligned bidirectional warps (Section 4.1b) and kept as raw magnitudes plus explicit validity maps.
 - $m_{\mathrm{dyn,low},t}$ and $f_{\mathrm{flicker,low},t}$ are normalized to $[0,1]$.
 
@@ -266,7 +292,16 @@ Given raw pose:
 
 Build a robust static support mask (low-res):
 - standard mode (confidence available):
-  - $m_{\mathrm{static,high\_conf}} = \mathbf{1}[\hat{c}_{\mathrm{warp,low}} > \tau_{\mathrm{depth}}]\cdot \mathbf{1}[c_{\mathrm{covis,sharp,bi,low}} > \tau_{\mathrm{covis}}]\cdot \mathbf{1}[m_{\mathrm{dyn,low}} < \tau_{\mathrm{dyn}}]\cdot \mathbf{1}[r_{\mathrm{temporal,raw,low}} < \tau_r]\cdot \mathbf{1}[\lVert u_{\mathrm{flow,raw,low}}\rVert < \tau_{\mathrm{flow}}]$
+  - risk form:
+    $$
+    m_{\mathrm{static,high\_conf}} =
+    \mathbf{1}[\hat{e}_{u,\mathrm{risk,norm,low}} < \tau_u]\cdot
+    \mathbf{1}[c_{\mathrm{covis,sharp,bi,low}} > \tau_{\mathrm{covis}}]\cdot
+    \mathbf{1}[\hat{q}_{\mathrm{pose}} > \tau_q]\cdot
+    \mathbf{1}[m_{\mathrm{dyn,low}} < \tau_{\mathrm{dyn}}]\cdot
+    \mathbf{1}[r_{\mathrm{temporal,raw,low}} < \tau_r]\cdot
+    \mathbf{1}[\lVert u_{\mathrm{flow,raw,low}}\rVert < \tau_{\mathrm{flow}}]
+    $$
 - bootstrap mode (confidence unavailable; required loop break):
   - $m_{\mathrm{parallax}} = \mathbf{1}[\rho_{\mathrm{pro,low}} > \rho_{\min}]$
   - $m_{\mathrm{blind,dyn}} = \mathbf{1}[|\Delta \rho_{\mathrm{pro,low}}| < \tau_{\mathrm{boot},\rho}] \cdot \mathbf{1}[|\Delta Y_{\mathrm{low}}| < \tau_{\mathrm{boot},\mathrm{luma}}]$ (confidence-free heuristic)
@@ -609,15 +644,17 @@ Directional errors:
 - $e_{\mathrm{next,raw}} = |\rho_{\mathrm{final},t} - \rho_{\mathrm{next}\to t}|$
 
 Occlusion-robust bidirectional error:
-- $e_{\mathrm{prev,eff}} = \operatorname{where}(\mathrm{valid}_{\mathrm{prev}\to t}=1, e_{\mathrm{prev,raw}}, +\infty)$
-- $e_{\mathrm{next,eff}} = \operatorname{where}(\mathrm{valid}_{\mathrm{next}\to t}=1, e_{\mathrm{next,raw}}, +\infty)$
-- $e_{\mathrm{bi}} = \min(e_{\mathrm{prev,eff}}, e_{\mathrm{next,eff}})$
-- $e_{\mathrm{max}} = \max(e_{\mathrm{prev,eff}}, e_{\mathrm{next,eff}})$ (dynamic-sensitive companion)
-- $v_{\mathrm{bi}} = \mathbf{1}[e_{\mathrm{bi}} < +\infty]$
+- $e_{\mathrm{prev,eff}} = \operatorname{where}(\mathrm{valid}_{\mathrm{prev}\to t}=1, e_{\mathrm{prev,raw}}, e_{\mathrm{cap}})$
+- $e_{\mathrm{next,eff}} = \operatorname{where}(\mathrm{valid}_{\mathrm{next}\to t}=1, e_{\mathrm{next,raw}}, e_{\mathrm{cap}})$
+- $e_{\mathrm{prev,maxeff}} = \operatorname{where}(\mathrm{valid}_{\mathrm{prev}\to t}=1, e_{\mathrm{prev,raw}}, -e_{\mathrm{cap}})$
+- $e_{\mathrm{next,maxeff}} = \operatorname{where}(\mathrm{valid}_{\mathrm{next}\to t}=1, e_{\mathrm{next,raw}}, -e_{\mathrm{cap}})$
+- $v_{\mathrm{bi}} = \mathrm{valid}_{\mathrm{prev}\to t}\lor\mathrm{valid}_{\mathrm{next}\to t}$
+- $e_{\mathrm{bi}} = \operatorname{where}\!\left(v_{\mathrm{bi}}=1,\ \min(e_{\mathrm{prev,eff}}, e_{\mathrm{next,eff}}),\ 0\right)$
+- $e_{\mathrm{max}} = \operatorname{where}\!\left(v_{\mathrm{bi}}=1,\ \max(e_{\mathrm{prev,maxeff}}, e_{\mathrm{next,maxeff}}),\ 0\right)$ (dynamic-sensitive companion)
 
 Practical boundary fallback:
-- if only one side is valid (window boundary / first-last frame), use that side
-- if neither side is valid, pixel is excluded by $v_{\mathrm{bi}} = 0$.
+- if only one side is valid (window boundary / first-last frame), min/max reduce to that side.
+- if neither side is valid, values are set to $0$ and excluded by $v_{\mathrm{bi}} = 0$.
 
 Separate geometric disagreement from dynamic motion:
 - $r_{\mathrm{geo,prev}} = \min(r_{\mathrm{warp,prev}}, r_{\mathrm{cap}})$
@@ -628,7 +665,7 @@ Separate geometric disagreement from dynamic motion:
 - $\mathrm{both}_{\mathrm{large}} = \mathrm{both}_{\mathrm{valid}}\cdot \mathbf{1}[(r_{\mathrm{geo,prev}} > \tau_{\mathrm{dyn,both}})\land(r_{\mathrm{geo,next}} > \tau_{\mathrm{dyn,both}})]$
 - $m_{\mathrm{dyn}} = \operatorname{stopgrad}\!\left(
     clamp(
-      (0.6 \cdot \sigma(k_{\mathrm{dyn}}\cdot (r_{\mathrm{geo,max,norm}} - \tau_{\mathrm{dyn,max}})) + 0.4 \cdot \mathrm{both}_{\mathrm{large}}) \cdot \hat{c}_{\mathrm{warp}} \cdot c_{\mathrm{covis,sharp,bi}},
+      (0.6 \cdot \sigma(k_{\mathrm{dyn}}\cdot (r_{\mathrm{geo,max,norm}} - \tau_{\mathrm{dyn,max}})) + 0.4 \cdot \mathrm{both}_{\mathrm{large}})\cdot \exp(-\hat{e}_{u,\mathrm{risk,norm}}/\tau)\cdot c_{\mathrm{covis,sharp,bi}},
       0, 1
     )
   \right)$
@@ -640,7 +677,7 @@ $$
 w_{\mathrm{flicker}} = \exp(-r_{\mathrm{geo}}/\tau_{\mathrm{warp}})
 \cdot w_{\mathrm{dyn,gate}}
 \cdot \operatorname{clamp}(1 - \beta \cdot \hat{b}_{\mathrm{covis}}, 0, 1)
-\cdot \operatorname{clamp}(1 - \hat{e}_{u,\mathrm{norm}}, 0, 1)
+\cdot \operatorname{clamp}(1 - \hat{e}_{u,\mathrm{risk,norm}}, 0, 1)
 \cdot \operatorname{clamp}(1 + \gamma \cdot f_{\mathrm{flicker},t}, 1, w_{\max})
 $$
 
@@ -653,13 +690,15 @@ Notes:
 - $m_{\mathrm{dyn}}$ uses dynamic-sensitive disagreement (`max`/both-large), not only `min`, to avoid hiding non-rigid motion.
 - $w_{\mathrm{dyn,gate}}$ avoids fully disabling temporal supervision on dynamic pixels.
 - $\hat{b}_{\mathrm{covis}}$ guards occlusion boundaries.
-- $\hat{e}_{u,\mathrm{norm}}$ is $\hat{e}_u$ normalized to $[0,1]$ using $u_{\mathrm{scale}}$.
+- $\hat{e}_{u,\mathrm{risk,norm}}$ is the quantile-risk reprojection error normalized to $[0,1]$ using $u_{\mathrm{scale}}$.
 - If a pixel is newly revealed at `t` (occluded at `t-1`), the `t+1` warp can still stabilize it.
-- `min(prev,next)` is retained for warp-safety robustness; dynamic detection should use `max` or both-direction evidence.
+- `min(prev,next)` is retained for temporal-safety robustness; dynamic detection should use `max` or both-direction evidence.
 
 Flicker loss:
 $$
-L_{\mathrm{flicker,mc}} = \operatorname{mean}(w_{\mathrm{flicker}}\cdot v_{\mathrm{bi}}\cdot e_{\mathrm{bi}})
+L_{\mathrm{flicker,mc}} =
+\frac{\sum\!\left(w_{\mathrm{flicker}}\cdot v_{\mathrm{bi}}\cdot e_{\mathrm{bi}}\right)}
+{\sum\!\left(w_{\mathrm{flicker}}\cdot v_{\mathrm{bi}}\right)+\varepsilon_{\mathrm{red}}}
 $$
 
 ### 5.3 Motion-compensated temporal correctness (GT residual match)
@@ -684,13 +723,26 @@ Directional residual-matching losses:
 Preserve stable Depth Pro structure while still using temporal support when available.
 
 A) Per-frame do-no-harm anchor:
-- weight: $w_{\mathrm{anchor,frame}} = \operatorname{stopgrad}(\hat{c}_{\mathrm{metric}})$
+- weight (default Robust V3 Option A):
+  $$
+  w_{\mathrm{anchor,frame}} = \operatorname{stopgrad}\!\left(\exp\!\left(-\frac{\hat{e}_{m,\mathrm{risk,norm}}}{\tau_m}\right)\right)
+  $$
+- optional alternative (Option B):
+  $$
+  w_{\mathrm{anchor,frame}} = \operatorname{stopgrad}\!\left(\hat{p}_{\mathrm{metric,safe}}(\delta_{\mathrm{rel,tol}})\right)
+  $$
 - target: $\rho_{\mathrm{pro}}$
 - loss:
   $L_{\mathrm{anchor,frame}} = \operatorname{mean}(m_{\mathrm{gt}} \cdot w_{\mathrm{anchor,frame}} \cdot |\rho_{\mathrm{final}} - \rho_{\mathrm{pro}}|)$
 
 B) Temporal multi-view anchor:
-- weight: $w_{\mathrm{anchor,mv}} = \operatorname{stopgrad}(\hat{c}_{\mathrm{warp}} \cdot c_{\mathrm{covis,bi}})$
+- weight (probability form):
+  $$
+  w_{\mathrm{anchor,mv}} =
+  \operatorname{stopgrad}\!\left(
+  \hat{p}_{\mathrm{safe}}\cdot c_{\mathrm{covis,sharp,bi}}\cdot \hat{q}_{\mathrm{pose}}
+  \right)
+  $$
 - target: $\rho_{\mathrm{target,mv}}$ from Section 2.1
 - loss:
   $L_{\mathrm{anchor,mv}} = \operatorname{mean}(m_{\mathrm{gt}} \cdot w_{\mathrm{anchor,mv}} \cdot |\rho_{\mathrm{final}} - \rho_{\mathrm{target,mv}}|)$
@@ -797,10 +849,10 @@ Sample both neighbors into frame $t$ with GT correspondence maps (training-only)
 Directional edge errors:
 - $e_{\mathrm{edge,prev}} = |g\rho_{\mathrm{final},t} - g\rho_{\mathrm{prev}\to t}|$
 - $e_{\mathrm{edge,next}} = |g\rho_{\mathrm{final},t} - g\rho_{\mathrm{next}\to t}|$
-- $e_{\mathrm{edge,prev,eff}} = \operatorname{where}(\mathrm{valid}_{\mathrm{prev}\to t}=1, e_{\mathrm{edge,prev}}, +\infty)$
-- $e_{\mathrm{edge,next,eff}} = \operatorname{where}(\mathrm{valid}_{\mathrm{next}\to t}=1, e_{\mathrm{edge,next}}, +\infty)$
-- $e_{\mathrm{edge,bi}} = \min(e_{\mathrm{edge,prev,eff}}, e_{\mathrm{edge,next,eff}})$
-- $v_{\mathrm{edge,bi}} = \mathbf{1}[e_{\mathrm{edge,bi}} < +\infty]$
+- $e_{\mathrm{edge,prev,eff}} = \operatorname{where}(\mathrm{valid}_{\mathrm{prev}\to t}=1, e_{\mathrm{edge,prev}}, e_{\mathrm{cap}})$
+- $e_{\mathrm{edge,next,eff}} = \operatorname{where}(\mathrm{valid}_{\mathrm{next}\to t}=1, e_{\mathrm{edge,next}}, e_{\mathrm{cap}})$
+- $v_{\mathrm{edge,bi}} = \mathrm{valid}_{\mathrm{prev}\to t}\lor\mathrm{valid}_{\mathrm{next}\to t}$
+- $e_{\mathrm{edge,bi}} = \operatorname{where}(v_{\mathrm{edge,bi}}=1,\min(e_{\mathrm{edge,prev,eff}}, e_{\mathrm{edge,next,eff}}),0)$
 
 Edge weight:
 $$
@@ -812,7 +864,9 @@ $$
 
 Edge stability loss:
 $$
-L_{\mathrm{edge,static}} = \operatorname{mean}(w_{\mathrm{edge}} \cdot v_{\mathrm{edge,bi}} \cdot e_{\mathrm{edge,bi}})
+L_{\mathrm{edge,static}} =
+\frac{\sum(w_{\mathrm{edge}} \cdot v_{\mathrm{edge,bi}} \cdot e_{\mathrm{edge,bi}})}
+{\sum(w_{\mathrm{edge}} \cdot v_{\mathrm{edge,bi}})+\varepsilon_{\mathrm{red}}}
 $$
 
 Suggested start:
@@ -939,7 +993,7 @@ Downstream VR proxy:
 - visual checks: thin structures, disocclusions, speculars, screens
 
 Confidence alignment:
-- verify high $\hat{c}_{\mathrm{warp}} / c_{\mathrm{covis,bi}}$ regions get small $|\Delta \rho|$
+- verify high $\hat{p}_{\mathrm{safe}} / c_{\mathrm{covis,sharp,bi}}$ regions (or low $\hat{e}_{u,\mathrm{risk,norm}}$) get small $|\Delta \rho|$
 - verify high $c_{\mathrm{final}}$ regions stay close to Depth Pro on average, but can move when temporal evidence is strong
 
 ## 12. Appendix and concise checklist

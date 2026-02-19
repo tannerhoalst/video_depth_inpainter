@@ -50,13 +50,17 @@ Warp disagreement:
 - $\hat{\rho}_{t+1\to t} = \mathcal{W}(\rho_{t+1}; \hat{T}_{t+1\to t}, K)$ (when $t+1$ is available)
 - $\hat{r}_{\mathrm{warp,prev}} = \left|\rho_t - \hat{\rho}_{t-1\to t}\right|$ with visibility/frustum masking
 - $\hat{r}_{\mathrm{warp,next}} = \left|\rho_t - \hat{\rho}_{t+1\to t}\right|$ with visibility/frustum masking
-- $r_{\mathrm{prev,eff}} = \operatorname{where}(\mathrm{valid}_{\mathrm{prev}}=1,\hat{r}_{\mathrm{warp,prev}},+\infty)$
-- $r_{\mathrm{next,eff}} = \operatorname{where}(\mathrm{valid}_{\mathrm{next}}=1,\hat{r}_{\mathrm{warp,next}},+\infty)$
+- $r_{\mathrm{prev,eff}} = \operatorname{where}(\mathrm{valid}_{\mathrm{prev}}=1,\hat{r}_{\mathrm{warp,prev}},r_{\mathrm{cap}})$
+- $r_{\mathrm{next,eff}} = \operatorname{where}(\mathrm{valid}_{\mathrm{next}}=1,\hat{r}_{\mathrm{warp,next}},r_{\mathrm{cap}})$
+- $r_{\mathrm{prev,maxeff}} = \operatorname{where}(\mathrm{valid}_{\mathrm{prev}}=1,\hat{r}_{\mathrm{warp,prev}},-r_{\mathrm{cap}})$
+- $r_{\mathrm{next,maxeff}} = \operatorname{where}(\mathrm{valid}_{\mathrm{next}}=1,\hat{r}_{\mathrm{warp,next}},-r_{\mathrm{cap}})$
 - $r_{\mathrm{temporal}} = \min(r_{\mathrm{prev,eff}},r_{\mathrm{next,eff}})$ (occlusion-robust; falls back to available side)
-- $r_{\mathrm{temporal,max}} = \max(r_{\mathrm{prev,eff}},r_{\mathrm{next,eff}})$ (dynamic-sensitive; falls back to available side)
-- $\mathrm{valid}_{\mathrm{temporal}} = \mathbf{1}[r_{\mathrm{temporal}}<+\infty]$
+- $r_{\mathrm{temporal,max}} = \max(r_{\mathrm{prev,maxeff}},r_{\mathrm{next,maxeff}})$ (dynamic-sensitive; falls back to available side)
+- $\mathrm{valid}_{\mathrm{temporal}} = \mathrm{valid}_{\mathrm{prev}} \lor \mathrm{valid}_{\mathrm{next}}$
 - $r_{\mathrm{temporal}} = \operatorname{where}(\mathrm{valid}_{\mathrm{temporal}}=1,r_{\mathrm{temporal}},0)$ (numeric fill; consume with $\mathrm{valid}_{\mathrm{temporal}}$)
+- $r_{\mathrm{temporal,max}} = \operatorname{where}(\mathrm{valid}_{\mathrm{temporal}}=1,r_{\mathrm{temporal,max}},0)$ (numeric fill; consume with $\mathrm{valid}_{\mathrm{temporal}}$)
 - $q_{\mathrm{pose}} = \hat{q}_{\mathrm{pose}}$ (separate reliability channel; used for heuristics/masks, not a direct Refiner SSM input channel)
+- $r_{\mathrm{cap}}$: finite disagreement cap used for invalid-direction sentinels (default $1.0$ in normalized residual units)
 
 ---
 
@@ -137,7 +141,9 @@ $$
 - static support mask for pose warping losses:
   - $m_{\mathrm{parallax}} = \mathbf{1}[\rho_{\mathrm{pro},t} > \rho_{\min}]$, with recommended $\rho_{\min} = 1/100\ \mathrm{m}^{-1}$ (exclude near-infinite depth / sky)
   - standard (confidence available):
-    - $m_{\mathrm{static,base}}$: static/high-confidence mask from geometry-confidence cues (depth quality, covisibility, low dynamic likelihood, etc.)
+    - derive geometry reliability from ConfidenceNet uncertainty outputs with the default risk form:
+      - $r_u=\exp(-\hat{e}_{u,\mathrm{risk,norm}}/\tau)$
+    - $m_{\mathrm{static,base}}$: static/high-confidence mask from geometry-confidence cues (high $r_u$, high covisibility, low dynamic likelihood, etc.)
     - $m_{\mathrm{static,high\_conf}} = m_{\mathrm{static,base}} \cdot m_{\mathrm{parallax}}$
   - bootstrap (confidence unavailable; required to break pose-confidence loop):
     - build a confidence-free mask, for example
@@ -209,10 +215,15 @@ At runtime per center frame $t$:
 2) convert $\hat{\xi}$ to raw transforms $\hat{T}_{\mathrm{raw},t-1\to t}$ and optional $\hat{T}_{\mathrm{raw},t+1\to t}$.
 3) run translation-scale alignment against Depth Pro geometry (see `refiner_ssm.md` Section 4.1b) to get $\hat{T}_{\mathrm{aligned}}$.
 4) compute $\hat{r}_{\mathrm{warp,prev}}$ and optional $\hat{r}_{\mathrm{warp,next}}$ from inverse-depth warps with $\hat{T}_{\mathrm{aligned}}$ and emit their per-direction validity masks ($\mathrm{valid}_{\mathrm{prev}}$, $\mathrm{valid}_{\mathrm{next}}$).
-5) combine with validity +inf masking to produce the Min/Max set:
+5) combine with finite-cap validity masking to produce the Min/Max set:
    - $r_{\mathrm{temporal}} = \min(r_{\mathrm{prev,eff}}, r_{\mathrm{next,eff}})$
-   - $r_{\mathrm{temporal,max}} = \max(r_{\mathrm{prev,eff}}, r_{\mathrm{next,eff}})$
-   - boundary fallback: if only one side exists, min and max both reduce to that side.
+   - $r_{\mathrm{prev,maxeff}} = \operatorname{where}(\mathrm{valid}_{\mathrm{prev}}=1, r_{\mathrm{prev,raw}}, -r_{\mathrm{cap}})$
+   - $r_{\mathrm{next,maxeff}} = \operatorname{where}(\mathrm{valid}_{\mathrm{next}}=1, r_{\mathrm{next,raw}}, -r_{\mathrm{cap}})$
+   - $r_{\mathrm{temporal,max}} = \max(r_{\mathrm{prev,maxeff}}, r_{\mathrm{next,maxeff}})$
+   - $\mathrm{valid}_{\mathrm{temporal}} = \mathrm{valid}_{\mathrm{prev}} \lor \mathrm{valid}_{\mathrm{next}}$
+   - finite-tensor contract:
+     - $r_{\mathrm{temporal}}=\operatorname{where}(\mathrm{valid}_{\mathrm{temporal}}=1,r_{\mathrm{temporal}},0)$
+     - $r_{\mathrm{temporal,max}}=\operatorname{where}(\mathrm{valid}_{\mathrm{temporal}}=1,r_{\mathrm{temporal,max}},0)$
    - emit $\mathrm{valid}_{\mathrm{temporal}}$ explicitly.
 6) emit reliability $q_{\mathrm{pose}} = \hat{q}_{\mathrm{pose}}$.
 7) emit artifacts (standardized naming):
@@ -222,18 +233,19 @@ At runtime per center frame $t$:
    - `<prefix>_r_warp_hat_next_<frame>.npy`
    - `<prefix>_r_temporal_<frame>.npy` (min channel)
    - `<prefix>_r_temporal_max_<frame>.npy` (max channel)
-   - `<prefix>_valid_prev_<frame>.npy`
-   - `<prefix>_valid_next_<frame>.npy`
-   - `<prefix>_valid_temporal_<frame>.npy`
-8) optional refinement pass: once ConfidenceNet predictions are available, rerun steps 1-7 with confidence-based static masks.
+   - `<prefix>_warp_valid_prev_<frame>.npy`
+   - `<prefix>_warp_valid_next_<frame>.npy`
+   - `<prefix>_warp_valid_temporal_<frame>.npy`
+8) optional refinement pass: once ConfidenceNet predictions are available, rerun steps 1-7 with risk-based static masks using $\hat{e}_{u,\mathrm{risk,norm}}$.
 
 SSM integration:
 - if external poses are available: use geometry-derived $r_{\mathrm{temporal}}$ (min) and $r_{\mathrm{temporal,max}}$ (max).
 - else: use fallback pair from MambaPose:
-  - $r_{\mathrm{temporal}}$ (min) and $r_{\mathrm{temporal,max}}$ (max) computed from $\hat{r}_{\mathrm{warp},\{\mathrm{prev,next}\}}$ with validity-aware $+\infty$ masking
+  - $r_{\mathrm{temporal}}$ (min) and $r_{\mathrm{temporal,max}}$ (max) computed from $\hat{r}_{\mathrm{warp},\{\mathrm{prev,next}\}}$ with finite-cap min/max masking ($r_{\mathrm{cap}}$ and $-r_{\mathrm{cap}}$ sentinels)
   - $\mathrm{valid}_{\mathrm{prev}}$ and $\mathrm{valid}_{\mathrm{next}}$ as the direction-validity channels required by the Refiner
-  - $\mathrm{valid}_{\mathrm{temporal}}$ as an explicit convenience channel (optional, derivable as $\mathrm{valid}_{\mathrm{prev}} \lor \mathrm{valid}_{\mathrm{next}}$)
+  - $\mathrm{valid}_{\mathrm{temporal}}$ as an explicit convenience channel (derivable as $\mathrm{valid}_{\mathrm{prev}} \lor \mathrm{valid}_{\mathrm{next}}$)
   - $q_{\mathrm{pose}} = \hat{q}_{\mathrm{pose}}$ (optional; use for heuristics/masks, not direct SSM input)
+- when consuming ConfidenceNet uncertainty for pose/refiner masking, prefer quantile risk $\hat{e}_{u,\mathrm{risk,norm}}$ over mean error; it is conservative under high uncertainty and avoids "uncertain but low-median" failures.
 - keep the SSM interface stable: always provide $\{r_{\mathrm{temporal}}, r_{\mathrm{temporal,max}}, \mathrm{valid}_{\mathrm{prev}}, \mathrm{valid}_{\mathrm{next}}\}$ to the Refiner (see `confidence.md` Phase 6b and `refiner_ssm.md` Section 4.1).
 
 ConfidenceNet MC-feature integration:

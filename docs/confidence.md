@@ -1,22 +1,30 @@
-# confidence.md — Temporal ConfidenceNet (Dual Depth Confidence + Covisibility + Reprojection Error)
+# confidence.md — Temporal ConfidenceNet (Metric Uncertainty + Covisibility + Heteroscedastic Reprojection Uncertainty)
 
-A lightweight offline temporal CNN that ingests Depth Pro outputs across 3 frames (t-1, t, t+1) plus cheap appearance/difference features, and predicts confidence signals used for temporal refinement and warp gating. A geometry-grounded Mamba pose branch predicts relative camera motion when external poses are unavailable.
+A lightweight offline temporal CNN that ingests Depth Pro outputs across 3 frames ($t\!-\!1, t, t\!+\!1$) plus cheap appearance/difference features, and predicts confidence/uncertainty signals used for temporal refinement and warp gating. A geometry-grounded Mamba pose branch predicts relative camera motion when external poses are unavailable.
 
 Outputs:
-- $\hat{c}_{\mathrm{warp}}(x,t) \in [0,1]$: per-pixel warp-safety confidence map (temporal reprojection reliability under camera motion)
-- $\hat{c}_{\mathrm{metric}}(x,t) \in [0,1]$: per-pixel metric confidence map (Depth Pro metric accuracy at frame $t$)
-- $\hat{c}_{\mathrm{covis,prev}}(x,t) \in [0,1]$: per-pixel probability that the 3D point at pixel $x$ in frame $t$ is visible when queried in frame $t-1$
-- $\hat{c}_{\mathrm{covis,next}}(x,t) \in [0,1]$: per-pixel probability that the 3D point at pixel $x$ in frame $t$ is visible when queried in frame $t+1$
-- $c_{\mathrm{covis,sharp,prev}}(x,t),\ c_{\mathrm{covis,sharp,next}}(x,t)$: direction-aware boundary-sharpened covisibility maps
-- $c_{\mathrm{covis,sharp,bi}}(x,t) = \max\!\big(c_{\mathrm{covis,sharp,prev}}, c_{\mathrm{covis,sharp,next}}\big)$: bidirectional covisibility support map
+- $\hat{\mu}_u(x,t)$: predicted mean of $y_u(x,t)=\log(E_u(x,t)+\varepsilon_u)$
+- $\hat{s}_u(x,t)$: predicted log-scale parameter for reprojection uncertainty
+- $\hat{\sigma}_u(x,t) = \operatorname{clamp}\!\big(\operatorname{softplus}(\hat{s}_u(x,t)) + \sigma_{\min},\ \sigma_{\min},\ \sigma_{\max}\big)$
+- $\hat{e}_{u,\mathrm{med}}(x,t) = \exp(\hat{\mu}_u(x,t))$: median reprojection error estimate in pixels
+- $\hat{e}_{u,\mathrm{risk}}^{(q)}(x,t) = \exp\!\big(\hat{\mu}_u(x,t) + t_{\nu}^{-1}(q)\,\hat{\sigma}_u(x,t)\big)$: risk quantile reprojection error in pixels
+- $\hat{p}_{\mathrm{safe}}(x,t;\delta u_{\mathrm{tol}}) = P(E_u < \delta u_{\mathrm{tol}})$: derived warp-safe probability under a runtime tolerance
+- $\hat{\mu}_m(x,t)$: predicted mean of $y_m(x,t)=\log(E_{\mathrm{rel}}(x,t)+\varepsilon_m)$
+- $\hat{s}_m(x,t)$: predicted log-scale parameter for metric-error uncertainty
+- $\hat{\sigma}_m(x,t) = \operatorname{clamp}\!\big(\operatorname{softplus}(\hat{s}_m(x,t)) + \sigma_{m,\min},\ \sigma_{m,\min},\ \sigma_{m,\max}\big)$
+- $\hat{e}_{m,\mathrm{med}}(x,t)=\exp(\hat{\mu}_m(x,t))$: median metric-error estimate
+- $\hat{e}_{m,\mathrm{risk}}^{(q)}(x,t)=\exp\!\big(\hat{\mu}_m(x,t)+t_{\nu}^{-1}(q)\hat{\sigma}_m(x,t)\big)$: risk quantile metric error
+- $\hat{p}_{\mathrm{metric,safe}}(x,t;\delta_{\mathrm{rel,tol}})=P(E_{\mathrm{rel}}<\delta_{\mathrm{rel,tol}})$: derived metric-safe probability under runtime tolerance
+- $\hat{c}_{\mathrm{covis,sharp,prev}}(x,t) \in [0,1]$: direction-aware boundary-sharpened covisibility probability for the prev query ($t \rightarrow t-1$)
+- $\hat{c}_{\mathrm{covis,sharp,next}}(x,t) \in [0,1]$: direction-aware boundary-sharpened covisibility probability for the next query ($t \rightarrow t+1$)
+- $c_{\mathrm{covis,sharp,bi}}(x,t) = \max\!\big(\hat{c}_{\mathrm{covis,sharp,prev}}, \hat{c}_{\mathrm{covis,sharp,next}}\big)$: official bidirectional covisibility support map used in gating/weights
 - $\hat{b}_{\mathrm{covis}}(x,t) \in [0,1]$: per-pixel occlusion-boundary probability map (used to sharpen covis heads)
-- $\hat{e}_u(x,t) \ge 0$: per-pixel expected reprojection error map in pixels (aux regression, improves calibration)
 - $\hat{T}_{t-1 \to t} = (\hat{R}, \hat{t})$: estimated relative camera pose from MambaPose (one SE(3) transform for frame pair $t-1 \to t$)
 - $\hat{q}_{\mathrm{pose}}(t) \in [0,1]$: scalar reliability of the predicted pose (often broadcast to an $H\times W$ map when saved alongside per-pixel artifacts)
 - $\hat{r}_{\mathrm{warp,prev}}(x,t) \ge 0$: directional per-pixel disagreement map between frame $t$ and frame $t-1$ after warping with predicted pose
 - $\hat{r}_{\mathrm{warp,next}}(x,t) \ge 0$: directional per-pixel disagreement map between frame $t$ and frame $t+1$ after warping with predicted pose
 - $\hat{r}_{\mathrm{temporal}}(x,t) \ge 0$: occlusion-robust disagreement map $\min(\mathrm{prev}, \mathrm{next})$ with validity-aware masking
-- $\hat{r}_{\mathrm{temporal,max}}(x,t) \ge 0$: dynamic-sensitive disagreement map $\max(\mathrm{prev}, \mathrm{next})$ with validity-aware masking
+- $\hat{r}_{\mathrm{temporal,max}}(x,t) \ge 0$: dynamic-sensitive disagreement map (max-over-valid directions)
 - $\mathrm{valid}_{\mathrm{prev}}(x,t),\ \mathrm{valid}_{\mathrm{next}}(x,t) \in \{0,1\}$: per-pixel directional temporal validity masks
 
 Output contract (important):
@@ -25,36 +33,88 @@ Output contract (important):
 - Pose outputs:
   - $\hat{T}_{t-1 \to t}$ is a single relative transform for the frame pair (not per pixel).
   - $\hat{q}_{\mathrm{pose}}(t)$ is a scalar per frame (not a per-pixel disagreement score).
+- Warp-safety confidence is no longer a predicted sigmoid head; it is derived from $(\hat{\mu}_u,\hat{\sigma}_u)$ as either $\hat{e}_{u,\mathrm{risk}}^{(q)}$ or $\hat{p}_{\mathrm{safe}}$.
+- Metric confidence is no longer a predicted sigmoid head; it is derived from $(\hat{\mu}_m,\hat{\sigma}_m)$ as either $\hat{e}_{m,\mathrm{risk}}^{(q)}$ or $\hat{p}_{\mathrm{metric,safe}}$.
 - "Disagreement" means residual after motion compensation, not a frame-level scalar:
   - compute directional residual maps $r_{\mathrm{prev,raw}}(x,t)$ and $r_{\mathrm{next,raw}}(x,t)$ from warped neighbor-to-center comparisons.
   - apply validity gating:
-    - $r_{\mathrm{prev,eff}} = \operatorname{where}(\mathrm{valid}_{\mathrm{prev}}=1,\ r_{\mathrm{prev,raw}},\ +\infty)$
-    - $r_{\mathrm{next,eff}} = \operatorname{where}(\mathrm{valid}_{\mathrm{next}}=1,\ r_{\mathrm{next,raw}},\ +\infty)$
+    - $r_{\mathrm{prev,eff}} = \operatorname{where}(\mathrm{valid}_{\mathrm{prev}}=1,\ r_{\mathrm{prev,raw}},\ r_{\mathrm{cap}})$
+    - $r_{\mathrm{next,eff}} = \operatorname{where}(\mathrm{valid}_{\mathrm{next}}=1,\ r_{\mathrm{next,raw}},\ r_{\mathrm{cap}})$
+    - $r_{\mathrm{prev,maxeff}} = \operatorname{where}(\mathrm{valid}_{\mathrm{prev}}=1,\ r_{\mathrm{prev,raw}},\ -r_{\mathrm{cap}})$
+    - $r_{\mathrm{next,maxeff}} = \operatorname{where}(\mathrm{valid}_{\mathrm{next}}=1,\ r_{\mathrm{next,raw}},\ -r_{\mathrm{cap}})$
   - condense to two channels:
     - $\hat{r}_{\mathrm{temporal}} = \min(r_{\mathrm{prev,eff}}, r_{\mathrm{next,eff}})$
-    - $\hat{r}_{\mathrm{temporal,max}} = \max(r_{\mathrm{prev,eff}}, r_{\mathrm{next,eff}})$
-- Practical note: if an implementation needs finite tensors only, fill non-finite entries after masking (for example with $0$) while keeping validity masks explicit.
+    - $\hat{r}_{\mathrm{temporal,max}} = \max(r_{\mathrm{prev,maxeff}}, r_{\mathrm{next,maxeff}})$
+    - $\mathrm{valid}_{\mathrm{temporal}} = \mathrm{valid}_{\mathrm{prev}} \lor \mathrm{valid}_{\mathrm{next}}$
+- finite-tensor contract:
+  - $\hat{r}_{\mathrm{temporal}} = \operatorname{where}(\mathrm{valid}_{\mathrm{temporal}}=1,\hat{r}_{\mathrm{temporal}},0)$
+  - $\hat{r}_{\mathrm{temporal,max}} = \operatorname{where}(\mathrm{valid}_{\mathrm{temporal}}=1,\hat{r}_{\mathrm{temporal,max}},0)$
+  - never pass $\pm\infty$ into arithmetic, products, or reductions.
 
 Runtime usage:
-- Default gating uses logit-space fusion (not raw product):
-  - $z_{\mathrm{final}} = w_d \cdot \ln\!\left(\dfrac{\hat{c}_{\mathrm{warp}}}{1-\hat{c}_{\mathrm{warp}}}\right) + w_c \cdot \ln\!\left(\dfrac{c_{\mathrm{covis,sharp,bi}}}{1-c_{\mathrm{covis,sharp,bi}}}\right) - w_u \cdot \hat{e}_{u,\mathrm{norm}} + b$
-  - $c_{\mathrm{final}} = \sigma(z_{\mathrm{final}})$
-  - equivalent shorthand: $\operatorname{logit}(p) = \ln\!\left(\dfrac{p}{1-p}\right)$
-  - defaults: $w_d = w_c = w_u = 1,\ b = 0$ (or learn via $1 \times 1$ fusion head)
+- Default gating uses probability-logit fusion:
+  $$
+  z_{\mathrm{final}} = w_c \cdot \operatorname{logit}_{\epsilon}\!\big(c_{\mathrm{covis,sharp,bi}}\big) + w_s \cdot \operatorname{logit}_{\epsilon}\!\big(\hat{p}_{\mathrm{safe}}\big) + b,\qquad
+  c_{\mathrm{final}} = \sigma(z_{\mathrm{final}})
+  $$
+  where
+  $$
+  \hat{e}_{u,\mathrm{risk}}^{(q)} = \exp\!\left(\hat{\mu}_u + t_{\nu}^{-1}(q)\,\hat{\sigma}_u\right),\qquad
+  \hat{e}_{u,\mathrm{risk,norm}} = \operatorname{clamp}\!\left(\frac{\hat{e}_{u,\mathrm{risk}}^{(q)}}{u_{\mathrm{scale}}}, 0, 1\right).
+  $$
+  and numerically stable logit is
+  $$
+  \operatorname{logit}_{\epsilon}(p)=
+  \log\!\left(
+  \frac{\operatorname{clamp}(p,\epsilon,1-\epsilon)}
+  {1-\operatorname{clamp}(p,\epsilon,1-\epsilon)}
+  \right),\quad \epsilon=10^{-4}.
+  $$
+- Derived probability form (computed by default for monitoring and thresholding):
+  $$
+  \hat{p}_{\mathrm{safe}} = F_{t,\nu}\!\left(\frac{\log(\delta u_{\mathrm{tol}}+\varepsilon_u)-\hat{\mu}_u}{\hat{\sigma}_u}\right),
+  $$
+  where $F_{t,\nu}$ is the Student-$t$ CDF in log-error space.
 - Downstream weighting contract:
-  - temporal weighting / multi-view weighting: $w_{\mathrm{temporal}} \approx \operatorname{stopgrad}\!\big(\hat{c}_{\mathrm{warp}} \cdot c_{\mathrm{covis,bi}}\big)$
-  - per-frame do-no-harm anchor: $w_{\mathrm{anchor,frame}} \approx \operatorname{stopgrad}\!\big(\hat{c}_{\mathrm{metric}}\big)$
+  - temporal weighting / multi-view weighting:
+    $$
+    w_{\mathrm{temporal}} \approx \operatorname{stopgrad}\!\left(c_{\mathrm{covis,sharp,bi}}\cdot \hat{p}_{\mathrm{safe}}\cdot \hat{q}_{\mathrm{pose}}\right)
+    $$
+  - per-frame do-no-harm anchor (default, Robust V3 Option A):
+    $$
+    \hat{e}_{m,\mathrm{risk,norm}}=\operatorname{clamp}\!\left(\frac{\hat{e}_{m,\mathrm{risk}}^{(q)}}{m_{\mathrm{scale}}},0,1\right),\qquad
+    w_{\mathrm{anchor,frame}}=\operatorname{stopgrad}\!\left(\exp\!\left(-\frac{\hat{e}_{m,\mathrm{risk,norm}}}{\tau_m}\right)\right)
+    $$
+  - optional alternative (Option B):
+    $$
+    w_{\mathrm{anchor,frame}}=\operatorname{stopgrad}\!\left(\hat{p}_{\mathrm{metric,safe}}(\delta_{\mathrm{rel,tol}})\right)
+    $$
+
+Recommended starting defaults (mandatory V3 baseline at $640\times640$):
+- $\varepsilon_u = 10^{-2}$ px (log-space stabilization)
+- $\varepsilon_m = 10^{-3}$ (metric log-error stabilization)
+- $\varepsilon_d = 10^{-6}$ (depth log stabilization in $E_{\mathrm{rel}}$)
+- Student-$t$ degrees of freedom: $\nu = 3$
+- $\sigma_{\min}=0.05$, $\sigma_{\max}=2.0$ (log-error units)
+- $\sigma_{m,\min}=0.05$, $\sigma_{m,\max}=2.0$ (log-error units)
+- $E_{u,\mathrm{cap}} = 35$ px
+- risk quantile: $q=0.90$ (default), use $q=0.95$ for stricter gating
+- $u_{\mathrm{scale}}=\mathrm{P95}(E_u)$ on train split (lock for inference)
+- $m_{\mathrm{scale}}=\mathrm{P95}(E_{\mathrm{rel}})$ on train split (lock for inference)
+- $\delta_{\mathrm{rel,tol}}$: production metric-error tolerance for $\hat{p}_{\mathrm{metric,safe}}$
+- metric-anchor temperature: $\tau_m=0.25$
+- temporal risk gate temperature: $\tau=0.25$
+- disagreement cap: $r_{\mathrm{cap}}=1.0$ in normalized residual units (or dataset P99 of residual magnitude)
+- fusion defaults: $w_c=1,\ w_s=1,\ b=0$
+- masked-reduction epsilon: $\varepsilon_{\mathrm{red}}=10^{-6}$
 
 Notes:
 - Confidence semantics are split by design (not optional):
-  - $\hat{c}_{\mathrm{warp}}$: temporal warp reliability, supervised from reprojection error ($E_{u,\mathrm{bi}}$)
-  - $\hat{c}_{\mathrm{metric}}$: per-frame metric correctness, supervised from metric depth error ($E_{\rho}$ or scale-normalized relative error)
-- Calibrate warp confidence using an acceptable pixel reprojection tolerance $\delta u_{\mathrm{tol}}$ (not a guessed sigma).
+  - $(\hat{\mu}_u,\hat{\sigma}_u)$ model temporal reprojection reliability as a calibrated distribution over error.
+  - $(\hat{\mu}_m,\hat{\sigma}_m)$ model per-frame metric-error reliability as a calibrated distribution over $E_{\mathrm{rel}}$.
 - Covisibility is temporal (prev/next time neighbors), not left-right stereo visibility.
   - Direction convention: both covis heads are defined on pixels in frame $t$; they differ only by which neighbor frame is queried ($t-1$ vs $t+1$).
-  - If you want higher confidence mass, increase $\delta u_{\mathrm{tol}}$ (less strict) and/or increase $\mathrm{covis\_band\_px}$.
-- Auxiliary reprojection regression ($\hat{e}_u$) is the primary geometry-violation severity signal for SSM gating.
-- $\hat{c}_{\mathrm{warp}}$ labels should be generated directly from true pixel reprojection error under GT pose, not from a virtual-baseline proxy.
+- $\delta u_{\mathrm{tol}}$ remains a runtime tolerance for derived probability/gating, not a direct training label parameter.
 - Pipeline mode is offline-only: this model uses future context ($t+1$) and is intended for precompute before SSM.
 - When runtime poses are unavailable (in-the-wild video), estimate $\hat{T}_{t-1 \to t}$ with MambaPose and compute $\hat{r}_{\mathrm{warp}}$ via explicit reprojection.
 
@@ -78,17 +138,21 @@ Images:
 
 Errors:
 - $E_{\rho}(x,t) = \left|\rho_{\mathrm{pro}}(x,t) - \rho_{\mathrm{gt}}(x,t)\right|$
+- $E_{\mathrm{rel}}(x,t) = \left|\log(D_{\mathrm{pro}}(x,t)+\varepsilon_d)-\log(D_{\mathrm{gt}}(x,t)+\varepsilon_d)\right|$
 - $E_{u,\mathrm{prev,raw}}(x,t)$: pixel reprojection error into frame $t-1$ (DepthPro vs GT)
 - $E_{u,\mathrm{next,raw}}(x,t)$: pixel reprojection error into frame $t+1$ (DepthPro vs GT)
 - $\mathrm{valid}_{\mathrm{prev}}(x,t)$: GT covisible + in-bounds checks (see Phase 4.1)
 - $\mathrm{valid}_{\mathrm{next}}(x,t)$: GT covisible + in-bounds checks (see Phase 4.1)
-- $E_{u,\mathrm{prev,eff}}(x,t) = \operatorname{where}(\mathrm{valid}_{\mathrm{prev}}(x,t), E_{u,\mathrm{prev,raw}}(x,t), +\infty)$
-- $E_{u,\mathrm{next,eff}}(x,t) = \operatorname{where}(\mathrm{valid}_{\mathrm{next}}(x,t), E_{u,\mathrm{next,raw}}(x,t), +\infty)$
+- $E_{u,\mathrm{prev,eff}}(x,t) = \operatorname{where}(\mathrm{valid}_{\mathrm{prev}}(x,t), E_{u,\mathrm{prev,raw}}(x,t), E_{u,\mathrm{cap}})$
+- $E_{u,\mathrm{next,eff}}(x,t) = \operatorname{where}(\mathrm{valid}_{\mathrm{next}}(x,t), E_{u,\mathrm{next,raw}}(x,t), E_{u,\mathrm{cap}})$
 - $E_{u,\mathrm{bi}}(x,t) = \min\!\big(E_{u,\mathrm{prev,eff}}(x,t), E_{u,\mathrm{next,eff}}(x,t)\big)$
-- $m_{eu}(x,t) = \mathbf{1}\!\left[E_{u,\mathrm{bi}}(x,t) < +\infty\right]$
+- $\mathrm{valid}_{\mathrm{temporal}}(x,t) = \mathrm{valid}_{\mathrm{prev}}(x,t)\lor\mathrm{valid}_{\mathrm{next}}(x,t)$
+- $m_{eu}(x,t) = \mathrm{valid}_{\mathrm{temporal}}(x,t)$
 
 Camera:
-- $\delta u_{\mathrm{tol}}$: acceptable pixel error (e.g., $1.0$ px or $0.5$ px)
+- $\delta u_{\mathrm{tol}}$: runtime acceptable pixel-error tolerance used to derive $\hat{p}_{\mathrm{safe}}$
+- $\delta_{\mathrm{rel,tol}}$: runtime acceptable metric-error tolerance used to derive $\hat{p}_{\mathrm{metric,safe}}$
+- $E_{u,\mathrm{cap}}$: finite reprojection-error cap used for invalid directions (default $35$ px)
 - $T_{t-1 \to t}$: relative camera transform from frame $t-1$ to $t$
 - $T_{t \to t-1}$: relative camera transform from frame $t$ to $t-1$
 - $T_{t \to t+1}$: relative camera transform from frame $t$ to $t+1$
@@ -112,13 +176,18 @@ Masks:
 - $M_{\mathrm{next}}(x,t) = (u_{\mathrm{next}}, v_{\mathrm{next}}, v_{\mathrm{flag,next}})$: dense next-frame correspondence map, $v_{\mathrm{flag,next}} \in \{0,1\}$
 
 Targets:
-- $c^*_{\mathrm{warp}}(x,t)$: warp-safety confidence target
-- $c^*_{\mathrm{metric}}(x,t)$: per-frame metric confidence target
 - $c^*_{\mathrm{covis,prev}}(x,t)$: covisibility target for the prev query ($t$ pixel visible in $t-1$)
 - $c^*_{\mathrm{covis,next}}(x,t)$: covisibility target for the next query ($t$ pixel visible in $t+1$)
 - $b^*_{\mathrm{covis}}(x,t)$: occlusion boundary target (binary or thin band)
 - $d_{\mathrm{covis}}(x,t)$: distance-to-boundary map (for loss weighting)
-- $E_u(x,t)$: reprojection error regression target (usually $E_{u,\mathrm{bi}}$)
+- $E_{\mathrm{rel}}(x,t)$: metric relative error label
+- $y_m(x,t)=\log(E_{\mathrm{rel}}(x,t)+\varepsilon_m)$: stabilized metric log-error label
+- $\mu_m(x,t)$: model mean prediction for $y_m$
+- $\sigma_m(x,t)$: model scale prediction for $y_m$
+- $E_u(x,t)$: reprojection error label (usually $E_{u,\mathrm{bi}}$)
+- $y_u(x,t) = \log(E_u(x,t)+\varepsilon_u)$: stabilized log-error label
+- $\mu_u(x,t)$: model mean prediction for $y_u$
+- $\sigma_u(x,t)$: model scale prediction for $y_u$
 
 ### Inference (in-the-wild) — focal lock + zoom-aware piecewise focal
 
@@ -250,11 +319,21 @@ Inputs per frame $t$ (online dataloader path for photometric MC channels):
 - Intrinsics $K$
 - same relative transforms $T_{t-1\to t}$, $T_{t+1\to t}$
 
-Outputs per frame t (at feature resolution, for example 160x160):
-- mc/rho_resid_prev_filled_t.npy  (depth MC residual with explicit invalid fill)
-- mc/rho_resid_next_filled_t.npy  (depth MC residual with explicit invalid fill)
-- mc/valid_prev_t.npy         (valid mask for prev warp)
-- mc/valid_next_t.npy         (valid mask for next warp)
+Outputs per frame $t$ (mandatory canonical storage at full resolution):
+- `mc/rho_resid_prev_filled_t.npy`  (depth MC residual with explicit invalid fill, $H\times W$)
+- `mc/rho_resid_next_filled_t.npy`  (depth MC residual with explicit invalid fill, $H\times W$)
+- `mc/mc_valid_prev_t.npy`  (valid mask for prev warp, $H\times W$)
+- `mc/mc_valid_next_t.npy`  (valid mask for next warp, $H\times W$)
+
+Resolution and intrinsics contract (mandatory, Option A):
+- All geometry/confidence artifacts are generated and stored at full frame resolution ($640\times640$ for TartanAir v2).
+- Warps for label generation and MC residual generation are computed at full resolution with full-resolution intrinsics $K$.
+- Low-resolution inputs (for example stride-4 SSM packs at $160\times160$) are derived from full-resolution artifacts via one canonical downsampler:
+  - probabilities/confidences: area/average pooling
+  - residual magnitudes/errors: area/average pooling
+  - binary validity masks: max-pooling then cast to $\{0,1\}$
+- If a non-default low-resolution warp is ever used for ablation, intrinsics must be scaled consistently:
+  - $f_x,f_y,c_x,c_y$ are scaled by the same spatial factor.
 
 Definitions:
 
@@ -325,74 +404,102 @@ MC feature compute policy (updated for augmentation consistency):
 
 Script: scripts/confidence/precompute_dataset_confidence_labels.py
 
-### 4.1 Warp-safety target $c^*_{\mathrm{warp}}(x,t)$ from true pose-conditioned reprojection (validity-gated)
+### 4.1 Heteroscedastic reprojection-error labels (Robust V2, no $c^*_{\mathrm{warp}}$ target)
 
-For each pixel $x$ at frame $t$, compute GT- and DepthPro-implied correspondences under GT poses:
-- $(u_{\mathrm{gt,prev}}, v_{\mathrm{gt,prev}}) = \operatorname{project}\!\left(T_{t \to t-1}\operatorname{backproject}(x, D_{\mathrm{gt}}(x,t), K), K\right)$
-- $(u_{\mathrm{pro,prev}}, v_{\mathrm{pro,prev}}) = \operatorname{project}\!\left(T_{t \to t-1}\operatorname{backproject}(x, D_{\mathrm{pro}}(x,t), K), K\right)$
+Core change:
+- Do not build a sigmoid warp-safety target.
+- Supervise a heteroscedastic distribution over reprojection error via $y_u=\log(E_u+\varepsilon_u)$.
 
-Define raw pixel reprojection error:
-- $E_{u,\mathrm{prev,raw}}(x,t) = \sqrt{(u_{\mathrm{pro,prev}} - u_{\mathrm{gt,prev}})^2 + (v_{\mathrm{pro,prev}} - v_{\mathrm{gt,prev}})^2}$
+Directional GT visibility drives validity (critical policy):
+$$
+\mathrm{valid}_{\mathrm{prev,gt}}(x,t)=\mathbf{1}\!\left[M_{\mathrm{prev}}.v_{\mathrm{flag}}=1\right]\cdot \mathbf{1}\!\left[\operatorname{in\_bounds}(u_{\mathrm{gt,prev}},v_{\mathrm{gt,prev}})\right]
+$$
+$$
+\mathrm{valid}_{\mathrm{next,gt}}(x,t)=\mathbf{1}\!\left[M_{\mathrm{next}}.v_{\mathrm{flag,next}}=1\right]\cdot \mathbf{1}\!\left[\operatorname{in\_bounds}(u_{\mathrm{gt,next}},v_{\mathrm{gt,next}})\right].
+$$
 
-Validity gates ($E_{u,\mathrm{prev}}$ is meaningful only when all are true):
-- $\mathrm{valid}_{\mathrm{prev}}(x,t) = \big(M_{\mathrm{prev}}.v_{\mathrm{flag}} = 1\big)\ \land\ \operatorname{in\_bounds}(u_{\mathrm{gt,prev}}, v_{\mathrm{gt,prev}})\ \land\ \operatorname{in\_bounds}(u_{\mathrm{pro,prev}}, v_{\mathrm{pro,prev}})$
+For each direction, compute the usual DepthPro-vs-GT reprojection error when DepthPro projection is valid; otherwise assign a finite cap:
+$$
+E_{u,\mathrm{prev}}=
+\begin{cases}
+\sqrt{(u_{\mathrm{pro,prev}}-u_{\mathrm{gt,prev}})^2+(v_{\mathrm{pro,prev}}-v_{\mathrm{gt,prev}})^2}, & \text{if DepthPro projection valid}\\[4pt]
+E_{u,\mathrm{cap}}, & \text{otherwise}
+\end{cases}
+$$
+with the same rule for $E_{u,\mathrm{next}}$.
 
-Then:
-- $E_{u,\mathrm{prev,eff}}(x,t) = \operatorname{where}(\mathrm{valid}_{\mathrm{prev}}(x,t), E_{u,\mathrm{prev,raw}}(x,t), +\infty)$
+Recommended cap:
+- $E_{u,\mathrm{cap}}\in[25,50]$ px at $640\times640$.
 
-Similarly for next:
-- $E_{u,\mathrm{next,raw}}(x,t)$ is computed from:
-  - $(u_{\mathrm{gt,next}}, v_{\mathrm{gt,next}}) = \operatorname{project}\!\left(T_{t \to t+1}\operatorname{backproject}(x, D_{\mathrm{gt}}(x,t), K), K\right)$
-  - $(u_{\mathrm{pro,next}}, v_{\mathrm{pro,next}}) = \operatorname{project}\!\left(T_{t \to t+1}\operatorname{backproject}(x, D_{\mathrm{pro}}(x,t), K), K\right)$
-  - $E_{u,\mathrm{next,raw}}(x,t) = \sqrt{(u_{\mathrm{pro,next}} - u_{\mathrm{gt,next}})^2 + (v_{\mathrm{pro,next}} - v_{\mathrm{gt,next}})^2}$
-- $\mathrm{valid}_{\mathrm{next}}(x,t) = \big(M_{\mathrm{next}}.v_{\mathrm{flag,next}} = 1\big)\ \land\ \operatorname{in\_bounds}(u_{\mathrm{gt,next}}, v_{\mathrm{gt,next}})\ \land\ \operatorname{in\_bounds}(u_{\mathrm{pro,next}}, v_{\mathrm{pro,next}})$
-- $E_{u,\mathrm{next,eff}}(x,t) = \operatorname{where}(\mathrm{valid}_{\mathrm{next}}(x,t), E_{u,\mathrm{next,raw}}(x,t), +\infty)$
+Apply GT-visibility gating:
+$$
+E_{u,\mathrm{prev,eff}}=\operatorname{where}(\mathrm{valid}_{\mathrm{prev,gt}}=1,\ E_{u,\mathrm{prev}},\ E_{u,\mathrm{cap}}),\quad
+E_{u,\mathrm{next,eff}}=\operatorname{where}(\mathrm{valid}_{\mathrm{next,gt}}=1,\ E_{u,\mathrm{next}},\ E_{u,\mathrm{cap}})
+$$
+$$
+\mathrm{valid}_{\mathrm{temporal}}=\mathrm{valid}_{\mathrm{prev,gt}}\lor\mathrm{valid}_{\mathrm{next,gt}},\qquad
+E_{u,\mathrm{bi}}=\min(E_{u,\mathrm{prev,eff}},E_{u,\mathrm{next,eff}}),\qquad
+m_{eu}=\mathrm{valid}_{\mathrm{temporal}}.
+$$
 
-Bidirectional label:
-- $E_{u,\mathrm{bi}}(x,t) = \min\!\big(E_{u,\mathrm{prev,eff}}(x,t), E_{u,\mathrm{next,eff}}(x,t)\big)$
-- $m_{eu}(x,t) = \mathbf{1}\!\left[E_{u,\mathrm{bi}}(x,t) < +\infty\right]$
+Label to model:
+$$
+y_u=\operatorname{where}\!\left(m_{eu}=1,\ \log(E_{u,\mathrm{bi}}+\varepsilon_u),\ 0\right).
+$$
 
-Texture-disambiguation gate for depth-confidence supervision (required):
-- $gY_t(x) = \lVert\nabla Y_t(x)\rVert$ (compute from luminance with Sobel/Scharr)
-- choose texture noise floor $\tau_{\mathrm{tex}}$ from training statistics (recommended: robust low-percentile + margin)
-- $m_{\mathrm{tex}}(x,t) = \mathbf{1}\!\left[gY_t(x) \ge \tau_{\mathrm{tex}}\right]$
-- optional soft variant for smoother weighting:
-  - $w_{\mathrm{tex}}(x,t) = \operatorname{clamp}\!\left(\dfrac{gY_t(x) - \tau_{\mathrm{tex}}}{\tau_{\mathrm{tex,hi}} - \tau_{\mathrm{tex}} + \varepsilon}, 0, 1\right)$
-
-Warp-safety confidence target directly in pixel space:
-- $c^*_{\mathrm{warp}}(x,t) = \exp\!\left(-\dfrac{E_{u,\mathrm{bi}}(x,t)^2}{2\,\delta u_{\mathrm{tol}}^2}\right)$
-
-Training mask:
-- hard-gated default: use $m_{\mathrm{gt}}\cdot m_{eu}\cdot m_{\mathrm{tex}}$ for supervising $c^*_{\mathrm{warp}}$
-- optional soft weighting: use $m_{\mathrm{gt}}\cdot m_{eu}\cdot w_{\mathrm{tex}}$
+Texture handling (updated):
+- Do not hard-gate geometry supervision with $m_{\mathrm{tex}}$ by default.
+- If texture awareness is desired, use a soft weight only:
+  $$
+  w_{\mathrm{tex}}\in[0,1],\qquad
+  w_{\mathrm{eu}} = m_{\mathrm{gt}}m_{eu}\,(a+b\,w_{\mathrm{tex}})
+  $$
+  with small $a>0$ so flat regions still contribute.
 
 Notes:
-- this prevents out-of-FOV pixels from receiving incorrect high depth-confidence labels.
-- this avoids aperture-problem supervision on textureless regions where reprojection-like cues are ambiguous.
-- if $c^*_{\mathrm{warp}}$ must be defined everywhere, add a fallback label policy for pixels with $m_{eu}=0$ or $m_{\mathrm{tex}}=0$.
-- preferred training implementation: write ignore-index (or mask $=0$) where $m_{\mathrm{tex}}=0$ so these pixels are "unknown", not forced high-confidence.
+- This policy exposes catastrophic DepthPro projection failures as large finite errors, rather than silently dropping them.
+- $\delta u_{\mathrm{tol}}$ is no longer a label-shaping hyperparameter; it is used at runtime for derived $\hat{p}_{\mathrm{safe}}$ or thresholding.
+- NaN-safety contract: invalid pixels are kept finite before any arithmetic; never rely on $0\times\infty$ masking.
 
 Save:
-- labels/c_warp_t.npy
-- meta/delta_u_tol.npy
+- `labels/e_u_t.npy` (stores $E_{u,\mathrm{bi}}$ in pixels)
+- `labels/y_u_t.npy` (stores $y_u=\log(E_{u,\mathrm{bi}}+\varepsilon_u)$; mandatory for default V2 training)
+- `meta/e_u_cap.npy`
+- `meta/delta_u_tol.npy`
 
-### 4.1b Metric target $c^*_{\mathrm{metric}}(x,t)$ from per-frame depth error
+### 4.1b Metric-error distribution labels (Robust V3, no $c^*_{\mathrm{metric}}$ target)
 
-Build a per-frame metric accuracy target that does not depend on temporal reprojection validity.
+Build a per-frame metric-error distribution label that does not depend on temporal reprojection validity.
 
-Recommended target definitions (choose one and keep fixed across train/eval):
-- inverse-depth error form:
-  - $E_{\rho}(x,t) = \left|\rho_{\mathrm{pro}}(x,t) - \rho_{\mathrm{gt}}(x,t)\right|$
-  - $c^*_{\mathrm{metric}}(x,t) = \exp\!\left(-\dfrac{E_{\rho}(x,t)^2}{2\,\delta \rho_{\mathrm{tol}}^2}\right)$
-- scale-normalized relative-depth form:
-  - $E_{\mathrm{rel}}(x,t) = \left|\log(D_{\mathrm{pro}}(x,t)+\varepsilon) - \log(D_{\mathrm{gt}}(x,t)+\varepsilon)\right|$
-  - $c^*_{\mathrm{metric}}(x,t) = \exp\!\left(-\dfrac{E_{\mathrm{rel}}(x,t)^2}{2\,\delta_{\mathrm{rel,tol}}^2}\right)$
+Definitions:
+$$
+E_{\mathrm{rel}}(x,t)=\left|\log(D_{\mathrm{pro}}(x,t)+\varepsilon_d)-\log(D_{\mathrm{gt}}(x,t)+\varepsilon_d)\right|
+$$
+$$
+y_m(x,t)=\log(E_{\mathrm{rel}}(x,t)+\varepsilon_m)
+$$
 
 Training mask:
-- $m_{\mathrm{metric}} = m_{\mathrm{gt}}$ (metric head is per-frame; do not require temporal validity)
+- $m_{\mathrm{metric}} = m_{\mathrm{gt}}$ (metric supervision is per-frame only; no temporal validity/covisibility dependency).
+
+Runtime-derived metric uncertainty scalars:
+$$
+\hat{e}_{m,\mathrm{med}}=\exp(\hat{\mu}_m),\qquad
+\hat{e}_{m,\mathrm{risk}}^{(q)}=\exp\!\big(\hat{\mu}_m+t_{\nu}^{-1}(q)\hat{\sigma}_m\big)
+$$
+$$
+\hat{p}_{\mathrm{metric,safe}}(\delta_{\mathrm{rel,tol}})
+=
+F_{t,\nu}\!\left(
+\frac{\log(\delta_{\mathrm{rel,tol}}+\varepsilon_m)-\hat{\mu}_m}{\hat{\sigma}_m}
+\right)
+$$
 
 Save:
-- labels/c_metric_t.npy
+- `labels/e_rel_t.npy`
+- `labels/y_m_t.npy`
+- `meta/m_scale.npy` where $m_{\mathrm{scale}}=\mathrm{P95}(E_{\mathrm{rel}})$ on train split
+- `meta/delta_rel_tol.npy`
 
 ### 4.2 Covisibility target(s) $c^*_{\mathrm{covis,prev}}(x,t)$, $c^*_{\mathrm{covis,next}}(x,t)$
 
@@ -420,15 +527,24 @@ Save:
 - labels/covis_boundary_t.npy  ($b^*_{\mathrm{covis}}$)
 - labels/covis_dist_t.npy  ($d_{\mathrm{covis}}$, distance-to-boundary in pixels)
 
-### 4.3 Auxiliary reprojection error regression target $E_u(x,t)$
+### 4.3 Reprojection-error distribution targets
 
-Aux head target:
-- $e_{u,\mathrm{target}}(x,t) = E_u(x,t)$ (or $\log(E_u + \varepsilon)$ for stability)
-- default upgraded label: $E_u = E_{u,\mathrm{bi}}$
+Distribution target:
+- $E_u(x,t)=E_{u,\mathrm{bi}}(x,t)$
+- $y_u(x,t)=\log(E_u(x,t)+\varepsilon_u)$
+
+Derived runtime scalars:
+- median estimate: $\hat{e}_{u,\mathrm{med}}=\exp(\hat{\mu}_u)$
+- risk estimate: $\hat{e}_{u,\mathrm{risk}}^{(q)}=\exp\!\big(\hat{\mu}_u+t_{\nu}^{-1}(q)\hat{\sigma}_u\big)$
+- normalized risk for downstream modules:
+  $$
+  \hat{e}_{u,\mathrm{risk,norm}}=\operatorname{clamp}\!\left(\frac{\hat{e}_{u,\mathrm{risk}}^{(q)}}{u_{\mathrm{scale}}},0,1\right)
+  $$
 
 Save:
-- labels/e_u_t.npy
-- compute $u_{\mathrm{scale}}$ (95th percentile of $E_u$ over training) and save meta/u_scale.npy
+- `labels/e_u_t.npy`
+- `labels/y_u_t.npy`
+- `meta/u_scale.npy` where $u_{\mathrm{scale}}$ is a robust scale (default: P95 of $E_u$ on train split)
 
 ---
 
@@ -436,7 +552,7 @@ Save:
 
 File naming convention (labels + masks):
 - <prefix>_<name>_<frame>.npy
-- example: view_c_warp_000123.npy
+- example: view_e_u_000123.npy
 
 All features are per-pixel channels computed at the target resolution for each frame.
 Motion-compensated residual features are mandatory in this pipeline.
@@ -506,13 +622,24 @@ Shared trunk:
 - Encoder-decoder: 3-level U-Net (lightweight)
 
 Heads:
-- Head warp confidence: $1$ch sigmoid $\to \hat{c}_{\mathrm{warp}}$
-- Head metric confidence: $1$ch sigmoid $\to \hat{c}_{\mathrm{metric}}$
+- Head metric mean: $1$ch linear $\to \hat{\mu}_m$ (mean of $\log(E_{\mathrm{rel}}+\varepsilon_m)$)
+- Head metric logsigma: $1$ch linear $\to \hat{s}_m$ with mandatory bounded scale
+  $$
+  \hat{\sigma}_m=\operatorname{clamp}\!\big(\operatorname{softplus}(\hat{s}_m)+\sigma_{m,\min},\ \sigma_{m,\min},\ \sigma_{m,\max}\big)
+  $$
 - Boundary feature branch: lightweight conv head producing boundary-aware features for covis heads
 - Head covis prev: $1$ch sigmoid $\to c_{\mathrm{covis,sharp,prev}}$ (direction-aware, boundary-aware)
 - Head covis next: $1$ch sigmoid $\to c_{\mathrm{covis,sharp,next}}$ (direction-aware, boundary-aware)
 - Head boundary (aux): $1$ch sigmoid $\to \hat{b}_{\mathrm{covis}}$ (occlusion boundary regularizer + refiner cue)
-- Head error: $1$ch linear $\to \log(\hat{e}_u + \varepsilon)$ (train in log-space)
+- Head eu_mean: $1$ch linear $\to \hat{\mu}_u$ (mean of $\log(E_u+\varepsilon_u)$)
+- Head eu_logsigma: $1$ch linear $\to \hat{s}_u$ with mandatory bounded scale
+  $$
+  \hat{\sigma}_u=\operatorname{clamp}\!\big(\operatorname{softplus}(\hat{s}_u)+\sigma_{\min},\ \sigma_{\min},\ \sigma_{\max}\big)
+  $$
+
+Compatibility exports:
+- $\hat{e}_{u,\mathrm{med}}=\exp(\hat{\mu}_u)$ (mandatory default export)
+- $\hat{e}_{m,\mathrm{med}}=\exp(\hat{\mu}_m)$ (mandatory default export)
 
 Post-processing:
 - no fixed posthoc subtraction ($\hat{c}_{\mathrm{covis}} - \beta \hat{b}_{\mathrm{covis}}$) in the upgraded recipe
@@ -530,17 +657,22 @@ Input Features (11 channels):
 1) $\rho_{\mathrm{in,low}}(t)$: normalized inverse depth (raw geometry).
    - preprocessing: $\dfrac{\log(\rho_{\mathrm{pro,low}} + \varepsilon) - \mu}{\sigma}$
 
-2) $\hat{e}_{u,\mathrm{norm,low}}(t)$: expected reprojection error (Safety Signal).
-   - why: replaces $\hat{c}_{\mathrm{warp}}$ in the Refiner SSM input. A regression target ($\hat{e}_u$) provides a more linear signal than sigmoid-saturated confidence; the SSM can learn any squashing internally if it needs it.
+2) $\hat{e}_{u,\mathrm{risk,norm,low}}(t)$: risk-aware reprojection error (Safety Signal).
+   - definition:
+     $$
+     \hat{e}_{u,\mathrm{risk}}^{(q)}=\exp\!\big(\hat{\mu}_u+t_{\nu}^{-1}(q)\hat{\sigma}_u\big),\qquad
+     \hat{e}_{u,\mathrm{risk,norm}}=\operatorname{clamp}\!\left(\frac{\hat{e}_{u,\mathrm{risk}}^{(q)}}{u_{\mathrm{scale}}},0,1\right)
+     $$
+   - why: folds magnitude + uncertainty into one scalar and avoids sigmoid-head saturation.
    - normalization: percentile-normalized to $[0,1]$ (lock $u_{\mathrm{scale}}$ at train time and reuse at inference).
 
 3) $c_{\mathrm{covis,sharp,bi,low}}(t)$: bidirectional temporal support (Visibility Signal).
    - pooling: average pooling (preserves partial visibility).
 
-4) $r_{\mathrm{temporal,low}}(t)$: occlusion-robust disagreement ($\min(\mathrm{prev}, \mathrm{next})$ with validity-aware $+\infty$ masking).
+4) $r_{\mathrm{temporal,low}}(t)$: occlusion-robust disagreement (min-over-valid directions with finite caps).
    - why: primary signal for "does the geometry align?".
 
-5) $r_{\mathrm{temporal,max,low}}(t)$: dynamic-sensitive disagreement ($\max(\mathrm{prev}, \mathrm{next})$ with validity-aware $+\infty$ masking).
+5) $r_{\mathrm{temporal,max,low}}(t)$: dynamic-sensitive disagreement (max-over-valid directions).
    - why: replaces raw directional $r_{\mathrm{prev}}/r_{\mathrm{next}}$ in the Refiner SSM input. If max is high but min is low, it is likely occlusion. If min is also high (or max is huge), it is likely a dynamic object.
 
 6) $\mathrm{valid}_{\mathrm{prev,low}}(t)$: validity mask ($0/1$).
@@ -556,23 +688,28 @@ Input Features (11 channels):
 11) $f_{\mathrm{flicker,low}}(t)$: symmetric flicker proxy.
 
 Outputs passed to downstream losses (but NOT concatenated into the Refiner SSM input):
-- $\hat{c}_{\mathrm{metric}}(t)$: used for $w_{\mathrm{anchor,frame}}$ (do-no-harm weighting).
+- $\hat{e}_{m,\mathrm{risk,norm}}(t)$: used for $w_{\mathrm{anchor,frame}}$ (do-no-harm weighting, default Robust V3 Option A).
+- $\hat{p}_{\mathrm{metric,safe}}(t)$: optional alternative for $w_{\mathrm{anchor,frame}}$ (Option B).
 - $\hat{b}_{\mathrm{covis}}(t)$: used for convex upsampling guidance and $L_{\mathrm{edge,align}}$.
 
 Directional disagreement construction (precompute logic):
 1) compute $r_{\mathrm{prev,raw}}$ and $r_{\mathrm{next,raw}}$ using aligned poses (GT/external poses, or MambaPose + scale alignment).
 2) apply validity gates:
-   - $r_{\mathrm{prev,eff}} = \operatorname{where}(\mathrm{valid}_{\mathrm{prev}}=1,\ r_{\mathrm{prev,raw}},\ +\infty)$
-   - $r_{\mathrm{next,eff}} = \operatorname{where}(\mathrm{valid}_{\mathrm{next}}=1,\ r_{\mathrm{next,raw}},\ +\infty)$
+   - $r_{\mathrm{prev,eff}} = \operatorname{where}(\mathrm{valid}_{\mathrm{prev}}=1,\ r_{\mathrm{prev,raw}},\ r_{\mathrm{cap}})$
+   - $r_{\mathrm{next,eff}} = \operatorname{where}(\mathrm{valid}_{\mathrm{next}}=1,\ r_{\mathrm{next,raw}},\ r_{\mathrm{cap}})$
+   - $r_{\mathrm{prev,maxeff}} = \operatorname{where}(\mathrm{valid}_{\mathrm{prev}}=1,\ r_{\mathrm{prev,raw}},\ -r_{\mathrm{cap}})$
+   - $r_{\mathrm{next,maxeff}} = \operatorname{where}(\mathrm{valid}_{\mathrm{next}}=1,\ r_{\mathrm{next,raw}},\ -r_{\mathrm{cap}})$
 3) condense to min/max channels:
    - $r_{\mathrm{temporal,low}} = \min(r_{\mathrm{prev,eff}}, r_{\mathrm{next,eff}})$
-   - $r_{\mathrm{temporal,max,low}} = \max(r_{\mathrm{prev,eff}}, r_{\mathrm{next,eff}})$
+   - $r_{\mathrm{temporal,max,low}} = \max(r_{\mathrm{prev,maxeff}}, r_{\mathrm{next,maxeff}})$
+   - $\mathrm{valid}_{\mathrm{temporal,low}} = \mathrm{valid}_{\mathrm{prev}} \lor \mathrm{valid}_{\mathrm{next}}$
 4) numeric fills for the SSM input tensor:
-   - $r_{\mathrm{temporal,low}} = \operatorname{where}(\operatorname{isfinite}(r_{\mathrm{temporal,low}}), r_{\mathrm{temporal,low}}, 0)$
-   - $r_{\mathrm{temporal,max,low}} = \operatorname{where}(\operatorname{isfinite}(r_{\mathrm{temporal,max,low}}), r_{\mathrm{temporal,max,low}}, 0)$
+   - $r_{\mathrm{temporal,low}} = \operatorname{where}(\mathrm{valid}_{\mathrm{temporal,low}}=1,\ r_{\mathrm{temporal,low}},\ 0)$
+   - $r_{\mathrm{temporal,max,low}} = \operatorname{where}(\mathrm{valid}_{\mathrm{temporal,low}}=1,\ r_{\mathrm{temporal,max,low}},\ 0)$
+   - NaN-safety rule: any loss/statistic on these tensors must use masked finite reductions.
 
 Why this looks better:
-- Ortho-normalization: avoids correlated duplicates ($\hat{c}_{\mathrm{warp}}$ vs $\hat{e}_u$).
+- Ortho-normalization: avoids correlated duplicates from separate warp-safety sigmoid and reprojection magnitude heads.
 - Explicit directionality: uses best-case ($r_{\min}$) and worst-case ($r_{\max}$) error plus validity flags, instead of forcing the SSM to infer directionality from redundant raw channels.
 - VRAM savings: removes dense correlated channels across time, reducing memory bandwidth and improving effective batch/window scaling.
 
@@ -584,26 +721,34 @@ Symmetric flicker proxy (bidirectional, validity-aware):
 
 Artifact contract notes:
 - Confidence precompute artifacts for downstream SSM/losses (`confidence/pred/`) still include the full ConfidenceNet outputs (including auxiliary heads); the Refiner SSM input pack is a subset constructed from them:
-  - `<prefix>_c_warp_<frame>.npy`
-  - `<prefix>_c_metric_<frame>.npy`
+  - `<prefix>_eu_mu_<frame>.npy`
+  - `<prefix>_eu_logsigma_<frame>.npy`
+  - `<prefix>_e_u_med_<frame>.npy`
+  - `<prefix>_e_u_risk_q95_<frame>.npy`
+  - `<prefix>_p_safe_<frame>.npy`
+  - `<prefix>_m_mu_<frame>.npy`
+  - `<prefix>_m_logsigma_<frame>.npy`
+  - `<prefix>_e_m_med_<frame>.npy`
+  - `<prefix>_e_m_risk_q90_<frame>.npy` (or `_q95_` for strict mode)
+  - `<prefix>_p_metric_safe_<frame>.npy`
   - `<prefix>_b_covis_<frame>.npy`
   - `<prefix>_c_covis_sharp_bi_<frame>.npy`
-  - `<prefix>_e_u_<frame>.npy`
   - `<prefix>_r_temporal_<frame>.npy`
   - `<prefix>_r_temporal_max_<frame>.npy`
-  - `<prefix>_valid_prev_<frame>.npy`
-  - `<prefix>_valid_next_<frame>.npy`
+  - `<prefix>_warp_valid_prev_<frame>.npy`
+  - `<prefix>_warp_valid_next_<frame>.npy`
   - optional diagnostics/pose branch artifacts:
     - `<prefix>_pose_rel_<frame>.npy`  (6-DoF relative pose estimate, e.g., se(3) vector)
     - `<prefix>_q_pose_<frame>.npy`
     - `<prefix>_r_warp_hat_prev_<frame>.npy`
     - `<prefix>_r_warp_hat_next_<frame>.npy`
 - Any confidence/e_u calibration must be applied before writing these artifacts; the Refiner SSM does not recalibrate them.
+- Any metric uncertainty calibration ($(a,b,c)$ on $\mu_m,\sigma_m$) must be applied before writing metric artifacts.
 - MC feature precompute artifact contract for ConfidenceNet input (`confidence/mc/`):
   - `<prefix>_rho_resid_prev_filled_<frame>.npy`
   - `<prefix>_rho_resid_next_filled_<frame>.npy`
-  - `<prefix>_valid_prev_<frame>.npy`
-  - `<prefix>_valid_next_<frame>.npy`
+  - `<prefix>_mc_valid_prev_<frame>.npy`
+  - `<prefix>_mc_valid_next_<frame>.npy`
 - $Y/gY/Y_{\mathrm{resid},*}$ are computed online in the dataloader after photometric augmentation.
 
 ---
@@ -623,7 +768,7 @@ In-the-wild workflow (ConfidenceNet + MambaPose):
 3) Run translation-scale alignment (`refiner_ssm.md`, Section 4.1b) on $\hat{T}_{\mathrm{raw}}$ to produce $\hat{T}_{\mathrm{aligned}}$.
 4) Online feature generation: use $\hat{T}_{\mathrm{aligned}}$ to compute the MC feature stack ($\rho_{\mathrm{resid,filled,mc}}$, $\mathrm{valid}_{\mathrm{mc}}$) required by ConfidenceNet (Phase 5).
 5) SSM input generation: use $\hat{T}_{\mathrm{aligned}}$ to compute directional temporal disagreement for the Refiner
-   ($\hat{r}_{\mathrm{warp,prev}}$, $\hat{r}_{\mathrm{warp,next}}$, $r_{\mathrm{temporal}}$, $r_{\mathrm{temporal,max}}$, $\mathrm{valid}_{\mathrm{prev}}$, $\mathrm{valid}_{\mathrm{next}}$).
+   ($\hat{r}_{\mathrm{warp,prev}}$, $\hat{r}_{\mathrm{warp,next}}$, $r_{\mathrm{temporal}}$, $r_{\mathrm{temporal,max}}$, $\mathrm{valid}_{\mathrm{prev}}$, $\mathrm{valid}_{\mathrm{next}}$; saved as `warp_valid_*` artifacts).
 6) Optional refinement pass: after ConfidenceNet predicts static/high-confidence masks, rerun steps 2-5 once for tighter geometry.
 
 Runtime contract:
@@ -642,27 +787,38 @@ Use the explicit masks below; do not assume m_gt-only masking for all terms.
 
 Masking policy (important):
 - $m_{\mathrm{base}} = m_{\mathrm{gt}}$
-- $m_{eu} = \mathbf{1}[E_{u,\mathrm{bi}} < +\infty]$ (at least one valid temporal support direction)
-- $m_{\mathrm{tex}} = \mathbf{1}[gY_t \ge \tau_{\mathrm{tex}}]$ (from Phase 4.1)
+- $m_{eu} = \mathrm{valid}_{\mathrm{temporal}}$ (at least one GT-visible temporal support direction)
 - $m_{\mathrm{metric}} = m_{\mathrm{gt}}$
-- $L_{\mathrm{warp}}$ must use mask $m_{\mathrm{base}}\cdot m_{eu}\cdot m_{\mathrm{tex}}$.
-- $L_{\mathrm{metric}}$ must use mask $m_{\mathrm{metric}}$.
-- $L_{eu}$ must use mask $m_{\mathrm{base}}\cdot m_{eu}$.
+- $L_{\mathrm{metric,nll}}$ and $L_{\sigma_m}$ must use mask $m_{\mathrm{metric}}$ only (no temporal/covisibility dependency).
+- $L_{eu,\mathrm{nll}}$ must use mask $m_{\mathrm{base}}\cdot m_{eu}$ with mandatory soft texture weighting (no hard texture gate).
 - Temporal consistency masks:
-  - $L_{\mathrm{conf,temp,metric}}$ uses $m_{\mathrm{base}}\cdot M_{\mathrm{prev}}.v_{\mathrm{flag}}$
+  - $L_{\mathrm{conf,temp,m}}$ uses $m_{\mathrm{base}}\cdot M_{\mathrm{prev}}.v_{\mathrm{flag}}$
   - $L_{\mathrm{conf,temp,bnd}}$ uses $m_{\mathrm{base}}\cdot M_{\mathrm{prev}}.v_{\mathrm{flag}}$
   - $L_{\mathrm{conf,temp,eu}}$ uses $m_{\mathrm{base}}\cdot M_{\mathrm{prev}}.v_{\mathrm{flag}}$
 
-Dual depth-confidence supervision (default):
-- Warp-safety head:
-  - $L_{\mathrm{warp}} = \operatorname{mean}\!\left((m_{\mathrm{base}} m_{eu} m_{\mathrm{tex}})\cdot \operatorname{BCE}(\hat{c}_{\mathrm{warp}}, c^*_{\mathrm{warp}})\right)$
-  - robust regression alternative: $\operatorname{Huber}(\hat{c}_{\mathrm{warp}} - c^*_{\mathrm{warp}})$
-- Metric head:
-  - $L_{\mathrm{metric}} = \operatorname{mean}\!\left(m_{\mathrm{metric}}\cdot \operatorname{BCE}(\hat{c}_{\mathrm{metric}}, c^*_{\mathrm{metric}})\right)$
-  - robust regression alternative: $\operatorname{Huber}(\hat{c}_{\mathrm{metric}} - c^*_{\mathrm{metric}})$
+Depth confidence supervision (default):
+- Metric heteroscedastic NLL head (Student-$t$ in log-error space; mandatory default):
+  $$
+  y_m=\log(E_{\mathrm{rel}}+\varepsilon_m),\qquad
+  \sigma_m=\operatorname{clamp}(\operatorname{softplus}(s_m)+\sigma_{m,\min},\ \sigma_{m,\min},\ \sigma_{m,\max})
+  $$
+  $$
+  L_{\mathrm{metric,nll}} =
+  \operatorname{mean}\!\left(
+  m_{\mathrm{metric}}
+  \left[
+  \log(\sigma_m) +
+  \frac{\nu+1}{2}\log\!\left(1+\frac{(y_m-\mu_m)^2}{\nu \sigma_m^2}\right)
+  \right]
+  \right)
+  $$
+  $$
+  L_{\sigma_m}=\operatorname{mean}\!\left(m_{\mathrm{metric}}\cdot \sigma_m^2\right)
+  $$
+  with small $\lambda_{\sigma_m}$.
 Notes:
-- $\hat{c}_{\mathrm{warp}}$ is the temporal reliability signal; it is not the same quantity as per-frame metric accuracy.
-- $\hat{c}_{\mathrm{metric}}$ should be used for per-frame anchoring / do-no-harm behavior.
+- Temporal reliability comes from the reprojection-error distribution $(\hat{\mu}_u,\hat{\sigma}_u)$, not a separate sigmoid head.
+- Per-frame anchoring / do-no-harm behavior must use the derived metric-risk weight from $(\hat{\mu}_m,\hat{\sigma}_m)$.
 
 Covisibility:
 Define weights:
@@ -694,66 +850,81 @@ L_{\mathrm{boundary}} = \operatorname{BCE}(\hat{b}_{\mathrm{covis}}, b^*_{\mathr
 $$
 (regularizes boundary features and provides downstream edge prior)
 
-Aux reprojection error:
+Heteroscedastic reprojection uncertainty (Student-t in log-error space; mandatory default):
 $$
-L_{eu} = \operatorname{mean}\!\left((m_{\mathrm{base}}m_{eu})\cdot \operatorname{Huber}\!\left(\log(\hat{e}_u+\varepsilon)-\log(E_u+\varepsilon)\right)\right)
+y_u = \log(E_u+\varepsilon_u),\qquad
+\sigma_u=\operatorname{clamp}(\operatorname{softplus}(s_u)+\sigma_{\min},\ \sigma_{\min},\ \sigma_{\max})
 $$
-(regresses error magnitude in a stable scale)
+Define per-pixel NLL term:
+$$
+\ell_{eu}=
+w_{eu}\left[
+\log\sigma_u + \frac{\nu+1}{2}\log\!\left(1+\frac{(y_u-\mu_u)^2}{\nu \sigma_u^2}\right)
+\right]
+$$
+Use masked finite reduction (required):
+$$
+L_{eu,\mathrm{nll}}=
+\frac{\sum \ell_{eu}}{\sum w_{eu}+\varepsilon_{\mathrm{red}}},
+\quad
+w_{eu}=m_{\mathrm{base}}m_{eu}(a+b\,w_{\mathrm{tex}})
+$$
+where $w_{\mathrm{tex}}\in[0,1]$ is used by default and $a>0$ keeps low-texture supervision active.
+
+Uncertainty anti-cheating regularization:
+$$
+L_{\sigma}=\frac{\sum(m_{\mathrm{base}}m_{eu}\cdot \sigma_u^2)}{\sum(m_{\mathrm{base}}m_{eu})+\varepsilon_{\mathrm{red}}}
+$$
+with small weight $\lambda_{\sigma}\in[10^{-4},10^{-3}]$.
+
+Normal-logspace NLL is a legacy ablation path only and is not part of the default pipeline contract.
 
 Edge-aware smoothness (confidence maps):
 $$
-L_{\mathrm{smooth}} = 0.5\,\operatorname{mean}\!\left(\lVert\nabla \hat{c}_{\mathrm{warp}}\rVert e^{-\alpha gY_t}\right)
-+ 0.5\,\operatorname{mean}\!\left(\lVert\nabla \hat{c}_{\mathrm{metric}}\rVert e^{-\alpha gY_t}\right)
-+ 0.5\,\operatorname{mean}\!\left(\lVert\nabla \hat{c}_{\mathrm{covis,prev}}\rVert e^{-\alpha gY_t}\right)
-+ 0.5\,\operatorname{mean}\!\left(\lVert\nabla \hat{c}_{\mathrm{covis,next}}\rVert e^{-\alpha gY_t}\right)
+L_{\mathrm{smooth}} = \operatorname{mean}\!\left(\lVert\nabla \mu_u\rVert e^{-\alpha gY_t}\right)
++ 0.5\,\operatorname{mean}\!\left(\lVert\nabla \mu_m\rVert e^{-\alpha gY_t}\right)
++ 0.5\,\operatorname{mean}\!\left(\lVert\nabla \hat{c}_{\mathrm{covis,sharp,prev}}\rVert e^{-\alpha gY_t}\right)
++ 0.5\,\operatorname{mean}\!\left(\lVert\nabla \hat{c}_{\mathrm{covis,sharp,next}}\rVert e^{-\alpha gY_t}\right)
++ 0.1\,\operatorname{mean}\!\left(\lVert\nabla s_u\rVert e^{-\alpha gY_t}\right)
++ 0.1\,\operatorname{mean}\!\left(\lVert\nabla s_m\rVert e^{-\alpha gY_t}\right)
 $$
 (suppresses speckle while preserving edges)
 Suggested $\alpha$: $10$ (tune)
 Notes:
 - If $\alpha$ is too high, confidence can copy image texture edges (mask-like behavior on flat but textured regions).
-- Monitor grad_norm of $\hat{c}_{\mathrm{warp}}$ and $\hat{c}_{\mathrm{metric}}$ during training; if they spike with image texture, lower $\alpha$ or reduce $\lambda_{\mathrm{smooth}}$.
-
-Conservative prior regularization:
-- $p_{0,\mathrm{depth}} = 0.5$
-$$
-L_{\mathrm{prior}} = 0.5\,\operatorname{mean}\!\left(m_{\mathrm{gt}}\left|\hat{c}_{\mathrm{warp}} - p_{0,\mathrm{depth}}\right|\right)
-+ 0.5\,\operatorname{mean}\!\left(m_{\mathrm{gt}}\left|\hat{c}_{\mathrm{metric}} - p_{0,\mathrm{depth}}\right|\right)
-$$
-(keeps confidence from saturating too early)
-Notes:
-- To avoid over-flattening or suppressing legitimate high-confidence regions, anneal $\lambda_{\mathrm{prior}} \to 0$ or apply only in early epochs.
-  - If $c_{\mathrm{final}}$ mass is too low, reduce $\lambda_{\mathrm{prior}}/\lambda_{\mathrm{smooth}}$ or loosen label strictness ($\delta u_{\mathrm{tol}}$, $\mathrm{covis\_band\_px}$).
+- Monitor gradient norms of $\mu_u$ and $\mu_m$ during training; if they spike with image texture, lower $\alpha$ or reduce $\lambda_{\mathrm{smooth}}$.
 
 Motion-compensated temporal consistency (apply to per-frame heads only):
-- Metric confidence temporal consistency (recommended):
-  - $c_{\mathrm{prev}\to t}(x,t) = \operatorname{sample}(\hat{c}_{\mathrm{metric}}(t-1), u_{\mathrm{prev}}(x,t), v_{\mathrm{prev}}(x,t))$
+- Metric mean temporal consistency (optional):
+  - $\mu_{m,\mathrm{prev}\to t}(x,t) = \operatorname{sample}(\hat{\mu}_m(t-1), u_{\mathrm{prev}}(x,t), v_{\mathrm{prev}}(x,t))$
   - $\mathrm{valid}_{\mathrm{prev}} = m_{\mathrm{base}}\cdot M_{\mathrm{prev}}.v_{\mathrm{flag}}(x,t)$
-  - $L_{\mathrm{conf,temp,metric}} = \operatorname{mean}\!\left(\mathrm{valid}_{\mathrm{prev}}\cdot \left|\hat{c}_{\mathrm{metric}}(x,t) - c_{\mathrm{prev}\to t}(x,t)\right|\right)$
+  - $L_{\mathrm{conf,temp,m}} = \operatorname{mean}\!\left(\mathrm{valid}_{\mathrm{prev}}\cdot \left|\hat{\mu}_m(x,t) - \mu_{m,\mathrm{prev}\to t}(x,t)\right|\right)$
 - Optional boundary temporal stability:
   - $b_{\mathrm{prev}\to t}(x,t) = \operatorname{sample}(\hat{b}_{\mathrm{covis}}(t-1), u_{\mathrm{prev}}(x,t), v_{\mathrm{prev}}(x,t))$
   - $L_{\mathrm{conf,temp,bnd}} = \operatorname{mean}\!\left(\mathrm{valid}_{\mathrm{prev}}\cdot \left|\hat{b}_{\mathrm{covis}}(x,t) - b_{\mathrm{prev}\to t}(x,t)\right|\right)$
 - Optional reprojection-error temporal stability:
-  - $e_{u,\mathrm{prev}\to t}(x,t) = \operatorname{sample}(\hat{e}_u(t-1), u_{\mathrm{prev}}(x,t), v_{\mathrm{prev}}(x,t))$
-  - $L_{\mathrm{conf,temp,eu}} = \operatorname{mean}\!\left(\mathrm{valid}_{\mathrm{prev}}\cdot \left|\hat{e}_u(x,t) - e_{u,\mathrm{prev}\to t}(x,t)\right|\right)$
-- Do NOT apply this loss directly to $\hat{c}_{\mathrm{covis,prev}}/\hat{c}_{\mathrm{covis,next}}$ (pair semantics change across timesteps).
+  - $\mu_{u,\mathrm{prev}\to t}(x,t) = \operatorname{sample}(\hat{\mu}_u(t-1), u_{\mathrm{prev}}(x,t), v_{\mathrm{prev}}(x,t))$
+  - $L_{\mathrm{conf,temp,eu}} = \operatorname{mean}\!\left(\mathrm{valid}_{\mathrm{prev}}\cdot \left|\hat{\mu}_u(x,t) - \mu_{u,\mathrm{prev}\to t}(x,t)\right|\right)$
+- Do NOT apply this loss directly to $\hat{c}_{\mathrm{covis,sharp,prev}}/\hat{c}_{\mathrm{covis,sharp,next}}$ (pair semantics change across timesteps).
 - implementation note: compute adjacent center-frame forwards (center $=t$ and center $=t-1$), then warp $t-1$ predictions into $t$.
 
 Total:
 $$
-L_{\mathrm{total}} = L_{\mathrm{warp}}
-+ \lambda_{\mathrm{metric}}L_{\mathrm{metric}}
+L_{\mathrm{total}} =
+\lambda_{\mathrm{metric}}L_{\mathrm{metric,nll}}
 + \lambda_{\mathrm{covis}}L_{\mathrm{covis}}
 + \lambda_{\mathrm{boundary}}L_{\mathrm{boundary}}
-+ \lambda_{eu}L_{eu}
-+ \lambda_{\mathrm{conf,temp,metric}}L_{\mathrm{conf,temp,metric}}
++ \lambda_{eu}L_{eu,\mathrm{nll}}
++ \lambda_{\sigma}L_{\sigma}
++ \lambda_{\sigma_m}L_{\sigma_m}
++ \lambda_{\mathrm{conf,temp,m}}L_{\mathrm{conf,temp,m}}
 + \lambda_{\mathrm{conf,temp,bnd}}L_{\mathrm{conf,temp,bnd}}
 + \lambda_{\mathrm{conf,temp,eu}}L_{\mathrm{conf,temp,eu}}
 + \lambda_{\mathrm{smooth}}L_{\mathrm{smooth}}
-+ \lambda_{\mathrm{prior}}L_{\mathrm{prior}}
 $$
 
 Suggested start:
-- $\lambda_{\mathrm{metric}}=1.0$, $\lambda_{\mathrm{covis}}=1.0$, $\lambda_{\mathrm{boundary}}=0.25$, $\lambda_{eu}=0.75$, $\lambda_{\mathrm{conf,temp,metric}}=0.1$, $\lambda_{\mathrm{conf,temp,bnd}}=0.0$, $\lambda_{\mathrm{conf,temp,eu}}=0.0$, $\lambda_{\mathrm{smooth}}=0.05$, $\lambda_{\mathrm{prior}}=0.05$
+- $\lambda_{\mathrm{metric}}=1.0$, $\lambda_{\sigma_m}=10^{-4}$, $\lambda_{\mathrm{covis}}=1.0$, $\lambda_{\mathrm{boundary}}=0.25$, $\lambda_{eu}=0.75$, $\lambda_{\sigma}=10^{-4}$, $\lambda_{\mathrm{conf,temp,m}}=0.0$, $\lambda_{\mathrm{conf,temp,bnd}}=0.0$, $\lambda_{\mathrm{conf,temp,eu}}=0.0$, $\lambda_{\mathrm{smooth}}=0.05$
 
 ---
 
@@ -780,7 +951,14 @@ Purpose: measure calibration, ranking quality, and downstream warp safety before
 
 Depth + error:
 - AUSE/sparsification on $E_{\rho}$ and $E_u$
-- calibration: reliability diagram / ECE-style metrics for $\hat{c}_{\mathrm{warp}}$ and $\hat{c}_{\mathrm{metric}}$
+- uncertainty quality for reprojection head:
+  - NLL on $y_u=\log(E_u+\varepsilon_u)$
+  - quantile coverage for $\hat{e}_{u,\mathrm{risk}}^{(q)}$ (for example $q=0.90,0.95$)
+  - calibration curves for $\hat{p}_{\mathrm{safe}}(\delta u_{\mathrm{tol}})$
+- uncertainty quality for metric head:
+  - NLL on $y_m=\log(E_{\mathrm{rel}}+\varepsilon_m)$
+  - quantile coverage for $\hat{e}_{m,\mathrm{risk}}^{(q)}$ (for example $q=0.90,0.95$)
+  - calibration curves for $\hat{p}_{\mathrm{metric,safe}}(\delta_{\mathrm{rel,tol}})$
 
 Covisibility head:
 - accuracy vs $c^*_{\mathrm{covis,prev}}$ and $c^*_{\mathrm{covis,next}}$
@@ -788,7 +966,7 @@ Covisibility head:
 - boundary head: F1 / precision / recall vs $b^*_{\mathrm{covis}}$
 
 Downstream VR proxy:
-- $c_{\mathrm{final}}$ from logit-space fusion of $\hat{c}_{\mathrm{warp}}$, $c_{\mathrm{covis,sharp,bi}}$, and $\hat{e}_u$ to gate warping vs no-warp
+- $c_{\mathrm{final}}$ from fusion of $c_{\mathrm{covis,sharp,bi}}$ and $\hat{p}_{\mathrm{safe}}$ in logit space to gate warping vs no-warp
 - measure hole/occlusion area and visible artifact proxy
 - visualize overlays and per-frame histograms
 Script: scripts/confidence/eval_confidence_net.py
@@ -804,19 +982,29 @@ Notes:
 
 ## Phase 10 — Post-hoc calibration (free win)
 
-Purpose: align predicted confidences with true error rates without retraining.
+Purpose: align predicted confidences/uncertainties with true error rates without retraining.
 
-Temperature scaling on a validation set:
-- warp head logits $\to$ calibrated $\hat{c}_{\mathrm{warp}}$
-- metric head logits $\to$ calibrated $\hat{c}_{\mathrm{metric}}$
-- covis head logits $\to$ calibrated $\hat{c}_{\mathrm{covis,prev}}$ and $\hat{c}_{\mathrm{covis,next}}$
+Distribution calibration on a validation set:
+$$
+\mu_{\mathrm{cal}} = a\mu_u + b,\qquad
+\sigma_{\mathrm{cal}} = c\sigma_u
+$$
+with $(a,b,c)$ optimized by validation NLL.
 
-Calibrate $\hat{e}_u$ with a simple scale/bias fit.
+Also calibrate:
+- metric uncertainty head on $y_m$:
+  $$
+  \mu_{m,\mathrm{cal}} = a_m\mu_m + b_m,\qquad
+  \sigma_{m,\mathrm{cal}} = c_m\sigma_m
+  $$
+  with $(a_m,b_m,c_m)$ optimized by validation NLL on $y_m$.
+- covis head logits $\to$ calibrated $\hat{c}_{\mathrm{covis,sharp,prev}}$ and $\hat{c}_{\mathrm{covis,sharp,next}}$
+- apply isotonic mapping for $\hat{p}_{\mathrm{safe}}$ and $\hat{p}_{\mathrm{metric,safe}}$ at production operating points.
+
 Script: scripts/confidence/calibrate_confidence_net.py
 Notes:
 - For covisibility overconfidence, use --covis-calibration isotonic (monotonic post-hoc mapping).
-- For warp/metric confidence calibration drift, use depth-calibration isotonic per head.
-- $\hat{e}_u$ is calibrated in log space; keep eu_log_eps consistent between training, calibration, and eval.
+- Keep $(\varepsilon_u,\varepsilon_m,\varepsilon_d)$ and log-space conventions consistent between training, calibration, and eval.
 
 ---
 
@@ -828,61 +1016,64 @@ backprop; `gn` is a diagnostic.
 
 Log fields:
 - total: weighted sum of the losses used for backprop.
-- d_warp: warp-confidence loss ($c_{\mathrm{warp}}$ vs target).
-- d_metric: metric-confidence loss ($c_{\mathrm{metric}}$ vs target).
+- m_nll: metric heteroscedastic NLL on $y_m=\log(E_{\mathrm{rel}}+\varepsilon_m)$.
 - c: covisibility loss (combined prev/next heads vs targets), weighted BCE with boundary emphasis.
 - b: occlusion boundary loss ($b_{\mathrm{covis}}$ vs target), BCE.
-- eu: reprojection error regression loss on $\log(E_u + \varepsilon)$, Huber.
-- ct_metric: motion-compensated temporal consistency loss for $\hat{c}_{\mathrm{metric}}$.
+- eu_nll: heteroscedastic reprojection NLL on $y_u=\log(E_u+\varepsilon_u)$ (Student-t default).
+- sreg: uncertainty regularizer on $\sigma_u$ (anti-inflation term).
+- m_sreg: uncertainty regularizer on $\sigma_m$ (anti-inflation term).
+- ct_m: optional motion-compensated temporal consistency loss for $\hat{\mu}_m$.
 - ct_bnd: optional motion-compensated temporal consistency loss for $\hat{b}_{\mathrm{covis}}$.
-- ct_eu: optional motion-compensated temporal consistency loss for $\hat{e}_u$.
-- sm: edge-aware smoothness regularizer on warp/metric/covis heads.
-- pr: prior regularizer pulling warp/metric confidences toward p0_depth (annealed over prior_anneal_epochs).
-- gn_warp, gn_metric: diagnostic only; mean spatial gradient magnitude of warp/metric heads (not part of total).
+- ct_eu: optional motion-compensated temporal consistency loss for $\hat{\mu}_u$.
+- sm: edge-aware smoothness regularizer on $\mu_u$, $\mu_m$, and covis heads.
+- gn_mu, gn_m: diagnostic only; mean spatial gradient magnitude of $\mu_u/\mu_m$ (not part of total).
 
 Theoretical ranges and typical scales (very rough, per-batch):
-- d_warp / d_metric (confidence BCE / Huber / L1)
-  - Theoretical range: $[0, +\infty)$
-  - Typical scale: ~0.1-1.5 for BCE on probabilistic targets
-  - Objective: fit $c_{\mathrm{warp}}$ to $c^*_{\mathrm{warp}}$ and $c_{\mathrm{metric}}$ to $c^*_{\mathrm{metric}}$.
+- m_nll (metric heteroscedastic uncertainty on log metric error)
+  - Theoretical range: $[0,+\infty)$
+  - Typical scale: $\sim 0.2$-$2.0$ depending on $\nu$, clipping, and label spread
+  - Objective: predict calibrated $(\mu_m,\sigma_m)$ for $y_m=\log(E_{\mathrm{rel}}+\varepsilon_m)$.
 - c (covis weighted BCE)
-  - Theoretical range: $[0, +\infty)$
-  - Typical scale: ~0.1-1.5, can be higher due to boundary/occlusion weighting
+  - Theoretical range: $[0,+\infty)$
+  - Typical scale: $\sim 0.1$-$1.5$, can be higher due to boundary/occlusion weighting
   - Objective: c_covis_prev/c_covis_next should match covisibility targets (valid temporal warp).
 - b (boundary BCE)
-  - Theoretical range: $[0, +\infty)$
-  - Typical scale: ~0.05-0.8 (often lower because boundary pixels are sparse)
+  - Theoretical range: $[0,+\infty)$
+  - Typical scale: $\sim 0.05$-$0.8$ (often lower because boundary pixels are sparse)
   - Objective: predict occlusion boundary map b_covis.
-- eu (Huber on log reprojection error)
-  - Theoretical range: $[0, +\infty)$
-  - Typical scale: ~0.5-3.0 in log-space (can be larger early)
-  - Objective: predict $\log(E_u + \varepsilon)$ where $E_u$ is reprojection error in pixels.
-- ct_metric / ct_bnd / ct_eu (temporal consistency)
-  - Theoretical range: $[0, +\infty)$
-  - Typical scale: ~0.01-0.5
+- eu_nll (heteroscedastic uncertainty on log reprojection error)
+  - Theoretical range: $[0,+\infty)$
+  - Typical scale: $\sim 0.2$-$2.0$ depending on $\nu$, clipping, and label spread
+  - Objective: predict calibrated $(\mu_u,\sigma_u)$ for $y_u=\log(E_u+\varepsilon_u)$.
+- sreg (sigma regularizer)
+  - Theoretical range: $[0,+\infty)$
+  - Typical scale: small (weighted by $\lambda_{\sigma}$)
+  - Objective: prevent trivial large-$\sigma_u$ solutions.
+- m_sreg (metric sigma regularizer)
+  - Theoretical range: $[0,+\infty)$
+  - Typical scale: small (weighted by $\lambda_{\sigma_m}$)
+  - Objective: prevent trivial large-$\sigma_m$ solutions.
+- ct_m / ct_bnd / ct_eu (temporal consistency)
+  - Theoretical range: $[0,+\infty)$
+  - Typical scale: $\sim 0.01$-$0.5$
   - Objective: reduce flicker of per-frame heads under motion-compensated warping.
 - sm (edge-aware smoothness)
-  - Theoretical range: $[0, +\infty)$
-  - Typical scale: ~0.001-0.1 (depends on image gradients)
-  - Objective: keep confidence maps spatially smooth except at image edges.
-- pr (prior L1)
-  - Theoretical range: [0, 1] if $c_{\mathrm{warp}}/c_{\mathrm{metric}} \in [0, 1]$
-  - Typical scale: ~0.1-0.6 early, decays as confidence matches prior
-  - Objective: nudge warp/metric heads toward $p_{0,\mathrm{depth}}$ ($0.5$ by default), annealed.
-- gn_warp / gn_metric (grad norm diagnostic)
-  - Theoretical range: [0, ~1.5] if $c_{\mathrm{warp}}/c_{\mathrm{metric}} \in [0, 1]$
-  - Typical scale: ~0.0005-0.05 in typical runs
+  - Theoretical range: $[0,+\infty)$
+  - Typical scale: $\sim 0.001$-$0.1$ (depends on image gradients)
+  - Objective: keep uncertainty/confidence maps spatially smooth except at image edges.
+- gn_mu / gn_m (grad norm diagnostic)
+  - Theoretical range: non-negative
+  - Typical scale: small and model-dependent
   - Objective: not optimized, just a metric.
 
 Weighted objective (from training config):
 $$
-\mathrm{total} = d_{\mathrm{warp}} + \lambda_{\mathrm{metric}}d_{\mathrm{metric}} + \lambda_{\mathrm{covis}}c + \lambda_{\mathrm{boundary}}b + \lambda_{eu}eu
-+ \lambda_{\mathrm{conf,temp,metric}}ct_{\mathrm{metric}}
+\mathrm{total} = \lambda_{\mathrm{metric}}m_{\mathrm{nll}} + \lambda_{\sigma_m}m_{\mathrm{sreg}} + \lambda_{\mathrm{covis}}c + \lambda_{\mathrm{boundary}}b + \lambda_{eu}eu_{\mathrm{nll}} + \lambda_{\sigma}sreg
++ \lambda_{\mathrm{conf,temp,m}}ct_{m}
 + \lambda_{\mathrm{conf,temp,bnd}}ct_{\mathrm{bnd}}
 + \lambda_{\mathrm{conf,temp,eu}}ct_{eu}
-+ \lambda_{\mathrm{smooth}}sm + \lambda_{\mathrm{prior}}pr\cdot \mathrm{prior\_weight}
++ \lambda_{\mathrm{smooth}}sm
 $$
-- where $\mathrm{prior\_weight}$ decays to $0$ over prior_anneal_epochs.
 
 ---
 
@@ -900,15 +1091,15 @@ Data
 
 Labels
 - [x] Replace virtual-baseline $E_u$ proxy with true pose-conditioned $E_u$ labels
-- [ ] Generate $c^*_{\mathrm{warp}}$ from pixel-space $E_u$ with $\delta u_{\mathrm{tol}}$
-- [ ] Generate $c^*_{\mathrm{metric}}$ from per-frame metric depth error
+- [ ] Generate heteroscedastic reprojection labels $(E_u,\ y_u)$ with GT-visibility-driven validity and finite $E_{u,\mathrm{cap}}$
+- [ ] Generate heteroscedastic metric labels $(E_{\mathrm{rel}},\ y_m)$ with mask $m_{\mathrm{metric}}=m_{\mathrm{gt}}$
 - [ ] Generate bidirectional covis targets $c^*_{\mathrm{covis,prev}}/c^*_{\mathrm{covis,next}}$
 - [x] Generate $b^*_{\mathrm{covis}}$ boundary targets + $d_{\mathrm{covis}}$ distance maps
 
 Model
 - [ ] Add position priors ($u_{\mathrm{norm}}, v_{\mathrm{norm}}$); use $C_{\mathrm{in}}=14$ base (or $15$ with textureness channel)
 - [x] Replace unwarped temporal diff channels with mandatory MC residual channels
-- [x] Implement ConfidenceNet (+ $\hat{e}_u$)
+- [ ] Replace warp sigmoid head with $(\mu_u,\log\sigma_u)$ heteroscedastic heads
 - [ ] Split covisibility into prev/next heads with bidirectional runtime fusion
 - [x] Add occlusion boundary head ($\hat{b}_{\mathrm{covis}}$) + boundary-aware directional covis heads
 - [ ] MambaPose estimator head (predict $\hat{T}_{t-1\to t}$) + $\hat{q}_{\mathrm{pose}}$ reliability head
@@ -920,7 +1111,8 @@ Train/Eval
 - [ ] Add motion-compensated temporal consistency loss for confidence maps
 - [x] Evaluate AUSE + calibration + downstream VR proxy
 - [x] Reliability + sparsification plots (matplotlib)
-- [x] Temperature scaling calibration
-- [ ] Integrate upgraded runtime gating: logit-fusion $c_{\mathrm{final}}(\hat{c}_{\mathrm{warp}}, c_{\mathrm{covis,sharp,bi}}, \hat{e}_u)$
-- [x] Track grad_norm of $\hat{c}_{\mathrm{warp}}/\hat{c}_{\mathrm{metric}}$ and tune $\alpha/\lambda_{\mathrm{smooth}}$ to avoid texture-copy artifacts
+- [ ] Add distribution calibration for $(\mu_u,\sigma_u)$ on validation NLL
+- [ ] Add distribution calibration for $(\mu_m,\sigma_m)$ on validation NLL
+- [ ] Integrate upgraded runtime gating: $c_{\mathrm{final}}(c_{\mathrm{covis,sharp,bi}}, \hat{p}_{\mathrm{safe}})$
+- [ ] Track grad_norm of $\mu_u/\mu_m$ and tune $\alpha/\lambda_{\mathrm{smooth}}$ to avoid texture-copy artifacts
 - [ ] Supervise MambaPose + q_pose + r_warp_hat (+ optional cycle consistency) with geometry teacher signals
