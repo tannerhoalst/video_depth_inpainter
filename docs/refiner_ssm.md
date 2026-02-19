@@ -35,14 +35,12 @@ Per pixel $x$ and time $t$:
 - $D_{\mathrm{pro}}(x,t)$: Depth Pro depth (m)
 - $\rho_{\mathrm{pro}}(x,t) = \frac{1}{D_{\mathrm{pro}}(x,t) + \varepsilon}$
 
-- $D_{\mathrm{gt}}(x,t)$: GT depth (m)
-- $\rho_{\mathrm{gt}}(x,t) = \frac{1}{D_{\mathrm{gt}}(x,t) + \varepsilon}$
+- $\rho_{\mathrm{gt}}(x,t)$: GT inverse depth
 
 - $\mathrm{RGB}_t(x) \in [0,1]^3$: RGB color at pixel $x$ in frame $t$
 - $Y_t(x) \in [0,1]$: luminance derived from $\mathrm{RGB}_t(x)$, $Y_t = 0.2126\,R_t + 0.7152\,G_t + 0.0722\,B_t$
 - $gY_t = \lVert \nabla Y_t \rVert$ (image edge magnitude)
 - $g\rho_{\mathrm{final},t} = \lVert \nabla \rho_{\mathrm{final},t} \rVert$ (depth edge magnitude)
-- $g\Delta\rho_t = \lVert \nabla \Delta\rho^{\uparrow}_t \rVert,\quad \Delta\rho^{\uparrow}_t = \rho_{\mathrm{final},t} - \rho_{\mathrm{pro},t}$ (residual edge magnitude)
 
 Confidence (from `docs/confidence.md`):
 - $\hat{c}_{\mathrm{warp}}(x,t)$: warp-safety confidence at pixel $x,t$ (temporal reprojection reliability)
@@ -53,7 +51,6 @@ Confidence (from `docs/confidence.md`):
 - $\hat{b}_{\mathrm{covis}}(x,t)$: occlusion boundary probability (geometric edge prior)
 - $\hat{e}_u(x,t)$: expected reprojection error in pixels (geometry reliability)
 - $\hat{e}_{u,\mathrm{norm}}(x,t)$: normalized expected reprojection error in $[0,1]$ (from $u_{\mathrm{scale}}$ contract)
-- $\hat{T}_{t-1\to t}$: predicted relative camera pose (MambaPose, used when external poses are unavailable)
 - $T_{\mathrm{raw},t-1\to t}$: pose source used before scale alignment (external pose or $\hat{T}$)
 - $T_{\mathrm{raw},t+1\to t}$: next-direction pose source used before scale alignment (external pose or $\hat{T}$)
 - $T_{\mathrm{aligned},t-1\to t}$: pose after translation-scale alignment to Depth Pro geometry
@@ -62,21 +59,14 @@ Confidence (from `docs/confidence.md`):
 - $r_{\mathrm{warp,next}}(x,t)$: reprojection disagreement from warping frame $t+1$ into $t$ (aligned pose)
 - $\hat{r}_{\mathrm{warp,prev}}(x,t)$: predicted-pose disagreement from warping frame $t-1$ into $t$
 - $\hat{r}_{\mathrm{warp,next}}(x,t)$: predicted-pose disagreement from warping frame $t+1$ into $t$
-- $r_{\mathrm{prev}}(x,t)$: disagreement from prev-direction warp ($t-1\to t$)
-- $r_{\mathrm{next}}(x,t)$: disagreement from next-direction warp ($t+1\to t$)
 - $\mathrm{valid}_{\mathrm{prev}}(x,t)$: validity for prev-direction disagreement
 - $\mathrm{valid}_{\mathrm{next}}(x,t)$: validity for next-direction disagreement
 - $r_{\mathrm{temporal}}(x,t)$: occlusion-robust disagreement channel ($r_{\min}=\min(\mathrm{prev},\mathrm{next})$ with $+\infty$ masking)
 - $r_{\mathrm{temporal,max}}(x,t)$: dynamic-sensitive disagreement channel ($r_{\max}=\max(\mathrm{prev},\mathrm{next})$ with $+\infty$ masking)
-- $\mathrm{valid}_{\mathrm{temporal}}(x,t)$: validity mask for $r_{\mathrm{temporal}}$ (1 if at least one temporal direction is valid)
-- $q_{\mathrm{pose}}(x,t)$: optional pose reliability from MambaPose in $[0,1]$ (separate trust signal; does not scale $r_{\mathrm{temporal}}$; not part of the default Refiner SSM input pack)
 - $f_{\mathrm{flicker}}(x,t)$: flicker likelihood proxy from Depth Pro temporal diffs
-- $c_{\mathrm{covis,sharp,prev}}(x,t)$: direction-aware prev covis confidence (learned with boundary-aware supervision)
-- $c_{\mathrm{covis,sharp,next}}(x,t)$: direction-aware next covis confidence (learned with boundary-aware supervision)
-- $c_{\mathrm{covis,sharp,bi}}(x,t)=\max(c_{\mathrm{covis,sharp,prev}},c_{\mathrm{covis,sharp,next}})$
+- $c_{\mathrm{covis,sharp,bi}}(x,t)$: boundary-aware bidirectional covisibility support
 - $c_{\mathrm{final}}(x,t)$: fused confidence for temporal-support weighting
-  - $z_{\mathrm{final}} = w_d\,\mathrm{logit}(\hat c_{\mathrm{warp}}) + w_c\,\mathrm{logit}(c_{\mathrm{covis\_sharp,bi}}) - w_u\,\hat e_{u,\mathrm{norm}} + b$
-  - $c_{\mathrm{final}} = \sigma\!\left(z_{\mathrm{final}}\right)$
+  - $c_{\mathrm{final}} = \sigma\!\left(w_d\,\mathrm{logit}(\hat c_{\mathrm{warp}}) + w_c\,\mathrm{logit}(c_{\mathrm{covis\_sharp,bi}}) - w_u\,\hat e_{u,\mathrm{norm}} + b\right)$
   - use fixed defaults ($w_d=w_c=w_u=1,\ b=0$) or learn via a 1x1 fusion head
 - $r_{\mathrm{geo}}(x,t)$: robust geometric disagreement used for temporal weighting (camera-motion reliability term)
 - $m_{\mathrm{dyn}}(x,t)$: dynamic-object probability mask (high disagreement across one/both directions + high warp-safety confidence)
@@ -88,27 +78,17 @@ Masks:
 - $M_{\mathrm{prev}}(x,t) = (u_{\mathrm{prev}}, v_{\mathrm{prev}}, v_{\mathrm{flag,prev}})$: dense correspondence map from frame $t$ to frame $t-1$
 - $M_{\mathrm{next}}(x,t) = (u_{\mathrm{next}}, v_{\mathrm{next}}, v_{\mathrm{flag,next}})$: dense correspondence map from frame $t$ to frame $t+1$
 - $m_{\mathrm{static,high\_conf}}(x,t)$: high-confidence static support mask for pose-scale alignment
-- vflag_prev / vflag_next: validity flags in M_prev / M_next (1 if in-FOV and non-occluded, 0 otherwise)
 
 Refiner output:
 - $d_{\log \rho,\mathrm{low}}(x,t)$: low-res log-residual
 - $d_{\log \rho,\mathrm{up}}(x,t)$: learned-upsampled log-residual (full-res)
 - $\rho_{\mathrm{final}} = \rho_{\mathrm{pro}} \cdot \exp(d_{\log \rho,\mathrm{up}})$ (multiplicative correction, strictly positive)
-- $D_{\mathrm{final}} = \frac{1}{\rho_{\mathrm{final}}+\varepsilon}$
 
 Warp operator contracts (canonical):
-- $\operatorname{warp\_depth\_to\_target}(D_{\mathrm{src}}, T_{\mathrm{src}\to t}, K)$:
-  - Uses forward splat + z-buffer in depth units (meters).
-  - Returns $D_t$ (depth in camera-$t$ coordinates), $\mathrm{valid}_t \in \{0,1\}$ (filled + in-bounds + $z>0$).
-- $\operatorname{warp\_invdepth\_to\_target}(\rho_{\mathrm{src}}, T_{\mathrm{src}\to t}, K)$:
-  - $D_{\mathrm{src}} = \frac{1}{\rho_{\mathrm{src}} + \varepsilon}$
-  - $D_t,\ \mathrm{valid}_t = \mathrm{warp\_depth\_to\_target}(D_{\mathrm{src}}, T_{\mathrm{src}\to t}, K)$
-  - $\rho_t = \frac{1}{D_t + \varepsilon}$
-  - Returns $\rho_t,\ \mathrm{valid}_t$.
 - $\operatorname{warp\_invdepth\_pull\_train}(\rho_{\mathrm{src}}, D_{\mathrm{ref},t}, T_{t\to \mathrm{src}}, K)$:
   - Differentiable backward warp for training losses (bilinear `grid_sample`).
   - For each target pixel in frame $t$:
-    - backproject with $D_{\mathrm{ref},t}$ (default $\operatorname{stopgrad}(D_{\mathrm{pro},t})$; optional $D_{\mathrm{final},t}$ for full coupling),
+    - backproject with $D_{\mathrm{ref},t}$ (default $\operatorname{stopgrad}(D_{\mathrm{pro},t})$; optional refined depth $D_{\mathrm{ref},t}=1/(\rho_{\mathrm{final},t}+\varepsilon)$ for full coupling),
     - transform with $T_{t\to \mathrm{src}}$,
     - project into source frame and bilinear-sample $\rho_{\mathrm{src}}$.
   - Returns $\rho_{\mathrm{src}\to t,\mathrm{pull}},\ \mathrm{valid}_{\mathrm{pull}}$.
@@ -122,125 +102,70 @@ Offline anchor target:
 ## 2. Data and precomputation
 
 ### 2.1 Supervised dataset: TartanAir v2
+Decision:
+- Use one offline canonical pipeline for train/eval/runtime-precompute artifacts.
+Why:
+- Keeps contracts identical across modes and avoids train/runtime drift.
+Tradeoff:
+- More up-front precompute and storage, but deterministic high-quality refinement.
+
 #### Inputs per frame
 - `RGB_t` (image/)
 - `D_gt_t` (depth/)
 - intrinsics `K`
-- poses (required for `m_covis`)
+- poses (required for geometry and covisibility artifacts)
 
-#### Precompute pipeline (clear step order)
+#### Canonical precompute flow
+1) Intrinsics mode
+- Training on TartanAir v2: fixed dataset intrinsics (`fx=fy=320`, `cx=cy=320`, `640x640`).
+- Inference/in-the-wild: focal-lock intrinsics + depth rescale (`docs/confidence.md` contract).
 
-Step 0: choose intrinsics mode
-- Training on TartanAir v2 (default supervised path):
-  - use dataset intrinsics directly (fixed-lens, constant across frames)
-  - camera contract:
-    - $fx = fy = 320$
-    - resolution $640 \times 640$
-    - $cx = cy = 320$
-    - FoV $90^\circ$
-  - set $K_t = K_{\mathrm{dataset}}$ for all $t$ (no focal re-estimation)
-  - skip focal-lock rescaling ($D_{\mathrm{fixed}} = D_{\mathrm{raw}}$, $\rho_{\mathrm{fixed}} = \rho_{\mathrm{raw}}$, per-frame scale factor $=1$)
-- Inference / in-the-wild clips (variable or unknown intrinsics):
-  - apply global intrinsics lock for VR stability
-  - collect per-frame focal predictions $f_{\mathrm{pred},t}$ from Depth Pro metadata
-  - compute robust clip focal:
-    - $f_{\mathrm{global}} = \exp(\mathrm{median}_t(\log(f_{\mathrm{pred},t})))$ (log-median; default)
-  - overwrite intrinsics for all frames:
-    - $K_t \leftarrow K(f_{\mathrm{global}}, c_x, c_y, \ldots)$
-  - rescale raw Depth Pro depth to preserve metric consistency:
-    - $D_{\mathrm{fixed},t} = D_{\mathrm{raw},t}\cdot \frac{f_{\mathrm{global}}}{f_{\mathrm{raw},t}}$
-    - $\rho_{\mathrm{fixed},t} = \rho_{\mathrm{raw},t}\cdot \frac{f_{\mathrm{raw},t}}{f_{\mathrm{global}}}$
-  - persist locked-intrinsics metadata and per-frame scale factors in manifests/artifacts
-  - optional zoom/change-point handling when focal drift is persistent:
-    - $\ell_t = \log(\max(f_{\mathrm{pred},t}, \varepsilon))$
-    - detect persistent deviations from local median baseline $\ell_{\mathrm{med,win}}(t)$ above $\tau_{\mathrm{zoom}}$
-    - split clip into focal segments
-    - lock one focal per segment: $f_{\mathrm{seg}}(k) = \exp(\mathrm{median}_{t \in \mathrm{seg}\,k}(\ell_t))$
-    - use $K_{\mathrm{seg}}(k)$ and segment-specific depth scaling
+2) Base artifacts
+- Depth Pro inverse depth: $\rho_{\mathrm{pro},t}$.
+- Confidence predictions: $\hat{c}_{\mathrm{warp}},\hat{c}_{\mathrm{metric}},\hat{c}_{\mathrm{covis,prev}},\hat{c}_{\mathrm{covis,next}},\hat{b}_{\mathrm{covis}},\hat{e}_u,c_{\mathrm{covis,sharp,bi}}$.
+- Geometry masks/maps: $m_{\mathrm{gt}}$, $m_{\mathrm{covis,prev/next}}$, $M_{\mathrm{prev/next}}$.
 
-Step 1: generate base artifacts
-- $\rho_{\mathrm{pro},t}$ (Depth Pro)
-- confidence predictions $\hat{c}_{\mathrm{warp},t}$, $\hat{c}_{\mathrm{metric},t}$, $\hat{c}_{\mathrm{covis,prev},t}$, $\hat{c}_{\mathrm{covis,next},t}$, $\hat{b}_{\mathrm{covis},t}$, $\hat{e}_{u,t}$, $c_{\mathrm{covis,sharp,bi},t}$ (from ConfidenceNet, typically under `pred/`)
-- $m_{\mathrm{gt},t}$ valid GT depth mask (1 where GT depth valid, else 0)
-- $m_{\mathrm{covis,prev},t}, m_{\mathrm{covis,next},t}$
-- $M_{prev,t} = (u_{prev}, v_{prev}, vflag_{prev})$
-- $M_{next,t} = (u_{next}, v_{next}, vflag_{next})$
+3) Derived Refiner channels
+- Build temporal disagreement from aligned poses ($T_{\mathrm{raw}}\rightarrow T_{\mathrm{aligned}}$ via Section 4.1b):
+  - $r_{\mathrm{temporal}}=\min(r_{\mathrm{prev,eff}},r_{\mathrm{next,eff}})$
+  - $r_{\mathrm{temporal,max}}=\max(r_{\mathrm{prev,eff}},r_{\mathrm{next,eff}})$
+  - $\mathrm{valid}_{\mathrm{prev/next}}$ as explicit direction-validity channels
+- Build auxiliary channels: $f_{\mathrm{flicker}}$, $c_{\mathrm{final}}$, $m_{\mathrm{dyn}}$.
 
-Step 2: build derived SSM inputs
-- Directional temporal disagreement set:
-  - always compute both temporal directions when available ($\mathrm{prev}\to t$ and $\mathrm{next}\to t$)
-  - always use aligned poses $T_{\mathrm{aligned},t-1\to t}$ and $T_{\mathrm{aligned},t+1\to t}$ (Section 4.1b)
-  - training/eval teacher branch: poses+intrinsics $\to T_{\mathrm{raw}} \to$ align $\to T_{\mathrm{aligned}}$
-  - inference fallback branch: MambaPose $\to T_{\mathrm{raw}} \to$ align $\to T_{\mathrm{aligned}}$
-  - combine rule:
-    - $\mathrm{r\_prev\_eff} = \operatorname{where}(\mathrm{valid\_prev}=1,\ \mathrm{r\_prev\_raw},\ +\infty)$
-    - $\mathrm{r\_next\_eff} = \operatorname{where}(\mathrm{valid\_next}=1,\ \mathrm{r\_next\_raw},\ +\infty)$
-    - $\mathrm{r\_temporal} = \min(\mathrm{r\_prev\_eff},\ \mathrm{r\_next\_eff})$ (occlusion-robust)
-    - $\mathrm{r\_temporal\_max} = \max(\mathrm{r\_prev\_eff},\ \mathrm{r\_next\_eff})$ (dynamic-sensitive)
-    - $\mathrm{valid\_temporal} = \mathbf{1}[\mathrm{r\_temporal}<+\infty]$
-    - numeric fills for Refiner input:
-      - $\mathrm{r\_temporal} = \operatorname{where}(\mathrm{valid\_temporal}=1,\ \mathrm{r\_temporal},\ 0)$
-      - $\mathrm{r\_temporal\_max} = \operatorname{where}(\mathrm{valid\_temporal}=1,\ \mathrm{r\_temporal\_max},\ 0)$
-  - boundary behavior: if only one side is valid, min/max channels reduce to the valid side
-  - keep disagreement magnitudes raw (do not multiply by pose-reliability scalars)
-  - $r_{\mathrm{prev}}$ and $r_{\mathrm{next}}$ are intermediate signals; keep only for debugging/diagnostics
-- Additional derived channels:
-  - optional $q_{\mathrm{pose},t}$ (in-the-wild only); prefer using it for derived heuristics (for example $m_{\mathrm{dyn}}$ or alignment masks), not as a direct SSM input channel
-  - $f_{\mathrm{flicker},t}$ from symmetric temporal Depth Pro diffs (prev+next, validity-aware) gated by $c_{\mathrm{covis,sharp,bi}}$
-  - $c_{\mathrm{final},t}$ from logit-space fusion of $\hat{c}_{\mathrm{warp}}$, $c_{\mathrm{covis,sharp,bi}}$, and $\hat{e}_u$
-  - $m_{\mathrm{dyn},t}$ from dynamic-sensitive disagreement ($r_{\mathrm{temporal,max}}$ + both-direction evidence) and confidence cues
+4) Multi-view anchor target
+- Build $\rho_{\mathrm{target,mv}}$ from warped neighbors (median or weighted median).
 
-Step 3: build motion-compensated anchor target $\rho_{\mathrm{target,mv}}$
-- Minimal temporal support uses $t-1$, $t$, $t+1$ (or extend to $[t-k, \ldots, t+k]$)
-- For each neighbor $s \ne t$:
-  - warp neighbor depth into frame $t$ via forward splat + z-buffer:
-    - $D_{s\to t}(x), \mathrm{valid}_{s\to t}(x) = \mathrm{warp\_depth\_to\_target}(D_{\mathrm{pro}}(s), T_{s\to t}, K)$
-  - convert to frame-$t$ inverse depth:
-    - $\rho_{s\to t}(x) = \frac{1}{D_{s\to t}(x) + \varepsilon}$
-- Define anchor:
-  - $\rho_{\mathrm{target,mv}}(x,t) = \mathrm{median}\left(\{\rho_{\mathrm{pro}}(x,t)\}\cup\{\rho_{s\to t}(x)\ |\ \mathrm{valid}_{s\to t}(x)=1\}\right)$
-- Optional weighted variant:
-  - $w_{s\to t}(x) = \hat{c}_{\mathrm{warp},s\to t}(x)\cdot c_{\mathrm{covis\_sharp,bi},s\to t}(x)\cdot \exp(-\hat{e}_{u,s\to t}(x))$
-  - use weighted median with these weights
+5) Training/inference warp contract
+- Forward-splat warps are precompute-only.
+- Training losses use:
+  - GT map sampling for $L_{\mathrm{flicker,mc}}$ and $L_{\mathrm{edge,static}}$
+  - differentiable pull warp ($\operatorname{warp\_invdepth\_pull\_train}$) for $L_{\mathrm{temp}}$
 
-Step 4: enforce training/inference contracts
-- Forward-splat warps above are offline precompute only.
-- Training losses must not use z-buffer splats:
-  - $L_{\mathrm{flicker,mc}}$ and $L_{\mathrm{edge,static}}$: use GT correspondence-map sampling ($M_{\mathrm{prev}}/M_{\mathrm{next}}$ + $v_{\mathrm{flag}}$)
-  - $L_{\mathrm{temp}}$: use differentiable pull warp ($\operatorname{warp\_invdepth\_pull\_train}$)
+#### Inference loop-break (no external poses)
+Decision:
+- Resolve Pose $\leftrightarrow$ Confidence dependency with a fixed ordering.
+Why:
+- Prevents circular failure when both modules depend on each other.
+Tradeoff:
+- Adds one bootstrap pass.
 
-#### Scripts and execution order
-Scripts:
-- `scripts/confidence/precompute_dataset_depthpro.py` (Depth Pro)
-- `scripts/confidence/precompute_dataset_geometry.py` (`M_prev` + `M_next` + `m_covis`)
-- `scripts/confidence/precompute_dataset_confidence_labels.py` (confidence training labels under `labels/`)
-- `scripts/confidence/precompute_confidence_predictions_splits.py` (ConfidenceNet predictions for SSM under `pred/`)
-- `scripts/refiner_ssm/precompute_ssm_corpus.py` (required SSM-derived inputs like `f_flicker`/`r_warp` and motion-compensated $\rho_{\mathrm{target,mv}}$)
+1) Bootstrap MambaPose $\rightarrow T_{\mathrm{raw}}$
+2) Run scale alignment (Section 4.1b) $\rightarrow T_{\mathrm{aligned}}$
+3) Build MC/disagreement from aligned poses, then run ConfidenceNet
+4) Optional one-pass rerun with confidence-informed masks
 
-Recommended precompute order (must match manifest contracts):
+#### Scripts and order
+- `scripts/confidence/precompute_dataset_depthpro.py`
+- `scripts/confidence/precompute_dataset_geometry.py`
+- `scripts/confidence/precompute_dataset_confidence_labels.py`
+- `scripts/confidence/precompute_confidence_predictions_splits.py`
+- `scripts/refiner_ssm/precompute_ssm_corpus.py`
+
+Recommended order:
 1) `scripts/confidence/build_confidence_manifest.py`
 2) `scripts/confidence/precompute_confidence_predictions_splits.py`
 3) `scripts/refiner_ssm/build_joint_ssm_manifest.py`
 4) `scripts/refiner_ssm/precompute_ssm_corpus.py`
-
-Mode note:
-- this pipeline assumes offline precomputed confidence predictions (ConfidenceNet uses $t-1$/$t$/$t+1$ context)
-- SSM refinement runs in offline bidirectional windows with overlap and center-weighted blending
-- calibration is offline-only: SSM does not apply runtime confidence/$\hat{e}_u$ calibration and consumes `confidence/pred/` artifacts as-is
-
-### 2.2 Inference loop-break contract (required when external poses are unavailable)
-Break the Pose $\leftrightarrow$ Confidence dependency explicitly:
-1) Pose bootstrap:
-   - run MambaPose first with confidence-free heuristic masks (for example $m_{\mathrm{parallax}}$ plus a lightweight blind dynamic heuristic).
-   - emit $T_{\mathrm{raw}}$ from this bootstrap pass.
-2) Scale alignment:
-   - run Section 4.1b alignment immediately on $T_{\mathrm{raw}}$ to obtain $T_{\mathrm{aligned}}$.
-   - do this before building any MC residuals for ConfidenceNet/SSM.
-3) Confidence:
-   - build MC features and temporal disagreement channels from $T_{\mathrm{aligned}}$, then run ConfidenceNet.
-4) Optional one-pass refinement:
-   - rebuild static masks from predicted confidence and rerun pose + alignment once.
-   - keep this optional; baseline inference must succeed without it.
 
 ---
 
@@ -288,31 +213,14 @@ High-level:
 
 ### 4.1 Low-res input pack (optimized 11ch) & Stride Strategy
 
-Interface goal: avoid feeding correlated transforms of the same underlying signal into the temporal core.
-- Keep the measured temporal disagreement ($r_{\mathrm{temporal}}$, $r_{\mathrm{temporal,max}}$) as the geometry signal.
-- Keep one predicted reliability signal for the SSM ($\hat{e}_{u,\mathrm{norm}}$), not both $\hat{e}_u$ and its squashed derivative ($\hat{c}_{\mathrm{warp}}$).
-- Keep the fused, boundary-aware covis gate ($c_{\mathrm{covis,sharp,bi}}$) plus directional validity ($\mathrm{valid}_{\mathrm{prev}}/\mathrm{valid}_{\mathrm{next}}$); do not feed the redundant raw covis heads.
+Decision:
+- Use one active temporal-core interface: an 11-channel low-res pack.
+Why:
+- Removes correlated signals and keeps geometry cues explicit.
+Tradeoff:
+- Requires derived-channel precompute but gives cleaner optimization.
 
-Practical diagnosis (what to prune):
-- Error trinity redundancy: $\hat{e}_u$ (predicted error) vs $\hat{c}_{\mathrm{warp}}$ (confidence derived from that error) vs $r_{\mathrm{temporal}}$ (measured runtime disagreement). The SSM only needs $r_{\mathrm{temporal}}$ and one predicted reliability channel ($\hat{e}_{u,\mathrm{norm}}$).
-- Covisibility explosion: multiple raw covis heads are useful as ConfidenceNet training regularizers, but the Refiner cares primarily about $c_{\mathrm{covis,sharp,bi}}$ and directional validity flags.
-
-Keep vs Cut (Refiner SSM interface):
-- Must keep (inputs to the temporal core): $\rho_{\mathrm{in,low}}$, $\hat{e}_{u,\mathrm{norm}}$, $c_{\mathrm{covis,sharp,bi,low}}$, $r_{\mathrm{temporal,low}}$ (min), $r_{\mathrm{temporal,max,low}}$ (max), $\mathrm{valid}_{\mathrm{prev,low}}$, $\mathrm{valid}_{\mathrm{next,low}}$, $m_{\mathrm{dyn,low}}$, $Y_{\mathrm{low}}$, $gY_{\mathrm{low}}$, $f_{\mathrm{flicker,low}}$.
-- Must keep (required elsewhere, but not concatenated into $X_{\mathrm{low},t}$): $\hat{c}_{\mathrm{metric}}$ (anchor loss), $\hat{b}_{\mathrm{covis,full}}$ (convex upsampling guidance).
-- Cut / consolidate from X_low_t:
-  - drop $\hat{c}_{\mathrm{warp,low}}$ (keep $\hat{e}_{u,\mathrm{norm}}$; the model can learn any squashing internally if needed).
-  - drop $r_{\mathrm{prev,low}}$ / $r_{\mathrm{next,low}}$ (they are intermediates; $r_{\mathrm{temporal},\{\min,\max\}} + \mathrm{valid}_{\{\mathrm{prev,next}\}}$ carry the needed information).
-  - drop $q_{\mathrm{pose}}$ by default (retain only for in-the-wild video if you have evidence it improves robustness; prefer using it upstream to shape heuristics/masks rather than as a direct channel).
-  - keep raw covis heads ($\hat{c}_{\mathrm{covis,prev/next}}$, unsharpened variants) as ConfidenceNet training regularizers/diagnostics, but do not feed them into the Refiner SSM.
-
-Stride Strategy:
-- Default: Stride 4 (input 640x640 → feature map 160x160).
-- Rationale: stride 4 preserves thin structures and improves edge alignment.
-- Fallback: if memory/throughput is constrained, increase stride to 8 (feature map 80x80) and re-check thin-structure recall.
-  - If OOM at stride 4, prefer AMP for stored state or gradient checkpointing on the Mamba block before reducing stride.
-
-SSM Input Features (11ch):
+Active SSM input pack (11ch):
 $$
 X_{\mathrm{low},t} = \operatorname{concat}\!\left[
 \rho_{\mathrm{in,low},t},
@@ -329,47 +237,25 @@ f_{\mathrm{flicker,low},t}
 \right] \in \mathbb{R}^{B\times 11\times H_{\mathrm{low}}\times W_{\mathrm{low}}}
 $$
 
-Required Auxiliary Signals (not concatenated into X_low_t):
-- $\hat{c}_{\mathrm{metric}}$: used by $L_{\mathrm{anchor,frame}}$ (do-no-harm metric anchor).
-- $\hat{b}_{\mathrm{covis,full}}$: used by the convex upsampler mask head as full-res edge guidance (thin-structure preservation).
-- $\hat{c}_{\mathrm{warp}} / \hat{c}_{\mathrm{covis,prev}} / \hat{c}_{\mathrm{covis,next}}$: kept as ConfidenceNet outputs for losses/diagnostics/regularization, but omitted from the Refiner SSM input pack.
+Stride decision:
+- Default: stride 4 (`640x640 -> 160x160`).
+- Why: better thin-structure retention.
+- Tradeoff: higher memory than stride 8 fallback.
 
-Definitions:
+Auxiliary (not concatenated into $X_{\mathrm{low},t}$):
+- $\hat{c}_{\mathrm{metric}}$ for anchor losses.
+- $\hat{b}_{\mathrm{covis,full}}$ for convex-upsample guidance.
+
+Definitions (active path):
 - $\rho_{\mathrm{in,low},t}$: normalized model input derived from $\rho_{\mathrm{pro,low},t}$ (feature scaling only)
   - $\rho_{\mathrm{in,low},t} = (\log(\rho_{\mathrm{pro,low},t} + \varepsilon) - \mu_{\mathrm{train}})/\sigma_{\mathrm{train}}$
-  - $\mu_{\mathrm{train}}, \sigma_{\mathrm{train}}$ are dataset statistics computed on training split only (store in manifest/config for deterministic reuse).
-  - Apply in FeatureBuilder/Dataset at runtime; keep stored $\rho_{\mathrm{pro}}$ artifacts in metric units.
-  - Keep all losses/warps/drift statistics in raw metric $\rho$-space (do not use $\rho_{\mathrm{in}}$ in supervision).
+  - keep losses/warps/drift in raw metric $\rho$-space.
 - $\hat{e}_{u,\mathrm{norm,low},t}$: normalized/clamped expected reprojection error in $[0,1]$
-  - compute from $\hat{e}_{u,\mathrm{low},t}$ with a fixed, functionally relevant max (e.g., 10 px) before scaling so outliers do not skew inputs.
-  - interpretation: safety / expected warp unreliability; large values bias the SSM toward conservative updates even if covisible.
-- directional disagreement channels ($r_{\mathrm{temporal,low},t}$, $r_{\mathrm{temporal,max,low},t}$, $\mathrm{valid}_{\mathrm{prev,low},t}$, $\mathrm{valid}_{\mathrm{next,low},t}$):
-  - define pose sources $T_{\mathrm{raw},t-1\to t}$ and $T_{\mathrm{raw},t+1\to t}$:
-    - training/eval teacher branch: external poses from poses+intrinsics
-    - inference fallback branch: predicted poses from MambaPose
-  - run Scale Alignment Logic (Section 4.1b) to produce $T_{\mathrm{aligned},t-1\to t}$ and $T_{\mathrm{aligned},t+1\to t}$
-  - compute SSM disagreement from aligned bidirectional warps:
-    - $\mathrm{rho\_prev\_to\_t\_low},\ \mathrm{valid\_prev\_to\_t\_low} = \mathrm{warp\_invdepth\_to\_target}(\rho_{pro,low,t-1}, T_{aligned,t-1\to t}, K_{low})$
-    - $\mathrm{rho\_next\_to\_t\_low},\ \mathrm{valid\_next\_to\_t\_low} = \mathrm{warp\_invdepth\_to\_target}(\rho_{pro,low,t+1}, T_{aligned,t+1\to t}, K_{low})$
-    - $\mathrm{r\_prev\_raw\_low} = |\rho_{pro,low,t} - \mathrm{rho\_prev\_to\_t\_low}|$
-    - $\mathrm{r\_next\_raw\_low} = |\rho_{pro,low,t} - \mathrm{rho\_next\_to\_t\_low}|$
-    - $\mathrm{r\_prev\_eff\_low} = \operatorname{where}(\mathrm{valid\_prev\_to\_t\_low}=1,\ \mathrm{r\_prev\_raw\_low},\ +\infty)$
-    - $\mathrm{r\_next\_eff\_low} = \operatorname{where}(\mathrm{valid\_next\_to\_t\_low}=1,\ \mathrm{r\_next\_raw\_low},\ +\infty)$
-    - $\mathrm{r\_temporal\_low\_t} = \min(\mathrm{r\_prev\_eff\_low},\ \mathrm{r\_next\_eff\_low})$  (occlusion-robust)
-    - $\mathrm{r\_temporal\_max\_low\_t} = \max(\mathrm{r\_prev\_eff\_low},\ \mathrm{r\_next\_eff\_low})$  (dynamic-sensitive)
-    - numeric fills for Refiner SSM input:
-      - $\mathrm{r\_temporal\_low\_t} = \operatorname{where}(\operatorname{isfinite}(\mathrm{r\_temporal\_low\_t}),\ \mathrm{r\_temporal\_low\_t},\ 0)$
-      - $\mathrm{r\_temporal\_max\_low\_t} = \operatorname{where}(\operatorname{isfinite}(\mathrm{r\_temporal\_max\_low\_t}),\ \mathrm{r\_temporal\_max\_low\_t},\ 0)$
-    - $\mathrm{valid\_prev\_low\_t} = \mathrm{valid\_prev\_to\_t\_low}$
-    - $\mathrm{valid\_next\_low\_t} = \mathrm{valid\_next\_to\_t\_low}$
-  - boundary behavior: if only one side is valid, min/max channels reduce to that side
-  - keep reliability separate: do not multiply disagreement channels by pose-reliability scalars (if $q_{\mathrm{pose}}$ exists, use it upstream to shape masks/heuristics, not to distort the raw disagreement channel).
-  - keep any unaligned $r_{\mathrm{warp}}/\hat{r}_{\mathrm{warp}}$ artifacts only for diagnostics or teacher-only comparisons; they are not consumed by the Refiner SSM.
-- $m_{\mathrm{dyn,low},t}$: low-res dynamic-object probability map from precompute (stop-grad in losses); prefer $r_{\mathrm{temporal,max}}$ or both-direction-large logic
-- use both $r_{\mathrm{temporal,low},t}$ (warp-safety) and $r_{\mathrm{temporal,max,low},t}$ (dynamic sensitivity) for weighting/gating
-- $f_{\mathrm{flicker,low},t}$: normalize/clamp to $[0,1]$ (flicker likelihood)
-- $r_{\mathrm{temporal,low},t}$: low-res occlusion-robust disagreement magnitude
-- $r_{\mathrm{temporal,max,low},t}$: low-res dynamic-sensitive disagreement magnitude
+  - cap before scaling (for example 10 px) to limit outlier skew.
+- disagreement channels are computed from aligned bidirectional warps (Section 4.1b) and kept as raw magnitudes plus explicit validity maps.
+- $m_{\mathrm{dyn,low},t}$ and $f_{\mathrm{flicker,low},t}$ are normalized to $[0,1]$.
+
+Legacy non-default interface variants were intentionally removed from the main flow; see Section 12 (Appendix) if needed.
 
 ### 4.1b Scale Alignment Logic (fixes pose-depth scale disconnect)
 Goal: prevent low-frequency scale breathing caused by translation-scale mismatch between Depth Pro depth and pose translation.
@@ -955,201 +841,80 @@ Process long videos with overlapping windows (not strict causal streaming):
 
 ## 8. Training plan (staged)
 
-Curriculum Schedule (Hard-Coded Safety):
-- Warmup / Phase 0 (epoch index 0-4; checkpoints 1-5): $L_{\mathrm{identity}} +$ strong $L_{\mathrm{anchor,frame}}$ only ($\lambda_{\mathrm{gt}}=0$, $\lambda_{\mathrm{mv}}=0$).
-  Goal: force identity mapping first and prevent early over-correction artifacts.
-- Stability / Phase 1 (epoch index 5-9; checkpoints 6-10): ramp in $L_{\mathrm{gt}}$/$L_{\mathrm{anchor,mv}}$ and add $L_{\mathrm{flicker,mc}} + L_{\mathrm{temp}}$.
-  Goal: learn hidden-state temporal smoothing with motion-compensated consistency while introducing GT pressure gradually.
-- Refinement (epoch index 10+): add $L_{\mathrm{smooth}} + L_{\mathrm{drift}} + L_{\mathrm{edge,static}} + L_{\mathrm{dyn,spatial}}$.
-  Goal: polish residual noise, control long-run breathing/drift, and handle dynamic regions.
+Decision:
+- Use a 3-phase curriculum with fixed phase boundaries.
+Why:
+- Easier debugging and safer optimization than continuously changing loss schedules.
+Tradeoff:
+- Less flexible than fully dynamic schedulers.
 
-Debug checkpoints:
-- Check checkpoint 5: output should still resemble Depth Pro with low distortion.
-- Check checkpoint 10: temporal jitter/flicker should be visibly reduced.
-- Check final checkpoint: edges should remain sharp without reintroducing temporal boil.
+Canonical data/precompute dependency:
+- Always use the Section 2 pipeline artifacts for every stage (no alternate runtime-only path).
 
-Why this phased switch is preferred over generic warmup schedulers:
-- Standard linear warmup utilities typically target learning rate, not multi-term loss weighting.
-- Explicit phase boundaries are easier to debug than continuous lambda ramps because each phase has a clear objective and expected visual behavior.
+Phase plan:
+1) Phase 0 (identity warmup, epochs 0-4)
+- Optimize: $L_{\mathrm{identity}} +$ strong $L_{\mathrm{anchor,frame}}$
+- Set: $\lambda_{\mathrm{gt}}=0$, $\lambda_{\mathrm{mv}}=0$
 
-Stage 1: Supervised bidirectional window training (TBPTT)
-Intent: teach high-fidelity offline restoration using overlap-aware bidirectional temporal context.
-Dataset assumption: TartanAir v2 only, with valid intrinsics + poses for every sequence (no proxy fallback in training).
+2) Phase 1 (stability ramp, epochs 5-9)
+- Ramp in: $L_{\mathrm{gt}}$, $L_{\mathrm{anchor,mv}}$
+- Enable: $L_{\mathrm{flicker,mc}} + L_{\mathrm{temp}}$
 
-The TBPTT Loop:
-- Data Loading: load a long trajectory (e.g., 200 frames).
-- Initialization:
-  - no cross-window carry in overlap mode ($S_{\mathrm{fwd}}=0$, $S_{\mathrm{bwd}}=0$ for every window)
-- Chunking: iterate with overlap (for example $T = 96$, $overlap = 24$).
-- Forward Pass:
-  - $output = model(window_input, state_fwd=zeros, state_bwd=zeros)$
-  - compute main loss on center-valid region; treat overlap boundary frames as warm-up
-- Backward Pass:
-  - loss.backward()
-  - optimizer.step()
-  - optimizer.zero_grad()
+3) Phase 2 (long-run refinement, epochs 10+)
+- Enable: $L_{\mathrm{smooth}} + L_{\mathrm{drift}} + L_{\mathrm{edge,static}} + L_{\mathrm{dyn,spatial}}$
+- Optional stage-2b adaptation: mixed teacher/fallback disagreement branch with frozen pose model
 
-Rationale:
-- overlap + carry over overlapping ranges double-counts context and can create seam/state artifacts.
-- independent overlap windows preserve a clean, deterministic semantics for blending.
+Training loop contract:
+- Overlap windows with independent per-window state in both directions.
+- Compute/report losses on center-valid frames only.
 
-Hyperparameters:
-- Keyframe Anchoring: $K = 120$ frames.
-- Window-state dropout (optional): randomly perturb/reset per-window init state (p ~ 0.1) to force robust recovery.
-- Gradient Clipping: clip gradients on SSM parameters (tighter than convs) to prevent exploding states.
-
-Stage 2: long-sequence stability + in-the-wild adaptation
-Intent: learn long-run stability and then harden the model to realistic pose-estimation error.
-Dataset: TartanAir v2 long sequences with GT depth, intrinsics, and poses.
-
-Stage 2a (geometry-teacher long clips):
-- use much longer sequences (hundreds–thousands of frames)
-- true $r_{\mathrm{warp}}$ is computed from poses + intrinsics (teacher source)
-- increase $\lambda_{\mathrm{flicker}}/\lambda_{\mathrm{edge,static}}/\lambda_{\mathrm{drift}}$ relative to $\lambda_{\mathrm{gt}}$
-- keep motion-compensated $L_{\mathrm{temp}} + L_{\mathrm{flicker,mc}}$ enabled with bidirectional $m_{\mathrm{covis}}$ weighting
-
-Stage 2b (predicted-pose adaptation, frozen MambaPose):
-- freeze MambaPose from ConfidenceNet Phase 6c
-- replace temporal disagreement source with $\hat{r}_{\mathrm{warp,prev}}/\hat{r}_{\mathrm{warp,next}}$ derived from predicted poses
-- feed aligned predicted poses into the Geometry Correction Gate (Section 4.6)
-- optionally mix teacher/fallback branches per batch to avoid overfitting to either perfect or noisy geometry
-
-Precompute per frame:
-- Depth Pro $\rho_{\mathrm{pro}}$
-- confidence predictions $\hat{c}_{\mathrm{warp}}$, $\hat{c}_{\mathrm{metric}}$, $\hat{c}_{\mathrm{covis,prev}}$, $\hat{c}_{\mathrm{covis,next}}$, $\hat{b}_{\mathrm{covis}}$, $\hat{e}_u$, $c_{\mathrm{covis,sharp,bi}}$ (via ConfidenceNet)
-- pose predictions $\hat{T}$ (MambaPose, both directions when available)
-- SSM-derived inputs:
-  - directional disagreement channels ($r_{\mathrm{prev}}$, $r_{\mathrm{next}}$, $r_{\mathrm{temporal}}$, $r_{\mathrm{temporal,max}}$, $\mathrm{valid}_{\mathrm{prev}}$, $\mathrm{valid}_{\mathrm{next}}$)
-  - $f_{\mathrm{flicker}}$ (symmetric prev/next construction)
-  - $c_{\mathrm{final}}$ (logit-fusion confidence)
-  - $m_{\mathrm{dyn}}$ (dynamic-sensitive from max/both-direction evidence + confidence outputs)
-- motion-compensated multi-view anchor target $\rho_{\mathrm{target,mv}}$
-- temporal disagreement input: true $r_{\mathrm{warp}}$ (teacher) and/or $\hat{r}_{\mathrm{warp}}$ (predicted pose branch)
-- $m_{\mathrm{covis,prev}}/m_{\mathrm{covis,next}}$ masks, $M_{\mathrm{prev}}/M_{\mathrm{next}}$ maps, and any warp inputs needed for $r_{\mathrm{warp}}/\hat{r}_{\mathrm{warp}}/L_{\mathrm{temp}}/L_{\mathrm{flicker,mc}}$
-
-$L_{\mathrm{temp}} + L_{\mathrm{flicker,mc}}$ enforce motion-compensated temporal consistency; $L_{\mathrm{dyn,spatial}}$ covers dynamic regions where warp consistency is weak.
-$f_{\mathrm{flicker}}$ is a derived soft cue (not a ConfidenceNet head output) and is always combined with soft anchoring and temporal geometry terms.
-
-Stage 3: qualitative evaluation (no training)
-Intent: visually verify stability/generalization on held-out simulated sequences.
-
-Stage 2 losses (poses available):
-- $L_{\mathrm{gt}} = \operatorname{mean}(m_{\mathrm{gt}} \cdot |\rho_{\mathrm{final}} - \rho_{\mathrm{gt}}|)$
-- $L_{\mathrm{flicker,mc}}$ as in Stage 1
-- $L_{\mathrm{temp}}$ (motion-compensated) as in Stage 1
-- $L_{\mathrm{anchor,frame}} = \operatorname{mean}(m_{\mathrm{gt}} \cdot \operatorname{stopgrad}(\hat{c}_{\mathrm{metric}}) \cdot |\rho_{\mathrm{final}} - \rho_{\mathrm{pro}}|)$
-- $L_{\mathrm{anchor,mv}} = \operatorname{mean}(m_{\mathrm{gt}} \cdot \operatorname{stopgrad}(\hat{c}_{\mathrm{warp}} \cdot c_{\mathrm{covis,bi}}) \cdot |\rho_{\mathrm{final}} - \rho_{\mathrm{target,mv}}|)$
-- $L_{\mathrm{anchor,total}} = L_{\mathrm{anchor,frame}} + \lambda_{\mathrm{mv}} \cdot L_{\mathrm{anchor,mv}}$
-- $L_{\mathrm{edge,static}}$ (visibility-aware edges) as in Section 6
-- $L_{\mathrm{drift}}$ (trusted residual-bias stability)
-- $L_{\mathrm{dyn,spatial}}$ (dynamic-region spatial fallback) as in Section 5.9
-
-Total Stage 2 loss:
-$$
-L_{\mathrm{stage2}} = \lambda_{\mathrm{gt}}L_{\mathrm{gt}}
-+ \lambda_{\mathrm{flicker}}L_{\mathrm{flicker,mc}}
-+ \lambda_{\mathrm{temp}}L_{\mathrm{temp}}
-+ \lambda_{\mathrm{anchor}}L_{\mathrm{anchor,total}}
-+ \lambda_{\mathrm{edge,static}}L_{\mathrm{edge,static}}
-+ \lambda_{\mathrm{drift}}L_{\mathrm{drift}}
-+ \lambda_{\mathrm{dyn,spatial}}L_{\mathrm{dyn,spatial}}
-$$
-
-Goal:
-- stability over minutes with motion-compensated correction (but lower weight on per-frame $L_{\mathrm{gt}}$)
-- reduce flicker and edge boil in covisible regions
-- limit long-run drift and over-corrections
-- maintain robustness when $r_{\mathrm{temporal}}$ is sourced from predicted poses instead of perfect geometry
+Quality checkpoints:
+- Epoch ~5: near-identity output relative to Depth Pro.
+- Epoch ~10: visible flicker reduction.
+- Final: stable edges without edge boil.
 
 ---
 
 ## 9. Runtime inference (high-fidelity offline restoration)
 
-Per frame:
-- $\mathrm{RGB}_t$
-- Depth Pro output $\rho_{\mathrm{pro},t}$
-- confidence predictions $\hat{c}_{\mathrm{warp},t}$, $\hat{c}_{\mathrm{metric},t}$, $\hat{c}_{\mathrm{covis,prev},t}$, $\hat{c}_{\mathrm{covis,next},t}$, $\hat{b}_{\mathrm{covis},t}$, $\hat{e}_{u,t}$, $c_{\mathrm{covis,sharp,bi},t}$
-- predicted poses from MambaPose when external poses are unavailable
-- derived inputs $f_{\mathrm{flicker},t}$, $c_{\mathrm{final},t}$, $m_{\mathrm{dyn},t}$, and directional temporal channels
-- temporal disagreement inputs ($r_{\mathrm{prev},t}$, $r_{\mathrm{next},t}$, $r_{\mathrm{temporal},t}$, $r_{\mathrm{temporal,max},t}$, $\mathrm{valid}_{\mathrm{prev},t}$, $\mathrm{valid}_{\mathrm{next},t}$):
-  - compute both directions when available ($\mathrm{prev}\to t$ and $\mathrm{next}\to t$), then combine with validity $+\infty$ min
-  - true geometry branch (default): use $r_{\mathrm{warp,prev}}/r_{\mathrm{warp,next}}$ from poses+K
-  - fallback branch: use $\hat{r}_{\mathrm{warp,prev}}/\hat{r}_{\mathrm{warp,next}}$ from predicted poses
-  - boundary fallback: if only one side is available, min/max channels reduce to that side
+Decision:
+- Run offline bidirectional overlap-window inference only.
+Why:
+- Best quality and deterministic seam handling.
+Tradeoff:
+- Extra compute from overlap.
 
-Loop:
-- process with overlapping windows and bidirectional passes (no per-frame Python loops in hot path)
-- fuse overlap outputs with deterministic blending weights
+Runtime inputs:
+- Reuse the same artifact set produced by Section 2.
+- Disagreement branch:
+  - default teacher/geometry source when external poses exist
+  - predicted-pose fallback otherwise
 
-### 9.1 Formal weighted overlap blending (required)
-For window length $W$ and overlap $O$, use stride $S = W - O$.
+Runtime loop:
+1) Process windows of length $W$ with overlap $O$ (stride $S=W-O$)
+2) Reset forward/backward states at each window boundary
+3) Predict per-window depth
+4) Blend overlapping outputs with deterministic weights
 
-Example schedules:
-- aggressive seam suppression: $[0{:}100], [50{:}150], [100{:}200], \ldots$ ($O = 50$)
-- production default: $W = 100$, $O = 20-30$ for lower overhead and still smooth seams
+Blending contract:
+- $D_{\mathrm{acc}}[t] \mathrel{+}= w_k[t]\cdot D_k[t]$
+- $W_{\mathrm{acc}}[t] \mathrel{+}= w_k[t]$
+- $D_{\mathrm{out}}[t] = D_{\mathrm{acc}}[t]/(W_{\mathrm{acc}}[t]+\varepsilon)$
 
-Per-window weighted accumulation:
-1) Predict depth for each window $k$: $D_k[t]$
-2) Compute deterministic blending weight $w_k[t]$:
-   - linear ramp at window boundaries (or raised-cosine)
-   - center frames have near-1 weight, overlap edges taper to 0
-3) Accumulate:
-   - $D_{\mathrm{acc}}[t] \mathrel{+}= w_k[t] \cdot D_k[t]$
-   - $W_{\mathrm{acc}}[t] \mathrel{+}= w_k[t]$
-4) Normalize:
-   - $D_{\mathrm{out}}[t] = D_{\mathrm{acc}}[t] / (W_{\mathrm{acc}}[t] + \varepsilon)$
-
-Recommended default linear ramp:
-- for global frame index $t$ in window $[s_k, s_k + W)$:
-  - $\mathrm{left} = \operatorname{clamp}((t - s_k) / \max(O, 1), 0, 1)$
-  - $\mathrm{right} = \operatorname{clamp}((s_k + W - 1 - t) / \max(O, 1), 0, 1)$
-  - $w_k[t] = \min(\mathrm{left}, \mathrm{right})$ in overlap zones; $1$ in the center-valid interior
-
-Compute tradeoff:
-- overlap introduces extra windows; with $O/W \approx 0.2\text{-}0.3$, overhead is typically about 20-40%
-- larger overlaps (for example 50%) further suppress seams but increase compute materially.
-
-State hygiene:
-- overlap mode default:
-  - reset forward state at every window start
-  - reset backward state at every window end
-  - no state transfer between overlapping windows
-
-Hard reset policy (enabled only when needed):
-- always reset at trajectory boundaries (true discontinuities), not at storage/file shard boundaries of the same video
-- allow optional scene-cut/discontinuity resets (mostly relevant for non-overlap or non-default modes)
-  - optional runtime scene-cut detectors:
-    - $\mathrm{scene\_cut\_rho\_threshold}$: reset when mean $|\Delta \rho_{\mathrm{pro}}|$ between consecutive frames exceeds threshold
-    - $\mathrm{scene\_cut\_luma\_threshold}$: reset when mean $|\Delta Y|$ exceeds threshold
+Recommended defaults:
+- overlap ratio $O/W \approx 0.2\text{-}0.3$
+- center-valid evaluation/export policy
+- optional scene-cut resets only for discontinuities
 
 ---
 
 ## 10. VideoMamba state plumbing plan (implementation)
 
-Goal:
-- enforce overlap-window semantics with independent per-window state (no cross-window carry)
-- keep bidirectional inference deterministic and seam-free through center-valid blending
+Implementation detail moved to:
+- `docs/internal/refiner_ssm_state_plumbing.md`
 
-Steps:
-0) Class hierarchy (wrapper strategy):
-   - do not modify the internal VideoMamba CUDA/SSM implementation
-   - create a `BiVideoMambaBlock` wrapper with two `VideoMamba` instances (`mamba_fwd`, `mamba_bwd`)
-1) for each overlap window, initialize explicit zero (or learned-query) states for both directions
-2) ensure state shape matches token batching:
-   - if using (B*N_patches, T, C) tokens, state is per token stream
-3) backward branch:
-   - reverse tokens over time
-   - run backward model with per-window init
-   - unreverse outputs before fusion
-4) do not persist `state_fwd/state_bwd` across windows in overlap mode
-5) consistency test:
-   - run a sequence in one shot
-   - run same sequence as overlapping windows with blending
-   - compare center-valid frames: outputs match within tolerance
-   - script: `scripts/refiner_ssm/check_ssm_streaming_determinism.py`
-Notes:
-- always initialize states explicitly (zeros default) for reproducible behavior.
-- center-valid agreement, not boundary agreement, is the acceptance criterion for overlap mode.
+Validation script:
+- `scripts/refiner_ssm/check_ssm_streaming_determinism.py`
 
 ---
 
@@ -1177,67 +942,35 @@ Confidence alignment:
 - verify high $\hat{c}_{\mathrm{warp}} / c_{\mathrm{covis,bi}}$ regions get small $|\Delta \rho|$
 - verify high $c_{\mathrm{final}}$ regions stay close to Depth Pro on average, but can move when temporal evidence is strong
 
-## 12. Future extensions (only if needed)
-- Learned boundary fusion weights instead of fixed linear/cosine blending
-- Bidirectional confidence-adaptive fusion (weight forward/backward streams using $c_{\mathrm{final}} + \hat{b}_{\mathrm{covis}}$)
-- Cut/discontinuity detection to trigger automatic state resets
-- Flicker-biased residual boost: $d_{\log \rho,\mathrm{low},t} = d_{\log \rho,\mathrm{low},t}\cdot (1 + \kappa \cdot f_{\mathrm{flicker,low},t})$, $\kappa \sim 0.3\text{-}0.5$
+## 12. Appendix and concise checklist
 
----
+### 12.1 Legacy/non-default interface notes
+- Legacy temporal-core input variants (reduced channel packs) are not part of the default path.
+- Keep them only for ablation/backward-compatibility experiments.
+- Default production path is the 11-channel pack from Section 4.1.
 
-## TODO checklist
+### 12.2 Priority checklist
+1) Data contracts
+- [ ] Produce canonical Section 2 artifacts (`rho_pro`, confidence maps, `M_prev/M_next`, covis masks, `rho_target_mv`).
+- [ ] Verify shape/schema compatibility before training.
 
-Data
-- [ ] Precompute Depth Pro outputs ($\rho_{\mathrm{pro}}$)
-- [ ] Precompute motion-compensated anchor target $\rho_{\mathrm{target,mv}}$ (warped multi-view median)
-- [ ] Precompute confidence predictions ($\hat{c}_{\mathrm{warp}}$, $\hat{c}_{\mathrm{metric}}$, $\hat{c}_{\mathrm{covis,prev}}$, $\hat{c}_{\mathrm{covis,next}}$, $\hat{b}_{\mathrm{covis}}$, $\hat{e}_u$, $c_{\mathrm{covis,sharp,bi}}$)
-- [ ] Compute SSM-derived inputs ($r_{\mathrm{temporal}}$, $r_{\mathrm{temporal,max}}$, $\mathrm{valid}_{\mathrm{prev}}$, $\mathrm{valid}_{\mathrm{next}}$, $f_{\mathrm{flicker}}$, $c_{\mathrm{final}}$, $m_{\mathrm{dyn}}$) from Depth Pro + confidence outputs (keep $r_{\mathrm{prev}}/r_{\mathrm{next}}$ only for debugging)
-- [ ] Produce directional temporal disagreement inputs ($r_{\mathrm{prev}}/r_{\mathrm{next}}/r_{\mathrm{temporal}}/r_{\mathrm{temporal,max}}$):
-  - [ ] true $r_{\mathrm{warp}}$ branch (geometry; required for training/eval)
-  - [ ] MambaPose + $\hat{r}_{\mathrm{warp}}$ branch (inference fallback from predicted $\hat{T}$)
-- [ ] Compute $m_{\mathrm{gt}}$ and bidirectional $m_{\mathrm{covis}}$ masks (prev/next)
-- [ ] Precompute $M_{\mathrm{prev}}$ maps ($u_{\mathrm{prev}}, v_{\mathrm{prev}}, v_{\mathrm{flag}}$)
-- [ ] Precompute $M_{\mathrm{next}}$ maps ($u_{\mathrm{next}}, v_{\mathrm{next}}, v_{\mathrm{flag,next}}$)
+2) Model path
+- [ ] Keep only the Section 4.1 active 11-channel temporal-core interface.
+- [ ] Maintain convex upsampling + boundary guidance path.
 
-Model
-- [ ] Feature builder $X_{\mathrm{low},t}$ (11ch pack: $\rho_{\mathrm{in}}$, $\hat{e}_{u,\mathrm{norm}}$, $c_{\mathrm{covis,sharp,bi}}$, $r_{\mathrm{temporal}}$, $r_{\mathrm{temporal,max}}$, $\mathrm{valid}_{\mathrm{prev}}$, $\mathrm{valid}_{\mathrm{next}}$, $m_{\mathrm{dyn}}$, $Y$, $gY$, $f_{\mathrm{flicker}}$)
-- [ ] Add log-inverse $\rho$ input normalization ($\rho_{\mathrm{in}} = (\log(\rho_{\mathrm{pro}}+\varepsilon)-\mu_{\mathrm{train}})/\sigma_{\mathrm{train}}$; keep supervision in raw $\rho$)
-- [ ] Spatial encoder
-- [ ] Patchify + bidirectional VideoMamba core (Bi-Mamba with gated forward/backward fusion)
-- [ ] Residual head with multiplicative d_log_rho parameterization and log-space clamp
-- [ ] Learned convex upsampling (RAFT-style)
-- [x] Geometry correction gate with pose conditioning token (Section 4.6)
+3) Loss path
+- [ ] Enable Stage-based loss schedule from Section 8.
+- [ ] Keep motion-compensated losses (`L_temp`, `L_flicker,mc`) and anchors active.
 
-Losses
-- [ ] $L_{\mathrm{gt}}$ ($\rho$-space)
-- [ ] motion-compensated $L_{\mathrm{flicker,mc}}$ (future-aware: min error from $M_{\mathrm{prev}}$ and $M_{\mathrm{next}}$ warps)
-- [ ] motion-compensated $L_{\mathrm{temp}}$ (GT warp + covisibility)
-- [ ] split anchors: $L_{\mathrm{anchor,frame}}$ (target $\rho_{\mathrm{pro}}$) + $L_{\mathrm{anchor,mv}}$ (target $\rho_{\mathrm{target,mv}}$)
-- [ ] low-frequency drift loss $L_{\mathrm{drift}}$
-- [ ] edge-aware residual smoothness $L_{\mathrm{smooth}}$
-- [ ] dynamic-region fallback smoothness $L_{\mathrm{dyn,spatial}}$
-- [ ] no-new-edges loss $L_{\mathrm{edge,align}}$
-- [ ] stable-edge loss $L_{\mathrm{edge,static}}$ (long-sequence critical)
+4) Runtime path
+- [ ] Use overlap-window bidirectional inference with deterministic blending.
+- [ ] Keep independent per-window state policy (no cross-window carry).
 
-Training
-- [ ] Stage 1 supervised (overlapping bidirectional windows with independent per-window state)
-- [x] Stage 2 long-sequence stability + predicted-pose adaptation (TartanAir v2; mixed teacher/fallback branch with optional frozen pose checkpoint)
-- [ ] Add state dropout during training to harden state recovery
+5) Validation
+- [ ] Run one-shot vs overlap center-valid equivalence check (`check_ssm_streaming_determinism.py`).
+- [ ] Track MAE, temporal stability, drift, and edge boiling (Section 11).
 
-Runtime
-- [ ] overlapping sliding-window inference + weighted overlap blending (offline restoration path)
-- [x] independent per-window state policy in overlap mode (no carry)
-- [ ] optional state-carry mode (non-default; overlap disabled or non-overlapping chunks only)
-
-Evaluation
-- [x] motion-compensated temporal stability metric + baseline comparisons (Depth Pro, EMA)
-- [x] per-frame Depth Pro vs refined quality curves (and EMA)
-- [x] curves plotting + dataset summary (regression tracking)
-- [ ] qualitative stability review on held-out simulated sequences
-- [ ] Resolution & Upsampler Verification: plot $d_{\log \rho,\mathrm{low}}$ alongside $d_{\log \rho,\mathrm{up}}$; $d_{\log \rho,\mathrm{up}}$ should track RGB edges sharply; if blurry, keep stride at 4 and re-check
-
-Engineering
-- [ ] VideoMamba Bi-Mamba state plumbing (window-local state init/reset in overlap mode)
-- [ ] one-shot vs overlapping-window center-region consistency test
-- [ ] train-time pose-noise injection path (SE(3) jitter targeting ~0.5-1.0px reprojection noise)
-- [ ] Cap $\hat{e}_u$ input (e.g., 10 px) before scaling to avoid outlier skew
+6) Optional future experiments (non-default)
+- [ ] Learned boundary fusion weights.
+- [ ] Confidence-adaptive bidirectional merge.
+- [ ] Flicker-biased residual boost.
