@@ -88,6 +88,12 @@ Confidence (from `docs/confidence.md`):
 - masked-reduction contract:
   - any `masked_min`/`masked_max` output using `fill=0` is valid only when consumed with its paired validity mask.
   - do not treat filled zeros as true residual evidence during pooling, normalization, or token mixing.
+  - canonical downsampling for any such channel:
+    $$
+    x_{\mathrm{low}}=\frac{\operatorname{avgpool}(m\cdot x)}{\operatorname{avgpool}(m)+\varepsilon_{\mathrm{red}}},\qquad
+    m_{\mathrm{low}}=\mathbf{1}[\operatorname{maxpool}(m)>0]
+    $$
+    where $m$ is the corresponding validity mask. Naive average pooling of $x$ is forbidden.
 
 Masks:
 - $m_{\mathrm{gt}}(x,t)$: valid GT depth mask (1 if GT depth is valid)
@@ -148,7 +154,13 @@ Resolution contract (mandatory, Option A):
 - Build all warps and disagreement labels at full resolution with full-resolution intrinsics $K$.
 - Derive low-resolution SSM packs from full-resolution artifacts with one canonical downsampler:
   - probabilities/confidences: area/average pooling
-  - residual magnitudes/errors: area/average pooling
+  - residual magnitudes/errors with semantic dense values: area/average pooling
+  - masked-reduction outputs or clipped error channels with `fill=0` sentinel + validity mask: validity-weighted pooling
+    $$
+    x_{\mathrm{low}}=\frac{\operatorname{avgpool}(m\cdot x)}{\operatorname{avgpool}(m)+\varepsilon_{\mathrm{red}}},\qquad
+    m_{\mathrm{low}}=\mathbf{1}[\operatorname{maxpool}(m)>0]
+    $$
+    mandatory for $r_{\mathrm{temporal}}$, $r_{\mathrm{temporal,max}}$, and any thresholded disagreement/error magnitude used to derive $m_{\mathrm{dyn}}$.
   - binary validity masks: max-pooling then cast to $\{0,1\}$
 
 3) Derived Refiner channels

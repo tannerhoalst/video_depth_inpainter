@@ -48,6 +48,12 @@ Output contract (important):
   - `fill=0` is a storage sentinel only, not a semantic "perfect alignment" value.
   - any consumer of $\hat{r}_{\mathrm{temporal}}$ / $\hat{r}_{\mathrm{temporal,max}}$ must also consume the matching validity mask ($\mathrm{valid}_{\mathrm{temporal}}$ or directional masks).
   - forbidden: pooling, normalization, or channel mixing on reduced residuals before validity gating is reapplied.
+  - canonical downsampling for any reduced residual/error channel with `fill=0`:
+    $$
+    x_{\mathrm{low}}=\frac{\operatorname{avgpool}(m\cdot x)}{\operatorname{avgpool}(m)+\varepsilon_{\mathrm{red}}},\qquad
+    m_{\mathrm{low}}=\mathbf{1}[\operatorname{maxpool}(m)>0]
+    $$
+    where $m$ is the corresponding validity mask. Never use naive average pooling on $x$ alone.
 
 Runtime usage:
 - Canonical temporal trust scalar (production contract):
@@ -331,7 +337,13 @@ Resolution and intrinsics contract (mandatory, Option A):
 - Warps for label generation and MC residual generation are computed at full resolution with full-resolution intrinsics $K$.
 - Low-resolution inputs (for example stride-4 SSM packs at $160\times160$) are derived from full-resolution artifacts via one canonical downsampler:
   - probabilities/confidences: area/average pooling
-  - residual magnitudes/errors: area/average pooling
+  - residual magnitudes/errors with semantic dense values: area/average pooling
+  - masked-reduction outputs or clipped error channels paired with validity masks (`fill=0` sentinel present): validity-weighted pooling
+    $$
+    x_{\mathrm{low}}=\frac{\operatorname{avgpool}(m\cdot x)}{\operatorname{avgpool}(m)+\varepsilon_{\mathrm{red}}},\qquad
+    m_{\mathrm{low}}=\mathbf{1}[\operatorname{maxpool}(m)>0]
+    $$
+    apply this to at least $r_{\mathrm{temporal}}$, $r_{\mathrm{temporal,max}}$, and any thresholded error magnitude later used for $m_{\mathrm{dyn}}$.
   - binary validity masks: max-pooling then cast to $\{0,1\}$
 - If a non-default low-resolution warp is ever used for ablation, intrinsics must be scaled consistently:
   - $f_x,f_y,c_x,c_y$ are scaled by the same spatial factor.
@@ -717,6 +729,12 @@ Directional disagreement construction (precompute logic):
    - $\mathrm{valid}_{\mathrm{temporal,low}} = \mathrm{valid}_{\mathrm{prev}} \lor \mathrm{valid}_{\mathrm{next}}$
    - $r_{\mathrm{temporal,low}} = \mathrm{masked\_min}(\{r_{\mathrm{prev,clip}},r_{\mathrm{next,clip}}\},\{\mathrm{valid}_{\mathrm{prev}},\mathrm{valid}_{\mathrm{next}}\},\mathrm{fill}=0)$
    - $r_{\mathrm{temporal,max,low}} = \mathrm{masked\_max}(\{r_{\mathrm{prev,clip}},r_{\mathrm{next,clip}}\},\{\mathrm{valid}_{\mathrm{prev}},\mathrm{valid}_{\mathrm{next}}\},\mathrm{fill}=0)$
+   - downsampling rule (required for these reduced channels): use validity-weighted pooling, not naive averaging:
+     $$
+     r_{\mathrm{low}}=\frac{\operatorname{avgpool}(m\cdot r)}{\operatorname{avgpool}(m)+\varepsilon_{\mathrm{red}}},\qquad
+     m_{\mathrm{low}}=\mathbf{1}[\operatorname{maxpool}(m)>0]
+     $$
+     with $(r,m)\in\{(r_{\mathrm{temporal}},\mathrm{valid}_{\mathrm{temporal}}),(r_{\mathrm{temporal,max}},\mathrm{valid}_{\mathrm{temporal}})\}$.
    - required downstream handling: always concatenate or multiply by validity channels before any pooling/convolution using reduced residuals.
 4) hard defaults for unsupervised/unsupported pixels:
    - if $\mathrm{valid}_{\mathrm{temporal,low}}=0$, force $\hat{p}_{\mathrm{safe}}=0$, $\hat{e}_{u,\mathrm{risk,norm}}=1$, $z_{u,\mathrm{risk}}=z_{u,\mathrm{risk,max}}$, and $\mathrm{support}_{\mathrm{low}}=0$.

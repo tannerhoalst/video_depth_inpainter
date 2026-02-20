@@ -65,6 +65,13 @@ Warp disagreement:
 - masked-reduction consumption contract:
   - `fill=0` is a finite sentinel, not a semantic zero-error observation.
   - any consumer must include validity masks before pooling/mixing reduced residual tensors.
+  - when exporting or consuming downsampled residual maps, use validity-weighted pooling:
+    $$
+    x_{\mathrm{low}}=\frac{\operatorname{avgpool}(m\cdot x)}{\operatorname{avgpool}(m)+\varepsilon_{\mathrm{red}}},\qquad
+    m_{\mathrm{low}}=\mathbf{1}[\operatorname{maxpool}(m)>0]
+    $$
+    where $m$ is the paired validity mask. Never average-pool masked-reduction outputs directly.
+  - mandatory channels: $r_{\mathrm{temporal}}$, $r_{\mathrm{temporal,max}}$, and any clipped disagreement/error map later thresholded for dynamic/static masks.
 
 ---
 
