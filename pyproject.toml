@@ -36,7 +36,8 @@ dependencies = [
     "video-mamba @ git+https://github.com/tannerhoalst/VideoMamba",
 
     # Data
-    "huggingface-hub>=1.4.1"
+    "huggingface-hub>=1.4.1",
+
 ]
 
 [project.optional-dependencies]
@@ -66,7 +67,6 @@ build-backend = "scikit_build_core.build"
 cmake.minimum-version = "3.24"
 cmake.targets = ["forward_warp_cuda"]
 cmake.args = [
-    "-DCMAKE_CUDA_ARCHITECTURES=native",
     "-DCMAKE_BUILD_TYPE=Release",
 ]
 wheel.packages = [

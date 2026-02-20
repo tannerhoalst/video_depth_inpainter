@@ -1,93 +1,89 @@
 # confidence.md — Temporal ConfidenceNet (Metric Uncertainty + Covisibility + Heteroscedastic Reprojection Uncertainty)
 
-A lightweight offline temporal CNN that ingests Depth Pro outputs across 3 frames ($t\!-\!1, t, t\!+\!1$) plus cheap appearance/difference features, and predicts confidence/uncertainty signals used for temporal refinement and warp gating. A geometry-grounded Mamba pose branch predicts relative camera motion when external poses are unavailable.
+A lightweight offline temporal CNN that ingests Depth Pro outputs across 3 frames ($t\!-\!1, t, t\!+\!1$) plus cheap appearance/difference features, and predicts confidence/uncertainty signals used for temporal refinement and warp gating. Relative camera motion is produced by the standalone MambaPose module (`pose_ssm.md`) or external poses; ConfidenceNet consumes those artifacts and does not own pose outputs.
 
 Outputs:
 - $\hat{\mu}_u(x,t)$: predicted mean of $y_u(x,t)=\log(E_u(x,t)+\varepsilon_u)$
-- $\hat{s}_u(x,t)$: predicted log-scale parameter for reprojection uncertainty
-- $\hat{\sigma}_u(x,t) = \operatorname{clamp}\!\big(\operatorname{softplus}(\hat{s}_u(x,t)) + \sigma_{\min},\ \sigma_{\min},\ \sigma_{\max}\big)$
-- $\hat{e}_{u,\mathrm{med}}(x,t) = \exp(\hat{\mu}_u(x,t))$: median reprojection error estimate in pixels
-- $\hat{e}_{u,\mathrm{risk}}^{(q)}(x,t) = \exp\!\big(\hat{\mu}_u(x,t) + t_{\nu}^{-1}(q)\,\hat{\sigma}_u(x,t)\big)$: risk quantile reprojection error in pixels
+- $\hat{v}_u(x,t)$: predicted log-variance parameter for reprojection uncertainty, $v_u=\log(\sigma_u^2)$
+- $\hat{\sigma}_u(x,t)=\exp\!\left(0.5\cdot\operatorname{clamp}\!\big(\hat{v}_u(x,t),\ v_{u,\min},\ v_{u,\max}\big)\right)$
+- $\hat{e}_{u,\mathrm{med}}(x,t) = \max\!\left(\exp(\hat{\mu}_u(x,t))-\varepsilon_u,\ 0\right)$: median reprojection error estimate in pixels
+- $\hat{e}_{u,\mathrm{risk}}^{(q)}(x,t) = \max\!\left(\exp\!\big(\hat{\mu}_u(x,t) + t_{\nu}^{-1}(q)\,\hat{\sigma}_u(x,t)\big)-\varepsilon_u,\ 0\right)$: risk quantile reprojection error in pixels
 - $\hat{p}_{\mathrm{safe}}(x,t;\delta u_{\mathrm{tol}}) = P(E_u < \delta u_{\mathrm{tol}})$: derived warp-safe probability under a runtime tolerance
 - $\hat{\mu}_m(x,t)$: predicted mean of $y_m(x,t)=\log(E_{\mathrm{rel}}(x,t)+\varepsilon_m)$
-- $\hat{s}_m(x,t)$: predicted log-scale parameter for metric-error uncertainty
-- $\hat{\sigma}_m(x,t) = \operatorname{clamp}\!\big(\operatorname{softplus}(\hat{s}_m(x,t)) + \sigma_{m,\min},\ \sigma_{m,\min},\ \sigma_{m,\max}\big)$
-- $\hat{e}_{m,\mathrm{med}}(x,t)=\exp(\hat{\mu}_m(x,t))$: median metric-error estimate
-- $\hat{e}_{m,\mathrm{risk}}^{(q)}(x,t)=\exp\!\big(\hat{\mu}_m(x,t)+t_{\nu}^{-1}(q)\hat{\sigma}_m(x,t)\big)$: risk quantile metric error
+- $\hat{v}_m(x,t)$: predicted log-variance parameter for metric-error uncertainty, $v_m=\log(\sigma_m^2)$
+- $\hat{\sigma}_m(x,t)=\exp\!\left(0.5\cdot\operatorname{clamp}\!\big(\hat{v}_m(x,t),\ v_{m,\min},\ v_{m,\max}\big)\right)$
+- $\hat{e}_{m,\mathrm{med}}(x,t)=\max\!\left(\exp(\hat{\mu}_m(x,t))-\varepsilon_m,\ 0\right)$: median metric-error estimate
+- $\hat{e}_{m,\mathrm{risk}}^{(q)}(x,t)=\max\!\left(\exp\!\big(\hat{\mu}_m(x,t)+t_{\nu}^{-1}(q)\hat{\sigma}_m(x,t)\big)-\varepsilon_m,\ 0\right)$: risk quantile metric error
 - $\hat{p}_{\mathrm{metric,safe}}(x,t;\delta_{\mathrm{rel,tol}})=P(E_{\mathrm{rel}}<\delta_{\mathrm{rel,tol}})$: derived metric-safe probability under runtime tolerance
 - $\hat{c}_{\mathrm{covis,sharp,prev}}(x,t) \in [0,1]$: direction-aware boundary-sharpened covisibility probability for the prev query ($t \rightarrow t-1$)
 - $\hat{c}_{\mathrm{covis,sharp,next}}(x,t) \in [0,1]$: direction-aware boundary-sharpened covisibility probability for the next query ($t \rightarrow t+1$)
 - $c_{\mathrm{covis,sharp,bi}}(x,t) = \max\!\big(\hat{c}_{\mathrm{covis,sharp,prev}}, \hat{c}_{\mathrm{covis,sharp,next}}\big)$: official bidirectional covisibility support map used in gating/weights
 - $\hat{b}_{\mathrm{covis}}(x,t) \in [0,1]$: per-pixel occlusion-boundary probability map (used to sharpen covis heads)
-- $\hat{T}_{t-1 \to t} = (\hat{R}, \hat{t})$: estimated relative camera pose from MambaPose (one SE(3) transform for frame pair $t-1 \to t$)
-- $\hat{q}_{\mathrm{pose}}(t) \in [0,1]$: scalar reliability of the predicted pose (often broadcast to an $H\times W$ map when saved alongside per-pixel artifacts)
-- $\hat{r}_{\mathrm{warp,prev}}(x,t) \ge 0$: directional per-pixel disagreement map between frame $t$ and frame $t-1$ after warping with predicted pose
-- $\hat{r}_{\mathrm{warp,next}}(x,t) \ge 0$: directional per-pixel disagreement map between frame $t$ and frame $t+1$ after warping with predicted pose
-- $\hat{r}_{\mathrm{temporal}}(x,t) \ge 0$: occlusion-robust disagreement map $\min(\mathrm{prev}, \mathrm{next})$ with validity-aware masking
+- $\hat{r}_{\mathrm{temporal}}(x,t) \ge 0$: occlusion-robust disagreement map $\min(\mathrm{prev}, \mathrm{next})$ with strict masked reduction over valid directions
 - $\hat{r}_{\mathrm{temporal,max}}(x,t) \ge 0$: dynamic-sensitive disagreement map (max-over-valid directions)
 - $\mathrm{valid}_{\mathrm{prev}}(x,t),\ \mathrm{valid}_{\mathrm{next}}(x,t) \in \{0,1\}$: per-pixel directional temporal validity masks
+- $\mathrm{support}(x,t) \in [0,1]$: canonical temporal trust scalar used by downstream modules
 
 Output contract (important):
 - Pixel domain: $x=(u,v)$ indexes a pixel in the center frame $t$.
 - Map outputs (all terms above with $(x,t)$) are dense per-pixel arrays for that frame (typically float32, shape $H_t \times W_t$ per frame; batched forms add batch/time axes).
-- Pose outputs:
-  - $\hat{T}_{t-1 \to t}$ is a single relative transform for the frame pair (not per pixel).
-  - $\hat{q}_{\mathrm{pose}}(t)$ is a scalar per frame (not a per-pixel disagreement score).
+- Pose ownership:
+  - ConfidenceNet does not predict $\hat{T}$, $\hat{\mu}_{\mathrm{pose}}$, $\hat{\sigma}_{\mathrm{pose}}$, or $w_{\mathrm{pose}}$.
+  - These are produced by `pose_ssm.md` (MambaPose) or external pose sources and consumed as inputs/artifacts.
 - Warp-safety confidence is no longer a predicted sigmoid head; it is derived from $(\hat{\mu}_u,\hat{\sigma}_u)$ as either $\hat{e}_{u,\mathrm{risk}}^{(q)}$ or $\hat{p}_{\mathrm{safe}}$.
 - Metric confidence is no longer a predicted sigmoid head; it is derived from $(\hat{\mu}_m,\hat{\sigma}_m)$ as either $\hat{e}_{m,\mathrm{risk}}^{(q)}$ or $\hat{p}_{\mathrm{metric,safe}}$.
 - "Disagreement" means residual after motion compensation, not a frame-level scalar:
   - compute directional residual maps $r_{\mathrm{prev,raw}}(x,t)$ and $r_{\mathrm{next,raw}}(x,t)$ from warped neighbor-to-center comparisons.
-  - apply validity gating:
-    - $r_{\mathrm{prev,eff}} = \operatorname{where}(\mathrm{valid}_{\mathrm{prev}}=1,\ r_{\mathrm{prev,raw}},\ r_{\mathrm{cap}})$
-    - $r_{\mathrm{next,eff}} = \operatorname{where}(\mathrm{valid}_{\mathrm{next}}=1,\ r_{\mathrm{next,raw}},\ r_{\mathrm{cap}})$
-    - $r_{\mathrm{prev,maxeff}} = \operatorname{where}(\mathrm{valid}_{\mathrm{prev}}=1,\ r_{\mathrm{prev,raw}},\ -r_{\mathrm{cap}})$
-    - $r_{\mathrm{next,maxeff}} = \operatorname{where}(\mathrm{valid}_{\mathrm{next}}=1,\ r_{\mathrm{next,raw}},\ -r_{\mathrm{cap}})$
-  - condense to two channels:
-    - $\hat{r}_{\mathrm{temporal}} = \min(r_{\mathrm{prev,eff}}, r_{\mathrm{next,eff}})$
-    - $\hat{r}_{\mathrm{temporal,max}} = \max(r_{\mathrm{prev,maxeff}}, r_{\mathrm{next,maxeff}})$
-    - $\mathrm{valid}_{\mathrm{temporal}} = \mathrm{valid}_{\mathrm{prev}} \lor \mathrm{valid}_{\mathrm{next}}$
+  - clip raw magnitudes first to fixed maxima:
+    - $r_{\mathrm{prev,clip}}=\min(r_{\mathrm{prev,raw}}, r_{\max})$
+    - $r_{\mathrm{next,clip}}=\min(r_{\mathrm{next,raw}}, r_{\max})$
+  - then use true masked reductions (no invalid-direction winner effect):
+    - $\mathrm{valid}_{\mathrm{temporal}}=\mathrm{valid}_{\mathrm{prev}}\lor\mathrm{valid}_{\mathrm{next}}$
+    - $\hat{r}_{\mathrm{temporal}}=\mathrm{masked\_min}(\{r_{\mathrm{prev,clip}},r_{\mathrm{next,clip}}\},\{\mathrm{valid}_{\mathrm{prev}},\mathrm{valid}_{\mathrm{next}}\},\mathrm{fill}=0)$
+    - $\hat{r}_{\mathrm{temporal,max}}=\mathrm{masked\_max}(\{r_{\mathrm{prev,clip}},r_{\mathrm{next,clip}}\},\{\mathrm{valid}_{\mathrm{prev}},\mathrm{valid}_{\mathrm{next}}\},\mathrm{fill}=0)$
 - finite-tensor contract:
-  - $\hat{r}_{\mathrm{temporal}} = \operatorname{where}(\mathrm{valid}_{\mathrm{temporal}}=1,\hat{r}_{\mathrm{temporal}},0)$
-  - $\hat{r}_{\mathrm{temporal,max}} = \operatorname{where}(\mathrm{valid}_{\mathrm{temporal}}=1,\hat{r}_{\mathrm{temporal,max}},0)$
+  - if $\mathrm{valid}_{\mathrm{temporal}}=0$, set $\hat{r}_{\mathrm{temporal}}=0$ and $\hat{r}_{\mathrm{temporal,max}}=0$.
   - never pass $\pm\infty$ into arithmetic, products, or reductions.
+- masked-reduction consumption contract:
+  - `fill=0` is a storage sentinel only, not a semantic "perfect alignment" value.
+  - any consumer of $\hat{r}_{\mathrm{temporal}}$ / $\hat{r}_{\mathrm{temporal,max}}$ must also consume the matching validity mask ($\mathrm{valid}_{\mathrm{temporal}}$ or directional masks).
+  - forbidden: pooling, normalization, or channel mixing on reduced residuals before validity gating is reapplied.
 
 Runtime usage:
-- Default gating uses probability-logit fusion:
+- Canonical temporal trust scalar (production contract):
   $$
-  z_{\mathrm{final}} = w_c \cdot \operatorname{logit}_{\epsilon}\!\big(c_{\mathrm{covis,sharp,bi}}\big) + w_s \cdot \operatorname{logit}_{\epsilon}\!\big(\hat{p}_{\mathrm{safe}}\big) + b,\qquad
-  c_{\mathrm{final}} = \sigma(z_{\mathrm{final}})
+  \mathrm{support}(x,t)=\mathrm{valid}_{\mathrm{temporal}}(x,t)\cdot c_{\mathrm{covis,sharp,bi}}(x,t)\cdot \hat{p}_{\mathrm{safe}}(x,t;\delta u_{\mathrm{tol}})\cdot w_{\mathrm{pose}}(t)
   $$
-  where
+  where $w_{\mathrm{pose}}(t)$ is provided by MambaPose (`pose_ssm.md`) from calibrated pose-risk outputs.
+- Reprojection risk scalars:
   $$
-  \hat{e}_{u,\mathrm{risk}}^{(q)} = \exp\!\left(\hat{\mu}_u + t_{\nu}^{-1}(q)\,\hat{\sigma}_u\right),\qquad
-  \hat{e}_{u,\mathrm{risk,norm}} = \operatorname{clamp}\!\left(\frac{\hat{e}_{u,\mathrm{risk}}^{(q)}}{u_{\mathrm{scale}}}, 0, 1\right).
+  \hat{e}_{u,\mathrm{risk}}^{(q)} = \max\!\left(\exp\!\left(\hat{\mu}_u + t_{\nu}^{-1}(q)\,\hat{\sigma}_u\right)-\varepsilon_u,\ 0\right)
   $$
-  and numerically stable logit is
   $$
-  \operatorname{logit}_{\epsilon}(p)=
-  \log\!\left(
-  \frac{\operatorname{clamp}(p,\epsilon,1-\epsilon)}
-  {1-\operatorname{clamp}(p,\epsilon,1-\epsilon)}
-  \right),\quad \epsilon=10^{-4}.
+  z_{u,\mathrm{risk}}=\frac{\log(\hat{e}_{u,\mathrm{risk}}^{(q)}+\varepsilon_u)-\mu_{u,\log\mathrm{risk,train}}}{\sigma_{u,\log\mathrm{risk,train}}}
   $$
 - Derived probability form (computed by default for monitoring and thresholding):
   $$
   \hat{p}_{\mathrm{safe}} = F_{t,\nu}\!\left(\frac{\log(\delta u_{\mathrm{tol}}+\varepsilon_u)-\hat{\mu}_u}{\hat{\sigma}_u}\right),
   $$
   where $F_{t,\nu}$ is the Student-$t$ CDF in log-error space.
+- No-temporal-support hard default (required):
+  - if $\mathrm{valid}_{\mathrm{temporal}}=0$, force $\hat{p}_{\mathrm{safe}}=0$, $\mathrm{support}=0$, and expose a pessimistic risk feature (`z_{u,\mathrm{risk}}` clamped to its configured max bin or equivalent $\hat{e}_{u,\mathrm{risk,norm}}=1$ compatibility export).
 - Downstream weighting contract:
   - temporal weighting / multi-view weighting:
     $$
-    w_{\mathrm{temporal}} \approx \operatorname{stopgrad}\!\left(c_{\mathrm{covis,sharp,bi}}\cdot \hat{p}_{\mathrm{safe}}\cdot \hat{q}_{\mathrm{pose}}\right)
+    w_{\mathrm{temporal}} \approx \operatorname{stopgrad}\!\left(\mathrm{support}\right)
     $$
   - per-frame do-no-harm anchor (default, Robust V3 Option A):
     $$
+    \hat{e}_{m,\mathrm{risk}}^{(q)}=\max\!\left(\exp\!\left(\hat{\mu}_m+t_{\nu}^{-1}(q)\hat{\sigma}_m\right)-\varepsilon_m,\ 0\right),\qquad
     \hat{e}_{m,\mathrm{risk,norm}}=\operatorname{clamp}\!\left(\frac{\hat{e}_{m,\mathrm{risk}}^{(q)}}{m_{\mathrm{scale}}},0,1\right),\qquad
-    w_{\mathrm{anchor,frame}}=\operatorname{stopgrad}\!\left(\exp\!\left(-\frac{\hat{e}_{m,\mathrm{risk,norm}}}{\tau_m}\right)\right)
+    \tilde{w}_{\mathrm{anchor,frame}}=\exp\!\left(-\frac{\hat{e}_{m,\mathrm{risk,norm}}}{\tau_m}\right),\qquad
+    w_{\mathrm{anchor,frame}}=\operatorname{stopgrad}\!\left(\max(w_{\min},\tilde{w}_{\mathrm{anchor,frame}})\right)
     $$
   - optional alternative (Option B):
     $$
-    w_{\mathrm{anchor,frame}}=\operatorname{stopgrad}\!\left(\hat{p}_{\mathrm{metric,safe}}(\delta_{\mathrm{rel,tol}})\right)
+    w_{\mathrm{anchor,frame}}=\operatorname{stopgrad}\!\left(\max(w_{\min},\hat{p}_{\mathrm{metric,safe}}(\delta_{\mathrm{rel,tol}}))\right)
     $$
 
 Recommended starting defaults (mandatory V3 baseline at $640\times640$):
@@ -97,15 +93,18 @@ Recommended starting defaults (mandatory V3 baseline at $640\times640$):
 - Student-$t$ degrees of freedom: $\nu = 3$
 - $\sigma_{\min}=0.05$, $\sigma_{\max}=2.0$ (log-error units)
 - $\sigma_{m,\min}=0.05$, $\sigma_{m,\max}=2.0$ (log-error units)
-- $E_{u,\mathrm{cap}} = 35$ px
+- $v_{u,\min}=2\log(\sigma_{\min})$, $v_{u,\max}=2\log(\sigma_{\max})$
+- $v_{m,\min}=2\log(\sigma_{m,\min})$, $v_{m,\max}=2\log(\sigma_{m,\max})$
+- $E_{u,\max} = 35$ px (clip max for masked reductions)
 - risk quantile: $q=0.90$ (default), use $q=0.95$ for stricter gating
 - $u_{\mathrm{scale}}=\mathrm{P95}(E_u)$ on train split (lock for inference)
 - $m_{\mathrm{scale}}=\mathrm{P95}(E_{\mathrm{rel}})$ on train split (lock for inference)
 - $\delta_{\mathrm{rel,tol}}$: production metric-error tolerance for $\hat{p}_{\mathrm{metric,safe}}$
 - metric-anchor temperature: $\tau_m=0.25$
+- anchor floor: $w_{\min}=0.05$
 - temporal risk gate temperature: $\tau=0.25$
-- disagreement cap: $r_{\mathrm{cap}}=1.0$ in normalized residual units (or dataset P99 of residual magnitude)
-- fusion defaults: $w_c=1,\ w_s=1,\ b=0$
+- disagreement clip max: $r_{\max}=1.0$ in normalized residual units (or dataset P99 of residual magnitude)
+- support threshold default for binary masks: $\tau_{\mathrm{support}}=0.2$
 - masked-reduction epsilon: $\varepsilon_{\mathrm{red}}=10^{-6}$
 
 Notes:
@@ -143,19 +142,21 @@ Errors:
 - $E_{u,\mathrm{next,raw}}(x,t)$: pixel reprojection error into frame $t+1$ (DepthPro vs GT)
 - $\mathrm{valid}_{\mathrm{prev}}(x,t)$: GT covisible + in-bounds checks (see Phase 4.1)
 - $\mathrm{valid}_{\mathrm{next}}(x,t)$: GT covisible + in-bounds checks (see Phase 4.1)
-- $E_{u,\mathrm{prev,eff}}(x,t) = \operatorname{where}(\mathrm{valid}_{\mathrm{prev}}(x,t), E_{u,\mathrm{prev,raw}}(x,t), E_{u,\mathrm{cap}})$
-- $E_{u,\mathrm{next,eff}}(x,t) = \operatorname{where}(\mathrm{valid}_{\mathrm{next}}(x,t), E_{u,\mathrm{next,raw}}(x,t), E_{u,\mathrm{cap}})$
-- $E_{u,\mathrm{bi}}(x,t) = \min\!\big(E_{u,\mathrm{prev,eff}}(x,t), E_{u,\mathrm{next,eff}}(x,t)\big)$
+- $E_{u,\mathrm{prev,clip}}(x,t)=\min(E_{u,\mathrm{prev,raw}}(x,t), E_{u,\max})$
+- $E_{u,\mathrm{next,clip}}(x,t)=\min(E_{u,\mathrm{next,raw}}(x,t), E_{u,\max})$
+- $E_{u,\mathrm{bi}}(x,t)=\mathrm{masked\_min}(\{E_{u,\mathrm{prev,clip}},E_{u,\mathrm{next,clip}}\},\{\mathrm{valid}_{\mathrm{prev}},\mathrm{valid}_{\mathrm{next}}\},\mathrm{fill}=0)$
 - $\mathrm{valid}_{\mathrm{temporal}}(x,t) = \mathrm{valid}_{\mathrm{prev}}(x,t)\lor\mathrm{valid}_{\mathrm{next}}(x,t)$
 - $m_{eu}(x,t) = \mathrm{valid}_{\mathrm{temporal}}(x,t)$
+- $\mathrm{support}(x,t)=\mathrm{valid}_{\mathrm{temporal}}(x,t)\cdot c_{\mathrm{covis,sharp,bi}}(x,t)\cdot \hat{p}_{\mathrm{safe}}(x,t;\delta u_{\mathrm{tol}})\cdot w_{\mathrm{pose}}(t)$
 
 Camera:
 - $\delta u_{\mathrm{tol}}$: runtime acceptable pixel-error tolerance used to derive $\hat{p}_{\mathrm{safe}}$
 - $\delta_{\mathrm{rel,tol}}$: runtime acceptable metric-error tolerance used to derive $\hat{p}_{\mathrm{metric,safe}}$
-- $E_{u,\mathrm{cap}}$: finite reprojection-error cap used for invalid directions (default $35$ px)
+- $E_{u,\max}$: finite clip maximum for reprojection error before masked reductions (default $35$ px)
 - $T_{t-1 \to t}$: relative camera transform from frame $t-1$ to $t$
 - $T_{t \to t-1}$: relative camera transform from frame $t$ to $t-1$
 - $T_{t \to t+1}$: relative camera transform from frame $t$ to $t+1$
+- $w_{\mathrm{pose}}(t)$: MambaPose reliability weight derived from calibrated pose uncertainty (`pose_ssm.md`)
 - $\mathcal{W}_{t-1 \to t}(\cdot; T)$: warp operator parameterized by relative pose $T$
 
 Warp operator contracts (canonical):
@@ -183,11 +184,11 @@ Targets:
 - $E_{\mathrm{rel}}(x,t)$: metric relative error label
 - $y_m(x,t)=\log(E_{\mathrm{rel}}(x,t)+\varepsilon_m)$: stabilized metric log-error label
 - $\mu_m(x,t)$: model mean prediction for $y_m$
-- $\sigma_m(x,t)$: model scale prediction for $y_m$
+- $v_m(x,t)$: model log-variance prediction for $y_m$, $v_m=\log(\sigma_m^2)$
 - $E_u(x,t)$: reprojection error label (usually $E_{u,\mathrm{bi}}$)
 - $y_u(x,t) = \log(E_u(x,t)+\varepsilon_u)$: stabilized log-error label
 - $\mu_u(x,t)$: model mean prediction for $y_u$
-- $\sigma_u(x,t)$: model scale prediction for $y_u$
+- $v_u(x,t)$: model log-variance prediction for $y_u$, $v_u=\log(\sigma_u^2)$
 
 ### Inference (in-the-wild) — focal lock + zoom-aware piecewise focal
 
@@ -418,27 +419,28 @@ $$
 \mathrm{valid}_{\mathrm{next,gt}}(x,t)=\mathbf{1}\!\left[M_{\mathrm{next}}.v_{\mathrm{flag,next}}=1\right]\cdot \mathbf{1}\!\left[\operatorname{in\_bounds}(u_{\mathrm{gt,next}},v_{\mathrm{gt,next}})\right].
 $$
 
-For each direction, compute the usual DepthPro-vs-GT reprojection error when DepthPro projection is valid; otherwise assign a finite cap:
+For each direction, compute the usual DepthPro-vs-GT reprojection error, then clip to a fixed finite maximum before reduction:
 $$
 E_{u,\mathrm{prev}}=
-\begin{cases}
-\sqrt{(u_{\mathrm{pro,prev}}-u_{\mathrm{gt,prev}})^2+(v_{\mathrm{pro,prev}}-v_{\mathrm{gt,prev}})^2}, & \text{if DepthPro projection valid}\\[4pt]
-E_{u,\mathrm{cap}}, & \text{otherwise}
-\end{cases}
+\sqrt{(u_{\mathrm{pro,prev}}-u_{\mathrm{gt,prev}})^2+(v_{\mathrm{pro,prev}}-v_{\mathrm{gt,prev}})^2},
+\qquad
+E_{u,\mathrm{prev,clip}}=\min(E_{u,\mathrm{prev}},E_{u,\max})
 $$
-with the same rule for $E_{u,\mathrm{next}}$.
+with the same rule for $E_{u,\mathrm{next,clip}}$.
 
-Recommended cap:
-- $E_{u,\mathrm{cap}}\in[25,50]$ px at $640\times640$.
+Recommended clip max:
+- $E_{u,\max}\in[25,50]$ px at $640\times640$.
 
-Apply GT-visibility gating:
+Apply GT-visibility masked reduction:
 $$
-E_{u,\mathrm{prev,eff}}=\operatorname{where}(\mathrm{valid}_{\mathrm{prev,gt}}=1,\ E_{u,\mathrm{prev}},\ E_{u,\mathrm{cap}}),\quad
-E_{u,\mathrm{next,eff}}=\operatorname{where}(\mathrm{valid}_{\mathrm{next,gt}}=1,\ E_{u,\mathrm{next}},\ E_{u,\mathrm{cap}})
+\mathrm{valid}_{\mathrm{temporal}}=\mathrm{valid}_{\mathrm{prev,gt}}\lor\mathrm{valid}_{\mathrm{next,gt}}
 $$
 $$
-\mathrm{valid}_{\mathrm{temporal}}=\mathrm{valid}_{\mathrm{prev,gt}}\lor\mathrm{valid}_{\mathrm{next,gt}},\qquad
-E_{u,\mathrm{bi}}=\min(E_{u,\mathrm{prev,eff}},E_{u,\mathrm{next,eff}}),\qquad
+E_{u,\mathrm{bi}}=\mathrm{masked\_min}\!\left(
+\{E_{u,\mathrm{prev,clip}},E_{u,\mathrm{next,clip}}\},
+\{\mathrm{valid}_{\mathrm{prev,gt}},\mathrm{valid}_{\mathrm{next,gt}}\},
+\mathrm{fill}=0
+\right),\qquad
 m_{eu}=\mathrm{valid}_{\mathrm{temporal}}.
 $$
 
@@ -457,7 +459,8 @@ Texture handling (updated):
   with small $a>0$ so flat regions still contribute.
 
 Notes:
-- This policy exposes catastrophic DepthPro projection failures as large finite errors, rather than silently dropping them.
+- This policy preserves true one-sided valid errors (the invalid direction can never "win" the min).
+- Catastrophic projection failures are still exposed as large finite errors via $E_{u,\max}$ clipping.
 - $\delta u_{\mathrm{tol}}$ is no longer a label-shaping hyperparameter; it is used at runtime for derived $\hat{p}_{\mathrm{safe}}$ or thresholding.
 - NaN-safety contract: invalid pixels are kept finite before any arithmetic; never rely on $0\times\infty$ masking.
 
@@ -484,8 +487,8 @@ Training mask:
 
 Runtime-derived metric uncertainty scalars:
 $$
-\hat{e}_{m,\mathrm{med}}=\exp(\hat{\mu}_m),\qquad
-\hat{e}_{m,\mathrm{risk}}^{(q)}=\exp\!\big(\hat{\mu}_m+t_{\nu}^{-1}(q)\hat{\sigma}_m\big)
+\hat{e}_{m,\mathrm{med}}=\max\!\left(\exp(\hat{\mu}_m)-\varepsilon_m,\ 0\right),\qquad
+\hat{e}_{m,\mathrm{risk}}^{(q)}=\max\!\left(\exp\!\big(\hat{\mu}_m+t_{\nu}^{-1}(q)\hat{\sigma}_m\big)-\varepsilon_m,\ 0\right)
 $$
 $$
 \hat{p}_{\mathrm{metric,safe}}(\delta_{\mathrm{rel,tol}})
@@ -534,9 +537,9 @@ Distribution target:
 - $y_u(x,t)=\log(E_u(x,t)+\varepsilon_u)$
 
 Derived runtime scalars:
-- median estimate: $\hat{e}_{u,\mathrm{med}}=\exp(\hat{\mu}_u)$
-- risk estimate: $\hat{e}_{u,\mathrm{risk}}^{(q)}=\exp\!\big(\hat{\mu}_u+t_{\nu}^{-1}(q)\hat{\sigma}_u\big)$
-- normalized risk for downstream modules:
+- median estimate: $\hat{e}_{u,\mathrm{med}}=\max(\exp(\hat{\mu}_u)-\varepsilon_u,0)$
+- risk estimate: $\hat{e}_{u,\mathrm{risk}}^{(q)}=\max\!\left(\exp\!\big(\hat{\mu}_u+t_{\nu}^{-1}(q)\hat{\sigma}_u\big)-\varepsilon_u,0\right)$
+- compatibility normalized risk:
   $$
   \hat{e}_{u,\mathrm{risk,norm}}=\operatorname{clamp}\!\left(\frac{\hat{e}_{u,\mathrm{risk}}^{(q)}}{u_{\mathrm{scale}}},0,1\right)
   $$
@@ -557,7 +560,7 @@ File naming convention (labels + masks):
 All features are per-pixel channels computed at the target resolution for each frame.
 Motion-compensated residual features are mandatory in this pipeline.
 
-Recommended features (base $C_{\mathrm{in}} = 14$):
+Recommended features (base $C_{\mathrm{in}} = 12$):
 1) $\rho_{\mathrm{norm},t}$ (normalized inverse depth at $t$; gives the model the current geometric scale)
 2) $g\rho_t = \lVert\nabla \rho_t\rVert$ (depth gradients at $t$; strong occlusion/boundary cues)
 3) rho_resid_prev_filled_mc  (filled depth MC residual from Phase 3.5)
@@ -566,13 +569,11 @@ Recommended features (base $C_{\mathrm{in}} = 14$):
 6) $gY_t = \lVert\nabla Y_t\rVert$ (image gradients; boundary alignment cues)
 7) Y_resid_prev_filled_mc  (online after augmentation, with explicit invalid fill)
 8) Y_resid_next_filled_mc  (online after augmentation, with explicit invalid fill)
-9) $g\rho_{t-1}$ (depth edges at $t-1$; prior boundary context)
-10) $g\rho_{t+1}$ (depth edges at $t+1$; future boundary context)
-11) valid_prev_mc  (valid mask for prev MC warp)
-12) valid_next_mc  (valid mask for next MC warp)
-13) $u_{\mathrm{norm}} = 2\left(\dfrac{u}{W-1}\right) - 1$
-14) $v_{\mathrm{norm}} = 2\left(\dfrac{v}{H-1}\right) - 1$
-Optional 15) $\mathrm{textureness}_t = w_{\mathrm{tex}}$ (or $m_{\mathrm{tex}}$) from Phase 4.1 for explicit low-texture awareness ($C_{\mathrm{in}} = 15$ if enabled)
+9) valid_prev_mc  (valid mask for prev MC warp)
+10) valid_next_mc  (valid mask for next MC warp)
+11) $u_{\mathrm{norm}} = 2\left(\dfrac{u}{W-1}\right) - 1$
+12) $v_{\mathrm{norm}} = 2\left(\dfrac{v}{H-1}\right) - 1$
+Optional 13) $\mathrm{textureness}_t = w_{\mathrm{tex}}$ (or $m_{\mathrm{tex}}$) from Phase 4.1 for explicit low-texture awareness ($C_{\mathrm{in}} = 13$ if enabled)
 
 Normalization:
 - $\rho_{\mathrm{norm},t} = \operatorname{clamp}(\rho_t / \rho_{\mathrm{scale}}, 0, 1)$, tune $\rho_{\mathrm{scale}}$ from depth range
@@ -587,19 +588,22 @@ Notes:
 - Keep residual magnitude and validity channels separate; invalid warps should remain explicit evidence.
 - Use Depth Pro inverse-depth for $g\rho$ channels at train and inference (avoid GT feature leakage).
 - Use precomputed g_invdepth for $g\rho$ channels (avoid recomputing gradients in the dataloader).
-- Treat $g\rho_t$, $g\rho_{t-1}$, $g\rho_{t+1}$ as explicit depth-edge cues for the covisibility head.
+- Keep only $g\rho_t$ in the base stack; neighbor depth-edge channels were removed to reduce redundancy and temporal leakage quirks.
 - Optional textureness channel is recommended when reprojection supervision includes photometric or mixed cues in weak-texture footage.
-- Update stem conv input channels to match the configured feature count ($C_{\mathrm{in}} = 14$ base, $15$ with textureness).
+- Update stem conv input channels to match the configured feature count ($C_{\mathrm{in}} = 12$ base, $13$ with textureness).
 
 ## Pose source policy for MC features
 
 Training on TartanAir v2 (perfect poses):
-- Build MC features using GT relative poses $T_{t-1 \to t}$, $T_{t+1 \to t}$ from poses.npy.
-- Optional hardening: add small SE(3) noise during MC precompute to mimic pose error.
+- Build MC features from a required source mixture:
+  - GT relative poses $T_{t-1 \to t}$, $T_{t+1 \to t}$ from poses.npy
+  - GT poses with realistic perturbations (small noise + occasional outliers)
+  - frozen MambaPose predictions (cached precompute)
+- Train with this mixture so uncertainty heads see pose-induced residual failures, not only GT-pose residuals.
 
 Inference on in-the-wild video (no external poses):
 - Stage 1 (pose bootstrap): run MambaPose using bootstrap static masks that do not depend on ConfidenceNet outputs
-  (for example parallax-only $m_{\mathrm{parallax}}$ and/or a lightweight blind dynamic heuristic).
+  (must include epipolar-aware flow gating: valid-flow mask + non-zero flow lower bound + epipole-distance rejection; see `pose_ssm.md` and `refiner_ssm.md` Section 4.1b).
 - Stage 2 (scale alignment): align bootstrap poses to Depth Pro geometry using the Scale Alignment Logic
   in `refiner_ssm.md` Section 4.1b to obtain $\hat{T}_{\mathrm{aligned}}$.
 - Stage 3 (confidence): build MC features from $\hat{T}_{\mathrm{aligned}}$ and run ConfidenceNet.
@@ -623,23 +627,29 @@ Shared trunk:
 
 Heads:
 - Head metric mean: $1$ch linear $\to \hat{\mu}_m$ (mean of $\log(E_{\mathrm{rel}}+\varepsilon_m)$)
-- Head metric logsigma: $1$ch linear $\to \hat{s}_m$ with mandatory bounded scale
+- Head metric logvar: $1$ch linear $\to \hat{v}_m$ with mandatory bounded variance
   $$
-  \hat{\sigma}_m=\operatorname{clamp}\!\big(\operatorname{softplus}(\hat{s}_m)+\sigma_{m,\min},\ \sigma_{m,\min},\ \sigma_{m,\max}\big)
+  \hat{\sigma}_m=\exp\!\left(0.5\cdot\operatorname{clamp}\!\big(\hat{v}_m,\ v_{m,\min},\ v_{m,\max}\big)\right)
   $$
 - Boundary feature branch: lightweight conv head producing boundary-aware features for covis heads
 - Head covis prev: $1$ch sigmoid $\to c_{\mathrm{covis,sharp,prev}}$ (direction-aware, boundary-aware)
 - Head covis next: $1$ch sigmoid $\to c_{\mathrm{covis,sharp,next}}$ (direction-aware, boundary-aware)
 - Head boundary (aux): $1$ch sigmoid $\to \hat{b}_{\mathrm{covis}}$ (occlusion boundary regularizer + refiner cue)
 - Head eu_mean: $1$ch linear $\to \hat{\mu}_u$ (mean of $\log(E_u+\varepsilon_u)$)
-- Head eu_logsigma: $1$ch linear $\to \hat{s}_u$ with mandatory bounded scale
+- Head eu_logvar: $1$ch linear $\to \hat{v}_u$ with mandatory bounded variance
   $$
-  \hat{\sigma}_u=\operatorname{clamp}\!\big(\operatorname{softplus}(\hat{s}_u)+\sigma_{\min},\ \sigma_{\min},\ \sigma_{\max}\big)
+  \hat{\sigma}_u=\exp\!\left(0.5\cdot\operatorname{clamp}\!\big(\hat{v}_u,\ v_{u,\min},\ v_{u,\max}\big)\right)
   $$
 
+Optional simplification path (non-default):
+- If boundary supervision cost dominates and the head is only used as an upsampling edge prior, replace $\hat{b}_{\mathrm{covis}}$ with a deterministic proxy:
+  - $b_{\mathrm{proxy}}=\mathrm{normalize}(g\rho_t)$ or $\mathrm{normalize}(gY_t)$
+- Keep learned boundary head only when explicit occlusion-boundary semantics are required.
+
 Compatibility exports:
-- $\hat{e}_{u,\mathrm{med}}=\exp(\hat{\mu}_u)$ (mandatory default export)
-- $\hat{e}_{m,\mathrm{med}}=\exp(\hat{\mu}_m)$ (mandatory default export)
+- $\hat{e}_{u,\mathrm{med}}=\max(\exp(\hat{\mu}_u)-\varepsilon_u,0)$ (mandatory default export)
+- $\hat{e}_{m,\mathrm{med}}=\max(\exp(\hat{\mu}_m)-\varepsilon_m,0)$ (mandatory default export)
+- legacy compatibility export only: $\hat{e}_{u,\mathrm{risk,norm}}=\operatorname{clamp}(\hat{e}_{u,\mathrm{risk}}^{(q)}/u_{\mathrm{scale}},0,1)$
 
 Post-processing:
 - no fixed posthoc subtraction ($\hat{c}_{\mathrm{covis}} - \beta \hat{b}_{\mathrm{covis}}$) in the upgraded recipe
@@ -657,19 +667,25 @@ Input Features (11 channels):
 1) $\rho_{\mathrm{in,low}}(t)$: normalized inverse depth (raw geometry).
    - preprocessing: $\dfrac{\log(\rho_{\mathrm{pro,low}} + \varepsilon) - \mu}{\sigma}$
 
-2) $\hat{e}_{u,\mathrm{risk,norm,low}}(t)$: risk-aware reprojection error (Safety Signal).
+2) $z_{u,\mathrm{risk,low}}(t)$: standardized log-risk reprojection feature (Safety Signal).
+   - production definition:
+     $$
+     \hat{e}_{u,\mathrm{risk}}^{(q)}=\max\!\left(\exp\!\big(\hat{\mu}_u+t_{\nu}^{-1}(q)\hat{\sigma}_u\big)-\varepsilon_u,\ 0\right)
+     $$
+     $$
+     z_{u,\mathrm{risk}}=\frac{\log(\hat{e}_{u,\mathrm{risk}}^{(q)}+\varepsilon_u)-\mu_{u,\log\mathrm{risk,train}}}{\sigma_{u,\log\mathrm{risk,train}}}
+     $$
+   - use $z_{u,\mathrm{risk}}$ as the actual SSM feature (unclamped standardized log-space risk).
+   - keep $\hat{e}_{u,\mathrm{risk,norm}}$ only for backward-compatible exports/diagnostics.
+
+3) $\mathrm{support}_{\mathrm{low}}(t)$: canonical temporal trust scalar.
    - definition:
      $$
-     \hat{e}_{u,\mathrm{risk}}^{(q)}=\exp\!\big(\hat{\mu}_u+t_{\nu}^{-1}(q)\hat{\sigma}_u\big),\qquad
-     \hat{e}_{u,\mathrm{risk,norm}}=\operatorname{clamp}\!\left(\frac{\hat{e}_{u,\mathrm{risk}}^{(q)}}{u_{\mathrm{scale}}},0,1\right)
+     \mathrm{support}=\mathrm{valid}_{\mathrm{temporal}}\cdot c_{\mathrm{covis,sharp,bi}}\cdot \hat{p}_{\mathrm{safe}}\cdot w_{\mathrm{pose}}
      $$
-   - why: folds magnitude + uncertainty into one scalar and avoids sigmoid-head saturation.
-   - normalization: percentile-normalized to $[0,1]$ (lock $u_{\mathrm{scale}}$ at train time and reuse at inference).
+   - if $\mathrm{valid}_{\mathrm{temporal}}=0$, force $\mathrm{support}=0$.
 
-3) $c_{\mathrm{covis,sharp,bi,low}}(t)$: bidirectional temporal support (Visibility Signal).
-   - pooling: average pooling (preserves partial visibility).
-
-4) $r_{\mathrm{temporal,low}}(t)$: occlusion-robust disagreement (min-over-valid directions with finite caps).
+4) $r_{\mathrm{temporal,low}}(t)$: occlusion-robust disagreement (strict min-over-valid directions).
    - why: primary signal for "does the geometry align?".
 
 5) $r_{\mathrm{temporal,max,low}}(t)$: dynamic-sensitive disagreement (max-over-valid directions).
@@ -694,18 +710,16 @@ Outputs passed to downstream losses (but NOT concatenated into the Refiner SSM i
 
 Directional disagreement construction (precompute logic):
 1) compute $r_{\mathrm{prev,raw}}$ and $r_{\mathrm{next,raw}}$ using aligned poses (GT/external poses, or MambaPose + scale alignment).
-2) apply validity gates:
-   - $r_{\mathrm{prev,eff}} = \operatorname{where}(\mathrm{valid}_{\mathrm{prev}}=1,\ r_{\mathrm{prev,raw}},\ r_{\mathrm{cap}})$
-   - $r_{\mathrm{next,eff}} = \operatorname{where}(\mathrm{valid}_{\mathrm{next}}=1,\ r_{\mathrm{next,raw}},\ r_{\mathrm{cap}})$
-   - $r_{\mathrm{prev,maxeff}} = \operatorname{where}(\mathrm{valid}_{\mathrm{prev}}=1,\ r_{\mathrm{prev,raw}},\ -r_{\mathrm{cap}})$
-   - $r_{\mathrm{next,maxeff}} = \operatorname{where}(\mathrm{valid}_{\mathrm{next}}=1,\ r_{\mathrm{next,raw}},\ -r_{\mathrm{cap}})$
-3) condense to min/max channels:
-   - $r_{\mathrm{temporal,low}} = \min(r_{\mathrm{prev,eff}}, r_{\mathrm{next,eff}})$
-   - $r_{\mathrm{temporal,max,low}} = \max(r_{\mathrm{prev,maxeff}}, r_{\mathrm{next,maxeff}})$
+2) clip raw disagreement:
+   - $r_{\mathrm{prev,clip}}=\min(r_{\mathrm{prev,raw}}, r_{\max})$
+   - $r_{\mathrm{next,clip}}=\min(r_{\mathrm{next,raw}}, r_{\max})$
+3) condense via masked reductions:
    - $\mathrm{valid}_{\mathrm{temporal,low}} = \mathrm{valid}_{\mathrm{prev}} \lor \mathrm{valid}_{\mathrm{next}}$
-4) numeric fills for the SSM input tensor:
-   - $r_{\mathrm{temporal,low}} = \operatorname{where}(\mathrm{valid}_{\mathrm{temporal,low}}=1,\ r_{\mathrm{temporal,low}},\ 0)$
-   - $r_{\mathrm{temporal,max,low}} = \operatorname{where}(\mathrm{valid}_{\mathrm{temporal,low}}=1,\ r_{\mathrm{temporal,max,low}},\ 0)$
+   - $r_{\mathrm{temporal,low}} = \mathrm{masked\_min}(\{r_{\mathrm{prev,clip}},r_{\mathrm{next,clip}}\},\{\mathrm{valid}_{\mathrm{prev}},\mathrm{valid}_{\mathrm{next}}\},\mathrm{fill}=0)$
+   - $r_{\mathrm{temporal,max,low}} = \mathrm{masked\_max}(\{r_{\mathrm{prev,clip}},r_{\mathrm{next,clip}}\},\{\mathrm{valid}_{\mathrm{prev}},\mathrm{valid}_{\mathrm{next}}\},\mathrm{fill}=0)$
+   - required downstream handling: always concatenate or multiply by validity channels before any pooling/convolution using reduced residuals.
+4) hard defaults for unsupervised/unsupported pixels:
+   - if $\mathrm{valid}_{\mathrm{temporal,low}}=0$, force $\hat{p}_{\mathrm{safe}}=0$, $\hat{e}_{u,\mathrm{risk,norm}}=1$, $z_{u,\mathrm{risk}}=z_{u,\mathrm{risk,max}}$, and $\mathrm{support}_{\mathrm{low}}=0$.
    - NaN-safety rule: any loss/statistic on these tensors must use masked finite reductions.
 
 Why this looks better:
@@ -722,12 +736,14 @@ Symmetric flicker proxy (bidirectional, validity-aware):
 Artifact contract notes:
 - Confidence precompute artifacts for downstream SSM/losses (`confidence/pred/`) still include the full ConfidenceNet outputs (including auxiliary heads); the Refiner SSM input pack is a subset constructed from them:
   - `<prefix>_eu_mu_<frame>.npy`
-  - `<prefix>_eu_logsigma_<frame>.npy`
+  - `<prefix>_eu_logvar_<frame>.npy`
   - `<prefix>_e_u_med_<frame>.npy`
   - `<prefix>_e_u_risk_q95_<frame>.npy`
+  - `<prefix>_z_u_risk_<frame>.npy`
   - `<prefix>_p_safe_<frame>.npy`
+  - `<prefix>_support_<frame>.npy`
   - `<prefix>_m_mu_<frame>.npy`
-  - `<prefix>_m_logsigma_<frame>.npy`
+  - `<prefix>_m_logvar_<frame>.npy`
   - `<prefix>_e_m_med_<frame>.npy`
   - `<prefix>_e_m_risk_q90_<frame>.npy` (or `_q95_` for strict mode)
   - `<prefix>_p_metric_safe_<frame>.npy`
@@ -737,11 +753,15 @@ Artifact contract notes:
   - `<prefix>_r_temporal_max_<frame>.npy`
   - `<prefix>_warp_valid_prev_<frame>.npy`
   - `<prefix>_warp_valid_next_<frame>.npy`
-  - optional diagnostics/pose branch artifacts:
+  - optional pass-through geometry artifacts produced by MambaPose/external pose precompute:
     - `<prefix>_pose_rel_<frame>.npy`  (6-DoF relative pose estimate, e.g., se(3) vector)
-    - `<prefix>_q_pose_<frame>.npy`
+    - `<prefix>_pose_mu_<frame>.npy`
+    - `<prefix>_pose_logvar_<frame>.npy`
+    - `<prefix>_w_pose_<frame>.npy`
     - `<prefix>_r_warp_hat_prev_<frame>.npy`
     - `<prefix>_r_warp_hat_next_<frame>.npy`
+- Backward-compatibility note:
+  - if legacy consumers require `*_logsigma_*`, export `0.5 * logvar` as an alias only; canonical contract is `logvar`.
 - Any confidence/e_u calibration must be applied before writing these artifacts; the Refiner SSM does not recalibrate them.
 - Any metric uncertainty calibration ($(a,b,c)$ on $\mu_m,\sigma_m$) must be applied before writing metric artifacts.
 - MC feature precompute artifact contract for ConfidenceNet input (`confidence/mc/`):
@@ -764,12 +784,13 @@ Architecture:
 
 In-the-wild workflow (ConfidenceNet + MambaPose):
 1) Ingest $\mathrm{RGB}_{t-1}$, $\mathrm{RGB}_t$ and Depth Pro inverse depth $\rho_{\mathrm{pro},t-1}$, $\rho_{\mathrm{pro},t}$
-2) Pose bootstrap: run MambaPose with heuristic masks only (no confidence dependency) to get $\hat{T}_{\mathrm{raw}}$.
+2) Pose bootstrap: run MambaPose with confidence-free but epipolar-aware flow-gated masks (no confidence dependency) to get $\hat{T}_{\mathrm{raw}}$.
 3) Run translation-scale alignment (`refiner_ssm.md`, Section 4.1b) on $\hat{T}_{\mathrm{raw}}$ to produce $\hat{T}_{\mathrm{aligned}}$.
 4) Online feature generation: use $\hat{T}_{\mathrm{aligned}}$ to compute the MC feature stack ($\rho_{\mathrm{resid,filled,mc}}$, $\mathrm{valid}_{\mathrm{mc}}$) required by ConfidenceNet (Phase 5).
 5) SSM input generation: use $\hat{T}_{\mathrm{aligned}}$ to compute directional temporal disagreement for the Refiner
    ($\hat{r}_{\mathrm{warp,prev}}$, $\hat{r}_{\mathrm{warp,next}}$, $r_{\mathrm{temporal}}$, $r_{\mathrm{temporal,max}}$, $\mathrm{valid}_{\mathrm{prev}}$, $\mathrm{valid}_{\mathrm{next}}$; saved as `warp_valid_*` artifacts).
 6) Optional refinement pass: after ConfidenceNet predicts static/high-confidence masks, rerun steps 2-5 once for tighter geometry.
+   - Safety gate: this pass is enabled only if validation shows non-increasing static-mask warp residual and non-degrading $\hat{p}_{\mathrm{safe}}$ coverage (see Proof Obligations).
 
 Runtime contract:
 - If poses+K are available: use them.
@@ -788,9 +809,11 @@ Use the explicit masks below; do not assume m_gt-only masking for all terms.
 Masking policy (important):
 - $m_{\mathrm{base}} = m_{\mathrm{gt}}$
 - $m_{eu} = \mathrm{valid}_{\mathrm{temporal}}$ (at least one GT-visible temporal support direction)
+- $m_{eu,\mathrm{invalid}} = m_{\mathrm{base}}\cdot(1-m_{eu})$
 - $m_{\mathrm{metric}} = m_{\mathrm{gt}}$
 - $L_{\mathrm{metric,nll}}$ and $L_{\sigma_m}$ must use mask $m_{\mathrm{metric}}$ only (no temporal/covisibility dependency).
 - $L_{eu,\mathrm{nll}}$ must use mask $m_{\mathrm{base}}\cdot m_{eu}$ with mandatory soft texture weighting (no hard texture gate).
+- Required contract for $m_{eu,\mathrm{invalid}}$ pixels: runtime defaults must force $\hat{p}_{\mathrm{safe}}=0$ and pessimistic risk exports.
 - Temporal consistency masks:
   - $L_{\mathrm{conf,temp,m}}$ uses $m_{\mathrm{base}}\cdot M_{\mathrm{prev}}.v_{\mathrm{flag}}$
   - $L_{\mathrm{conf,temp,bnd}}$ uses $m_{\mathrm{base}}\cdot M_{\mathrm{prev}}.v_{\mathrm{flag}}$
@@ -800,22 +823,26 @@ Depth confidence supervision (default):
 - Metric heteroscedastic NLL head (Student-$t$ in log-error space; mandatory default):
   $$
   y_m=\log(E_{\mathrm{rel}}+\varepsilon_m),\qquad
-  \sigma_m=\operatorname{clamp}(\operatorname{softplus}(s_m)+\sigma_{m,\min},\ \sigma_{m,\min},\ \sigma_{m,\max})
+  v_m=\operatorname{clamp}(\hat{v}_m,\ v_{m,\min},\ v_{m,\max}),\qquad
+  \sigma_m=\exp(0.5\,v_m)
   $$
   $$
   L_{\mathrm{metric,nll}} =
   \operatorname{mean}\!\left(
   m_{\mathrm{metric}}
   \left[
-  \log(\sigma_m) +
-  \frac{\nu+1}{2}\log\!\left(1+\frac{(y_m-\mu_m)^2}{\nu \sigma_m^2}\right)
+  0.5\,v_m +
+  \frac{\nu+1}{2}\log\!\left(1+\frac{(y_m-\mu_m)^2}{\nu\,\exp(v_m)}\right)
   \right]
   \right)
   $$
   $$
-  L_{\sigma_m}=\operatorname{mean}\!\left(m_{\mathrm{metric}}\cdot \sigma_m^2\right)
+  L_{\sigma_m}=\operatorname{mean}\!\left(m_{\mathrm{metric}}\cdot \exp(v_m)\right)
   $$
   with small $\lambda_{\sigma_m}$.
+  Stability requirement:
+  - optimize in $v=\log(\sigma^2)$ space (this contract) and clamp only $v$, not residuals.
+  - this avoids hard floor pinning from $\sigma=\operatorname{softplus}(s)+\sigma_{\min}$ that can produce unstable gradients under large $(y-\mu)$ mismatch.
 Notes:
 - Temporal reliability comes from the reprojection-error distribution $(\hat{\mu}_u,\hat{\sigma}_u)$, not a separate sigmoid head.
 - Per-frame anchoring / do-no-harm behavior must use the derived metric-risk weight from $(\hat{\mu}_m,\hat{\sigma}_m)$.
@@ -853,13 +880,14 @@ $$
 Heteroscedastic reprojection uncertainty (Student-t in log-error space; mandatory default):
 $$
 y_u = \log(E_u+\varepsilon_u),\qquad
-\sigma_u=\operatorname{clamp}(\operatorname{softplus}(s_u)+\sigma_{\min},\ \sigma_{\min},\ \sigma_{\max})
+v_u=\operatorname{clamp}(\hat{v}_u,\ v_{u,\min},\ v_{u,\max}),\qquad
+\sigma_u=\exp(0.5\,v_u)
 $$
 Define per-pixel NLL term:
 $$
 \ell_{eu}=
 w_{eu}\left[
-\log\sigma_u + \frac{\nu+1}{2}\log\!\left(1+\frac{(y_u-\mu_u)^2}{\nu \sigma_u^2}\right)
+0.5\,v_u + \frac{\nu+1}{2}\log\!\left(1+\frac{(y_u-\mu_u)^2}{\nu\,\exp(v_u)}\right)
 \right]
 $$
 Use masked finite reduction (required):
@@ -873,9 +901,21 @@ where $w_{\mathrm{tex}}\in[0,1]$ is used by default and $a>0$ keeps low-texture 
 
 Uncertainty anti-cheating regularization:
 $$
-L_{\sigma}=\frac{\sum(m_{\mathrm{base}}m_{eu}\cdot \sigma_u^2)}{\sum(m_{\mathrm{base}}m_{eu})+\varepsilon_{\mathrm{red}}}
+L_{\sigma}=\frac{\sum(m_{\mathrm{base}}m_{eu}\cdot \exp(v_u))}{\sum(m_{\mathrm{base}}m_{eu})+\varepsilon_{\mathrm{red}}}
 $$
 with small weight $\lambda_{\sigma}\in[10^{-4},10^{-3}]$.
+Stability requirement:
+- initialize $v_u$ and $v_m$ near $\log(0.25^2)$ and keep $v$ bounds active from step 0.
+- if early training is unstable, apply a short warmup on $\lambda_{eu}$ / $\lambda_{\mathrm{metric,nll}}$ before full NLL weight.
+
+Weak invalid-pixel default supervision (required):
+$$
+\mu_{u,\mathrm{default}}=\log(E_{u,\max}+\varepsilon_u),\qquad
+L_{eu,\mathrm{invalid}}=
+\frac{\sum\!\left(m_{eu,\mathrm{invalid}}\cdot |\mu_u-\mu_{u,\mathrm{default}}|\right)}
+{\sum m_{eu,\mathrm{invalid}}+\varepsilon_{\mathrm{red}}}
+$$
+Use low weight $\lambda_{eu,\mathrm{invalid}}\ll\lambda_{eu}$ so valid-temporal supervision remains dominant.
 
 Normal-logspace NLL is a legacy ablation path only and is not part of the default pipeline contract.
 
@@ -885,8 +925,8 @@ L_{\mathrm{smooth}} = \operatorname{mean}\!\left(\lVert\nabla \mu_u\rVert e^{-\a
 + 0.5\,\operatorname{mean}\!\left(\lVert\nabla \mu_m\rVert e^{-\alpha gY_t}\right)
 + 0.5\,\operatorname{mean}\!\left(\lVert\nabla \hat{c}_{\mathrm{covis,sharp,prev}}\rVert e^{-\alpha gY_t}\right)
 + 0.5\,\operatorname{mean}\!\left(\lVert\nabla \hat{c}_{\mathrm{covis,sharp,next}}\rVert e^{-\alpha gY_t}\right)
-+ 0.1\,\operatorname{mean}\!\left(\lVert\nabla s_u\rVert e^{-\alpha gY_t}\right)
-+ 0.1\,\operatorname{mean}\!\left(\lVert\nabla s_m\rVert e^{-\alpha gY_t}\right)
++ 0.1\,\operatorname{mean}\!\left(\lVert\nabla v_u\rVert e^{-\alpha gY_t}\right)
++ 0.1\,\operatorname{mean}\!\left(\lVert\nabla v_m\rVert e^{-\alpha gY_t}\right)
 $$
 (suppresses speckle while preserving edges)
 Suggested $\alpha$: $10$ (tune)
@@ -915,6 +955,7 @@ L_{\mathrm{total}} =
 + \lambda_{\mathrm{covis}}L_{\mathrm{covis}}
 + \lambda_{\mathrm{boundary}}L_{\mathrm{boundary}}
 + \lambda_{eu}L_{eu,\mathrm{nll}}
++ \lambda_{eu,\mathrm{invalid}}L_{eu,\mathrm{invalid}}
 + \lambda_{\sigma}L_{\sigma}
 + \lambda_{\sigma_m}L_{\sigma_m}
 + \lambda_{\mathrm{conf,temp,m}}L_{\mathrm{conf,temp,m}}
@@ -924,7 +965,7 @@ L_{\mathrm{total}} =
 $$
 
 Suggested start:
-- $\lambda_{\mathrm{metric}}=1.0$, $\lambda_{\sigma_m}=10^{-4}$, $\lambda_{\mathrm{covis}}=1.0$, $\lambda_{\mathrm{boundary}}=0.25$, $\lambda_{eu}=0.75$, $\lambda_{\sigma}=10^{-4}$, $\lambda_{\mathrm{conf,temp,m}}=0.0$, $\lambda_{\mathrm{conf,temp,bnd}}=0.0$, $\lambda_{\mathrm{conf,temp,eu}}=0.0$, $\lambda_{\mathrm{smooth}}=0.05$
+- $\lambda_{\mathrm{metric}}=1.0$, $\lambda_{\sigma_m}=10^{-4}$, $\lambda_{\mathrm{covis}}=1.0$, $\lambda_{\mathrm{boundary}}=0.25$, $\lambda_{eu}=0.75$, $\lambda_{eu,\mathrm{invalid}}=0.05$, $\lambda_{\sigma}=10^{-4}$, $\lambda_{\mathrm{conf,temp,m}}=0.0$, $\lambda_{\mathrm{conf,temp,bnd}}=0.0$, $\lambda_{\mathrm{conf,temp,eu}}=0.0$, $\lambda_{\mathrm{smooth}}=0.05$
 
 ---
 
@@ -999,12 +1040,49 @@ Also calibrate:
   $$
   with $(a_m,b_m,c_m)$ optimized by validation NLL on $y_m$.
 - covis head logits $\to$ calibrated $\hat{c}_{\mathrm{covis,sharp,prev}}$ and $\hat{c}_{\mathrm{covis,sharp,next}}$
-- apply isotonic mapping for $\hat{p}_{\mathrm{safe}}$ and $\hat{p}_{\mathrm{metric,safe}}$ at production operating points.
+- Production truth contract: derived probabilities and quantiles must come from calibrated $(\mu,\sigma)$ only.
+- Do not apply isotonic remapping to $\hat{p}_{\mathrm{safe}}$ / $\hat{p}_{\mathrm{metric,safe}}$ in production when calibrated quantiles are also consumed downstream.
+- Isotonic for $\hat{p}_{\mathrm{safe}}$ / $\hat{p}_{\mathrm{metric,safe}}$ is diagnostic-only to detect parametric misfit at fixed operating points.
 
 Script: scripts/confidence/calibrate_confidence_net.py
 Notes:
 - For covisibility overconfidence, use --covis-calibration isotonic (monotonic post-hoc mapping).
 - Keep $(\varepsilon_u,\varepsilon_m,\varepsilon_d)$ and log-space conventions consistent between training, calibration, and eval.
+
+---
+
+## Phase 11 — Proof obligations (must pass in CI)
+
+### 11.1 Masked min/max correctness test (unit + property-based)
+Construct synthetic tensors covering:
+- one valid direction with raw value $>$ clip/sentinel max
+- both invalid
+- mixed validities across spatial neighborhoods
+
+Required invariants:
+- if exactly one direction is valid, `masked_min`/`masked_max` must equal that valid clipped raw value
+- if neither is valid, outputs must remain finite and `valid_temporal=0`
+- $r_{\mathrm{temporal}}$ and $r_{\mathrm{temporal,max}}$ must never contain NaN/Inf
+
+### 11.2 Pose-Confidence closed-loop stability test
+No external pose mode:
+1) pass-1: MambaPose bootstrap $\rightarrow$ alignment $\rightarrow$ ConfidenceNet
+2) pass-2: one optional confidence-informed refinement pass
+3) assert pass-2 does not regress pass-1 on:
+   - static-mask median $r_{\mathrm{warp,hat}}$
+   - $\hat{p}_{\mathrm{safe}}$ coverage on held-out domain
+   - downstream VR artifact proxy (hole area / artifact score)
+
+### 11.3 Refiner do-no-harm under adversarial confidence corruption
+Red-team confidence inputs:
+- force $\hat{e}_{m,\mathrm{risk,norm}} \to 1$
+- force $c_{\mathrm{covis,sharp,bi}} \to 1$
+- force $w_{\mathrm{pose}} \to 1$ while perturbing poses
+
+Required outcomes:
+- drift metric remains bounded
+- anchored-region mean $|\Delta\rho|$ stays below configured safety bound
+- dynamic regions do not show systematic ghosting blow-up
 
 ---
 
@@ -1091,18 +1169,18 @@ Data
 
 Labels
 - [x] Replace virtual-baseline $E_u$ proxy with true pose-conditioned $E_u$ labels
-- [ ] Generate heteroscedastic reprojection labels $(E_u,\ y_u)$ with GT-visibility-driven validity and finite $E_{u,\mathrm{cap}}$
+- [ ] Generate heteroscedastic reprojection labels $(E_u,\ y_u)$ with GT-visibility-driven validity and clipped masked reduction ($E_{u,\max}$)
 - [ ] Generate heteroscedastic metric labels $(E_{\mathrm{rel}},\ y_m)$ with mask $m_{\mathrm{metric}}=m_{\mathrm{gt}}$
 - [ ] Generate bidirectional covis targets $c^*_{\mathrm{covis,prev}}/c^*_{\mathrm{covis,next}}$
 - [x] Generate $b^*_{\mathrm{covis}}$ boundary targets + $d_{\mathrm{covis}}$ distance maps
 
 Model
-- [ ] Add position priors ($u_{\mathrm{norm}}, v_{\mathrm{norm}}$); use $C_{\mathrm{in}}=14$ base (or $15$ with textureness channel)
+- [ ] Add position priors ($u_{\mathrm{norm}}, v_{\mathrm{norm}}$); use $C_{\mathrm{in}}=12$ base (or $13$ with textureness channel)
 - [x] Replace unwarped temporal diff channels with mandatory MC residual channels
 - [ ] Replace warp sigmoid head with $(\mu_u,\log\sigma_u)$ heteroscedastic heads
 - [ ] Split covisibility into prev/next heads with bidirectional runtime fusion
 - [x] Add occlusion boundary head ($\hat{b}_{\mathrm{covis}}$) + boundary-aware directional covis heads
-- [ ] MambaPose estimator head (predict $\hat{T}_{t-1\to t}$) + $\hat{q}_{\mathrm{pose}}$ reliability head
+- [ ] Integrate MambaPose artifacts (`pose_rel`, `pose_mu`, `pose_logvar`, `w_pose`) as external inputs (no joint pose head in ConfidenceNet)
 
 Train/Eval
 - [x] Train with augmentations
@@ -1113,6 +1191,6 @@ Train/Eval
 - [x] Reliability + sparsification plots (matplotlib)
 - [ ] Add distribution calibration for $(\mu_u,\sigma_u)$ on validation NLL
 - [ ] Add distribution calibration for $(\mu_m,\sigma_m)$ on validation NLL
-- [ ] Integrate upgraded runtime gating: $c_{\mathrm{final}}(c_{\mathrm{covis,sharp,bi}}, \hat{p}_{\mathrm{safe}})$
+- [ ] Integrate upgraded runtime gating: canonical $\mathrm{support}=\mathrm{valid}_{\mathrm{temporal}}\cdot c_{\mathrm{covis,sharp,bi}}\cdot\hat{p}_{\mathrm{safe}}\cdot w_{\mathrm{pose}}$
 - [ ] Track grad_norm of $\mu_u/\mu_m$ and tune $\alpha/\lambda_{\mathrm{smooth}}$ to avoid texture-copy artifacts
-- [ ] Supervise MambaPose + q_pose + r_warp_hat (+ optional cycle consistency) with geometry teacher signals
+- [ ] Validate MambaPose external-artifact schema and stopgrad contracts in ConfidenceNet precompute/inference

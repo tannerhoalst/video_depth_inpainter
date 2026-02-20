@@ -19,14 +19,14 @@ Goals:
 2) Remove scale ambiguity by using Depth Pro inverse depth together with RGB.
 3) Improve temporal stability by carrying state through a Mamba temporal core.
 4) Provide robust fallback geometry ($\hat{r}_{\mathrm{warp}}$) when external poses are unavailable.
-5) Predict a pose reliability scalar $\hat{q}_{\mathrm{pose}}$ to suppress damage from bad pose estimates.
+5) Predict calibrated pose uncertainty so downstream can derive a reliability weight with explicit semantics.
 6) Keep runtime efficient for streaming VR pipelines.
 7) Learn a robust "soft PnP" solver that remains stable when depth/features are noisy or partially missing.
 
 Constraints:
 - Must run in streaming mode with low latency.
 - Inputs are RGB + Depth Pro inverse depth + normalized coordinate channels.
-- Outputs must align with the repository geometry contracts ($r_{\mathrm{temporal}}$, $\mathrm{valid}_{\mathrm{temporal}}$, $r_{\mathrm{warp,raw}}$, $r_{\mathrm{warp}}$).
+- Outputs must align with the repository geometry contracts ($r_{\mathrm{temporal}}$, $\mathrm{valid}_{\mathrm{temporal}}$, $r_{\mathrm{warp,raw}}$, $r_{\mathrm{warp}}$, $w_{\mathrm{pose}}$).
 - No GT leakage at inference time.
 
 ---
@@ -42,25 +42,29 @@ Pose:
 - $T_{wc,t}$: world-from-camera pose at frame $t$
 - $T_{t-1\to t} = T_{wc,t}^{-1}T_{wc,t-1}$: relative transform
 - $\xi = [t_x, t_y, t_z, r_x, r_y, r_z]$: translation + axis-angle rotation vector
-- $\hat{q}_{\mathrm{pose}}(t) \in [0,1]$: predicted reliability of $\hat{T}_{t-1\to t}$
-- $q^*_{\mathrm{pose}}(t) \in [0,1]$: teacher reliability target from reprojection quality
+- $y_{\mathrm{pose}}(t)=\log(E_{\mathrm{pose}}(t)+\varepsilon_{\mathrm{pose}})$: pose-quality target in log-error space
+- $\hat{\mu}_{\mathrm{pose}}(t),\hat{v}_{\mathrm{pose}}(t)$: predicted Student-$t$ parameters for $y_{\mathrm{pose}}$, where $v_{\mathrm{pose}}=\log(\sigma_{\mathrm{pose}}^2)$
+- $\hat{\sigma}_{\mathrm{pose}}(t)=\exp\!\left(0.5\cdot\operatorname{clamp}\!\big(\hat{v}_{\mathrm{pose}}, v_{\mathrm{pose,min}}, v_{\mathrm{pose,max}}\big)\right)$
+- $\hat{e}_{\mathrm{pose,risk}}^{(q)}(t)=\max\!\left(\exp\!\big(\hat{\mu}_{\mathrm{pose}}+t_\nu^{-1}(q)\hat{\sigma}_{\mathrm{pose}}\big)-\varepsilon_{\mathrm{pose}},0\right)$
+- $w_{\mathrm{pose}}(t)=\exp(-\hat{e}_{\mathrm{pose,risk}}^{(q)}/\tau_{\mathrm{pose}})$: reliability weight used by ConfidenceNet/Refiner
 
 Warp disagreement:
 - $\hat{\rho}_{t-1\to t} = \mathcal{W}(\rho_{t-1}; \hat{T}_{t-1\to t}, K)$
 - $\hat{\rho}_{t+1\to t} = \mathcal{W}(\rho_{t+1}; \hat{T}_{t+1\to t}, K)$ (when $t+1$ is available)
 - $\hat{r}_{\mathrm{warp,prev}} = \left|\rho_t - \hat{\rho}_{t-1\to t}\right|$ with visibility/frustum masking
 - $\hat{r}_{\mathrm{warp,next}} = \left|\rho_t - \hat{\rho}_{t+1\to t}\right|$ with visibility/frustum masking
-- $r_{\mathrm{prev,eff}} = \operatorname{where}(\mathrm{valid}_{\mathrm{prev}}=1,\hat{r}_{\mathrm{warp,prev}},r_{\mathrm{cap}})$
-- $r_{\mathrm{next,eff}} = \operatorname{where}(\mathrm{valid}_{\mathrm{next}}=1,\hat{r}_{\mathrm{warp,next}},r_{\mathrm{cap}})$
-- $r_{\mathrm{prev,maxeff}} = \operatorname{where}(\mathrm{valid}_{\mathrm{prev}}=1,\hat{r}_{\mathrm{warp,prev}},-r_{\mathrm{cap}})$
-- $r_{\mathrm{next,maxeff}} = \operatorname{where}(\mathrm{valid}_{\mathrm{next}}=1,\hat{r}_{\mathrm{warp,next}},-r_{\mathrm{cap}})$
-- $r_{\mathrm{temporal}} = \min(r_{\mathrm{prev,eff}},r_{\mathrm{next,eff}})$ (occlusion-robust; falls back to available side)
-- $r_{\mathrm{temporal,max}} = \max(r_{\mathrm{prev,maxeff}},r_{\mathrm{next,maxeff}})$ (dynamic-sensitive; falls back to available side)
+- $\mathrm{valid}_{\mathrm{prev}},\mathrm{valid}_{\mathrm{next}} \in \{0,1\}$: directional validity masks (in-bounds + positive depth + visibility checks)
+- $r_{\mathrm{prev,clip}}=\min(\hat{r}_{\mathrm{warp,prev}},r_{\max})$
+- $r_{\mathrm{next,clip}}=\min(\hat{r}_{\mathrm{warp,next}},r_{\max})$
+- $r_{\mathrm{temporal}}=\mathrm{masked\_min}(\{r_{\mathrm{prev,clip}},r_{\mathrm{next,clip}}\},\{\mathrm{valid}_{\mathrm{prev}},\mathrm{valid}_{\mathrm{next}}\},\mathrm{fill}=0)$ (occlusion-robust)
+- $r_{\mathrm{temporal,max}}=\mathrm{masked\_max}(\{r_{\mathrm{prev,clip}},r_{\mathrm{next,clip}}\},\{\mathrm{valid}_{\mathrm{prev}},\mathrm{valid}_{\mathrm{next}}\},\mathrm{fill}=0)$ (dynamic-sensitive)
 - $\mathrm{valid}_{\mathrm{temporal}} = \mathrm{valid}_{\mathrm{prev}} \lor \mathrm{valid}_{\mathrm{next}}$
-- $r_{\mathrm{temporal}} = \operatorname{where}(\mathrm{valid}_{\mathrm{temporal}}=1,r_{\mathrm{temporal}},0)$ (numeric fill; consume with $\mathrm{valid}_{\mathrm{temporal}}$)
-- $r_{\mathrm{temporal,max}} = \operatorname{where}(\mathrm{valid}_{\mathrm{temporal}}=1,r_{\mathrm{temporal,max}},0)$ (numeric fill; consume with $\mathrm{valid}_{\mathrm{temporal}}$)
-- $q_{\mathrm{pose}} = \hat{q}_{\mathrm{pose}}$ (separate reliability channel; used for heuristics/masks, not a direct Refiner SSM input channel)
-- $r_{\mathrm{cap}}$: finite disagreement cap used for invalid-direction sentinels (default $1.0$ in normalized residual units)
+- $r_{\mathrm{temporal}} = \operatorname{where}(\mathrm{valid}_{\mathrm{temporal}}=1,r_{\mathrm{temporal}},0)$ (numeric fill after masked reduction)
+- $r_{\mathrm{temporal,max}} = \operatorname{where}(\mathrm{valid}_{\mathrm{temporal}}=1,r_{\mathrm{temporal,max}},0)$
+- $r_{\max}$: finite disagreement clip max before masked reductions (default $1.0$ in normalized residual units)
+- masked-reduction consumption contract:
+  - `fill=0` is a finite sentinel, not a semantic zero-error observation.
+  - any consumer must include validity masks before pooling/mixing reduced residual tensors.
 
 ---
 
@@ -83,7 +87,8 @@ Core design:
 1) Spatial encoder: strided conv stack to compact global motion cues.
 2) Temporal core: Mamba block over per-step features (stateful in streaming).
 3) Pose head: linear projection to 6-DoF vector $\hat{\xi}_{t-1\to t}$.
-4) Pose-quality head: scalar sigmoid output $\hat{q}_{\mathrm{pose}}$.
+4) Pose-uncertainty head: scalar $\hat{\mu}_{\mathrm{pose}}$ and $\hat{v}_{\mathrm{pose}}=\log(\sigma_{\mathrm{pose}}^2)$ with
+   $\hat{\sigma}_{\mathrm{pose}}=\exp\!\left(0.5\cdot\operatorname{clamp}(\hat{v}_{\mathrm{pose}},v_{\mathrm{pose,min}},v_{\mathrm{pose,max}})\right)$.
 
 Design rationale (VR-focused):
 - Treat pose as a learned regression task supervised by geometric consistency losses, i.e., a "soft PnP" engine.
@@ -124,7 +129,7 @@ Augmentation guidance:
 
 Total:
 $$
-L_{\mathrm{pose,total}} = \lambda_{\mathrm{trans}}L_{\mathrm{trans}} + \lambda_{\mathrm{rot}}L_{\mathrm{rot}} + \lambda_{\mathrm{warp}}L_{\mathrm{warp}} + \lambda_{\mathrm{feat}}L_{\mathrm{feat,warp}} + \lambda_qL_q\ (+\ \lambda_{\mathrm{cycle}}L_{\mathrm{cycle}}\ \text{optional})\ (+\ \lambda_{\mathrm{photo}}L_{\mathrm{photo}}\ \text{optional})
+L_{\mathrm{pose,total}} = \lambda_{\mathrm{trans}}L_{\mathrm{trans}} + \lambda_{\mathrm{rot}}L_{\mathrm{rot}} + \lambda_{\mathrm{warp}}L_{\mathrm{warp}} + \lambda_{\mathrm{feat}}L_{\mathrm{feat,warp}} + \lambda_{\mathrm{pose,nll}}L_{\mathrm{pose,nll}}\ (+\ \lambda_{\mathrm{cycle}}L_{\mathrm{cycle}}\ \text{optional})\ (+\ \lambda_{\mathrm{photo}}L_{\mathrm{photo}}\ \text{optional})
 $$
 
 ### 4.1 Translation regression
@@ -146,11 +151,20 @@ $$
     - $m_{\mathrm{static,base}}$: static/high-confidence mask from geometry-confidence cues (high $r_u$, high covisibility, low dynamic likelihood, etc.)
     - $m_{\mathrm{static,high\_conf}} = m_{\mathrm{static,base}} \cdot m_{\mathrm{parallax}}$
   - bootstrap (confidence unavailable; required to break pose-confidence loop):
-    - build a confidence-free mask, for example
-      $m_{\mathrm{static,bootstrap}} = m_{\mathrm{parallax}}\cdot \mathbf{1}[|\Delta \rho_{\mathrm{pro}}| < \tau_{\mathrm{boot},\rho}] \cdot \mathbf{1}[|\Delta Y| < \tau_{\mathrm{boot},\mathrm{luma}}]$
+    - build a confidence-free but epipolar-aware mask:
+      - $u_{\mathrm{flow,raw}}$: reprojection flow magnitude induced by $T_{\mathrm{raw}}$ at each pixel
+      - $\mathrm{valid}_{\mathrm{flow,raw}}$: in-bounds + positive-depth validity for the same reprojection
+      - $d_{\mathrm{epi}}$: distance from pixel to the epipole / focus-of-expansion of $T_{\mathrm{raw}}$
+      - $m_{\mathrm{flow,epi}} = \mathbf{1}[\mathrm{valid}_{\mathrm{flow,raw}}=1]\cdot \mathbf{1}[u_{\mathrm{flow,raw}} > \tau_{\mathrm{flow,min}}]\cdot \mathbf{1}[u_{\mathrm{flow,raw}} < \tau_{\mathrm{flow,max}}]\cdot \mathbf{1}[d_{\mathrm{epi}} > \tau_{\mathrm{epi,min}}]$
+      - $m_{\mathrm{static,bootstrap}} = m_{\mathrm{parallax}}\cdot m_{\mathrm{flow,epi}}\cdot \mathbf{1}[|\Delta \rho_{\mathrm{pro}}| < \tau_{\mathrm{boot},\rho}] \cdot \mathbf{1}[|\Delta Y| < \tau_{\mathrm{boot},\mathrm{luma}}]$
     - use $m_{\mathrm{static,high\_conf}} = m_{\mathrm{static,bootstrap}}$ for the first inference pass
     - after ConfidenceNet is available, switch back to the standard mask
+    - if epipole is outside the image, treat $d_{\mathrm{epi}}$ as satisfied and keep the explicit flow-magnitude gate.
   - rationale: points near infinity carry rotation signal but almost no translation parallax; excluding them prevents translation hallucination from sky texture/noise.
+  - recommended bootstrap gates (low-res domain):
+    - $\tau_{\mathrm{flow,min}} \approx 0.25$ px
+    - $\tau_{\mathrm{flow,max}} \approx 25$ px
+    - $\tau_{\mathrm{epi,min}} \approx 8$ px
 - warp direction requirement: use backward warping (inverse compositional), not forward splatting.
 - target-driven lookup (for each target pixel $p_t$):
   - $D_{t,\mathrm{sg}} = \operatorname{stopgrad}(D_{\mathrm{pro},t})$ (PyTorch: $D_{t,\mathrm{sg}} = D_{\mathrm{pro},t}.\mathrm{detach}()$)
@@ -192,13 +206,27 @@ $$
 - SSIM/L1 blend between `I_t` and warped `I_{t-1}`
 - use as auxiliary consistency signal, not the only supervisory term
 
-### 4.5 Pose-quality supervision (required for robust fallback)
+### 4.5 Pose-uncertainty supervision (required for robust fallback)
 - build teacher pose reprojection error on static/high-confidence pixels:
-  - $E_{u,\mathrm{pose}}(x)$: pixel reprojection error from predicted pose vs GT pose
-- define scalar teacher target:
-  - $q^*_{\mathrm{pose}} = \exp\!\left(-\operatorname{median}(E_{u,\mathrm{pose}}(x))/q_{\mathrm{scale}}\right)$
-- supervise:
-  - $L_q = \operatorname{BCE}(\hat{q}_{\mathrm{pose}}, q^*_{\mathrm{pose}})$ (or SmoothL1)
+  - $E_{\mathrm{pose}}=\operatorname{median}_x(E_{u,\mathrm{pose}}(x))$
+  - $y_{\mathrm{pose}}=\log(E_{\mathrm{pose}}+\varepsilon_{\mathrm{pose}})$
+- supervise with Student-$t$ NLL:
+  - $$
+    v_{\mathrm{pose}}=\operatorname{clamp}(\hat{v}_{\mathrm{pose}}, v_{\mathrm{pose,min}}, v_{\mathrm{pose,max}}),\qquad
+    \hat{\sigma}_{\mathrm{pose}}=\exp(0.5\,v_{\mathrm{pose}})
+    $$
+  - $$
+    L_{\mathrm{pose,nll}}=
+    0.5\,v_{\mathrm{pose}}
+    +\frac{\nu+1}{2}\log\!\left(1+\frac{(y_{\mathrm{pose}}-\hat{\mu}_{\mathrm{pose}})^2}{\nu\,\exp(v_{\mathrm{pose}})}\right)
+    $$
+- derive runtime reliability from calibrated risk (not BCE proxy):
+  - $\hat{e}_{\mathrm{pose,risk}}^{(q)}=\max\!\left(\exp\!\big(\hat{\mu}_{\mathrm{pose}}+t_\nu^{-1}(q)\hat{\sigma}_{\mathrm{pose}}\big)-\varepsilon_{\mathrm{pose}},0\right)$
+  - $w_{\mathrm{pose}}=\exp(-\hat{e}_{\mathrm{pose,risk}}^{(q)}/\tau_{\mathrm{pose}})$
+- starting defaults: $\varepsilon_{\mathrm{pose}}=10^{-2}$ px, $\tau_{\mathrm{pose}}=0.25$, $q=0.90$, $\nu=3$.
+- stability contract:
+  - optimize uncertainty in log-variance space (`v_pose`) and clamp `v_pose` directly.
+  - avoid $\sigma=\operatorname{softplus}(s)+\sigma_{\min}$ for this head; floor pinning under large residual mismatch can destabilize gradients.
 
 ### 4.6 Optional cycle consistency
 If both directions are predicted:
@@ -215,20 +243,21 @@ At runtime per center frame $t$:
 2) convert $\hat{\xi}$ to raw transforms $\hat{T}_{\mathrm{raw},t-1\to t}$ and optional $\hat{T}_{\mathrm{raw},t+1\to t}$.
 3) run translation-scale alignment against Depth Pro geometry (see `refiner_ssm.md` Section 4.1b) to get $\hat{T}_{\mathrm{aligned}}$.
 4) compute $\hat{r}_{\mathrm{warp,prev}}$ and optional $\hat{r}_{\mathrm{warp,next}}$ from inverse-depth warps with $\hat{T}_{\mathrm{aligned}}$ and emit their per-direction validity masks ($\mathrm{valid}_{\mathrm{prev}}$, $\mathrm{valid}_{\mathrm{next}}$).
-5) combine with finite-cap validity masking to produce the Min/Max set:
-   - $r_{\mathrm{temporal}} = \min(r_{\mathrm{prev,eff}}, r_{\mathrm{next,eff}})$
-   - $r_{\mathrm{prev,maxeff}} = \operatorname{where}(\mathrm{valid}_{\mathrm{prev}}=1, r_{\mathrm{prev,raw}}, -r_{\mathrm{cap}})$
-   - $r_{\mathrm{next,maxeff}} = \operatorname{where}(\mathrm{valid}_{\mathrm{next}}=1, r_{\mathrm{next,raw}}, -r_{\mathrm{cap}})$
-   - $r_{\mathrm{temporal,max}} = \max(r_{\mathrm{prev,maxeff}}, r_{\mathrm{next,maxeff}})$
+5) combine via clipped masked reductions:
+   - $r_{\mathrm{prev,clip}}=\min(r_{\mathrm{prev,raw}}, r_{\max})$
+   - $r_{\mathrm{next,clip}}=\min(r_{\mathrm{next,raw}}, r_{\max})$
    - $\mathrm{valid}_{\mathrm{temporal}} = \mathrm{valid}_{\mathrm{prev}} \lor \mathrm{valid}_{\mathrm{next}}$
-   - finite-tensor contract:
-     - $r_{\mathrm{temporal}}=\operatorname{where}(\mathrm{valid}_{\mathrm{temporal}}=1,r_{\mathrm{temporal}},0)$
-     - $r_{\mathrm{temporal,max}}=\operatorname{where}(\mathrm{valid}_{\mathrm{temporal}}=1,r_{\mathrm{temporal,max}},0)$
+   - $r_{\mathrm{temporal}}=\mathrm{masked\_min}(\{r_{\mathrm{prev,clip}},r_{\mathrm{next,clip}}\},\{\mathrm{valid}_{\mathrm{prev}},\mathrm{valid}_{\mathrm{next}}\},\mathrm{fill}=0)$
+   - $r_{\mathrm{temporal,max}}=\mathrm{masked\_max}(\{r_{\mathrm{prev,clip}},r_{\mathrm{next,clip}}\},\{\mathrm{valid}_{\mathrm{prev}},\mathrm{valid}_{\mathrm{next}}\},\mathrm{fill}=0)$
+   - never consume reduced residual channels without accompanying validity masks.
    - emit $\mathrm{valid}_{\mathrm{temporal}}$ explicitly.
-6) emit reliability $q_{\mathrm{pose}} = \hat{q}_{\mathrm{pose}}$.
+6) emit pose uncertainty outputs and derived reliability:
+   - $\hat{\mu}_{\mathrm{pose}},\hat{\sigma}_{\mathrm{pose}},\hat{e}_{\mathrm{pose,risk}}^{(q)},w_{\mathrm{pose}}$
 7) emit artifacts (standardized naming):
    - `<prefix>_pose_rel_<frame>.npy` (the aligned transform)
-   - `<prefix>_q_pose_<frame>.npy`
+   - `<prefix>_pose_mu_<frame>.npy`
+   - `<prefix>_pose_logvar_<frame>.npy`
+   - `<prefix>_w_pose_<frame>.npy`
    - `<prefix>_r_warp_hat_prev_<frame>.npy`
    - `<prefix>_r_warp_hat_next_<frame>.npy`
    - `<prefix>_r_temporal_<frame>.npy` (min channel)
@@ -236,15 +265,17 @@ At runtime per center frame $t$:
    - `<prefix>_warp_valid_prev_<frame>.npy`
    - `<prefix>_warp_valid_next_<frame>.npy`
    - `<prefix>_warp_valid_temporal_<frame>.npy`
+   - compatibility alias (optional): emit `<prefix>_pose_logsigma_<frame>.npy = 0.5 * pose_logvar` for legacy consumers.
 8) optional refinement pass: once ConfidenceNet predictions are available, rerun steps 1-7 with risk-based static masks using $\hat{e}_{u,\mathrm{risk,norm}}$.
+   - must pass closed-loop non-regression checks before enabling by default.
 
 SSM integration:
 - if external poses are available: use geometry-derived $r_{\mathrm{temporal}}$ (min) and $r_{\mathrm{temporal,max}}$ (max).
 - else: use fallback pair from MambaPose:
-  - $r_{\mathrm{temporal}}$ (min) and $r_{\mathrm{temporal,max}}$ (max) computed from $\hat{r}_{\mathrm{warp},\{\mathrm{prev,next}\}}$ with finite-cap min/max masking ($r_{\mathrm{cap}}$ and $-r_{\mathrm{cap}}$ sentinels)
+  - $r_{\mathrm{temporal}}$ (min) and $r_{\mathrm{temporal,max}}$ (max) computed from $\hat{r}_{\mathrm{warp},\{\mathrm{prev,next}\}}$ using clipped masked reductions
   - $\mathrm{valid}_{\mathrm{prev}}$ and $\mathrm{valid}_{\mathrm{next}}$ as the direction-validity channels required by the Refiner
   - $\mathrm{valid}_{\mathrm{temporal}}$ as an explicit convenience channel (derivable as $\mathrm{valid}_{\mathrm{prev}} \lor \mathrm{valid}_{\mathrm{next}}$)
-  - $q_{\mathrm{pose}} = \hat{q}_{\mathrm{pose}}$ (optional; use for heuristics/masks, not direct SSM input)
+  - $w_{\mathrm{pose}}$ (derived from calibrated pose uncertainty) as the pose-reliability scalar
 - when consuming ConfidenceNet uncertainty for pose/refiner masking, prefer quantile risk $\hat{e}_{u,\mathrm{risk,norm}}$ over mean error; it is conservative under high uncertainty and avoids "uncertain but low-median" failures.
 - keep the SSM interface stable: always provide $\{r_{\mathrm{temporal}}, r_{\mathrm{temporal,max}}, \mathrm{valid}_{\mathrm{prev}}, \mathrm{valid}_{\mathrm{next}}\}$ to the Refiner (see `confidence.md` Phase 6b and `refiner_ssm.md` Section 4.1).
 
@@ -291,6 +322,7 @@ Behavior checks:
 Evaluation checklist:
 - [x] Verify $\hat{r}_{\mathrm{warp}}$ (predicted) correlates with $r_{\mathrm{warp}}$ (true) on static scenes.
 - [ ] Verify $\hat{r}_{\mathrm{warp}}$ spikes on dynamic objects. (The Refiner relies on high $\hat{r}_{\mathrm{warp}}$ on moving people/objects to trigger $m_{\mathrm{dyn}}$; if MambaPose hallucinates motion that minimizes error on dynamic actors, the Refiner will fail to mask them.)
+- [ ] Closed-loop optional-refinement non-regression: bootstrap pass vs one confidence-informed refinement pass must not increase static-mask median $\hat{r}_{\mathrm{warp}}$, must not degrade $\hat{p}_{\mathrm{safe}}$ coverage, and must not worsen downstream VR artifact proxy.
 
 ---
 
@@ -310,15 +342,15 @@ Losses
 - [x] Add supervised translation + rotation losses in PoseSSM training
 - [x] Add explicit warp-consistency loss term in PoseSSM training loop
 - [x] Add optional photometric reprojection auxiliary term
-- [ ] Add pose-quality head + supervision ($\hat{q}_{\mathrm{pose}}$, $L_q$)
+- [ ] Add pose-uncertainty head + supervision ($\hat{\mu}_{\mathrm{pose}},\hat{v}_{\mathrm{pose}}$, $L_{\mathrm{pose,nll}}$)
 - [ ] Add optional cycle-consistency loss ($L_{\mathrm{cycle}}$)
 
 Pipeline
 - [x] Add dedicated PoseSSM manifest builder + schema
 - [x] Emit `pose_rel` and `r_warp_hat` in pose_ssm precompute outputs
-- [ ] Emit `q_pose` artifact in pose_ssm precompute outputs
+- [ ] Emit `pose_mu`, `pose_logvar`, and `w_pose` artifacts in pose_ssm precompute outputs
 - [x] Migrate SSM fallback contract from `r_warp_proxy` to `r_warp_hat`
-- [ ] Update fallback contract to emit $r_{\mathrm{temporal}}$ (min), $r_{\mathrm{temporal,max}}$ (max), $\mathrm{valid}_{\mathrm{temporal}}$, and $q_{\mathrm{pose}}$
+- [ ] Update fallback contract to emit $r_{\mathrm{temporal}}$ (min), $r_{\mathrm{temporal,max}}$ (max), $\mathrm{valid}_{\mathrm{temporal}}$, and $w_{\mathrm{pose}}$
 - [x] Add strict checks for missing `pose_rel`/`r_warp_hat` artifacts in precompute validation
 
 Evaluation

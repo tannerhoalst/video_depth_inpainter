@@ -12,7 +12,7 @@ The core of the temporal refiner is a **Structured State Space Model (SSM)**. Un
 The fundamental SSM is defined by the linear ordinary differential equation (ODE):
 
 $$
-h'(t) = \mathbf{A}h(t) + \mathbf{B}u(t)
+\frac{d h(t)}{dt} = h'(t) = \mathbf{A}h(t) + \mathbf{B}u(t)
 $$
 
 $$
@@ -20,11 +20,19 @@ y(t) = \mathbf{C}h(t) + \mathbf{D}u(t)
 $$
 
 Where:
-* $u(t) \in \mathbb{R}^D$: The input depth features at time $t$.
-* $h(t) \in \mathbb{R}^N$: The latent state (memory) of the system.
-* $\mathbf{A} \in \mathbb{R}^{N \times N}$: The state evolution matrix.
-* $\mathbf{B} \in \mathbb{R}^{N \times 1}$: The input projection matrix.
-* $\mathbf{C} \in \mathbb{R}^{1 \times N}$: The output projection matrix.
+* $t$: Continuous time variable.
+* $h'(t)$: The derivative of $h(t)$ with respect to time, i.e., how fast the hidden state changes at time $t$.
+* $u(t) \in \mathbb{R}^{D}$: Input feature vector at time $t$.
+* $h(t) \in \mathbb{R}^{N}$: Latent state (the SSM memory) at time $t$.
+* $y(t) \in \mathbb{R}^{M}$: Output feature vector at time $t$.
+* $\mathbf{A} \in \mathbb{R}^{N \times N}$: State transition dynamics matrix.
+* $\mathbf{B} \in \mathbb{R}^{N \times D}$: Input-to-state projection matrix.
+* $\mathbf{C} \in \mathbb{R}^{M \times N}$: State-to-output projection matrix.
+* $\mathbf{D} \in \mathbb{R}^{M \times D}$: Direct input-to-output (skip) matrix.
+
+Intuition:
+* The first equation says: "current state change = state-driven dynamics + input-driven update."
+* The second equation says: "output = readout from memory + optional direct passthrough from input."
 
 ### 1.2 Discretization (Zero-Order Hold)
 To process discrete video frames, the continuous system is discretized using a timescale parameter $\Delta$. This transforms the ODE into a recurrence relation suitable for digital computation:

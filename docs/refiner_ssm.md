@@ -44,19 +44,25 @@ Per pixel $x$ and time $t$:
 
 Confidence (from `docs/confidence.md`):
 - $\hat{\mu}_u(x,t)$: predicted mean of $y_u=\log(E_u+\varepsilon_u)$
-- $\hat{\sigma}_u(x,t)$: predicted scale of $y_u$ (from $\hat{s}_u$ via softplus + floor)
-- $\hat{e}_{u,\mathrm{risk}}^{(q)}(x,t) = \exp\!\big(\hat{\mu}_u + t_{\nu}^{-1}(q)\hat{\sigma}_u\big)$: risk-quantile reprojection error
-- $\hat{e}_{u,\mathrm{risk,norm}}(x,t) = \operatorname{clamp}\!\left(\hat{e}_{u,\mathrm{risk}}^{(q)}/u_{\mathrm{scale}},0,1\right)$
+- $\hat{v}_u(x,t)$: predicted log-variance of $y_u$, $v_u=\log(\sigma_u^2)$
+- $\hat{\sigma}_u(x,t)=\exp\!\left(0.5\cdot\operatorname{clamp}(\hat{v}_u,v_{u,\min},v_{u,\max})\right)$
+- $\hat{e}_{u,\mathrm{risk}}^{(q)}(x,t) = \max\!\left(\exp\!\big(\hat{\mu}_u + t_{\nu}^{-1}(q)\hat{\sigma}_u\big)-\varepsilon_u,\ 0\right)$: risk-quantile reprojection error
+- $z_{u,\mathrm{risk}}(x,t)=\dfrac{\log(\hat{e}_{u,\mathrm{risk}}^{(q)}+\varepsilon_u)-\mu_{u,\log\mathrm{risk,train}}}{\sigma_{u,\log\mathrm{risk,train}}}$: standardized log-risk feature
+- $\hat{e}_{u,\mathrm{risk,norm}}(x,t)=\operatorname{clamp}\!\left(\hat{e}_{u,\mathrm{risk}}^{(q)}/u_{\mathrm{scale}},0,1\right)$: compatibility scalar only
 - $\hat{p}_{\mathrm{safe}}(x,t;\delta u_{\mathrm{tol}})=P(E_u<\delta u_{\mathrm{tol}})$: derived warp-safe probability
 - $\hat{\mu}_m(x,t)$: predicted mean of $y_m=\log(E_{\mathrm{rel}}+\varepsilon_m)$
-- $\hat{\sigma}_m(x,t)$: predicted scale of $y_m$ (from $\hat{s}_m$ via softplus + floor)
-- $\hat{e}_{m,\mathrm{risk}}^{(q)}(x,t)=\exp\!\big(\hat{\mu}_m+t_{\nu}^{-1}(q)\hat{\sigma}_m\big)$
+- $\hat{v}_m(x,t)$: predicted log-variance of $y_m$, $v_m=\log(\sigma_m^2)$
+- $\hat{\sigma}_m(x,t)=\exp\!\left(0.5\cdot\operatorname{clamp}(\hat{v}_m,v_{m,\min},v_{m,\max})\right)$
+- $\hat{e}_{m,\mathrm{risk}}^{(q)}(x,t)=\max\!\left(\exp\!\big(\hat{\mu}_m+t_{\nu}^{-1}(q)\hat{\sigma}_m\big)-\varepsilon_m,\ 0\right)$
 - $\hat{e}_{m,\mathrm{risk,norm}}(x,t)=\operatorname{clamp}\!\left(\hat{e}_{m,\mathrm{risk}}^{(q)}/m_{\mathrm{scale}},0,1\right)$
 - $\hat{p}_{\mathrm{metric,safe}}(x,t;\delta_{\mathrm{rel,tol}})=P(E_{\mathrm{rel}}<\delta_{\mathrm{rel,tol}})$
-- $\hat{q}_{\mathrm{pose}}(t)$: pose reliability scalar from MambaPose (broadcast to map when used in per-pixel weighting)
+- $\hat{\mu}_{\mathrm{pose}}(t),\hat{\sigma}_{\mathrm{pose}}(t)$: MambaPose uncertainty over log pose reprojection error
+- $w_{\mathrm{pose}}(t)$: pose reliability weight derived from pose risk distribution (see `pose_ssm.md`)
 - $\hat{c}_{\mathrm{covis,sharp,prev}}(x,t)$: boundary-aware covisibility for the prev query
 - $\hat{c}_{\mathrm{covis,sharp,next}}(x,t)$: boundary-aware covisibility for the next query
 - $c_{\mathrm{covis,sharp,bi}}(x,t)=\max(\hat{c}_{\mathrm{covis,sharp,prev}},\hat{c}_{\mathrm{covis,sharp,next}})$: official bidirectional temporal support
+- $\mathrm{valid}_{\mathrm{temporal}}(x,t)=\mathrm{valid}_{\mathrm{prev}}(x,t)\lor\mathrm{valid}_{\mathrm{next}}(x,t)$
+- $\mathrm{support}(x,t)=\mathrm{valid}_{\mathrm{temporal}}(x,t)\cdot c_{\mathrm{covis,sharp,bi}}(x,t)\cdot \hat{p}_{\mathrm{safe}}(x,t;\delta u_{\mathrm{tol}})\cdot w_{\mathrm{pose}}(t)$
 - $\hat{b}_{\mathrm{covis}}(x,t)$: occlusion boundary probability (geometric edge prior)
 - $T_{\mathrm{raw},t-1\to t}$: pose source used before scale alignment (external pose or $\hat{T}$)
 - $T_{\mathrm{raw},t+1\to t}$: next-direction pose source used before scale alignment (external pose or $\hat{T}$)
@@ -68,19 +74,20 @@ Confidence (from `docs/confidence.md`):
 - $\hat{r}_{\mathrm{warp,next}}(x,t)$: predicted-pose disagreement from warping frame $t+1$ into $t$
 - $\mathrm{valid}_{\mathrm{prev}}(x,t)$: validity for prev-direction disagreement
 - $\mathrm{valid}_{\mathrm{next}}(x,t)$: validity for next-direction disagreement
-- $r_{\mathrm{temporal}}(x,t)$: occlusion-robust disagreement channel (min-over-valid directions with finite caps)
+- $r_{\mathrm{temporal}}(x,t)$: occlusion-robust disagreement channel (strict min-over-valid directions)
 - $r_{\mathrm{temporal,max}}(x,t)$: dynamic-sensitive disagreement channel (max-over-valid directions)
 - $f_{\mathrm{flicker}}(x,t)$: flicker likelihood proxy from Depth Pro temporal diffs
 - $c_{\mathrm{covis,sharp,bi}}(x,t)$: boundary-aware bidirectional covisibility support
-- $c_{\mathrm{final}}(x,t)$: fused confidence for temporal-support weighting
-  - $c_{\mathrm{final}} = \sigma\!\left(w_c\,\mathrm{logit}_{\epsilon}(c_{\mathrm{covis\_sharp,bi}}) + w_s\,\mathrm{logit}_{\epsilon}(\hat p_{\mathrm{safe}}) + b\right)$
-  - $\operatorname{logit}_{\epsilon}(p)=\log\!\left(\dfrac{\operatorname{clamp}(p,\epsilon,1-\epsilon)}{1-\operatorname{clamp}(p,\epsilon,1-\epsilon)}\right),\ \epsilon=10^{-4}$
-  - use fixed defaults ($w_c=w_s=1,\ b=0$) or learn via a 1x1 fusion head
+- $\mathrm{support}(x,t)$ is the only production temporal-trust scalar for gating/weights; avoid parallel fused variants.
 - $r_{\mathrm{geo}}(x,t)$: robust geometric disagreement used for temporal weighting (camera-motion reliability term)
 - $m_{\mathrm{dyn}}(x,t)$: dynamic-object probability mask (high disagreement across one/both directions + high geometry reliability from low $\hat{e}_{u,\mathrm{risk,norm}}$)
-- $r_{\mathrm{cap}}$: finite disagreement cap used in invalid-direction sentinels (default $1.0$ in normalized residual units)
-- $e_{\mathrm{cap}}$: finite residual cap used in invalid-direction sentinels for loss terms (default $1.0$ in normalized residual units)
+- $r_{\max}$: finite disagreement clip max before masked reductions (default $1.0$ in normalized residual units)
+- $e_{\max}$: finite residual clip max before masked reductions for loss terms (default $1.0$ in normalized residual units)
+- $w_{\min}$: per-frame anchor floor (default $0.05$)
 - $\varepsilon_{\mathrm{red}}$: masked-reduction denominator epsilon (default $10^{-6}$)
+- masked-reduction contract:
+  - any `masked_min`/`masked_max` output using `fill=0` is valid only when consumed with its paired validity mask.
+  - do not treat filled zeros as true residual evidence during pooling, normalization, or token mixing.
 
 Masks:
 - $m_{\mathrm{gt}}(x,t)$: valid GT depth mask (1 if GT depth is valid)
@@ -133,7 +140,7 @@ Tradeoff:
 
 2) Base artifacts
 - Depth Pro inverse depth: $\rho_{\mathrm{pro},t}$.
-- Confidence predictions: $\hat{\mu}_u,\hat{s}_u,\hat{\mu}_m,\hat{s}_m,\hat{c}_{\mathrm{covis,sharp,prev}},\hat{c}_{\mathrm{covis,sharp,next}},\hat{b}_{\mathrm{covis}},\hat{e}_{u,\mathrm{risk,norm}},\hat{p}_{\mathrm{safe}},\hat{e}_{m,\mathrm{risk,norm}},\hat{p}_{\mathrm{metric,safe}},c_{\mathrm{covis,sharp,bi}}$.
+- Confidence predictions: $\hat{\mu}_u,\hat{v}_u,\hat{\mu}_m,\hat{v}_m,\hat{c}_{\mathrm{covis,sharp,prev}},\hat{c}_{\mathrm{covis,sharp,next}},\hat{b}_{\mathrm{covis}},z_{u,\mathrm{risk}},\hat{p}_{\mathrm{safe}},\hat{e}_{m,\mathrm{risk,norm}},\hat{p}_{\mathrm{metric,safe}},c_{\mathrm{covis,sharp,bi}},\mathrm{support}$.
 - Geometry masks/maps: $m_{\mathrm{gt}}$, $m_{\mathrm{covis,prev/next}}$, $M_{\mathrm{prev/next}}$.
 
 Resolution contract (mandatory, Option A):
@@ -146,15 +153,13 @@ Resolution contract (mandatory, Option A):
 
 3) Derived Refiner channels
 - Build temporal disagreement from aligned poses ($T_{\mathrm{raw}}\rightarrow T_{\mathrm{aligned}}$ via Section 4.1b):
-  - $r_{\mathrm{temporal}}=\min(r_{\mathrm{prev,eff}},r_{\mathrm{next,eff}})$
-  - $r_{\mathrm{prev,maxeff}}=\operatorname{where}(\mathrm{valid}_{\mathrm{prev}}=1,r_{\mathrm{prev,raw}},-r_{\mathrm{cap}})$
-  - $r_{\mathrm{next,maxeff}}=\operatorname{where}(\mathrm{valid}_{\mathrm{next}}=1,r_{\mathrm{next,raw}},-r_{\mathrm{cap}})$
-  - $r_{\mathrm{temporal,max}}=\max(r_{\mathrm{prev,maxeff}},r_{\mathrm{next,maxeff}})$
+  - $r_{\mathrm{prev,clip}}=\min(r_{\mathrm{prev,raw}},r_{\max})$
+  - $r_{\mathrm{next,clip}}=\min(r_{\mathrm{next,raw}},r_{\max})$
+  - $r_{\mathrm{temporal}}=\mathrm{masked\_min}(\{r_{\mathrm{prev,clip}},r_{\mathrm{next,clip}}\},\{\mathrm{valid}_{\mathrm{prev}},\mathrm{valid}_{\mathrm{next}}\},\mathrm{fill}=0)$
+  - $r_{\mathrm{temporal,max}}=\mathrm{masked\_max}(\{r_{\mathrm{prev,clip}},r_{\mathrm{next,clip}}\},\{\mathrm{valid}_{\mathrm{prev}},\mathrm{valid}_{\mathrm{next}}\},\mathrm{fill}=0)$
   - $\mathrm{valid}_{\mathrm{temporal}}=\mathrm{valid}_{\mathrm{prev}}\lor\mathrm{valid}_{\mathrm{next}}$
-  - $r_{\mathrm{temporal}}=\operatorname{where}(\mathrm{valid}_{\mathrm{temporal}}=1,r_{\mathrm{temporal}},0)$
-  - $r_{\mathrm{temporal,max}}=\operatorname{where}(\mathrm{valid}_{\mathrm{temporal}}=1,r_{\mathrm{temporal,max}},0)$
   - $\mathrm{valid}_{\mathrm{prev/next}}$ as explicit direction-validity channels
-- Build auxiliary channels: $f_{\mathrm{flicker}}$, $c_{\mathrm{final}}$, $m_{\mathrm{dyn}}$.
+- Build auxiliary channels: $f_{\mathrm{flicker}}$, $\mathrm{support}$, $m_{\mathrm{dyn}}$.
 
 4) Multi-view anchor target
 - Build $\rho_{\mathrm{target,mv}}$ from warped neighbors (median or weighted median).
@@ -203,10 +208,10 @@ High-fidelity offline windowing (required):
   - only start a new trajectory on true discontinuities (scene cut, camera/source change, or missing-time gap beyond tolerance)
 - process with overlapping sliding windows, e.g. `[0:100], [80:180], [160:260]`
 - choose overlap so each frame used for metrics/output has both past and future context (center-valid strategy)
-- process each overlap window independently (required default for overlap mode):
-  - forward stream state reset at each window start
-  - backward stream state reset at each window end
-  - no forward/backward state carry across overlapping windows
+- process windows with asymmetric state policy (required default for overlap mode):
+  - forward stream state is carried across sequential windows using cached global forward state at the window start index (`h_fwd[s_w-1]`)
+  - backward stream state is reset at each window end (no backward carry across windows)
+  - detach carried forward state at window boundaries during training to control memory growth
 - use overlap as warm-up context; export/evaluate center-valid frames only
 - blend predictions in overlap regions (linear or raised-cosine weights) to eliminate seams
 - load M_prev and m_covis_prev for every frame; these are required for L_flicker_mc and L_edge_static
@@ -221,7 +226,7 @@ High-fidelity offline windowing (required):
 
 Key requirements:
 - never evaluate/export raw boundary frames without overlap blending
-- in overlap mode, never carry state across windows; this avoids overlap double-counting artifacts.
+- in overlap mode, carry forward state across windows and reset backward state per window; this removes seam breathing from forward-state mismatch.
 
 ---
 
@@ -248,8 +253,8 @@ Active SSM input pack (11ch):
 $$
 X_{\mathrm{low},t} = \operatorname{concat}\!\left[
 \rho_{\mathrm{in,low},t},
-\hat{e}_{u,\mathrm{risk,norm,low},t},
-c_{\mathrm{covis,sharp,bi,low},t},
+z_{u,\mathrm{risk,low},t},
+\mathrm{support}_{\mathrm{low},t},
 r_{\mathrm{temporal,low},t},
 r_{\mathrm{temporal,max,low},t},
 \mathrm{valid}_{\mathrm{prev,low},t},
@@ -275,9 +280,12 @@ Definitions (active path):
 - $\rho_{\mathrm{in,low},t}$: normalized model input derived from $\rho_{\mathrm{pro,low},t}$ (feature scaling only)
   - $\rho_{\mathrm{in,low},t} = (\log(\rho_{\mathrm{pro,low},t} + \varepsilon) - \mu_{\mathrm{train}})/\sigma_{\mathrm{train}}$
   - keep losses/warps/drift in raw metric $\rho$-space.
-- $\hat{e}_{u,\mathrm{risk,norm,low},t}$: normalized/clamped risk reprojection error in $[0,1]$
-  - $\hat{e}_{u,\mathrm{risk}}^{(q)}=\exp\!\big(\hat{\mu}_u+t_{\nu}^{-1}(q)\hat{\sigma}_u\big)$ with $q=0.90$ or $0.95$.
-  - normalize with locked $u_{\mathrm{scale}}$ and clamp to $[0,1]$.
+- $z_{u,\mathrm{risk,low},t}$: standardized log-risk reprojection feature.
+  - $\hat{e}_{u,\mathrm{risk}}^{(q)}=\max\!\left(\exp\!\big(\hat{\mu}_u+t_{\nu}^{-1}(q)\hat{\sigma}_u\big)-\varepsilon_u,\ 0\right)$ with $q=0.90$ or $0.95$.
+  - $z_{u,\mathrm{risk}}=(\log(\hat{e}_{u,\mathrm{risk}}^{(q)}+\varepsilon_u)-\mu_{u,\log\mathrm{risk,train}})/\sigma_{u,\log\mathrm{risk,train}}$.
+- $\mathrm{support}_{\mathrm{low},t}$: canonical temporal trust scalar.
+  - $\mathrm{support}=\mathrm{valid}_{\mathrm{temporal}}\cdot c_{\mathrm{covis,sharp,bi}}\cdot \hat{p}_{\mathrm{safe}}\cdot w_{\mathrm{pose}}$.
+  - if $\mathrm{valid}_{\mathrm{temporal}}=0$, force $\mathrm{support}=0$.
 - disagreement channels are computed from aligned bidirectional warps (Section 4.1b) and kept as raw magnitudes plus explicit validity maps.
 - $m_{\mathrm{dyn,low},t}$ and $f_{\mathrm{flicker,low},t}$ are normalized to $[0,1]$.
 
@@ -291,25 +299,42 @@ Given raw pose:
 - $T_{\mathrm{raw},t-1\to t} = [R_{\mathrm{raw}}, t_{\mathrm{raw}}]$
 
 Build a robust static support mask (low-res):
+- first compute raw-direction disagreement from unscaled raw poses (before alignment):
+  - $r_{\mathrm{prev,raw,low}}$, $r_{\mathrm{next,raw,low}}$, $\mathrm{valid}_{\mathrm{prev,raw,low}}$, $\mathrm{valid}_{\mathrm{next,raw,low}}$ from $T_{\mathrm{raw}}$
+  - $r_{\mathrm{prev,raw,clip}}=\min(r_{\mathrm{prev,raw,low}},r_{\max})$
+  - $r_{\mathrm{next,raw,clip}}=\min(r_{\mathrm{next,raw,low}},r_{\max})$
+  - $\mathrm{valid}_{\mathrm{temporal,raw,low}}=\mathrm{valid}_{\mathrm{prev,raw,low}}\lor\mathrm{valid}_{\mathrm{next,raw,low}}$
+  - $r_{\mathrm{temporal,raw,low}}=\mathrm{masked\_min}(\{r_{\mathrm{prev,raw,clip}},r_{\mathrm{next,raw,clip}}\},\{\mathrm{valid}_{\mathrm{prev,raw,low}},\mathrm{valid}_{\mathrm{next,raw,low}}\},\mathrm{fill}=0)$
+  - important: do not zero-fill or threshold raw disagreement before checking the corresponding validity predicate.
 - standard mode (confidence available):
-  - risk form:
+  - support-driven form:
     $$
     m_{\mathrm{static,high\_conf}} =
-    \mathbf{1}[\hat{e}_{u,\mathrm{risk,norm,low}} < \tau_u]\cdot
-    \mathbf{1}[c_{\mathrm{covis,sharp,bi,low}} > \tau_{\mathrm{covis}}]\cdot
-    \mathbf{1}[\hat{q}_{\mathrm{pose}} > \tau_q]\cdot
+    \mathbf{1}[\mathrm{valid}_{\mathrm{temporal,raw,low}}=1]\cdot
+    \mathbf{1}[\mathrm{support}_{\mathrm{low}} > \tau_{\mathrm{support}}]\cdot
     \mathbf{1}[m_{\mathrm{dyn,low}} < \tau_{\mathrm{dyn}}]\cdot
     \mathbf{1}[r_{\mathrm{temporal,raw,low}} < \tau_r]\cdot
-    \mathbf{1}[\lVert u_{\mathrm{flow,raw,low}}\rVert < \tau_{\mathrm{flow}}]
+    \mathbf{1}[\mathrm{valid}_{\mathrm{flow,raw,low}}=1]\cdot
+    \mathbf{1}[\lVert u_{\mathrm{flow,raw,low}}\rVert > \tau_{\mathrm{flow,min}}]\cdot
+    \mathbf{1}[\lVert u_{\mathrm{flow,raw,low}}\rVert < \tau_{\mathrm{flow,max}}]\cdot
+    \mathbf{1}[d_{\mathrm{epi,raw,low}} > \tau_{\mathrm{epi,min}}]
     $$
 - bootstrap mode (confidence unavailable; required loop break):
   - $m_{\mathrm{parallax}} = \mathbf{1}[\rho_{\mathrm{pro,low}} > \rho_{\min}]$
   - $m_{\mathrm{blind,dyn}} = \mathbf{1}[|\Delta \rho_{\mathrm{pro,low}}| < \tau_{\mathrm{boot},\rho}] \cdot \mathbf{1}[|\Delta Y_{\mathrm{low}}| < \tau_{\mathrm{boot},\mathrm{luma}}]$ (confidence-free heuristic)
-  - $m_{\mathrm{static,bootstrap}} = m_{\mathrm{parallax}} \cdot m_{\mathrm{blind,dyn}}$
+  - $m_{\mathrm{flow,epi}} = \mathbf{1}[\mathrm{valid}_{\mathrm{flow,raw,low}}=1]\cdot \mathbf{1}[\lVert u_{\mathrm{flow,raw,low}}\rVert > \tau_{\mathrm{flow,min}}]\cdot \mathbf{1}[\lVert u_{\mathrm{flow,raw,low}}\rVert < \tau_{\mathrm{flow,max}}]\cdot \mathbf{1}[d_{\mathrm{epi,raw,low}} > \tau_{\mathrm{epi,min}}]$
+  - $m_{\mathrm{static,bootstrap}} = m_{\mathrm{parallax}} \cdot m_{\mathrm{blind,dyn}} \cdot m_{\mathrm{flow,epi}}$
   - use $m_{\mathrm{static,high\_conf}} = m_{\mathrm{static,bootstrap}}$ for the first pose-alignment pass.
 - $u_{\mathrm{flow,raw,low}}$ is the reprojection flow magnitude implied by $T_{\mathrm{raw}}$ (or GT/external pose when available).
-- If explicit flow magnitude is unavailable, keep the same mask but drop the $\lVert u_{\mathrm{flow,raw,low}}\rVert$ term.
+- $d_{\mathrm{epi,raw,low}}$ is per-pixel distance to the epipole / focus-of-expansion implied by $T_{\mathrm{raw}}$.
+- $\mathrm{valid}_{\mathrm{flow,raw,low}}$ must be tracked explicitly; any flow-threshold gate must AND with it.
+- if epipole lies outside the frame, evaluate only the valid-flow + flow-magnitude bounds and treat the epipole-distance gate as satisfied.
+- flow/epipolar gates are mandatory for scale solving; if they cannot be computed, skip scale fitting and fallback to $S_{\mathrm{global}}[t]=1$.
 - once ConfidenceNet is available, switch to the standard mask and (optionally) rerun alignment once.
+- bootstrap/standard gate defaults (low-res domain):
+  - $\tau_{\mathrm{flow,min}} \approx 0.25$ px
+  - $\tau_{\mathrm{flow,max}} \approx 25$ px
+  - $\tau_{\mathrm{epi,min}} \approx 8$ px
 
 Scale factor estimation:
 1) Initialization from depth-vs-translation triangulation scale:
@@ -434,14 +459,15 @@ Pipeline:
 3) Reshape:
    (B*N_patches, T, C_feat)
 4) Forward pass (0→T):
-   - init $state_fwd = zeros$ at each window start (overlap mode default)
+   - init $state_fwd = h_{\mathrm{fwd,cache}}[s_w-1]$ from the previous sequential window (or zeros for the first window in a trajectory)
    - $(y_fwd, state_fwd_out) = VideoMamba(tokens, state=state_fwd, return_state=True)$
+   - cache the updated forward state for downstream windows; detach at window boundaries in training mode
 5) Backward pass (T→0):
    - reverse tokens along time: $tokens_rev = reverse_t(tokens)$
    - init $state_bwd = zeros$ (or learned query) at each window end (overlap mode default)
    - $(y_bwd_rev, state_bwd_out) = VideoMamba(tokens_rev, state=state_bwd, return_state=True)$
    - unreverse: $y_bwd = reverse_t(y_bwd_rev)$
-   - do not carry `state_fwd_out/state_bwd_out` across overlap windows
+   - do not carry backward state across windows
 6) Gated fusion (smart stitch):
    - predict soft reliability gate $G = sigmoid(GateHead(concat[y_fwd, y_bwd]))$, with `G in [0,1]`
    - interpret `y_fwd` as past-supported features and `y_bwd` as future-supported features
@@ -490,11 +516,11 @@ Map back to images and predict residual depth:
 
 Overlap-window state semantics (default offline mode):
 - For window `w` with span `[s_w, e_w]`:
-  - forward init: $h_{\mathrm{fwd}}^{(w)}[s_w-1] = 0$
+  - forward init: $h_{\mathrm{fwd}}^{(w)}[s_w-1] = h_{\mathrm{fwd,global}}[s_w-1]$
   - backward init (on reversed stream): $h_{\mathrm{bwd}}^{(w)}[e_w+1] = 0$
-- No carry across overlapping windows:
-  - $h_{\mathrm{fwd}}^{(w+1)}[s_{w+1}-1]\ \text{is independent of}\ h_{\mathrm{fwd}}^{(w)}[e_w]$
-  - $h_{\mathrm{bwd}}^{(w+1)}[e_{w+1}+1]\ \text{is independent of}\ h_{\mathrm{bwd}}^{(w)}[s_w]$
+- Asymmetric carry policy:
+  - forward carry required: $h_{\mathrm{fwd}}^{(w+1)}[s_{w+1}-1] = h_{\mathrm{fwd,global}}[s_{w+1}-1]$ from the sequential scan of preceding frames
+  - backward reset required: $h_{\mathrm{bwd}}^{(w+1)}[e_{w+1}+1]$ is reinitialized independently
 - Final per-frame output is weighted overlap blending:
   - $\rho_{\mathrm{out}}[t] = \frac{\sum_w \alpha_w[t]\rho_w[t]}{\sum_w \alpha_w[t] + \varepsilon}$
 
@@ -533,28 +559,26 @@ High-frequency guidance construction (required for thin-structure recovery):
 - Alternative (if learned guidance is preferred):
   - shallow stride-1 CNN stem on `RGB_t` with small kernels only (no early striding), preserving pixel alignment.
 - Guidance alignment requirement:
-  - do not pre-pool `HighRes_Features_t` to low-res before final mask prediction.
-  - keep a full-resolution guidance path with stride-1 ops through the mask-logit head.
-  - this preserves edge phase/location needed for 1-2px structures (wires/fences).
-  - prohibited pattern: $HF_low_t = MaxPool(HighRes_Features_t)$ as direct guidance input to the mask head.
-  - risk: max-pooling destroys phase/alignment, which is exactly what convex upsampling needs for subpixel-thin structures.
+  - avoid heavy full-resolution fusion in the mask-logit path.
+  - encode full-res guidance to stride-4 with an anti-aliased guidance encoder (strided conv stack), then fuse at low resolution.
+  - this preserves useful edge cues while keeping mask prediction memory linear in low-res map size.
+  - prohibited pattern: concatenating 64ch temporal features at full resolution and running 3x3 mask convs before `PixelUnshuffle`.
+  - risk: this recreates the main VRAM bottleneck that stride-4 temporal processing was meant to avoid.
 
 Mask predictor head:
 - Input change (critical):
   - before: `F_temporal_t` ($C=64$)
-  - now: two-branch fusion with late full-res merge
-    - low-res branch: $F_low = Conv_low(F_temporal_t)$ at `(H_low, W_low)`
-    - upsample low-res branch only for fusion: $F_low_up = Upsample(F_low, scale=s)$ to `(H, W)`
-    - full-res guidance branch: $G_full = Conv_stride1(concat[HighRes_Features_t, b̂_covis_full])$ at `(H, W)`
-    - late fusion at full-res: $F_fuse_full = concat[F_low_up, G_full]$ (no guidance pooling)
-    - final stride-1 projection: $mask_logits_full = Conv1x1(Conv3x3(F_fuse_full))$ with channels `(9, H, W)`
-    - reindex only at the end: $upsample_mask_t = PixelUnshuffle_s(mask_logits_full)$ with shape `((s*s*9), H_low, W_low)`
+  - now: low-res RAFT-style mask prediction with encoded guidance
+    - low-res temporal branch: $F_{\mathrm{low}} = Conv_{\mathrm{low}}(F_{\mathrm{temporal},t})$ at `(H_low, W_low)`
+    - guidance encoder: $G_{\mathrm{low}} = Enc_{\times 4}(concat[HighRes\_Features_t, \hat{b}_{\mathrm{covis,full}}])$ at `(H_low, W_low)`
+    - low-res fusion: $F_{\mathrm{fuse,low}} = concat[F_{\mathrm{low}}, G_{\mathrm{low}}]$
+    - low-res mask logits: $upsample\_mask_t = Conv1x1(Conv3x3(F_{\mathrm{fuse,low}}))$ with channels `(s*s*9, H_low, W_low)`
 - Output 1: $d_{\log \rho,\mathrm{low},t}$ ($1 \times H_{\mathrm{low}} \times W_{\mathrm{low}}$) — coarse log-residual
 - Output 2: $\mathrm{upsample\_mask}_t$ ($s \cdot s \cdot 9 \times H_{\mathrm{low}} \times W_{\mathrm{low}}$), where $s = 4$ (for Stride 4)
   - Each low-res cell predicts an $s \times s$ grid of $3 \times 3$ mixing weights (16 high-res pixels per low-res cell)
   - Channel count is $16 \cdot 9 = 144$
   - Ensure the mask head includes a hidden layer (e.g., 256ch) before projecting to the mask space
-  - edge priors influence logits through `G_full` at native resolution; no downsampled guidance tensor should be used before logit prediction.
+  - edge priors influence logits through `G_low` (edge-aware encoded guidance), not through full-res temporal-feature fusion.
 
 Convex combination (differentiable op):
 - Softmax the 9 weights for each high-res pixel so they sum to 1
@@ -644,28 +668,26 @@ Directional errors:
 - $e_{\mathrm{next,raw}} = |\rho_{\mathrm{final},t} - \rho_{\mathrm{next}\to t}|$
 
 Occlusion-robust bidirectional error:
-- $e_{\mathrm{prev,eff}} = \operatorname{where}(\mathrm{valid}_{\mathrm{prev}\to t}=1, e_{\mathrm{prev,raw}}, e_{\mathrm{cap}})$
-- $e_{\mathrm{next,eff}} = \operatorname{where}(\mathrm{valid}_{\mathrm{next}\to t}=1, e_{\mathrm{next,raw}}, e_{\mathrm{cap}})$
-- $e_{\mathrm{prev,maxeff}} = \operatorname{where}(\mathrm{valid}_{\mathrm{prev}\to t}=1, e_{\mathrm{prev,raw}}, -e_{\mathrm{cap}})$
-- $e_{\mathrm{next,maxeff}} = \operatorname{where}(\mathrm{valid}_{\mathrm{next}\to t}=1, e_{\mathrm{next,raw}}, -e_{\mathrm{cap}})$
+- $e_{\mathrm{prev,clip}}=\min(e_{\mathrm{prev,raw}},e_{\max})$
+- $e_{\mathrm{next,clip}}=\min(e_{\mathrm{next,raw}},e_{\max})$
 - $v_{\mathrm{bi}} = \mathrm{valid}_{\mathrm{prev}\to t}\lor\mathrm{valid}_{\mathrm{next}\to t}$
-- $e_{\mathrm{bi}} = \operatorname{where}\!\left(v_{\mathrm{bi}}=1,\ \min(e_{\mathrm{prev,eff}}, e_{\mathrm{next,eff}}),\ 0\right)$
-- $e_{\mathrm{max}} = \operatorname{where}\!\left(v_{\mathrm{bi}}=1,\ \max(e_{\mathrm{prev,maxeff}}, e_{\mathrm{next,maxeff}}),\ 0\right)$ (dynamic-sensitive companion)
+- $e_{\mathrm{bi}} = \mathrm{masked\_min}(\{e_{\mathrm{prev,clip}},e_{\mathrm{next,clip}}\},\{\mathrm{valid}_{\mathrm{prev}\to t},\mathrm{valid}_{\mathrm{next}\to t}\},\mathrm{fill}=0)$
+- $e_{\mathrm{max}} = \mathrm{masked\_max}(\{e_{\mathrm{prev,clip}},e_{\mathrm{next,clip}}\},\{\mathrm{valid}_{\mathrm{prev}\to t},\mathrm{valid}_{\mathrm{next}\to t}\},\mathrm{fill}=0)$ (dynamic-sensitive companion)
 
 Practical boundary fallback:
 - if only one side is valid (window boundary / first-last frame), min/max reduce to that side.
 - if neither side is valid, values are set to $0$ and excluded by $v_{\mathrm{bi}} = 0$.
 
 Separate geometric disagreement from dynamic motion:
-- $r_{\mathrm{geo,prev}} = \min(r_{\mathrm{warp,prev}}, r_{\mathrm{cap}})$
-- $r_{\mathrm{geo,next}} = \min(r_{\mathrm{warp,next}}, r_{\mathrm{cap}})$
-- $r_{\mathrm{geo}} = \min(r_{\mathrm{geo,prev}}, r_{\mathrm{geo,next}})$ on pixels where both are valid; otherwise use available side
-- $r_{\mathrm{geo,max}} = \max(r_{\mathrm{geo,prev}}, r_{\mathrm{geo,next}})$ on pixels where both are valid; otherwise use available side
+- $r_{\mathrm{geo,prev}} = \min(r_{\mathrm{warp,prev}}, r_{\max})$
+- $r_{\mathrm{geo,next}} = \min(r_{\mathrm{warp,next}}, r_{\max})$
+- $r_{\mathrm{geo}} = \mathrm{masked\_min}(\{r_{\mathrm{geo,prev}},r_{\mathrm{geo,next}}\},\{\mathrm{valid}_{\mathrm{prev}\to t},\mathrm{valid}_{\mathrm{next}\to t}\},\mathrm{fill}=0)$
+- $r_{\mathrm{geo,max}} = \mathrm{masked\_max}(\{r_{\mathrm{geo,prev}},r_{\mathrm{geo,next}}\},\{\mathrm{valid}_{\mathrm{prev}\to t},\mathrm{valid}_{\mathrm{next}\to t}\},\mathrm{fill}=0)$
 - $\mathrm{both}_{\mathrm{valid}} = \mathrm{valid}_{\mathrm{prev}\to t}\cdot \mathrm{valid}_{\mathrm{next}\to t}$
 - $\mathrm{both}_{\mathrm{large}} = \mathrm{both}_{\mathrm{valid}}\cdot \mathbf{1}[(r_{\mathrm{geo,prev}} > \tau_{\mathrm{dyn,both}})\land(r_{\mathrm{geo,next}} > \tau_{\mathrm{dyn,both}})]$
 - $m_{\mathrm{dyn}} = \operatorname{stopgrad}\!\left(
     clamp(
-      (0.6 \cdot \sigma(k_{\mathrm{dyn}}\cdot (r_{\mathrm{geo,max,norm}} - \tau_{\mathrm{dyn,max}})) + 0.4 \cdot \mathrm{both}_{\mathrm{large}})\cdot \exp(-\hat{e}_{u,\mathrm{risk,norm}}/\tau)\cdot c_{\mathrm{covis,sharp,bi}},
+      (0.6 \cdot \sigma(k_{\mathrm{dyn}}\cdot (r_{\mathrm{geo,max,norm}} - \tau_{\mathrm{dyn,max}})) + 0.4 \cdot \mathrm{both}_{\mathrm{large}})\cdot \mathrm{support},
       0, 1
     )
   \right)$
@@ -693,6 +715,7 @@ Notes:
 - $\hat{e}_{u,\mathrm{risk,norm}}$ is the quantile-risk reprojection error normalized to $[0,1]$ using $u_{\mathrm{scale}}$.
 - If a pixel is newly revealed at `t` (occluded at `t-1`), the `t+1` warp can still stabilize it.
 - `min(prev,next)` is retained for temporal-safety robustness; dynamic detection should use `max` or both-direction evidence.
+- masked min/max must be used for all directional reductions; invalid-direction sentinels are not valid for thresholding contracts.
 
 Flicker loss:
 $$
@@ -725,22 +748,24 @@ Preserve stable Depth Pro structure while still using temporal support when avai
 A) Per-frame do-no-harm anchor:
 - weight (default Robust V3 Option A):
   $$
-  w_{\mathrm{anchor,frame}} = \operatorname{stopgrad}\!\left(\exp\!\left(-\frac{\hat{e}_{m,\mathrm{risk,norm}}}{\tau_m}\right)\right)
+  \tilde{w}_{\mathrm{anchor,frame}}=\exp\!\left(-\frac{\hat{e}_{m,\mathrm{risk,norm}}}{\tau_m}\right),\qquad
+  w_{\mathrm{anchor,frame}} = \operatorname{stopgrad}\!\left(\max(w_{\min},\tilde{w}_{\mathrm{anchor,frame}})\right)
   $$
+- required default: $w_{\min}=0.05$ (anchor floor to prevent full release under confidence failure).
 - optional alternative (Option B):
   $$
-  w_{\mathrm{anchor,frame}} = \operatorname{stopgrad}\!\left(\hat{p}_{\mathrm{metric,safe}}(\delta_{\mathrm{rel,tol}})\right)
+  w_{\mathrm{anchor,frame}} = \operatorname{stopgrad}\!\left(\max(w_{\min},\hat{p}_{\mathrm{metric,safe}}(\delta_{\mathrm{rel,tol}}))\right)
   $$
 - target: $\rho_{\mathrm{pro}}$
 - loss:
   $L_{\mathrm{anchor,frame}} = \operatorname{mean}(m_{\mathrm{gt}} \cdot w_{\mathrm{anchor,frame}} \cdot |\rho_{\mathrm{final}} - \rho_{\mathrm{pro}}|)$
 
 B) Temporal multi-view anchor:
-- weight (probability form):
+- weight (canonical support form):
   $$
   w_{\mathrm{anchor,mv}} =
   \operatorname{stopgrad}\!\left(
-  \hat{p}_{\mathrm{safe}}\cdot c_{\mathrm{covis,sharp,bi}}\cdot \hat{q}_{\mathrm{pose}}
+  \mathrm{support}
   \right)
   $$
 - target: $\rho_{\mathrm{target,mv}}$ from Section 2.1
@@ -764,7 +789,7 @@ Penalize low-frequency drift introduced by the refiner, not scene-depth-distribu
 
 Trusted mask:
 $$
-m_{\mathrm{trust}} = \operatorname{stopgrad}(c_{\mathrm{final}} > 0.8)\cdot m_{\mathrm{gt}}
+m_{\mathrm{trust}} = \operatorname{stopgrad}(\mathrm{support} > \tau_{\mathrm{support,drift}})\cdot \operatorname{stopgrad}(m_{\mathrm{dyn}} < \tau_{\mathrm{dyn,drift}})\cdot m_{\mathrm{gt}}
 $$
 
 Per-frame trusted residual-bias statistic (robust to heavy tails):
@@ -777,6 +802,7 @@ $$
 L_{\mathrm{drift}} = |\Delta_t - \Delta_{t-\Delta}|^2
 $$
 Choose $\Delta$ like 16 or 32.
+Suggested trust thresholds: $\tau_{\mathrm{support,drift}}=0.2$, $\tau_{\mathrm{dyn,drift}}=0.3$.
 
 ### 5.7 Edge-aware smoothness on residual
 Prefer smoothing $\Delta \rho$, not full $\rho$.
@@ -849,10 +875,10 @@ Sample both neighbors into frame $t$ with GT correspondence maps (training-only)
 Directional edge errors:
 - $e_{\mathrm{edge,prev}} = |g\rho_{\mathrm{final},t} - g\rho_{\mathrm{prev}\to t}|$
 - $e_{\mathrm{edge,next}} = |g\rho_{\mathrm{final},t} - g\rho_{\mathrm{next}\to t}|$
-- $e_{\mathrm{edge,prev,eff}} = \operatorname{where}(\mathrm{valid}_{\mathrm{prev}\to t}=1, e_{\mathrm{edge,prev}}, e_{\mathrm{cap}})$
-- $e_{\mathrm{edge,next,eff}} = \operatorname{where}(\mathrm{valid}_{\mathrm{next}\to t}=1, e_{\mathrm{edge,next}}, e_{\mathrm{cap}})$
+- $e_{\mathrm{edge,prev,clip}} = \min(e_{\mathrm{edge,prev}}, e_{\max})$
+- $e_{\mathrm{edge,next,clip}} = \min(e_{\mathrm{edge,next}}, e_{\max})$
 - $v_{\mathrm{edge,bi}} = \mathrm{valid}_{\mathrm{prev}\to t}\lor\mathrm{valid}_{\mathrm{next}\to t}$
-- $e_{\mathrm{edge,bi}} = \operatorname{where}(v_{\mathrm{edge,bi}}=1,\min(e_{\mathrm{edge,prev,eff}}, e_{\mathrm{edge,next,eff}}),0)$
+- $e_{\mathrm{edge,bi}} = \mathrm{masked\_min}(\{e_{\mathrm{edge,prev,clip}},e_{\mathrm{edge,next,clip}}\},\{\mathrm{valid}_{\mathrm{prev}\to t},\mathrm{valid}_{\mathrm{next}\to t}\},\mathrm{fill}=0)$
 
 Edge weight:
 $$
@@ -885,10 +911,11 @@ Process long videos with overlapping windows (not strict causal streaming):
 - if input arrives as multiple clips from one video, stitch to one trajectory timeline first, then run overlap windows over that full timeline
 - default runtime posture:
   - $\mathrm{window\_overlap} > 0$ (recommended 20-30% of window size)
-  - process overlap windows independently (no cross-window state carry)
+  - carry forward Mamba state across sequential windows (cached state at each window start index)
+  - reset backward Mamba state per window
   - use overlap frames as warm-up context; do not trust/export raw boundary frames
-  - solve one shared translation scale per window ($S_{\mathrm{window}}$) from Section 4.1b objective before computing $r_{\mathrm{temporal}}$
-  - in overlap regions, blend both depth outputs and window-scale estimates (or solve $S(t)$ spline globally) for scale continuity
+  - solve a smooth translation-scale trajectory $S_{\mathrm{global}}[t]$ per window/trajectory (Section 4.1b) before computing $r_{\mathrm{temporal}}$
+  - in overlap regions, blend depth outputs with consistent $S_{\mathrm{global}}[t]$ support to keep scale continuity
   - optional scene-cut handling remains available for robustness
 
 ---
@@ -919,7 +946,7 @@ Phase plan:
 - Optional stage-2b adaptation: mixed teacher/fallback disagreement branch with frozen pose model
 
 Training loop contract:
-- Overlap windows with independent per-window state in both directions.
+- Overlap windows with forward-state carry and backward-state reset.
 - Compute/report losses on center-valid frames only.
 
 Quality checkpoints:
@@ -946,7 +973,7 @@ Runtime inputs:
 
 Runtime loop:
 1) Process windows of length $W$ with overlap $O$ (stride $S=W-O$)
-2) Reset forward/backward states at each window boundary
+2) Initialize forward state from cached sequential state at window start; reset backward state per window
 3) Predict per-window depth
 4) Blend overlapping outputs with deterministic weights
 
@@ -993,8 +1020,18 @@ Downstream VR proxy:
 - visual checks: thin structures, disocclusions, speculars, screens
 
 Confidence alignment:
-- verify high $\hat{p}_{\mathrm{safe}} / c_{\mathrm{covis,sharp,bi}}$ regions (or low $\hat{e}_{u,\mathrm{risk,norm}}$) get small $|\Delta \rho|$
-- verify high $c_{\mathrm{final}}$ regions stay close to Depth Pro on average, but can move when temporal evidence is strong
+- verify high $\mathrm{support}$ regions (or equivalently low calibrated reprojection risk) get small $|\Delta \rho|$
+- verify high $\mathrm{support}$ regions stay close to Depth Pro on average, but can move when temporal evidence is strong
+
+Required red-team do-no-harm test:
+- Corrupt confidence inputs in three adversarial modes:
+  - force $\hat{e}_{m,\mathrm{risk,norm}}\to 1$ everywhere (anchor release stress)
+  - force $c_{\mathrm{covis,sharp,bi}}\to 1$ everywhere (over-trust temporal support)
+  - force $w_{\mathrm{pose}}\to 1$ while perturbing poses
+- Must hold:
+  - drift statistic from Section 5.6 remains bounded
+  - anchored-region mean $|\Delta\rho|$ stays below configured safety bound
+  - dynamic regions do not show systematic ghosting blow-up
 
 ## 12. Appendix and concise checklist
 
@@ -1018,7 +1055,7 @@ Confidence alignment:
 
 4) Runtime path
 - [ ] Use overlap-window bidirectional inference with deterministic blending.
-- [ ] Keep independent per-window state policy (no cross-window carry).
+- [ ] Keep forward-state carry + backward-reset policy across overlapping windows.
 
 5) Validation
 - [ ] Run one-shot vs overlap center-valid equivalence check (`check_ssm_streaming_determinism.py`).
