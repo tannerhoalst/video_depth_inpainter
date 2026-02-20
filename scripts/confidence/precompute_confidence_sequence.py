@@ -1,4 +1,4 @@
-"""Run the full ConfidenceNet preprocessing pipeline for one prepared sequence.
+"""Run the confidence preprocessing pipeline for one prepared sequence.
 
 Prepared sequence layout:
   <seq>/
@@ -11,7 +11,7 @@ This script writes into the same <seq>/ tree:
   depthpro/                    # DepthPro predictions + invdepth/ + m_gt/
   geometry/maps/               # dense prev-frame correspondence
   geometry/masks/              # covisibility masks (from vflag)
-  confidence/labels + meta/    # confidence supervision labels
+  confidence/labels + meta/    # upgraded confidence labels
 
 It calls the per-step implementations in-process so behavior stays consistent.
 """
@@ -34,20 +34,8 @@ def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Precompute ConfidenceNet data for a single sequence.")
     p.add_argument("--seq-dir", type=Path, required=True, help="Prepared sequence root directory.")
     p.add_argument("--prefix", default="mono")
-    p.add_argument(
-        "--baseline-default",
-        type=float,
-        default=0.065,
-        help="Baseline (meters) used for confidence label scaling.",
-    )
     p.add_argument("--delta-u-tol", type=float, default=1.5)
-    p.add_argument("--lowres-factor", type=float, default=1.0)
-    p.add_argument(
-        "--strictness-scale",
-        type=float,
-        default=1.0,
-        help="Scales delta-u-tol and covis-band-px for ablations.",
-    )
+    p.add_argument("--delta-rel-tol", type=float, default=0.1)
     p.add_argument("--gpu-id", type=int, default=0, help="CUDA GPU id for DepthPro.")
     p.add_argument(
         "--precision",
@@ -71,10 +59,15 @@ def parse_args() -> argparse.Namespace:
         "--min-depth", type=float, default=1e-4, help="Min depth clamp for geometry masks."
     )
     p.add_argument("--eps", type=float, default=1e-8, help="Epsilon for label computation.")
+    p.add_argument("--eps-u", type=float, default=1e-2)
+    p.add_argument("--eps-m", type=float, default=1e-3)
+    p.add_argument("--eps-d", type=float, default=1e-6)
+    p.add_argument("--e-u-cap", type=float, default=35.0)
     p.add_argument("--covis-band-px", type=float, default=-1.0)
     p.add_argument("--covis-smooth-eps", type=float, default=0.02)
     p.add_argument("--covis-depth-edge-quantile", type=float, default=0.9)
-    p.add_argument("--u-scale", type=float, help="Fixed u_scale value (required).")
+    p.add_argument("--u-scale", type=float, help="Optional fixed u_scale value.")
+    p.add_argument("--m-scale", type=float, help="Optional fixed m_scale value.")
     return p.parse_args()
 
 
@@ -82,10 +75,8 @@ def parse_args() -> argparse.Namespace:
 class SequenceConfig:
     seq_dir: Path
     prefix: str = "mono"
-    baseline_default: float = 0.065
     delta_u_tol: float = 1.5
-    lowres_factor: float = 1.0
-    strictness_scale: float = 1.0
+    delta_rel_tol: float = 0.1
     gpu_id: int = 0
     precision: str = "auto"
     compile: bool = False
@@ -94,11 +85,15 @@ class SequenceConfig:
     occlusion_tol: float = 0.01
     min_depth: float = 1e-4
     eps: float = 1e-8
+    eps_u: float = 1e-2
+    eps_m: float = 1e-3
+    eps_d: float = 1e-6
+    e_u_cap: float = 35.0
     covis_band_px: float = -1.0
     covis_smooth_eps: float = 0.02
     covis_depth_edge_quantile: float = 0.9
     u_scale: Optional[float] = None
-
+    m_scale: Optional[float] = None
 
 @dataclass
 class DepthProContext:
@@ -153,19 +148,12 @@ def _reset_progress(progress: tqdm, total: int, desc: str) -> None:
     progress.reset(total=total)
 
 
-def _resolve_sequence_baseline(seq_dir: Path, fallback: float) -> float:
-    """Load per-sequence baseline when available, otherwise use fallback."""
-    return float(label_precompute.load_baseline(seq_dir / "baseline.txt", fallback))
-
-
 def precompute_sequence(
     cfg: SequenceConfig,
     *,
     progress: Optional[tqdm] = None,
     depthpro_ctx: Optional[DepthProContext] = None,
 ) -> None:
-    if cfg.u_scale is None:
-        raise ValueError("u_scale is required; compute it once from training data and reuse it.")
     seq_dir = cfg.seq_dir
     if not seq_dir.exists():
         raise SystemExit(f"seq-dir not found: {seq_dir}")
@@ -188,7 +176,6 @@ def precompute_sequence(
     depthpro_dir = seq_dir / "depthpro"
     geometry_out = seq_dir / "geometry"
     mcovis_dir = geometry_out / "masks"
-    labels_out = seq_dir / "confidence"
     if hasattr(label_precompute, "load_intrinsics_file"):
         K = label_precompute.load_intrinsics_file(intrinsics)
     else:
@@ -197,8 +184,6 @@ def precompute_sequence(
             K = K[0]
         if K.shape != (3, 3):
             raise ValueError(f"Expected intrinsics 3x3, got {K.shape}")
-    baseline = _resolve_sequence_baseline(seq_dir, cfg.baseline_default)
-
     owns_progress = False
     if progress is None:
         progress = tqdm(
@@ -264,29 +249,21 @@ def precompute_sequence(
             raise SystemExit(
                 f"Missing covisibility masks in {mcovis_dir} (run geometry precompute first)."
             )
-        label_precompute.precompute_labels(
-            rgb_dir=rgb_dir,
-            depth_pro_dir=depthpro_dir,
-            gt_depth_dir=gt_depth_dir,
-            mgt_dir=depthpro_dir / "m_gt",
-            mcovis_dir=mcovis_dir,
-            mprev_dir=geometry_out / "maps",
-            mnext_dir=geometry_out / "maps",
-            poses=poses,
-            out_dir=labels_out,
+        label_precompute.precompute_labels_for_sequence(
+            seq_dir=seq_dir,
             prefix=cfg.prefix,
-            baseline=baseline,
-            K=K,
-            delta_u_tol=cfg.delta_u_tol,
-            lowres_factor=cfg.lowres_factor,
-            strictness_scale=cfg.strictness_scale,
             eps=cfg.eps,
+            eps_u=cfg.eps_u,
+            eps_m=cfg.eps_m,
+            eps_d=cfg.eps_d,
+            e_u_cap=cfg.e_u_cap,
+            delta_u_tol=cfg.delta_u_tol,
+            delta_rel_tol=cfg.delta_rel_tol,
             covis_band_px=cfg.covis_band_px,
             covis_smooth_eps=cfg.covis_smooth_eps,
             covis_depth_edge_quantile=cfg.covis_depth_edge_quantile,
-            u_scale=cfg.u_scale,
-            progress=progress,
-            progress_desc=f"{seq_dir.name}: labels",
+            fixed_u_scale=cfg.u_scale,
+            fixed_m_scale=cfg.m_scale,
         )
     finally:
         if owns_progress:
@@ -298,10 +275,8 @@ def main() -> None:
     cfg = SequenceConfig(
         seq_dir=args.seq_dir,
         prefix=args.prefix,
-        baseline_default=args.baseline_default,
         delta_u_tol=args.delta_u_tol,
-        lowres_factor=args.lowres_factor,
-        strictness_scale=args.strictness_scale,
+        delta_rel_tol=args.delta_rel_tol,
         gpu_id=args.gpu_id,
         precision=args.precision,
         compile=args.compile,
@@ -310,10 +285,15 @@ def main() -> None:
         occlusion_tol=args.occlusion_tol,
         min_depth=args.min_depth,
         eps=args.eps,
+        eps_u=args.eps_u,
+        eps_m=args.eps_m,
+        eps_d=args.eps_d,
+        e_u_cap=args.e_u_cap,
         covis_band_px=args.covis_band_px,
         covis_smooth_eps=args.covis_smooth_eps,
         covis_depth_edge_quantile=args.covis_depth_edge_quantile,
         u_scale=args.u_scale,
+        m_scale=args.m_scale,
     )
     precompute_sequence(cfg)
 

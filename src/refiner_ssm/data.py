@@ -275,9 +275,15 @@ class SSMClipDataset(Dataset):
         conf_covis_sharp = []
         b_covis = []
         err_u = []
+        z_u_risk = []
+        support = []
+        r_temporal = []
+        r_temporal_max = []
+        valid_prev = []
+        valid_next = []
         r_warp_hat = []
         pose_rel = []
-        q_pose = []
+        w_pose = []
         rgb = []
         depth_gt = []
         m_gt = []
@@ -290,24 +296,36 @@ class SSMClipDataset(Dataset):
         f_flicker = []
         rho_pro_median = []
 
-        for i, frame_idx in enumerate(ids):
+        for frame_idx in ids:
             rho_pro.append(self._load_invdepth(frame_idx))
             (
                 conf_depth_i,
                 conf_covis_sharp_i,
                 b_covis_i,
                 err_u_i,
+                z_u_risk_i,
+                support_i,
+                r_temporal_i,
+                r_temporal_max_i,
+                valid_prev_i,
+                valid_next_i,
                 r_warp_hat_i,
                 pose_rel_i,
-                q_pose_i,
+                w_pose_i,
             ) = self._load_confidence_bundle(frame_idx)
             conf_depth.append(conf_depth_i)
             conf_covis_sharp.append(conf_covis_sharp_i)
             b_covis.append(b_covis_i)
             err_u.append(err_u_i)
+            z_u_risk.append(z_u_risk_i)
+            support.append(support_i)
+            r_temporal.append(r_temporal_i)
+            r_temporal_max.append(r_temporal_max_i)
+            valid_prev.append(valid_prev_i)
+            valid_next.append(valid_next_i)
             r_warp_hat.append(r_warp_hat_i)
             pose_rel.append(pose_rel_i)
-            q_pose.append(q_pose_i)
+            w_pose.append(w_pose_i)
 
             if self.cfg.include_rgb:
                 rgb.append(self._load_rgb(frame_idx))
@@ -360,6 +378,32 @@ class SSMClipDataset(Dataset):
             conf_covis_sharp_t,
             m_dyn,
         )
+        z_u_risk_t = self._resolve_z_u_risk(ids, err_u_t, z_u_risk)
+        valid_prev_t, valid_next_t = self._resolve_temporal_validity(
+            ids,
+            m_prev,
+            m_next,
+            valid_prev,
+            valid_next,
+            fallback_reference=r_warp_raw_t,
+        )
+        support_t = self._resolve_support(
+            ids,
+            conf_depth_t,
+            conf_covis_sharp_t,
+            valid_prev_t,
+            valid_next_t,
+            support,
+        )
+        r_temporal_t, r_temporal_max_t = self._resolve_temporal_disagreement(
+            ids,
+            r_warp_feat_t,
+            r_warp_raw_t,
+            r_temporal,
+            r_temporal_max,
+            valid_prev_t,
+            valid_next_t,
+        )
         rho_pro_median_t = self._resolve_rho_anchor_target(ids, rho_pro_t, rho_pro_median)
 
         sample: Dict[str, torch.Tensor] = {
@@ -368,6 +412,12 @@ class SSMClipDataset(Dataset):
             "conf_covis_sharp": conf_covis_sharp_t,
             "b_covis": b_covis_t,
             "err_u": err_u_t,
+            "z_u_risk": z_u_risk_t,
+            "support": support_t,
+            "r_temporal": r_temporal_t,
+            "r_temporal_max": r_temporal_max_t,
+            "valid_prev": valid_prev_t,
+            "valid_next": valid_next_t,
             "f_flicker": f_flicker_t,
             "r_warp_raw": r_warp_raw_t,
             "r_warp_raw_low": r_warp_raw_low_t,
@@ -403,17 +453,17 @@ class SSMClipDataset(Dataset):
                 [cast(torch.Tensor, v) for v in pose_rel],
                 dim=0,
             )
-        if any(v is not None for v in q_pose):
-            if any(v is None for v in q_pose):
-                missing = [ids[i] for i, v in enumerate(q_pose) if v is None]
+        if any(v is not None for v in w_pose):
+            if any(v is None for v in w_pose):
+                missing = [ids[i] for i, v in enumerate(w_pose) if v is None]
                 preview = ", ".join(str(i) for i in missing[:8])
                 suffix = " ..." if len(missing) > 8 else ""
                 raise FileNotFoundError(
-                    "Incomplete q_pose coverage in confidence maps; "
+                    "Incomplete w_pose coverage in confidence maps; "
                     f"missing frame indices: {preview}{suffix}"
                 )
-            sample["q_pose"] = torch.stack(
-                [cast(torch.Tensor, v) for v in q_pose],
+            sample["w_pose"] = torch.stack(
+                [cast(torch.Tensor, v) for v in w_pose],
                 dim=0,
             )
         if self.u_scale is not None:
@@ -501,6 +551,12 @@ class SSMClipDataset(Dataset):
         Optional[torch.Tensor],
         Optional[torch.Tensor],
         Optional[torch.Tensor],
+        Optional[torch.Tensor],
+        Optional[torch.Tensor],
+        Optional[torch.Tensor],
+        Optional[torch.Tensor],
+        Optional[torch.Tensor],
+        Optional[torch.Tensor],
     ]:
         c_depth = self._load_conf_array("c_depth", idx, required=True)
         c_covis_prev = self._load_conf_array("c_covis_prev", idx, required=False)
@@ -511,8 +567,14 @@ class SSMClipDataset(Dataset):
         c_covis_sharp_bi_pre = self._load_conf_array("c_covis_sharp_bi", idx, required=False)
         c_covis_sharp_pre = self._load_conf_array("c_covis_sharp", idx, required=False)
         e_u = self._load_conf_array("e_u", idx, required=True)
+        z_u_risk = self._load_conf_array("z_u_risk", idx, required=False)
+        support = self._load_conf_array("support", idx, required=False)
+        r_temporal = self._load_conf_array("r_temporal", idx, required=False)
+        r_temporal_max = self._load_conf_array("r_temporal_max", idx, required=False)
+        valid_prev = self._load_conf_array("warp_valid_prev", idx, required=False)
+        valid_next = self._load_conf_array("warp_valid_next", idx, required=False)
         r_warp_hat = self._load_conf_array("r_warp_hat", idx, required=False)
-        q_pose = self._load_conf_array("q_pose", idx, required=False)
+        w_pose = self._load_conf_array("w_pose", idx, required=False)
         pose_rel = self._load_conf_array("pose_rel", idx, required=False)
         if c_depth is None or b_covis is None or e_u is None:
             raise FileNotFoundError(f"Missing required confidence maps for frame {idx}.")
@@ -567,15 +629,53 @@ class SSMClipDataset(Dataset):
                     f"pose_rel must have 6 values, got shape {tuple(pose_rel.shape)}."
                 )
             pose_rel_t = torch.from_numpy(pose_flat)
-        q_pose_t: Optional[torch.Tensor] = None
-        if q_pose is not None:
-            q_pose_t = _to_tensor(q_pose).float()
-            if q_pose_t.shape != c_depth_t.shape:
+        w_pose_t: Optional[torch.Tensor] = None
+        if w_pose is not None:
+            w_pose_t = _to_tensor(w_pose).float()
+            if w_pose_t.shape != c_depth_t.shape:
                 raise ValueError(
                     "Confidence map shape mismatch: "
-                    f"c_depth={tuple(c_depth_t.shape)} vs q_pose={tuple(q_pose_t.shape)}."
+                    f"c_depth={tuple(c_depth_t.shape)} vs w_pose={tuple(w_pose_t.shape)}."
                 )
-            require_prob_map("q_pose", q_pose_t)
+            require_prob_map("w_pose", w_pose_t)
+
+        def _optional_conf_map(
+            arr: Optional[np.ndarray],
+            *,
+            name: str,
+            expect_prob: bool = False,
+            expect_non_negative: bool = False,
+        ) -> Optional[torch.Tensor]:
+            if arr is None:
+                return None
+            out = _to_tensor(arr).float()
+            if out.shape != c_depth_t.shape:
+                raise ValueError(
+                    "Confidence map shape mismatch: "
+                    f"c_depth={tuple(c_depth_t.shape)} vs {name}={tuple(out.shape)}."
+                )
+            if expect_prob:
+                require_prob_map(name, out)
+            elif expect_non_negative:
+                require_non_negative(name, out)
+            else:
+                require_finite(name, out)
+            return out
+
+        z_u_risk_t = _optional_conf_map(z_u_risk, name="z_u_risk")
+        support_t = _optional_conf_map(support, name="support", expect_prob=True)
+        r_temporal_t = _optional_conf_map(
+            r_temporal,
+            name="r_temporal",
+            expect_non_negative=True,
+        )
+        r_temporal_max_t = _optional_conf_map(
+            r_temporal_max,
+            name="r_temporal_max",
+            expect_non_negative=True,
+        )
+        valid_prev_t = _optional_conf_map(valid_prev, name="warp_valid_prev", expect_prob=True)
+        valid_next_t = _optional_conf_map(valid_next, name="warp_valid_next", expect_prob=True)
 
         # Strict `pred` contract: consume precomputed c_covis_sharp directly to avoid
         # train/eval/runtime beta drift.
@@ -605,11 +705,7 @@ class SSMClipDataset(Dataset):
             )
             c_covis_sharp_t = _to_tensor(cast(np.ndarray, sharp_src)).float()
         else:
-            c_covis_sharp_t = compute_c_covis_sharp(
-                c_covis_t,
-                b_covis_t,
-                beta=float(self.cfg.covis_sharp_beta),
-            ).to(dtype=torch.float32)
+            c_covis_sharp_t = compute_c_covis_sharp(c_covis_t).to(dtype=torch.float32)
         if c_covis_sharp_t.shape != c_depth_t.shape:
             raise ValueError(
                 "Confidence map shape mismatch: "
@@ -624,7 +720,21 @@ class SSMClipDataset(Dataset):
                 f"use_pose_rel=True requires pose_rel artifact for frame {idx}: {expected}"
             )
 
-        return c_depth_t, c_covis_sharp_t, b_covis_t, e_u_t, r_warp_hat_t, pose_rel_t, q_pose_t
+        return (
+            c_depth_t,
+            c_covis_sharp_t,
+            b_covis_t,
+            e_u_t,
+            z_u_risk_t,
+            support_t,
+            r_temporal_t,
+            r_temporal_max_t,
+            valid_prev_t,
+            valid_next_t,
+            r_warp_hat_t,
+            pose_rel_t,
+            w_pose_t,
+        )
 
     def _load_depth_gt(self, idx: int) -> torch.Tensor:
         if self.seq.depth_gt_dir is None:
@@ -1135,6 +1245,103 @@ class SSMClipDataset(Dataset):
             )
 
         return r_warp_raw_full, r_warp_raw_low, r_warp_feat_full, r_warp_feat_low
+
+    @staticmethod
+    def _stack_optional_maps(
+        ids: List[int],
+        values: List[Optional[torch.Tensor]],
+        *,
+        name: str,
+    ) -> Optional[torch.Tensor]:
+        if not any(v is not None for v in values):
+            return None
+        if any(v is None for v in values):
+            missing = [ids[i] for i, v in enumerate(values) if v is None]
+            preview = ", ".join(str(i) for i in missing[:8])
+            suffix = " ..." if len(missing) > 8 else ""
+            raise FileNotFoundError(
+                f"Incomplete {name} coverage in confidence maps; "
+                f"missing frame indices: {preview}{suffix}"
+            )
+        return torch.stack([cast(torch.Tensor, v) for v in values], dim=0)
+
+    def _resolve_z_u_risk(
+        self,
+        ids: List[int],
+        err_u: torch.Tensor,
+        precomputed: List[Optional[torch.Tensor]],
+    ) -> torch.Tensor:
+        stacked = self._stack_optional_maps(ids, precomputed, name="z_u_risk")
+        if stacked is not None:
+            return stacked
+        if self.u_scale is None:
+            raise ValueError("u_scale is required to derive z_u_risk.")
+        denom = max(float(self.u_scale), 1e-6)
+        return torch.log(torch.clamp(err_u / denom, min=0.0) + 1e-6)
+
+    def _resolve_temporal_validity(
+        self,
+        ids: List[int],
+        m_prev: List[torch.Tensor],
+        m_next: List[torch.Tensor],
+        precomputed_prev: List[Optional[torch.Tensor]],
+        precomputed_next: List[Optional[torch.Tensor]],
+        *,
+        fallback_reference: torch.Tensor,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        prev = self._stack_optional_maps(ids, precomputed_prev, name="warp_valid_prev")
+        next_ = self._stack_optional_maps(ids, precomputed_next, name="warp_valid_next")
+        if prev is None:
+            if m_prev:
+                prev = torch.stack([torch.clamp(m[2], 0.0, 1.0) for m in m_prev], dim=0)
+            else:
+                prev = (fallback_reference > 0).to(dtype=fallback_reference.dtype)
+        if next_ is None:
+            if m_next:
+                next_ = torch.stack([torch.clamp(m[2], 0.0, 1.0) for m in m_next], dim=0)
+            else:
+                next_ = torch.zeros_like(prev)
+        return prev, next_
+
+    def _resolve_support(
+        self,
+        ids: List[int],
+        conf_depth: torch.Tensor,
+        conf_covis_sharp: torch.Tensor,
+        valid_prev: torch.Tensor,
+        valid_next: torch.Tensor,
+        precomputed: List[Optional[torch.Tensor]],
+    ) -> torch.Tensor:
+        support = self._stack_optional_maps(ids, precomputed, name="support")
+        if support is None:
+            support = conf_depth * conf_covis_sharp
+        valid_temporal = ((valid_prev > 0.5) | (valid_next > 0.5)).to(dtype=support.dtype)
+        return torch.clamp(support * valid_temporal, 0.0, 1.0)
+
+    def _resolve_temporal_disagreement(
+        self,
+        ids: List[int],
+        r_warp_feat: torch.Tensor,
+        r_warp_raw: torch.Tensor,
+        precomputed_min: List[Optional[torch.Tensor]],
+        precomputed_max: List[Optional[torch.Tensor]],
+        valid_prev: torch.Tensor,
+        valid_next: torch.Tensor,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        r_min = self._stack_optional_maps(ids, precomputed_min, name="r_temporal")
+        r_max = self._stack_optional_maps(ids, precomputed_max, name="r_temporal_max")
+        if r_min is None:
+            r_min = torch.clamp(r_warp_feat, min=0.0)
+        else:
+            r_min = torch.clamp(r_min, min=0.0)
+        if r_max is None:
+            r_max = torch.clamp(r_warp_raw, min=0.0)
+        else:
+            r_max = torch.clamp(r_max, min=0.0)
+        valid_temporal = ((valid_prev > 0.5) | (valid_next > 0.5)).to(dtype=r_min.dtype)
+        r_min = torch.where(valid_temporal > 0.5, r_min, torch.zeros_like(r_min))
+        r_max = torch.where(valid_temporal > 0.5, r_max, torch.zeros_like(r_max))
+        return r_min, r_max
 
     def _resolve_m_dyn(
         self,

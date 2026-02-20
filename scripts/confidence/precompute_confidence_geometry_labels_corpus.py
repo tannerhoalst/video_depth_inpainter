@@ -18,22 +18,21 @@ from tqdm import tqdm
 _DEFAULTS = {
     "roots": [],
     "prefix": "mono",
-    "baseline_default": 0.065,
     "delta_u_tol": 1.5,
-    "lowres_factor": 1.0,
-    "strictness_scale": 1.0,
-    "covis_band_px": -1.0,
+    "delta_rel_tol": 0.1,
+    "covis_band_px": 8.0,
     "covis_smooth_eps": 0.02,
     "covis_depth_edge_quantile": 0.9,
     "u_scale": None,
     "u_scale_path": None,
+    "m_scale": None,
     "occlusion_tol": 0.01,
     "min_depth": 1e-4,
     "eps": 1e-8,
-    "eu_clip_pct": None,
-    "eu_clip_max_samples": 500000,
-    "eu_clip_global": False,
-    "eu_clip_manifest": None,
+    "eps_u": 1e-2,
+    "eps_m": 1e-3,
+    "eps_d": 1e-6,
+    "e_u_cap": 35.0,
 }
 
 
@@ -82,32 +81,6 @@ def main() -> None:
     u_scale_value = resolve_u_scale_value(args.u_scale, args.u_scale_path)
     if u_scale_value is None:
         raise SystemExit("u_scale is required; set u_scale or u_scale_path in the config.")
-    eu_clip_value_global = None
-    if args.eu_clip_global and args.eu_clip_pct is not None:
-        if not args.eu_clip_manifest:
-            raise SystemExit(
-                "eu_clip_global requires eu_clip_manifest in the config. "
-                "Run a bootstrap label pass with eu_clip_global=false, build manifests, "
-                "then rerun with eu_clip_global=true."
-            )
-        manifest_path = Path(args.eu_clip_manifest)
-        if not manifest_path.exists():
-            raise SystemExit(
-                f"eu_clip_manifest not found: {manifest_path}. "
-                "Run a bootstrap label pass with eu_clip_global=false, build manifests, "
-                "then rerun with eu_clip_global=true."
-            )
-        eu_clip_value_global = labels_precompute.estimate_eu_clip_from_manifest(
-            manifest_path,
-            prefix=str(args.prefix),
-            pct=float(args.eu_clip_pct),
-            max_samples=int(args.eu_clip_max_samples),
-            baseline_default=float(args.baseline_default),
-            eps=float(args.eps),
-        )
-        if eu_clip_value_global is None:
-            raise SystemExit("Failed to estimate global E_u clip value (no valid samples).")
-
     failures: List[Tuple[str, str]] = []
     total_sequences = 0
 
@@ -164,35 +137,21 @@ def main() -> None:
                     progress_desc=f"{d.name}: geometry",
                 )
 
-                baseline = labels_precompute.load_baseline(
-                    d / "baseline.txt", args.baseline_default
-                )
-                labels_precompute.precompute_labels(
-                    rgb_dir=d / "image",
-                    depth_pro_dir=depthpro_dir,
-                    gt_depth_dir=depth_dir,
-                    mcovis_dir=geometry_out / "masks",
-                    mprev_dir=geometry_out / "maps",
-                    mnext_dir=geometry_out / "maps",
-                    poses=poses,
-                    out_dir=d / "confidence",
-                    baseline=baseline,
+                labels_precompute.precompute_labels_for_sequence(
+                    seq_dir=d,
                     prefix=args.prefix,
-                    mgt_dir=depthpro_dir / "m_gt",
-                    K=K,
-                    delta_u_tol=float(args.delta_u_tol),
-                    lowres_factor=float(args.lowres_factor),
-                    strictness_scale=float(args.strictness_scale),
                     eps=float(args.eps),
+                    eps_u=float(args.eps_u),
+                    eps_m=float(args.eps_m),
+                    eps_d=float(args.eps_d),
+                    e_u_cap=float(args.e_u_cap),
+                    delta_u_tol=float(args.delta_u_tol),
+                    delta_rel_tol=float(args.delta_rel_tol),
                     covis_band_px=float(args.covis_band_px),
                     covis_smooth_eps=float(args.covis_smooth_eps),
                     covis_depth_edge_quantile=float(args.covis_depth_edge_quantile),
-                    u_scale=float(u_scale_value),
-                    eu_clip_pct=None if eu_clip_value_global is not None else args.eu_clip_pct,
-                    eu_clip_max_samples=int(args.eu_clip_max_samples),
-                    eu_clip_value=eu_clip_value_global,
-                    progress=micro,
-                    progress_desc=f"{d.name}: labels",
+                    fixed_u_scale=float(u_scale_value),
+                    fixed_m_scale=float(args.m_scale) if args.m_scale is not None else None,
                 )
                 macro.update(1)
             except Exception as exc:  # noqa: BLE001

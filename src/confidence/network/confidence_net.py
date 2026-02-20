@@ -1,13 +1,10 @@
-"""Lightweight multi-head ConfidenceNet (Phase 6).
+"""Temporal ConfidenceNet (Phase 6, upgraded contract).
 
-Shared encoder-decoder trunk with four heads:
- - c_depth   : sigmoid
- - c_covis_prev / c_covis_next : sigmoid directional covisibility
- - b_covis   : sigmoid
- - e_u       : raw log-space output (log(E_u + eps))
-
-Architecture: small UNet with dilated residual blocks in the bottleneck.
-Defaults follow the recommendations in docs/confidence_todo.md.
+Shared encoder-decoder trunk with heads:
+- m_mu / m_logvar: metric log-error distribution parameters
+- eu_mu / eu_logvar: reprojection log-error distribution parameters
+- c_covis_sharp_prev / c_covis_sharp_next: directional covisibility probabilities
+- b_covis: occlusion-boundary probability
 """
 
 from __future__ import annotations
@@ -24,6 +21,8 @@ import torch.nn.functional as F
 
 def _make_activation(name: str) -> nn.Module:
     name = name.lower()
+    if name == "silu":
+        return nn.SiLU(inplace=True)
     if name == "relu":
         return nn.ReLU(inplace=True)
     if name == "leaky_relu":
@@ -79,13 +78,13 @@ class ResBlock(nn.Module):
 
 @dataclass
 class ConfidenceNetConfig:
-    in_channels: int = 10
+    in_channels: int = 12
     base_channels: int = 32
     num_levels: int = 3  # encoder depth
-    num_blocks: int = 2  # residual blocks per stage
-    dilations: Tuple[int, ...] = (1, 2, 4)  # applied in bottleneck
+    dilations: Tuple[int, ...] = (1, 2, 4)  # context stack in bottleneck
+    covis_boundary_channels: int = 16
     norm: str = "gn"  # "bn" | "gn" | "identity"
-    act: str = "relu"
+    act: str = "silu"
 
 
 # ------------------ main network ------------------ #
@@ -137,13 +136,30 @@ class ConfidenceNet(nn.Module):
                 )
             )
         self.dec_blocks = nn.ModuleList(dec_blocks)
-        # Head layer definitions
+        # Shared prediction feature map.
         head_in = C
-        self.head_depth = nn.Conv2d(head_in, 1, kernel_size=1)
-        self.head_covis_prev = nn.Conv2d(head_in, 1, kernel_size=1)
-        self.head_covis_next = nn.Conv2d(head_in, 1, kernel_size=1)
-        self.head_boundary = nn.Conv2d(head_in, 1, kernel_size=1)
-        self.head_eu = nn.Conv2d(head_in, 1, kernel_size=1)
+
+        # Metric uncertainty heads.
+        self.head_m_mu = nn.Conv2d(head_in, 1, kernel_size=1)
+        self.head_m_logvar = nn.Conv2d(head_in, 1, kernel_size=1)
+
+        # Boundary-aware directional covisibility branch.
+        self.boundary_feat = ConvBlock(
+            head_in,
+            config.covis_boundary_channels,
+            k=3,
+            d=1,
+            norm=config.norm,
+            act=config.act,
+        )
+        covis_in = head_in + config.covis_boundary_channels
+        self.head_covis_prev = nn.Conv2d(covis_in, 1, kernel_size=1)
+        self.head_covis_next = nn.Conv2d(covis_in, 1, kernel_size=1)
+        self.head_boundary = nn.Conv2d(config.covis_boundary_channels, 1, kernel_size=1)
+
+        # Reprojection uncertainty heads.
+        self.head_eu_mu = nn.Conv2d(head_in, 1, kernel_size=1)
+        self.head_eu_logvar = nn.Conv2d(head_in, 1, kernel_size=1)
 
         self._init_weights()
 
@@ -175,24 +191,28 @@ class ConfidenceNet(nn.Module):
             x = torch.cat([x, skip], dim=1)
             x = dec_block(x)
 
-        # heads at full resolution
-        c_depth = torch.sigmoid(self.head_depth(x))
-        c_covis_prev = torch.sigmoid(self.head_covis_prev(x))
-        c_covis_next = torch.sigmoid(self.head_covis_next(x))
-        c_covis_bi = torch.maximum(c_covis_prev, c_covis_next)
-        b_covis = torch.sigmoid(self.head_boundary(x))
-        # e_u is log(E_u + eps) in pixel-units; apply exp() downstream to recover E_u.
-        e_u = self.head_eu(x)
+        # Heads at full resolution.
+        m_mu = self.head_m_mu(x)
+        m_logvar = self.head_m_logvar(x)
+        eu_mu = self.head_eu_mu(x)
+        eu_logvar = self.head_eu_logvar(x)
+
+        boundary_feat = self.boundary_feat(x)
+        b_covis = torch.sigmoid(self.head_boundary(boundary_feat))
+        covis_input = torch.cat([x, boundary_feat], dim=1)
+        c_covis_sharp_prev = torch.sigmoid(self.head_covis_prev(covis_input))
+        c_covis_sharp_next = torch.sigmoid(self.head_covis_next(covis_input))
+        c_covis_sharp_bi = torch.maximum(c_covis_sharp_prev, c_covis_sharp_next)
+
         return {
-            "c_depth": c_depth,
-            # Canonical directional outputs.
-            "c_covis_prev": c_covis_prev,
-            "c_covis_next": c_covis_next,
-            "c_covis_bi": c_covis_bi,
-            # Compatibility alias consumed by older scripts.
-            "c_covis": c_covis_bi,
+            "m_mu": m_mu,
+            "m_logvar": m_logvar,
+            "eu_mu": eu_mu,
+            "eu_logvar": eu_logvar,
+            "c_covis_sharp_prev": c_covis_sharp_prev,
+            "c_covis_sharp_next": c_covis_sharp_next,
+            "c_covis_sharp_bi": c_covis_sharp_bi,
             "b_covis": b_covis,
-            "e_u": e_u,
         }
 
 

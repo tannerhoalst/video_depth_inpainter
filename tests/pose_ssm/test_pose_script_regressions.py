@@ -13,13 +13,14 @@ from PIL import Image
 from pose_ssm.checkpoint_io import save_pose_checkpoint
 from pose_ssm.config import PoseCheckpointMetadata
 from pose_ssm.manifest_schema import POSE_MANIFEST_SCHEMA_VERSION, build_pose_manifest_payload
-from pose_ssm.model import MambaRGBDPose, MambaRGBDPoseConfig
+from pose_ssm.model import MambaRGBDPose, MambaRGBDPoseConfig, PoseSSMOutput
 
 
 class _DummyPoseModel(torch.nn.Module):
     def __init__(self, _cfg: MambaRGBDPoseConfig | None = None) -> None:
         super().__init__()
         self.bias = torch.nn.Parameter(torch.zeros((6,), dtype=torch.float32))
+        self.cfg = _cfg or MambaRGBDPoseConfig(d_model=16, d_state=8, d_conv=2, expand=1)
 
     def forward(
         self,
@@ -27,9 +28,18 @@ class _DummyPoseModel(torch.nn.Module):
         invdepth_prev: torch.Tensor,
         rgb_curr: torch.Tensor,
         invdepth_curr: torch.Tensor,
-    ) -> torch.Tensor:
+    ) -> PoseSSMOutput:
         _ = invdepth_prev, rgb_curr, invdepth_curr
-        return self.bias.unsqueeze(0).expand(rgb_prev.shape[0], -1)
+        pose_rel = self.bias.unsqueeze(0).expand(rgb_prev.shape[0], -1)
+        return PoseSSMOutput(
+            pose_rel=pose_rel,
+            pose_mu=torch.zeros((rgb_prev.shape[0],), dtype=pose_rel.dtype, device=pose_rel.device),
+            pose_logvar=torch.zeros(
+                (rgb_prev.shape[0],),
+                dtype=pose_rel.dtype,
+                device=pose_rel.device,
+            ),
+        )
 
 
 def _load_script_module(relative_path: str, module_name: str):
@@ -147,7 +157,7 @@ def test_train_script_writes_strict_checkpoint_contract(tmp_path: Path, monkeypa
     checkpoint_path = save_dir / "pose_ssm_epoch000.pt"
     checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
     assert "config" in checkpoint
-    assert checkpoint["metadata"]["schema_version"] == "pose_ssm/v1"
+    assert checkpoint["metadata"]["schema_version"] == "pose_ssm/v2"
     assert checkpoint["metadata"]["module"] == "pose_ssm"
 
 
@@ -191,12 +201,24 @@ def test_precompute_script_emits_pose_artifacts(tmp_path: Path, monkeypatch) -> 
     pred_dir = tmp_path / "seq0" / "confidence" / "pred"
     pose0 = np.load(pred_dir / "mono_pose_rel_000000.npy")
     pose1 = np.load(pred_dir / "mono_pose_rel_000001.npy")
-    warp0 = np.load(pred_dir / "mono_r_warp_hat_000000.npy")
-    warp1 = np.load(pred_dir / "mono_r_warp_hat_000001.npy")
+    warp_prev0 = np.load(pred_dir / "mono_r_warp_hat_prev_000000.npy")
+    warp_prev1 = np.load(pred_dir / "mono_r_warp_hat_prev_000001.npy")
+    warp_next0 = np.load(pred_dir / "mono_r_warp_hat_next_000000.npy")
+    pose_mu0 = np.load(pred_dir / "mono_pose_mu_000000.npy")
+    pose_logvar0 = np.load(pred_dir / "mono_pose_logvar_000000.npy")
+    w_pose0 = np.load(pred_dir / "mono_w_pose_000000.npy")
+    valid_temporal0 = np.load(pred_dir / "mono_warp_valid_temporal_000000.npy")
+    r_temporal0 = np.load(pred_dir / "mono_r_temporal_000000.npy")
     assert pose0.shape == (6,)
     assert pose1.shape == (6,)
-    assert warp0.shape == (16, 16)
-    assert warp1.shape == (16, 16)
+    assert warp_prev0.shape == (16, 16)
+    assert warp_prev1.shape == (16, 16)
+    assert warp_next0.shape == (16, 16)
+    assert pose_mu0.shape == ()
+    assert pose_logvar0.shape == ()
+    assert w_pose0.shape == (16, 16)
+    assert valid_temporal0.shape == (16, 16)
+    assert r_temporal0.shape == (16, 16)
 
 
 def test_eval_script_writes_expected_metrics_schema(tmp_path: Path, monkeypatch) -> None:

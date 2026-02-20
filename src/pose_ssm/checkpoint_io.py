@@ -9,7 +9,7 @@ import torch
 
 from .model import MambaRGBDPoseConfig
 
-POSE_CHECKPOINT_SCHEMA_VERSION = "pose_ssm/v1"
+POSE_CHECKPOINT_SCHEMA_VERSION = "pose_ssm/v2"
 POSE_CHECKPOINT_MODULE = "pose_ssm"
 
 
@@ -41,9 +41,7 @@ def save_pose_checkpoint(
             "model": model.state_dict(),
             "optimizer": optimizer.state_dict(),
             "epoch": int(epoch),
-            # Canonical schema key. Keep model_config alias for legacy compatibility.
             "config": cfg_payload,
-            "model_config": cfg_payload,
             "metadata": dict(metadata),
         },
         path,
@@ -82,14 +80,14 @@ def validate_pose_checkpoint_contract(
         raise ValueError("Pose checkpoint missing required key: 'model'.")
     if require_optimizer and "optimizer" not in checkpoint:
         raise ValueError("Pose checkpoint missing required key: 'optimizer'.")
-    cfg_obj = checkpoint.get("config", checkpoint.get("model_config"))
+    cfg_obj = checkpoint.get("config")
     if cfg_obj is None:
         raise ValueError("Pose checkpoint missing required model config ('config').")
     validate_pose_checkpoint_metadata(checkpoint)
 
 
 def resolve_pose_model_config(checkpoint: Mapping[str, Any]) -> MambaRGBDPoseConfig:
-    cfg_obj = checkpoint.get("config", checkpoint.get("model_config"))
+    cfg_obj = checkpoint.get("config")
     if isinstance(cfg_obj, MambaRGBDPoseConfig):
         return cfg_obj
     if isinstance(cfg_obj, Mapping):

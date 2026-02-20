@@ -57,21 +57,16 @@ def _load_script_module(
                 sys.modules[name] = previous
 
 
-def test_precompute_sequence_uses_sequence_baseline_file(tmp_path: Path) -> None:
+def test_precompute_sequence_passes_fixed_scales_to_label_stage(tmp_path: Path) -> None:
     captured: dict[str, float] = {}
 
     labels_mod = ModuleType("precompute_dataset_confidence_labels")
 
-    def _load_baseline(path: Path, default: float) -> float:
-        if not path.exists():
-            return float(default)
-        return float(path.read_text().strip())
+    def _precompute_labels_for_sequence(**kwargs: object) -> None:
+        captured["u_scale"] = float(kwargs["fixed_u_scale"])
+        captured["m_scale"] = float(kwargs["fixed_m_scale"])
 
-    def _precompute_labels(**kwargs: object) -> None:
-        captured["baseline"] = float(kwargs["baseline"])
-
-    labels_mod.load_baseline = _load_baseline  # type: ignore[attr-defined]
-    labels_mod.precompute_labels = _precompute_labels  # type: ignore[attr-defined]
+    labels_mod.precompute_labels_for_sequence = _precompute_labels_for_sequence  # type: ignore[attr-defined]
 
     depthpro_mod = ModuleType("precompute_dataset_depthpro")
     depthpro_mod.process_dataset_dir = lambda *args, **kwargs: None  # type: ignore[attr-defined]
@@ -101,7 +96,6 @@ def test_precompute_sequence_uses_sequence_baseline_file(tmp_path: Path) -> None
     (seq_dir / "depthpro" / "invdepth").mkdir(parents=True, exist_ok=True)
     np.save(seq_dir / "K.npy", np.eye(3, dtype=np.float32))
     np.save(seq_dir / "poses.npy", np.repeat(np.eye(4, dtype=np.float32)[None], 1, axis=0))
-    (seq_dir / "baseline.txt").write_text("0.123\n")
     Image.fromarray(np.zeros((4, 4, 3), dtype=np.uint8)).save(seq_dir / "image" / "000000.png")
     np.save(seq_dir / "depthpro" / "mono_depth_000000.npy", np.ones((4, 4), dtype=np.float32))
     np.save(
@@ -113,10 +107,11 @@ def test_precompute_sequence_uses_sequence_baseline_file(tmp_path: Path) -> None
         seq_dir=seq_dir,
         skip_depthpro=True,
         u_scale=1.0,
-        baseline_default=0.065,
+        m_scale=2.0,
     )
     module.precompute_sequence(cfg)
-    assert captured["baseline"] == pytest.approx(0.123)
+    assert captured["u_scale"] == pytest.approx(1.0)
+    assert captured["m_scale"] == pytest.approx(2.0)
 
 
 def test_local_contrast_normalize_even_kernel_keeps_shape() -> None:
@@ -129,18 +124,17 @@ def test_local_contrast_normalize_even_kernel_keeps_shape() -> None:
     g_inv = torch.rand(8, 8)
     rgb = torch.rand(3, 8, 8)
     features = build_confidence_feature_stack(
-        inv_prev=inv,
         inv_t=inv,
-        inv_next=inv,
-        g_inv_prev=g_inv,
         g_inv_t=g_inv,
-        g_inv_next=g_inv,
-        rgb_prev=rgb,
         rgb_t=rgb,
-        rgb_next=rgb,
-        local_norm_ksize=4,
+        rho_resid_prev_filled=torch.zeros_like(inv),
+        rho_resid_next_filled=torch.zeros_like(inv),
+        y_resid_prev_filled=torch.zeros_like(inv),
+        y_resid_next_filled=torch.zeros_like(inv),
+        valid_prev_mc=torch.ones_like(inv),
+        valid_next_mc=torch.ones_like(inv),
     )
-    assert features.shape == (10, 8, 8)
+    assert features.shape == (12, 8, 8)
 
 
 def test_compute_u_scale_accepts_sequence_root(tmp_path: Path) -> None:
@@ -428,7 +422,7 @@ def test_covis_targets_do_not_inject_positive_mass_when_mask_is_all_zero() -> No
     c_covis, b_covis, _ = module.compute_covis_targets(
         mask=mask,
         band_px=2.0,
-        smooth_eps=0.02,
+        smooth_eps=0.0,
         depth=depth,
         m_gt=m_gt,
         depth_edge_quantile=0.9,
@@ -438,36 +432,35 @@ def test_covis_targets_do_not_inject_positive_mass_when_mask_is_all_zero() -> No
     assert float(b_covis.max()) == pytest.approx(0.0)
 
 
-def test_precompute_labels_requires_frame0_covisibility_artifact(tmp_path: Path) -> None:
+def test_precompute_labels_requires_maps_and_poses(tmp_path: Path) -> None:
     module = _load_script_module(
         "scripts/confidence/precompute_dataset_confidence_labels.py",
         "precompute_dataset_confidence_labels_script_for_frame0_covis_contract",
     )
-    rgb_dir = tmp_path / "image"
-    depth_pro_dir = tmp_path / "depthpro"
-    gt_depth_dir = tmp_path / "depth"
-    mcovis_dir = tmp_path / "geometry" / "masks"
-    out_dir = tmp_path / "confidence"
-    rgb_dir.mkdir(parents=True, exist_ok=True)
-    depth_pro_dir.mkdir(parents=True, exist_ok=True)
-    gt_depth_dir.mkdir(parents=True, exist_ok=True)
-    mcovis_dir.mkdir(parents=True, exist_ok=True)
+    seq_dir = tmp_path / "seq"
+    (seq_dir / "image").mkdir(parents=True, exist_ok=True)
+    (seq_dir / "depth").mkdir(parents=True, exist_ok=True)
+    (seq_dir / "depthpro").mkdir(parents=True, exist_ok=True)
+    Image.fromarray(np.zeros((4, 4, 3), dtype=np.uint8)).save(seq_dir / "image" / "000000.png")
+    np.save(seq_dir / "depthpro" / "mono_depth_000000.npy", np.ones((4, 4), dtype=np.float32))
+    np.save(seq_dir / "depth" / "000000.npy", np.ones((4, 4), dtype=np.float32))
 
-    Image.fromarray(np.zeros((4, 4, 3), dtype=np.uint8)).save(rgb_dir / "000000.png")
-    np.save(depth_pro_dir / "mono_depth_000000.npy", np.ones((4, 4), dtype=np.float32))
-    np.save(gt_depth_dir / "000000.npy", np.ones((4, 4), dtype=np.float32))
-
-    with pytest.raises(FileNotFoundError, match="M_prev map required for r_warp teacher labels"):
-        module.precompute_labels(
-            rgb_dir=rgb_dir,
-            depth_pro_dir=depth_pro_dir,
-            gt_depth_dir=gt_depth_dir,
-            mcovis_dir=mcovis_dir,
-            out_dir=out_dir,
-            baseline=0.065,
+    with pytest.raises(FileNotFoundError):
+        module.precompute_labels_for_sequence(
+            seq_dir=seq_dir,
             prefix="mono",
-            K=np.eye(3, dtype=np.float32),
-            u_scale=1.0,
+            eps=1e-8,
+            eps_u=1e-2,
+            eps_m=1e-3,
+            eps_d=1e-6,
+            e_u_cap=35.0,
+            delta_u_tol=1.5,
+            delta_rel_tol=0.1,
+            covis_band_px=8.0,
+            covis_smooth_eps=0.02,
+            covis_depth_edge_quantile=0.9,
+            fixed_u_scale=1.0,
+            fixed_m_scale=1.0,
         )
 
 
@@ -573,37 +566,39 @@ def test_labels_root_mode_accepts_sequence_root(
     (seq / "geometry" / "masks").mkdir(parents=True, exist_ok=True)
     (seq / "geometry" / "maps").mkdir(parents=True, exist_ok=True)
     np.save(seq / "K.npy", np.eye(3, dtype=np.float32))
+    np.save(seq / "poses.npy", np.repeat(np.eye(4, dtype=np.float32)[None], 1, axis=0))
 
     calls: list[dict[str, object]] = []
 
-    def _fake_precompute_labels(**kwargs: object) -> None:
+    def _fake_precompute_labels_for_sequence(**kwargs: object) -> None:
         calls.append(kwargs)
 
-    monkeypatch.setattr(module, "precompute_labels", _fake_precompute_labels)
-    monkeypatch.setattr(module, "load_intrinsics_file", lambda path: np.eye(3, dtype=np.float32))
-    monkeypatch.setattr(module, "load_baseline", lambda path, default: float(default))
+    monkeypatch.setattr(
+        module,
+        "precompute_labels_for_sequence",
+        _fake_precompute_labels_for_sequence,
+    )
 
     args = ModuleType("args")
     args.roots = [seq]
     args.prefix = "mono"
-    args.baseline_default = 0.065
     args.delta_u_tol = 1.5
-    args.lowres_factor = 1.0
-    args.strictness_scale = 1.0
+    args.delta_rel_tol = 0.1
     args.eps = 1e-8
-    args.covis_band_px = -1.0
+    args.eps_u = 1e-2
+    args.eps_m = 1e-3
+    args.eps_d = 1e-6
+    args.e_u_cap = 35.0
+    args.covis_band_px = 8.0
     args.covis_smooth_eps = 0.02
     args.covis_depth_edge_quantile = 0.9
     args.u_scale = 1.0
-    args.u_scale_path = None
-    args.eu_clip_pct = None
-    args.eu_clip_max_samples = 1000
+    args.m_scale = 1.0
     monkeypatch.setattr(module, "parse_args", lambda: args)
 
     module.main()
     assert len(calls) == 1
-    assert Path(calls[0]["rgb_dir"]) == seq / "image"
-    assert Path(calls[0]["out_dir"]) == seq / "confidence"
+    assert Path(calls[0]["seq_dir"]) == seq
 
 
 def test_labels_root_mode_reports_missing_depth_instead_of_silent_skip(
@@ -620,29 +615,34 @@ def test_labels_root_mode_reports_missing_depth_instead_of_silent_skip(
     (seq / "geometry" / "masks").mkdir(parents=True, exist_ok=True)
     (seq / "geometry" / "maps").mkdir(parents=True, exist_ok=True)
     np.save(seq / "K.npy", np.eye(3, dtype=np.float32))
+    np.save(seq / "poses.npy", np.repeat(np.eye(4, dtype=np.float32)[None], 1, axis=0))
 
     called = {"count": 0}
 
-    def _fake_precompute_labels(**kwargs: object) -> None:
+    def _fake_precompute_labels_for_sequence(**kwargs: object) -> None:
         called["count"] += 1
 
-    monkeypatch.setattr(module, "precompute_labels", _fake_precompute_labels)
+    monkeypatch.setattr(
+        module,
+        "precompute_labels_for_sequence",
+        _fake_precompute_labels_for_sequence,
+    )
 
     args = ModuleType("args")
     args.roots = [seq]
     args.prefix = "mono"
-    args.baseline_default = 0.065
     args.delta_u_tol = 1.5
-    args.lowres_factor = 1.0
-    args.strictness_scale = 1.0
+    args.delta_rel_tol = 0.1
     args.eps = 1e-8
-    args.covis_band_px = -1.0
+    args.eps_u = 1e-2
+    args.eps_m = 1e-3
+    args.eps_d = 1e-6
+    args.e_u_cap = 35.0
+    args.covis_band_px = 8.0
     args.covis_smooth_eps = 0.02
     args.covis_depth_edge_quantile = 0.9
     args.u_scale = 1.0
-    args.u_scale_path = None
-    args.eu_clip_pct = None
-    args.eu_clip_max_samples = 1000
+    args.m_scale = 1.0
     monkeypatch.setattr(module, "parse_args", lambda: args)
 
     with pytest.raises(SystemExit) as exc_info:
@@ -651,7 +651,7 @@ def test_labels_root_mode_reports_missing_depth_instead_of_silent_skip(
     assert called["count"] == 0
 
 
-def test_manifest_entry_uses_baseline_file_value(tmp_path: Path) -> None:
+def test_manifest_entry_includes_upgraded_artifact_paths(tmp_path: Path) -> None:
     module = _load_script_module(
         "scripts/confidence/build_confidence_manifest.py",
         "build_confidence_manifest_script_for_tests",
@@ -662,7 +662,8 @@ def test_manifest_entry_uses_baseline_file_value(tmp_path: Path) -> None:
     (seq / "depthpro").mkdir(parents=True, exist_ok=True)
     (seq / "depthpro" / "invdepth").mkdir(parents=True, exist_ok=True)
     (seq / "depthpro" / "m_gt").mkdir(parents=True, exist_ok=True)
-    (seq / "geometry" / "masks").mkdir(parents=True, exist_ok=True)
+    (seq / "geometry" / "maps").mkdir(parents=True, exist_ok=True)
+    (seq / "confidence" / "mc").mkdir(parents=True, exist_ok=True)
     (seq / "confidence" / "labels").mkdir(parents=True, exist_ok=True)
     (seq / "confidence" / "meta").mkdir(parents=True, exist_ok=True)
     np.save(seq / "K.npy", np.eye(3, dtype=np.float32))
@@ -674,16 +675,16 @@ def test_manifest_entry_uses_baseline_file_value(tmp_path: Path) -> None:
         np.ones((2, 2), dtype=np.float32),
     )
     np.save(seq / "depthpro" / "m_gt" / "mono_m_gt_000000.npy", np.ones((2, 2), dtype=np.uint8))
+    m_map = np.zeros((2, 2, 3), dtype=np.float32)
+    m_map[..., 2] = 1.0
+    np.save(seq / "geometry" / "maps" / "mono_M_prev_000000.npy", m_map)
+    np.save(seq / "geometry" / "maps" / "mono_M_next_000000.npy", m_map)
     np.save(
-        seq / "geometry" / "masks" / "mono_m_covis_prev_000000.npy",
-        np.zeros((2, 2), dtype=np.uint8),
-    )
-    np.save(
-        seq / "confidence" / "labels" / "mono_c_depth_000000.npy",
+        seq / "confidence" / "labels" / "mono_c_covis_prev_000000.npy",
         np.ones((2, 2), dtype=np.float32),
     )
     np.save(
-        seq / "confidence" / "labels" / "mono_c_covis_000000.npy",
+        seq / "confidence" / "labels" / "mono_c_covis_next_000000.npy",
         np.ones((2, 2), dtype=np.float32),
     )
     np.save(
@@ -699,19 +700,60 @@ def test_manifest_entry_uses_baseline_file_value(tmp_path: Path) -> None:
         np.ones((2, 2), dtype=np.float32),
     )
     np.save(
-        seq / "confidence" / "labels" / "mono_r_warp_teacher_000000.npy",
+        seq / "confidence" / "labels" / "mono_y_u_000000.npy",
         np.zeros((2, 2), dtype=np.float32),
     )
-    np.save(seq / "confidence" / "meta" / "mono_sigma_rho.npy", np.array([0.1], dtype=np.float32))
+    np.save(
+        seq / "confidence" / "labels" / "mono_m_eu_000000.npy",
+        np.ones((2, 2), dtype=np.float32),
+    )
+    np.save(
+        seq / "confidence" / "labels" / "mono_e_rel_000000.npy",
+        np.ones((2, 2), dtype=np.float32),
+    )
+    np.save(
+        seq / "confidence" / "labels" / "mono_y_m_000000.npy",
+        np.zeros((2, 2), dtype=np.float32),
+    )
+    np.save(
+        seq / "confidence" / "labels" / "mono_valid_prev_000000.npy",
+        np.ones((2, 2), dtype=np.float32),
+    )
+    np.save(
+        seq / "confidence" / "labels" / "mono_valid_next_000000.npy",
+        np.ones((2, 2), dtype=np.float32),
+    )
+    np.save(
+        seq / "confidence" / "labels" / "mono_valid_temporal_000000.npy",
+        np.ones((2, 2), dtype=np.float32),
+    )
+    np.save(
+        seq / "confidence" / "mc" / "mono_rho_resid_prev_filled_000000.npy",
+        np.zeros((2, 2), dtype=np.float32),
+    )
+    np.save(
+        seq / "confidence" / "mc" / "mono_rho_resid_next_filled_000000.npy",
+        np.zeros((2, 2), dtype=np.float32),
+    )
+    np.save(
+        seq / "confidence" / "mc" / "mono_mc_valid_prev_000000.npy",
+        np.ones((2, 2), dtype=np.float32),
+    )
+    np.save(
+        seq / "confidence" / "mc" / "mono_mc_valid_next_000000.npy",
+        np.ones((2, 2), dtype=np.float32),
+    )
     np.save(seq / "confidence" / "meta" / "mono_u_scale.npy", np.array([1.0], dtype=np.float32))
-    (seq / "baseline.txt").write_text("0.123\n")
+    np.save(seq / "confidence" / "meta" / "mono_m_scale.npy", np.array([1.0], dtype=np.float32))
 
-    entry = module._sequence_entry(seq, baseline_default=0.065, include_incomplete=False)
+    entry = module._sequence_entry(seq, include_incomplete=False)
     assert entry is not None
-    assert float(entry["baseline"]) == pytest.approx(0.123)
     assert entry["confidence_dir"] == str(seq / "confidence")
-    assert entry["sigma_rho"] == str(seq / "confidence" / "meta" / "mono_sigma_rho.npy")
     assert entry["u_scale"] == str(seq / "confidence" / "meta" / "mono_u_scale.npy")
+    assert entry["m_scale"] == str(seq / "confidence" / "meta" / "mono_m_scale.npy")
+    assert entry["mc_dir"] == str(seq / "confidence" / "mc")
+    assert entry["mprev_dir"] == str(seq / "geometry" / "maps")
+    assert entry["mnext_dir"] == str(seq / "geometry" / "maps")
 
 
 def test_manifest_entry_skips_incomplete_artifacts_when_strict(tmp_path: Path) -> None:
@@ -726,11 +768,11 @@ def test_manifest_entry_skips_incomplete_artifacts_when_strict(tmp_path: Path) -
     (seq / "confidence" / "labels").mkdir(parents=True, exist_ok=True)
     (seq / "confidence" / "meta").mkdir(parents=True, exist_ok=True)
     np.save(seq / "K.npy", np.eye(3, dtype=np.float32))
-    np.save(seq / "confidence" / "meta" / "mono_sigma_rho.npy", np.array([0.1], dtype=np.float32))
     np.save(seq / "confidence" / "meta" / "mono_u_scale.npy", np.array([1.0], dtype=np.float32))
+    np.save(seq / "confidence" / "meta" / "mono_m_scale.npy", np.array([1.0], dtype=np.float32))
 
-    assert module._sequence_entry(seq, baseline_default=0.065, include_incomplete=False) is None
-    assert module._sequence_entry(seq, baseline_default=0.065, include_incomplete=True) is not None
+    assert module._sequence_entry(seq, include_incomplete=False) is None
+    assert module._sequence_entry(seq, include_incomplete=True) is not None
 
 
 def test_manifest_collect_split_raises_for_missing_sequences() -> None:
@@ -758,19 +800,25 @@ def test_prediction_manifest_infers_confidence_dir_from_labels_dir(tmp_path: Pat
         "scripts/confidence/precompute_confidence_predictions.py",
         "precompute_confidence_predictions_script_for_manifest_contract_tests",
     )
+    seq = tmp_path / "seq0"
+    (seq / "confidence" / "meta").mkdir(parents=True, exist_ok=True)
+    np.save(seq / "confidence" / "meta" / "mono_m_scale.npy", np.array([1.0], dtype=np.float32))
+    np.save(seq / "confidence" / "meta" / "mono_u_scale.npy", np.array([1.0], dtype=np.float32))
     manifest = tmp_path / "manifest.json"
     manifest.write_text(
         json.dumps(
             _confidence_manifest_payload(
                 [
-                        {
-                            "name": "seq0",
-                            "rgb_dir": str(tmp_path / "seq0" / "image"),
-                            "depthpro_dir": str(tmp_path / "seq0" / "depthpro"),
-                            "labels_dir": str(tmp_path / "seq0" / "confidence" / "labels"),
-                            "intrinsics": [320.0, 320.0, 320.0, 320.0],
-                            "prefix": "mono",
-                        }
+                    {
+                        "name": "seq0",
+                        "rgb_dir": str(seq / "image"),
+                        "depthpro_dir": str(seq / "depthpro"),
+                        "labels_dir": str(seq / "confidence" / "labels"),
+                        "mc_dir": str(seq / "confidence" / "mc"),
+                        "mprev_dir": str(seq / "geometry" / "maps"),
+                        "mnext_dir": str(seq / "geometry" / "maps"),
+                        "prefix": "mono",
+                    }
                 ]
             )
         )
@@ -780,30 +828,35 @@ def test_prediction_manifest_infers_confidence_dir_from_labels_dir(tmp_path: Pat
     assert specs[0].confidence_dir == tmp_path / "seq0" / "confidence"
 
 
-def test_prediction_manifest_infers_confidence_dir_from_rgb_parent(tmp_path: Path) -> None:
+def test_prediction_manifest_requires_labels_dir(tmp_path: Path) -> None:
     module = _load_script_module(
         "scripts/confidence/precompute_confidence_predictions.py",
         "precompute_confidence_predictions_script_for_rgb_fallback_tests",
     )
+    seq = tmp_path / "seq0"
+    (seq / "confidence" / "meta").mkdir(parents=True, exist_ok=True)
+    np.save(seq / "confidence" / "meta" / "mono_m_scale.npy", np.array([1.0], dtype=np.float32))
+    np.save(seq / "confidence" / "meta" / "mono_u_scale.npy", np.array([1.0], dtype=np.float32))
     manifest = tmp_path / "manifest.json"
     manifest.write_text(
         json.dumps(
             _confidence_manifest_payload(
                 [
-                        {
-                            "name": "seq0",
-                            "rgb_dir": str(tmp_path / "seq0" / "image"),
-                            "depthpro_dir": str(tmp_path / "seq0" / "depthpro"),
-                            "intrinsics": [320.0, 320.0, 320.0, 320.0],
-                            "prefix": "mono",
-                        }
+                    {
+                        "name": "seq0",
+                        "rgb_dir": str(seq / "image"),
+                        "depthpro_dir": str(seq / "depthpro"),
+                        "mc_dir": str(seq / "confidence" / "mc"),
+                        "mprev_dir": str(seq / "geometry" / "maps"),
+                        "mnext_dir": str(seq / "geometry" / "maps"),
+                        "prefix": "mono",
+                    }
                 ]
             )
         )
     )
-    specs = module._parse_manifest(manifest)  # noqa: SLF001
-    assert len(specs) == 1
-    assert specs[0].confidence_dir == tmp_path / "seq0" / "confidence"
+    with pytest.raises(ValueError, match="missing required field 'labels_dir'"):
+        module._parse_manifest(manifest)  # noqa: SLF001
 
 
 def test_prediction_manifest_requires_explicit_prefix(tmp_path: Path) -> None:
@@ -934,7 +987,7 @@ def test_train_masked_losses_align_target_channel_dimension() -> None:
     assert huber.item() == pytest.approx(0.5)
 
 
-def test_train_multi_dataset_requires_manifest_sigma_rho(tmp_path: Path) -> None:
+def test_train_multi_dataset_requires_manifest_mgt_dir(tmp_path: Path) -> None:
     module = _load_script_module(
         "scripts/confidence/train_confidence_net.py",
         "train_confidence_net_script_for_sigma_contract_tests",
@@ -974,7 +1027,7 @@ def test_train_multi_dataset_requires_manifest_sigma_rho(tmp_path: Path) -> None
     args.dataset_weights = None
     args.seed = 0
 
-    with pytest.raises(ValueError, match="missing required manifest field 'sigma_rho'"):
+    with pytest.raises(ValueError, match="missing required manifest field 'mgt_dir'"):
         module.create_multi_dataset_and_sampler(args)
 
 
@@ -1135,7 +1188,7 @@ def test_precompute_predictions_splits_default_manifest_template_is_confidence(
     )
     args = module.parse_args()  # noqa: SLF001
     assert args.manifest_template == "manifests/confidence/tartanairv2_{split}.json"
-    assert args.covis_sharp_beta == pytest.approx(0.2)
+    assert args.precision == "auto"
 
 
 def test_build_confidence_manifest_rejects_split_overlap(tmp_path: Path) -> None:
@@ -1153,7 +1206,7 @@ def test_build_confidence_manifest_rejects_split_overlap(tmp_path: Path) -> None
 
 
 def test_apply_calibration_rejects_invalid_numeric_values() -> None:
-    outputs = {"c_depth": torch.full((1, 1, 1, 1), 0.5, dtype=torch.float32)}
-    calib = {"temperature": {"c_depth": "not_a_number"}}
-    with pytest.raises(ValueError, match="temperature.c_depth"):
+    outputs = {"c_covis_sharp_prev": torch.full((1, 1, 1, 1), 0.5, dtype=torch.float32)}
+    calib = {"temperature": {"c_covis_sharp_prev": "not_a_number"}}
+    with pytest.raises(ValueError, match="temperature.c_covis_sharp_prev"):
         apply_calibration(outputs, calib)

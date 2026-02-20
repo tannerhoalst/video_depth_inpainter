@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 from contextlib import nullcontext
 from pathlib import Path
 from typing import Any, Dict, Optional
@@ -42,12 +43,20 @@ _DEFAULTS = {
     "seed": 0,
     "lambda_trans": 1.0,
     "lambda_rot": 2.0,
-    "lambda_warp_hat": 2.0,
+    "lambda_warp": 2.0,
     "lambda_photo": 0.0,
+    "lambda_pose_nll": 1.0,
     "translation_scale": 10.0,
     "huber_delta": 1.0,
     "min_depth": 1e-4,
     "occlusion_tol": 0.01,
+    "tukey_c": 4.685,
+    "pose_nu": 3.0,
+    "pose_eps": 1e-2,
+    "pose_v_min": 2.0 * math.log(0.05),
+    "pose_v_max": 2.0 * math.log(2.0),
+    "pose_tau": 0.25,
+    "pose_t_quantile": 1.637744,
     "d_model": 128,
     "d_state": 16,
     "d_conv": 4,
@@ -99,12 +108,20 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--seed", type=int)
     p.add_argument("--lambda-trans", type=float)
     p.add_argument("--lambda-rot", type=float)
-    p.add_argument("--lambda-warp-hat", type=float)
+    p.add_argument("--lambda-warp", type=float)
     p.add_argument("--lambda-photo", type=float)
+    p.add_argument("--lambda-pose-nll", type=float)
     p.add_argument("--translation-scale", type=float)
     p.add_argument("--huber-delta", type=float)
     p.add_argument("--min-depth", type=float)
     p.add_argument("--occlusion-tol", type=float)
+    p.add_argument("--tukey-c", type=float)
+    p.add_argument("--pose-nu", type=float)
+    p.add_argument("--pose-eps", type=float)
+    p.add_argument("--pose-v-min", type=float)
+    p.add_argument("--pose-v-max", type=float)
+    p.add_argument("--pose-tau", type=float)
+    p.add_argument("--pose-t-quantile", type=float)
     p.add_argument("--d-model", type=int)
     p.add_argument("--d-state", type=int)
     p.add_argument("--d-conv", type=int)
@@ -132,6 +149,11 @@ def _make_model_cfg(args: argparse.Namespace) -> MambaRGBDPoseConfig:
         invdepth_scale=float(args.invdepth_scale),
         invdepth_max=float(args.invdepth_max),
         use_coord_channels=bool(args.use_coord_channels),
+        pose_v_min=float(args.pose_v_min),
+        pose_v_max=float(args.pose_v_max),
+        pose_eps=float(args.pose_eps),
+        pose_tau=float(args.pose_tau),
+        pose_t_quantile=float(args.pose_t_quantile),
     )
 
 
@@ -148,18 +170,24 @@ def _resolve_cuda_device(device_arg: str) -> torch.device:
 
 
 def _make_loss_cfg(args: argparse.Namespace, mode: str) -> PoseLossConfig:
-    warp_weight = float(args.lambda_warp_hat)
+    warp_weight = float(args.lambda_warp)
     if mode == "short_clip_warmup":
         warp_weight *= 0.5
     return PoseLossConfig(
         lambda_trans=float(args.lambda_trans),
         lambda_rot=float(args.lambda_rot),
-        lambda_warp_hat=warp_weight,
+        lambda_warp=warp_weight,
         lambda_photo=float(args.lambda_photo),
+        lambda_pose_nll=float(args.lambda_pose_nll),
         translation_scale=float(args.translation_scale),
         huber_delta=float(args.huber_delta),
         min_depth=float(args.min_depth),
         occlusion_tol=float(args.occlusion_tol),
+        tukey_c=float(args.tukey_c),
+        pose_nu=float(args.pose_nu),
+        pose_eps=float(args.pose_eps),
+        pose_v_min=float(args.pose_v_min),
+        pose_v_max=float(args.pose_v_max),
     )
 
 
@@ -178,7 +206,7 @@ def _run_epoch(
     else:
         model.eval()
 
-    totals = {"total": 0.0, "trans": 0.0, "rot": 0.0, "warp_hat": 0.0, "photo": 0.0}
+    totals = {"total": 0.0, "trans": 0.0, "rot": 0.0, "warp": 0.0, "photo": 0.0, "pose_nll": 0.0}
     count = 0
     autocast_ctx = (
         torch.autocast(device_type=device.type, dtype=amp_dtype)
@@ -200,12 +228,10 @@ def _run_epoch(
                     batch["rgb_curr"],
                     batch["invdepth_curr"].unsqueeze(1),
                 )
-                if isinstance(pred, tuple):
-                    pred_pose = pred[0]
-                else:
-                    pred_pose = pred
                 losses = compute_pose_losses(
-                    pred_pose_rel=pred_pose,
+                    pred_pose_rel=pred.pose_rel,
+                    pred_pose_mu=pred.pose_mu,
+                    pred_pose_logvar=pred.pose_logvar,
                     target_pose_rel=batch["pose_prev_to_curr"],
                     rho_prev=batch["invdepth_prev"].unsqueeze(1),
                     rho_curr=batch["invdepth_curr"].unsqueeze(1),
@@ -272,14 +298,7 @@ def main() -> None:
     start_epoch = 0
     if args.resume is not None and Path(args.resume).exists():
         ckpt = load_pose_checkpoint(Path(args.resume), require_optimizer=True)
-        load_result = model.load_state_dict(ckpt["model"], strict=False)
-        missing = [k for k in load_result.missing_keys if not k.startswith("q_head.")]
-        if missing or load_result.unexpected_keys:
-            raise RuntimeError(
-                "Resume checkpoint/model mismatch: "
-                f"missing={missing[:8]}, "
-                f"unexpected={load_result.unexpected_keys[:8]}"
-            )
+        model.load_state_dict(ckpt["model"], strict=True)
         optimizer.load_state_dict(ckpt["optimizer"])
         start_epoch = int(ckpt.get("epoch", -1)) + 1
 
@@ -307,7 +326,8 @@ def main() -> None:
             f"train_total={train_metrics['total']:.5f} "
             f"train_trans={train_metrics['trans']:.5f} "
             f"train_rot={train_metrics['rot']:.5f} "
-            f"train_warp={train_metrics['warp_hat']:.5f}"
+            f"train_warp={train_metrics['warp']:.5f} "
+            f"train_pose_nll={train_metrics['pose_nll']:.5f}"
         )
 
         if val_loader is not None:
@@ -324,7 +344,8 @@ def main() -> None:
                 f" val_total={val_metrics['total']:.5f} "
                 f"val_trans={val_metrics['trans']:.5f} "
                 f"val_rot={val_metrics['rot']:.5f} "
-                f"val_warp={val_metrics['warp_hat']:.5f}"
+                f"val_warp={val_metrics['warp']:.5f} "
+                f"val_pose_nll={val_metrics['pose_nll']:.5f}"
             )
         print(msg)
 

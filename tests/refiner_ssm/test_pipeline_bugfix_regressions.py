@@ -519,7 +519,6 @@ def test_model_pack_inputs_normalizes_rho_with_log_zscore() -> None:
             ssm_cfg={"d_state": 4, "d_conv": 2, "expand": 1},
             guided_upsample_mode="bilinear",
             low_res_factor=1,
-            rho_input_mode="log_zscore",
             rho_log_mean=0.0,
             rho_log_std=1.0,
             rho_log_eps=1e-6,
@@ -677,7 +676,7 @@ def test_convex_mask_head_guidance_channel_contract() -> None:
             mask_include_b_covis_guidance=False,
         )
     )
-    assert model.residual_head.mask_guidance_channels == 3
+    assert model.residual_head.mask_guidance_channels == 8
 
 
 def test_model_forward_ignores_c_final_for_soft_anchoring() -> None:

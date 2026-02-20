@@ -101,6 +101,12 @@ _TIME_MAJOR_KEYS = {
     "rho_pro",
     "conf_depth",
     "conf_covis_sharp",
+    "z_u_risk",
+    "support",
+    "r_temporal",
+    "r_temporal_max",
+    "valid_prev",
+    "valid_next",
     "m_dyn",
     "b_covis",
     "err_u",
@@ -109,7 +115,7 @@ _TIME_MAJOR_KEYS = {
     "r_warp_raw_low",
     "r_warp_feat",
     "r_warp_feat_low",
-    "q_pose",
+    "w_pose",
     "pose_rel",
     "rgb",
     "depth_gt",
@@ -248,6 +254,12 @@ def _move_inputs_to_device(inputs: SSMInputs, device: torch.device) -> SSMInputs
         rho_pro=_move_required(inputs.rho_pro),
         conf_depth=_move_required(inputs.conf_depth),
         conf_covis_sharp=_move_required(inputs.conf_covis_sharp),
+        z_u_risk=_move_optional(inputs.z_u_risk),
+        support=_move_optional(inputs.support),
+        r_temporal=_move_optional(inputs.r_temporal),
+        r_temporal_max=_move_optional(inputs.r_temporal_max),
+        valid_prev=_move_optional(inputs.valid_prev),
+        valid_next=_move_optional(inputs.valid_next),
         m_dyn=_move_optional(inputs.m_dyn),
         err_u=_move_required(inputs.err_u),
         f_flicker=_move_required(inputs.f_flicker),
@@ -259,7 +271,7 @@ def _move_inputs_to_device(inputs: SSMInputs, device: torch.device) -> SSMInputs
         r_warp_feat_low=_move_optional(inputs.r_warp_feat_low),
         r_warp_raw=_move_optional(inputs.r_warp_raw),
         r_warp_raw_low=_move_optional(inputs.r_warp_raw_low),
-        q_pose=_move_optional(inputs.q_pose),
+        w_pose=_move_optional(inputs.w_pose),
         pose_rel=_move_optional(inputs.pose_rel),
         u_scale=_move_optional(inputs.u_scale),
     )
@@ -382,13 +394,20 @@ def _load_chunk(
     conf_covis_sharp = []
     b_covis = []
     err_u = []
+    z_u_risk = []
+    support = []
+    r_temporal = []
+    r_temporal_max = []
+    valid_prev = []
+    valid_next = []
     r_warp_hat = []
     pose_rel = []
-    q_pose = []
+    w_pose = []
     rgb = []
     depth_gt = []
     m_gt = []
     m_covis_prev = []
+    m_prev = []
     m_next = []
     r_warp_feat = []
     r_warp_raw = []
@@ -403,17 +422,29 @@ def _load_chunk(
             conf_covis_sharp_i,
             b_covis_i,
             err_u_i,
+            z_u_risk_i,
+            support_i,
+            r_temporal_i,
+            r_temporal_max_i,
+            valid_prev_i,
+            valid_next_i,
             r_warp_hat_i,
             pose_rel_i,
-            q_pose_i,
+            w_pose_i,
         ) = dataset._load_confidence_bundle(frame_idx)
         conf_depth.append(conf_depth_i)
         conf_covis_sharp.append(conf_covis_sharp_i)
         b_covis.append(b_covis_i)
         err_u.append(err_u_i)
+        z_u_risk.append(z_u_risk_i)
+        support.append(support_i)
+        r_temporal.append(r_temporal_i)
+        r_temporal_max.append(r_temporal_max_i)
+        valid_prev.append(valid_prev_i)
+        valid_next.append(valid_next_i)
         r_warp_hat.append(r_warp_hat_i)
         pose_rel.append(pose_rel_i)
-        q_pose.append(q_pose_i)
+        w_pose.append(w_pose_i)
 
         if dataset.cfg.include_rgb:
             rgb.append(dataset._load_rgb(frame_idx))
@@ -424,6 +455,7 @@ def _load_chunk(
 
         if dataset.cfg.include_masks:
             m_covis_prev.append(dataset._load_m_covis_prev(frame_idx, rho_pro[-1].shape[-2:]))
+            m_prev.append(dataset._load_m_prev(frame_idx, rho_pro[-1].shape[-2:]))
             m_next.append(dataset._load_m_next(frame_idx, rho_pro[-1].shape[-2:]))
 
         m_dyn.append(dataset._load_ssm("m_dyn", frame_idx))
@@ -458,6 +490,32 @@ def _load_chunk(
         conf_covis_sharp_t,
         m_dyn,
     )
+    z_u_risk_t = dataset._resolve_z_u_risk(ids_ctx, err_u_t, z_u_risk)
+    valid_prev_t, valid_next_t = dataset._resolve_temporal_validity(
+        ids_ctx,
+        m_prev,
+        m_next,
+        valid_prev,
+        valid_next,
+        fallback_reference=r_warp_raw_t,
+    )
+    support_t = dataset._resolve_support(
+        ids_ctx,
+        conf_depth_t,
+        conf_covis_sharp_t,
+        valid_prev_t,
+        valid_next_t,
+        support,
+    )
+    r_temporal_t, r_temporal_max_t = dataset._resolve_temporal_disagreement(
+        ids_ctx,
+        r_warp_feat_t,
+        r_warp_raw_t,
+        r_temporal,
+        r_temporal_max,
+        valid_prev_t,
+        valid_next_t,
+    )
     rho_pro_median_t = dataset._resolve_rho_anchor_target(ids_ctx, rho_pro_t, rho_pro_median)
 
     sample: Dict[str, torch.Tensor] = {
@@ -466,6 +524,12 @@ def _load_chunk(
         "conf_covis_sharp": conf_covis_sharp_t,
         "b_covis": b_covis_t,
         "err_u": err_u_t,
+        "z_u_risk": z_u_risk_t,
+        "support": support_t,
+        "r_temporal": r_temporal_t,
+        "r_temporal_max": r_temporal_max_t,
+        "valid_prev": valid_prev_t,
+        "valid_next": valid_next_t,
         "f_flicker": f_flicker_t,
         "r_warp_raw": r_warp_raw_t,
         "r_warp_raw_low": r_warp_raw_low_t,
@@ -479,10 +543,10 @@ def _load_chunk(
         if any(v is None for v in pose_rel):
             raise FileNotFoundError("Incomplete pose_rel coverage for eval chunk.")
         sample["pose_rel"] = torch.stack([cast(torch.Tensor, v) for v in pose_rel], dim=0)
-    if any(v is not None for v in q_pose):
-        if any(v is None for v in q_pose):
-            raise FileNotFoundError("Incomplete q_pose coverage for eval chunk.")
-        sample["q_pose"] = torch.stack([cast(torch.Tensor, v) for v in q_pose], dim=0)
+    if any(v is not None for v in w_pose):
+        if any(v is None for v in w_pose):
+            raise FileNotFoundError("Incomplete w_pose coverage for eval chunk.")
+        sample["w_pose"] = torch.stack([cast(torch.Tensor, v) for v in w_pose], dim=0)
     if dataset.u_scale is not None:
         sample["u_scale"] = torch.tensor(dataset.u_scale, dtype=torch.float32)
 
@@ -493,6 +557,8 @@ def _load_chunk(
         sample["m_gt"] = torch.stack(m_gt, dim=0)
     if dataset.cfg.include_masks and m_covis_prev:
         sample["m_covis_prev"] = torch.stack(m_covis_prev, dim=0)
+    if dataset.cfg.include_masks and m_prev:
+        sample["M_prev"] = torch.stack(m_prev, dim=0)
     if dataset.cfg.include_masks and m_next:
         sample["M_next"] = torch.stack(m_next, dim=0)
 

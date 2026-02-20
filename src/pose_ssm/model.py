@@ -2,11 +2,52 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 
 import torch
 import torch.nn as nn
 from mamba_ssm import Mamba
+
+
+@dataclass(frozen=True)
+class PoseSSMOutput:
+    pose_rel: torch.Tensor
+    pose_mu: torch.Tensor
+    pose_logvar: torch.Tensor
+
+    def pose_sigma(self, *, v_min: float, v_max: float) -> torch.Tensor:
+        logvar = torch.clamp(self.pose_logvar, min=float(v_min), max=float(v_max))
+        return torch.exp(0.5 * logvar)
+
+    def pose_risk(
+        self,
+        *,
+        t_quantile: float,
+        eps_pose: float,
+        v_min: float,
+        v_max: float,
+    ) -> torch.Tensor:
+        sigma = self.pose_sigma(v_min=v_min, v_max=v_max)
+        risk_log = self.pose_mu + float(t_quantile) * sigma
+        return torch.clamp(torch.exp(risk_log) - float(eps_pose), min=0.0)
+
+    def w_pose(
+        self,
+        *,
+        tau_pose: float,
+        t_quantile: float,
+        eps_pose: float,
+        v_min: float,
+        v_max: float,
+    ) -> torch.Tensor:
+        risk = self.pose_risk(
+            t_quantile=t_quantile,
+            eps_pose=eps_pose,
+            v_min=v_min,
+            v_max=v_max,
+        )
+        return torch.exp(-risk / max(float(tau_pose), 1e-8))
 
 
 @dataclass
@@ -20,6 +61,11 @@ class MambaRGBDPoseConfig:
     invdepth_max: float = 10.0
     # CoordConv channels are required for rotation-vs-translation disambiguation.
     use_coord_channels: bool = True
+    pose_v_min: float = 2.0 * math.log(0.05)
+    pose_v_max: float = 2.0 * math.log(2.0)
+    pose_eps: float = 1e-2
+    pose_tau: float = 0.25
+    pose_t_quantile: float = 1.637744
 
     def __post_init__(self) -> None:
         if not self.use_coord_channels:
@@ -31,6 +77,12 @@ class MambaRGBDPoseConfig:
             raise ValueError("invdepth_scale must be > 0.")
         if float(self.invdepth_max) <= 0.0:
             raise ValueError("invdepth_max must be > 0.")
+        if float(self.pose_tau) <= 0.0:
+            raise ValueError("pose_tau must be > 0.")
+        if float(self.pose_eps) <= 0.0:
+            raise ValueError("pose_eps must be > 0.")
+        if float(self.pose_v_min) > float(self.pose_v_max):
+            raise ValueError("pose_v_min must be <= pose_v_max.")
 
 
 class MambaRGBDPose(nn.Module):
@@ -63,8 +115,8 @@ class MambaRGBDPose(nn.Module):
             d_conv=cfg.d_conv,
             expand=cfg.expand,
         )
-        self.head = nn.Linear(cfg.d_model, 6)
-        self.q_head = nn.Linear(cfg.d_model, 1)
+        self.pose_head = nn.Linear(cfg.d_model, 6)
+        self.uncertainty_head = nn.Linear(cfg.d_model, 2)
 
     @staticmethod
     def _ensure_chw_depth(x: torch.Tensor) -> torch.Tensor:
@@ -99,7 +151,7 @@ class MambaRGBDPose(nn.Module):
         invdepth_prev: torch.Tensor,
         rgb_curr: torch.Tensor,
         invdepth_curr: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+    ) -> PoseSSMOutput:
         if rgb_prev.device.type != "cuda":
             raise RuntimeError(
                 "MambaRGBDPose requires CUDA execution; got "
@@ -148,9 +200,28 @@ class MambaRGBDPose(nn.Module):
         seq = feat.unsqueeze(1)  # (B, 1, d_model)
         seq_out = self.pose_mamba(seq)
         final = seq_out[:, -1, :]
-        pose_rel = self.head(final)  # (B, 6)
-        q_pose = torch.sigmoid(self.q_head(final)).squeeze(-1)  # (B,)
-        return pose_rel, q_pose
+        pose_rel = self.pose_head(final)
+        pose_mu_logvar = self.uncertainty_head(final)
+        return PoseSSMOutput(
+            pose_rel=pose_rel,
+            pose_mu=pose_mu_logvar[:, 0],
+            pose_logvar=pose_mu_logvar[:, 1],
+        )
 
 
-__all__ = ["MambaRGBDPose", "MambaRGBDPoseConfig"]
+def pose_weight_from_output(output: PoseSSMOutput, cfg: MambaRGBDPoseConfig) -> torch.Tensor:
+    return output.w_pose(
+        tau_pose=float(cfg.pose_tau),
+        t_quantile=float(cfg.pose_t_quantile),
+        eps_pose=float(cfg.pose_eps),
+        v_min=float(cfg.pose_v_min),
+        v_max=float(cfg.pose_v_max),
+    )
+
+
+__all__ = [
+    "MambaRGBDPose",
+    "MambaRGBDPoseConfig",
+    "PoseSSMOutput",
+    "pose_weight_from_output",
+]

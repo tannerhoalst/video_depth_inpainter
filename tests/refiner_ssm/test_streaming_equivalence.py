@@ -48,7 +48,6 @@ def test_streaming_chunk_matches_full_sequence():
         patch_size=2,
         ssm_cfg={"d_state": 4, "d_conv": 2, "expand": 1},
         guided_upsample_mode="bilinear",
-        flicker_bias=0.0,
     )
     model = SSMRefiner(config).to(device)
     model.eval()

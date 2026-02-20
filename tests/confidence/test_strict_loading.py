@@ -40,27 +40,74 @@ def _write_rgb_triplet(rgb_dir: Path) -> None:
         Image.fromarray(np.zeros((4, 4, 3), dtype=np.uint8)).save(rgb_dir / f"{idx:06d}.png")
 
 
+def _write_required_label_tree(
+    prefix: str,
+    labels_dir: Path,
+    mc_dir: Path,
+    maps_dir: Path,
+    mgt_dir: Path,
+) -> None:
+    labels_dir.mkdir(parents=True, exist_ok=True)
+    mc_dir.mkdir(parents=True, exist_ok=True)
+    maps_dir.mkdir(parents=True, exist_ok=True)
+    mgt_dir.mkdir(parents=True, exist_ok=True)
+    zeros = np.zeros((4, 4), dtype=np.float32)
+    ones = np.ones((4, 4), dtype=np.float32)
+    for idx in range(3):
+        np.save(labels_dir / f"{prefix}_c_covis_prev_{idx:06d}.npy", zeros)
+        np.save(labels_dir / f"{prefix}_c_covis_next_{idx:06d}.npy", zeros)
+        np.save(labels_dir / f"{prefix}_covis_boundary_{idx:06d}.npy", zeros)
+        np.save(labels_dir / f"{prefix}_covis_dist_{idx:06d}.npy", zeros)
+        np.save(labels_dir / f"{prefix}_e_u_{idx:06d}.npy", zeros)
+        np.save(labels_dir / f"{prefix}_y_u_{idx:06d}.npy", zeros)
+        np.save(labels_dir / f"{prefix}_e_rel_{idx:06d}.npy", zeros)
+        np.save(labels_dir / f"{prefix}_y_m_{idx:06d}.npy", zeros)
+        np.save(labels_dir / f"{prefix}_m_eu_{idx:06d}.npy", ones)
+        np.save(labels_dir / f"{prefix}_valid_prev_{idx:06d}.npy", ones)
+        np.save(labels_dir / f"{prefix}_valid_next_{idx:06d}.npy", ones)
+        np.save(labels_dir / f"{prefix}_valid_temporal_{idx:06d}.npy", ones)
+
+        np.save(mc_dir / f"{prefix}_rho_resid_prev_filled_{idx:06d}.npy", zeros)
+        np.save(mc_dir / f"{prefix}_rho_resid_next_filled_{idx:06d}.npy", zeros)
+        np.save(mc_dir / f"{prefix}_mc_valid_prev_{idx:06d}.npy", ones)
+        np.save(mc_dir / f"{prefix}_mc_valid_next_{idx:06d}.npy", ones)
+
+        m_map = np.zeros((4, 4, 3), dtype=np.float32)
+        m_map[..., 2] = 1.0
+        np.save(maps_dir / f"{prefix}_M_prev_{idx:06d}.npy", m_map)
+        np.save(maps_dir / f"{prefix}_M_next_{idx:06d}.npy", m_map)
+        np.save(mgt_dir / f"{prefix}_m_gt_{idx:06d}.npy", ones)
+
+
 def _base_cfg(tmp_path: Path) -> ConfidenceDatasetConfig:
+    prefix = "mono"
     rgb_dir = tmp_path / "image"
     depthpro_dir = tmp_path / "depthpro"
     labels_dir = tmp_path / "confidence" / "labels"
+    mc_dir = tmp_path / "confidence" / "mc"
+    maps_dir = tmp_path / "geometry" / "maps"
+    mgt_dir = depthpro_dir / "m_gt"
     _write_rgb_triplet(rgb_dir)
     (depthpro_dir / "invdepth").mkdir(parents=True, exist_ok=True)
-    labels_dir.mkdir(parents=True, exist_ok=True)
     for idx in range(3):
         np.save(
-            depthpro_dir / "invdepth" / f"mono_invdepth_{idx:06d}.npy",
+            depthpro_dir / "invdepth" / f"{prefix}_invdepth_{idx:06d}.npy",
             np.ones((4, 4), dtype=np.float32),
         )
+        np.save(
+            depthpro_dir / f"{prefix}_g_invdepth_{idx:06d}.npy",
+            np.ones((4, 4), dtype=np.float32),
+        )
+    _write_required_label_tree(prefix, labels_dir, mc_dir, maps_dir, mgt_dir)
     return ConfidenceDatasetConfig(
         rgb_dir=rgb_dir,
         depthpro_dir=depthpro_dir,
         labels_dir=labels_dir,
-        baseline=0.25,
-        intrinsics=(4.0, 4.0, 1.5, 1.5),
-        delta_u_tol=1.5,
-        u_scale_value=1.0,
-        prefix="mono",
+        mgt_dir=mgt_dir,
+        mc_dir=mc_dir,
+        mprev_dir=maps_dir,
+        mnext_dir=maps_dir,
+        prefix=prefix,
     )
 
 
@@ -74,39 +121,30 @@ def test_confidence_dataset_invdepth_dir_is_strict_when_explicit(tmp_path: Path)
         _ = ds._load_invdepth(1)  # noqa: SLF001
 
 
-def test_confidence_dataset_sigma_rho_path_missing_raises_even_with_delta_u_tol(
-    tmp_path: Path,
-) -> None:
+def test_confidence_dataset_requires_mgt_dir(tmp_path: Path) -> None:
     cfg = _base_cfg(tmp_path)
-    cfg.sigma_rho_path = tmp_path / "missing_sigma_rho.npy"
-    with pytest.raises(FileNotFoundError, match="sigma_rho_path not found"):
+    cfg.mgt_dir = None
+    with pytest.raises(ValueError, match="mgt_dir is required"):
         _ = ConfidenceDataset(cfg)
 
 
-def test_confidence_dataset_sigma_rho_meta_no_longer_used(tmp_path: Path) -> None:
+def test_confidence_dataset_requires_mc_dir(tmp_path: Path) -> None:
     cfg = _base_cfg(tmp_path)
-    cfg.delta_u_tol = None
-    meta_dir = cfg.labels_dir.parent / "meta"
-    meta_dir.mkdir(parents=True, exist_ok=True)
-    np.save(meta_dir / "mono_sigma_rho.npy", np.array([0.1], dtype=np.float32))
-    with pytest.raises(FileNotFoundError, match="provide sigma_rho_path or delta_u_tol"):
+    cfg.mc_dir = None
+    with pytest.raises(ValueError, match="mc_dir is required"):
         _ = ConfidenceDataset(cfg)
 
 
-def test_confidence_dataset_u_scale_path_missing_raises_even_if_meta_exists(tmp_path: Path) -> None:
+def test_confidence_dataset_requires_motion_map_dirs(tmp_path: Path) -> None:
     cfg = _base_cfg(tmp_path)
-    meta_dir = cfg.labels_dir.parent / "meta"
-    meta_dir.mkdir(parents=True, exist_ok=True)
-    np.save(meta_dir / "mono_u_scale.npy", np.array([2.0], dtype=np.float32))
-    cfg.u_scale_value = None
-    cfg.u_scale_path = tmp_path / "missing_u_scale.npy"
-    with pytest.raises(FileNotFoundError, match="u_scale_path not found"):
+    cfg.mprev_dir = tmp_path / "missing_maps"
+    with pytest.raises(FileNotFoundError, match="mprev_dir not found"):
         _ = ConfidenceDataset(cfg)
 
 
 def test_precompute_predictions_calibration_path_is_strict(tmp_path: Path) -> None:
     with pytest.raises(FileNotFoundError, match="Calibration file not found"):
-        _PRECOMPUTE_PRED._load_calibration(tmp_path / "missing_calibration.json", 1e-3)  # noqa: SLF001
+        _PRECOMPUTE_PRED._load_calibration(tmp_path / "missing_calibration.json")  # noqa: SLF001
 
 
 def test_run_confidence_sweep_link_is_symlink_only(

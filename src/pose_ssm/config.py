@@ -53,7 +53,7 @@ class PosePrecomputeConfig:
 @dataclass(frozen=True)
 class PoseCheckpointMetadata:
     module: str = "pose_ssm"
-    schema_version: str = "pose_ssm/v1"
+    schema_version: str = "pose_ssm/v2"
 
 
 @dataclass(frozen=True)

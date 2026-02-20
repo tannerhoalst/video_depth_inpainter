@@ -40,7 +40,6 @@ def parse_args() -> argparse.Namespace:
     p.add_argument(
         "--tartanair-pattern", type=str, default="*", help="Glob for TartanAir v2 sequences."
     )
-    p.add_argument("--baseline-tartanair-default", type=float, default=0.065)
     p.add_argument(
         "--tartanair-split-json", type=Path, help='Optional split JSON with {"splits": {...}}.'
     )
@@ -62,7 +61,6 @@ def parse_args() -> argparse.Namespace:
 
 def _sequence_entry(
     seq_dir: Path,
-    baseline_default: float,
     include_incomplete: bool,
 ) -> Optional[Dict[str, Any]]:
     rgb_dir = seq_dir / "image"
@@ -78,10 +76,11 @@ def _sequence_entry(
     mgt_dir = depthpro_dir / "m_gt"
     confidence_dir = seq_dir / "confidence"
     labels_dir = confidence_dir / "labels"
-    mcovis_dir = seq_dir / "geometry" / "masks"
+    maps_dir = seq_dir / "geometry" / "maps"
     meta_dir = confidence_dir / "meta"
-    sigma_rho = meta_dir / "mono_sigma_rho.npy"
     u_scale = meta_dir / "mono_u_scale.npy"
+    m_scale = meta_dir / "mono_m_scale.npy"
+    mc_dir = confidence_dir / "mc"
     if not include_incomplete:
         if not depthpro_dir.exists():
             return None
@@ -91,9 +90,13 @@ def _sequence_entry(
             return None
         if not labels_dir.exists():
             return None
-        if not mcovis_dir.exists():
+        if not maps_dir.exists():
+            return None
+        if not mc_dir.exists():
             return None
         if not u_scale.exists():
+            return None
+        if not m_scale.exists():
             return None
         if not poses.exists():
             return None
@@ -102,31 +105,28 @@ def _sequence_entry(
             (depthpro_dir, "mono_g_invdepth_*.npy"),
             (invdepth_dir, "mono_invdepth_*.npy"),
             (mgt_dir, "mono_m_gt_*.npy"),
-            (labels_dir, "mono_c_depth_*.npy"),
+            (labels_dir, "mono_c_covis_prev_*.npy"),
+            (labels_dir, "mono_c_covis_next_*.npy"),
             (labels_dir, "mono_covis_boundary_*.npy"),
             (labels_dir, "mono_covis_dist_*.npy"),
             (labels_dir, "mono_e_u_*.npy"),
-            (labels_dir, "mono_r_warp_teacher_*.npy"),
-            (mcovis_dir, "mono_m_covis_prev_*.npy"),
+            (labels_dir, "mono_y_u_*.npy"),
+            (labels_dir, "mono_m_eu_*.npy"),
+            (labels_dir, "mono_e_rel_*.npy"),
+            (labels_dir, "mono_y_m_*.npy"),
+            (labels_dir, "mono_valid_prev_*.npy"),
+            (labels_dir, "mono_valid_next_*.npy"),
+            (labels_dir, "mono_valid_temporal_*.npy"),
+            (mc_dir, "mono_rho_resid_prev_filled_*.npy"),
+            (mc_dir, "mono_rho_resid_next_filled_*.npy"),
+            (mc_dir, "mono_mc_valid_prev_*.npy"),
+            (mc_dir, "mono_mc_valid_next_*.npy"),
+            (maps_dir, "mono_M_prev_*.npy"),
+            (maps_dir, "mono_M_next_*.npy"),
         ]
-        has_covis = any(labels_dir.glob("mono_c_covis_bi_*.npy")) or any(
-            labels_dir.glob("mono_c_covis_*.npy")
-        )
-        if not has_covis:
-            return None
         for base_dir, pattern in required_patterns:
             if not any(base_dir.glob(pattern)):
                 return None
-    baseline_path = seq_dir / "baseline.txt"
-    baseline = float(baseline_default)
-    if baseline_path.exists():
-        raw = baseline_path.read_text().strip().split()
-        if not raw:
-            raise SystemExit(f"Baseline file is empty: {baseline_path}")
-        try:
-            baseline = float(raw[0])
-        except ValueError as exc:
-            raise SystemExit(f"Invalid baseline in {baseline_path}: {raw[0]!r}") from exc
 
     entry = {
         "dataset": "tartanairv2",
@@ -137,15 +137,15 @@ def _sequence_entry(
         "mgt_dir": str(mgt_dir),
         "confidence_dir": str(confidence_dir),
         "labels_dir": str(labels_dir),
-        "mcovis_dir": str(mcovis_dir),
+        "mc_dir": str(mc_dir),
+        "mprev_dir": str(maps_dir),
+        "mnext_dir": str(maps_dir),
         "intrinsics_npy": str(intr),
         "poses_npy": str(poses),
-        "baseline": baseline,
         "u_scale": str(u_scale),
+        "m_scale": str(m_scale),
         "prefix": "mono",
     }
-    if sigma_rho.exists():
-        entry["sigma_rho"] = str(sigma_rho)
     return entry
 
 
@@ -268,7 +268,7 @@ def main() -> None:
 
     sequences: List[Dict[str, Any]] = []
     for d in seq_dirs:
-        ent = _sequence_entry(d, args.baseline_tartanair_default, bool(args.include_incomplete))
+        ent = _sequence_entry(d, bool(args.include_incomplete))
         if ent is not None:
             sequences.append(ent)
     if not sequences:

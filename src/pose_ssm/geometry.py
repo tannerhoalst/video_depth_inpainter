@@ -5,7 +5,8 @@ from typing import Tuple
 
 import numpy as np
 import torch
-from refiner_ssm.geometry import compute_r_warp
+from confidence.utils.runtime_gating import compute_temporal_disagreement
+from refiner_ssm.geometry import compute_r_warp, forward_warp
 from torch import Tensor
 
 
@@ -57,6 +58,14 @@ def relative_pose_vector(prev_Twc: np.ndarray, curr_Twc: np.ndarray) -> np.ndarr
     T_prev_to_curr = np.linalg.inv(curr_Twc) @ prev_Twc
     t = T_prev_to_curr[:3, 3].astype(np.float32)
     aa = rotation_matrix_to_axis_angle_np(T_prev_to_curr[:3, :3])
+    return np.concatenate([t, aa], axis=0).astype(np.float32)
+
+
+def matrix_to_pose_vec_np(T: np.ndarray) -> np.ndarray:
+    if T.shape != (4, 4):
+        raise ValueError(f"Expected transform shape (4,4), got {T.shape}.")
+    t = T[:3, 3].astype(np.float32)
+    aa = rotation_matrix_to_axis_angle_np(T[:3, :3])
     return np.concatenate([t, aa], axis=0).astype(np.float32)
 
 
@@ -129,12 +138,62 @@ def compute_r_warp_hat(
     raise ValueError(f"Unexpected r_warp_hat shape: {tuple(r_warp_hat.shape)}")
 
 
+def compute_r_warp_hat_with_valid(
+    rho_prev: Tensor,
+    rho_curr: Tensor,
+    pose_rel: Tensor,
+    K: Tensor,
+    *,
+    occlusion_tol: float = 0.01,
+    min_depth: float = 1e-4,
+) -> Tuple[Tensor, Tensor, Tensor]:
+    rho_prev = rho_prev if rho_prev.dim() == 4 else rho_prev.unsqueeze(1)
+    rho_curr = rho_curr if rho_curr.dim() == 4 else rho_curr.unsqueeze(1)
+    T_prev_to_curr = pose_vec_to_matrix_torch(pose_rel)
+    depth_prev = torch.where(
+        rho_prev > 0,
+        1.0 / torch.clamp(rho_prev, min=1e-8),
+        torch.zeros_like(rho_prev),
+    )
+    rho_prev_warp, valid = forward_warp(
+        rho_prev,
+        depth_prev,
+        T_prev_to_curr,
+        K,
+        occlusion_tol=occlusion_tol,
+        min_depth=min_depth,
+    )
+    r_warp_hat = (rho_curr - rho_prev_warp).abs()
+    r_warp_hat = torch.where(valid > 0, r_warp_hat, torch.zeros_like(r_warp_hat))
+    return r_warp_hat[:, 0], valid[:, 0], T_prev_to_curr
+
+
+def compute_bidirectional_temporal_disagreement(
+    *,
+    r_prev: Tensor,
+    r_next: Tensor,
+    valid_prev: Tensor,
+    valid_next: Tensor,
+    r_max: float,
+) -> Tuple[Tensor, Tensor, Tensor]:
+    return compute_temporal_disagreement(
+        r_prev_raw=r_prev,
+        r_next_raw=r_next,
+        valid_prev=valid_prev,
+        valid_next=valid_next,
+        r_max=float(r_max),
+    )
+
+
 __all__ = [
     "axis_angle_to_matrix_np",
     "pose_vec_to_matrix_np",
     "rotation_matrix_to_axis_angle_np",
     "relative_pose_vector",
+    "matrix_to_pose_vec_np",
     "axis_angle_to_matrix_torch",
     "pose_vec_to_matrix_torch",
     "compute_r_warp_hat",
+    "compute_r_warp_hat_with_valid",
+    "compute_bidirectional_temporal_disagreement",
 ]

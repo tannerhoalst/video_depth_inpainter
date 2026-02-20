@@ -20,11 +20,13 @@ from .manifest_schema import (
     build_pose_manifest_payload,
     load_pose_manifest_sequences,
 )
-from .model import MambaRGBDPose, MambaRGBDPoseConfig
+from .model import MambaRGBDPose, MambaRGBDPoseConfig, PoseSSMOutput, pose_weight_from_output
 
 __all__ = [
     "MambaRGBDPose",
     "MambaRGBDPoseConfig",
+    "PoseSSMOutput",
+    "pose_weight_from_output",
     "PoseLossConfig",
     "compute_pose_losses",
     "PosePairDataset",

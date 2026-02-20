@@ -1,4 +1,4 @@
-"""Calibration helpers for ConfidenceNet outputs."""
+"""Calibration helpers for upgraded ConfidenceNet outputs."""
 
 from __future__ import annotations
 
@@ -65,18 +65,16 @@ def fit_isotonic(
 
     blocks = []
     for xi, yi in zip(x_sorted, y_sorted):
-        blocks.append([xi, xi, yi, 1.0, yi])  # min_x, max_x, sum_y, sum_w, mean
+        blocks.append([xi, xi, yi, 1.0, yi])
         while len(blocks) >= 2 and blocks[-2][4] > blocks[-1][4]:
             b2 = blocks.pop()
             b1 = blocks.pop()
             sum_y = b1[2] + b2[2]
             sum_w = b1[3] + b2[3]
-            mean = sum_y / sum_w
-            blocks.append([b1[0], b2[1], sum_y, sum_w, mean])
+            blocks.append([b1[0], b2[1], sum_y, sum_w, sum_y / sum_w])
 
     xs = np.array([b[1] for b in blocks], dtype=np.float64)
     ys = np.array([b[4] for b in blocks], dtype=np.float64)
-
     xs[0] = min(xs[0], x_sorted[0])
     xs[-1] = max(xs[-1], x_sorted[-1])
 
@@ -108,78 +106,78 @@ def apply_isotonic_probs(
     return y0 + t * (y1 - y0)
 
 
+def _to_float(field: str, value: object, default: float) -> float:
+    if value is None:
+        return float(default)
+    if isinstance(value, (int, float)):
+        return float(value)
+    if isinstance(value, str):
+        txt = value.strip()
+        if not txt:
+            raise ValueError(f"Calibration field '{field}' must be numeric, got empty string.")
+        try:
+            return float(txt)
+        except ValueError as exc:
+            raise ValueError(
+                f"Calibration field '{field}' must be numeric, got {value!r}."
+            ) from exc
+    raise TypeError(f"Calibration field '{field}' must be numeric, got {type(value).__name__}.")
+
+
+def _apply_gaussian_affine(
+    out: Dict[str, torch.Tensor],
+    *,
+    mu_key: str,
+    logvar_key: str,
+    params: Mapping[str, object],
+) -> None:
+    a = _to_float(f"{mu_key}.a", params.get("a"), 1.0)
+    b = _to_float(f"{mu_key}.b", params.get("b"), 0.0)
+    c = _to_float(f"{logvar_key}.c", params.get("c"), 1.0)
+    if c <= 0.0:
+        raise ValueError(f"Calibration scale '{logvar_key}.c' must be > 0, got {c}.")
+    out[mu_key] = out[mu_key] * a + b
+    out[logvar_key] = out[logvar_key] + (2.0 * float(np.log(c)))
+
+
 def apply_calibration(
     outputs: Dict[str, torch.Tensor],
     calib: Optional[Mapping[str, object]],
 ) -> Dict[str, torch.Tensor]:
-    def _to_float_strict(field: str, value: object, default: float) -> float:
-        if value is None:
-            return float(default)
-        if isinstance(value, (int, float)):
-            return float(value)
-        if isinstance(value, str):
-            text = value.strip()
-            if not text:
-                raise ValueError(f"Calibration field '{field}' must be numeric, got empty string.")
-            try:
-                return float(text)
-            except ValueError as exc:
-                raise ValueError(
-                    f"Calibration field '{field}' must be numeric, got {value!r}."
-                ) from exc
-        raise TypeError(
-            f"Calibration field '{field}' must be numeric, got {type(value).__name__}."
-        )
-
     out = dict(outputs)
-    calib_map = dict(calib) if calib is not None else {}
-    temps_obj = calib_map.get("temperature", {})
-    iso_obj = calib_map.get("isotonic", {})
-    temps = temps_obj if isinstance(temps_obj, dict) else {}
-    iso = iso_obj if isinstance(iso_obj, dict) else {}
+    if calib is None:
+        return out
+    calib_map = dict(calib)
 
+    eu_affine = calib_map.get("eu_affine")
+    if isinstance(eu_affine, dict) and "eu_mu" in out and "eu_logvar" in out:
+        _apply_gaussian_affine(out, mu_key="eu_mu", logvar_key="eu_logvar", params=eu_affine)
+
+    m_affine = calib_map.get("m_affine")
+    if isinstance(m_affine, dict) and "m_mu" in out and "m_logvar" in out:
+        _apply_gaussian_affine(out, mu_key="m_mu", logvar_key="m_logvar", params=m_affine)
+
+    temps_obj = calib_map.get("temperature", {})
+    temps = temps_obj if isinstance(temps_obj, dict) else {}
     for key, t in temps.items():
-        if key in out and key not in iso:
-            out[key] = apply_temperature_probs(
-                out[key],
-                _to_float_strict(f"temperature.{key}", t, 1.0),
-            )
+        if key in out:
+            out[key] = apply_temperature_probs(out[key], _to_float(f"temperature.{key}", t, 1.0))
+
+    iso_obj = calib_map.get("isotonic", {})
+    iso = iso_obj if isinstance(iso_obj, dict) else {}
     for key, mapping in iso.items():
         if key in out and isinstance(mapping, dict):
-            knots = mapping.get("x", [])
-            values = mapping.get("y", [])
-            out[key] = apply_isotonic_probs(out[key], knots, values)
-    if "e_u" in out:
-        eu_eps = _to_float_strict("eu_log_eps", calib_map.get("eu_log_eps"), 1e-6)
-        log_eu = out["e_u"]
-        if "eu_scale" in calib_map:
-            scale = _to_float_strict("eu_scale", calib_map.get("eu_scale"), 1.0)
-            bias = _to_float_strict("eu_bias", calib_map.get("eu_bias"), 0.0)
-            log_eu = log_eu * scale + bias
-        log_min = calib_map.get("eu_log_min")
-        log_max = calib_map.get("eu_log_max")
-        if log_min is not None or log_max is not None:
-            min_val = (
-                _to_float_strict("eu_log_min", log_min, -float("inf"))
-                if log_min is not None
-                else -float("inf")
-            )
-            max_val = (
-                _to_float_strict("eu_log_max", log_max, float("inf"))
-                if log_max is not None
-                else float("inf")
-            )
-            log_eu = torch.clamp(log_eu, min=min_val, max=max_val)
-        out["e_u"] = torch.clamp(torch.exp(log_eu) - eu_eps, min=0.0)
+            out[key] = apply_isotonic_probs(out[key], mapping.get("x", []), mapping.get("y", []))
+
     return out
 
 
 __all__ = [
-    "logits_from_probs",
-    "apply_temperature_probs",
-    "fit_temperature",
-    "fit_linear_scale",
-    "fit_isotonic",
-    "apply_isotonic_probs",
     "apply_calibration",
+    "apply_isotonic_probs",
+    "apply_temperature_probs",
+    "fit_isotonic",
+    "fit_linear_scale",
+    "fit_temperature",
+    "logits_from_probs",
 ]

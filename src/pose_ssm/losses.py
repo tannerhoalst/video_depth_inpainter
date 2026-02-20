@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from typing import Dict, Optional
 
@@ -14,12 +15,18 @@ from .geometry import compute_r_warp_hat, pose_vec_to_matrix_torch
 class PoseLossConfig:
     lambda_trans: float = 1.0
     lambda_rot: float = 2.0
-    lambda_warp_hat: float = 2.0
+    lambda_warp: float = 2.0
     lambda_photo: float = 0.0
+    lambda_pose_nll: float = 1.0
     translation_scale: float = 10.0
     huber_delta: float = 1.0
     min_depth: float = 1e-4
     occlusion_tol: float = 0.01
+    tukey_c: float = 4.685
+    pose_nu: float = 3.0
+    pose_eps: float = 1e-2
+    pose_v_min: float = 2.0 * math.log(0.05)
+    pose_v_max: float = 2.0 * math.log(2.0)
 
 
 def _smooth_l1(pred: Tensor, target: Tensor, delta: float) -> Tensor:
@@ -35,6 +42,71 @@ def _safe_l1(
         return (pred - target).abs().mean()
     denom = mask.sum().clamp_min(1.0)
     return ((pred - target).abs() * mask).sum() / denom
+
+
+def _masked_median_flat(values: Tensor, mask: Optional[Tensor]) -> Tensor:
+    if values.dim() < 2:
+        raise ValueError(f"Expected values with batch dimension, got {tuple(values.shape)}.")
+    bsz = values.shape[0]
+    vals = values.reshape(bsz, -1)
+    if mask is None:
+        return vals.median(dim=1).values
+    m = mask.reshape(bsz, -1) > 0
+    out = vals.new_zeros((bsz,))
+    for b in range(bsz):
+        valid = vals[b][m[b]]
+        out[b] = valid.median() if valid.numel() > 0 else vals[b].new_zeros(())
+    return out
+
+
+def _mad_scale(values: Tensor, mask: Optional[Tensor]) -> Tensor:
+    med = _masked_median_flat(values, mask).view(-1, 1, 1)
+    abs_dev = (values - med).abs()
+    mad = _masked_median_flat(abs_dev, mask).view(-1, 1, 1)
+    return mad / 0.6745 + 1e-6
+
+
+def _tukey_biweight(u: Tensor, c: float) -> Tensor:
+    c = max(float(c), 1e-6)
+    abs_u = u.abs()
+    inside = abs_u <= c
+    u_over_c_sq = (u / c) ** 2
+    core = 1.0 - (1.0 - u_over_c_sq) ** 3
+    rho_inside = (c * c / 6.0) * core
+    rho_outside = torch.full_like(u, c * c / 6.0)
+    return torch.where(inside, rho_inside, rho_outside)
+
+
+def _masked_mean(values: Tensor, mask: Optional[Tensor]) -> Tensor:
+    if mask is None:
+        return values.mean()
+    denom = mask.sum().clamp_min(1.0)
+    return (values * mask).sum() / denom
+
+
+def _pose_student_t_nll(
+    *,
+    pose_mu: Tensor,
+    pose_logvar: Tensor,
+    teacher_error: Tensor,
+    v_min: float,
+    v_max: float,
+    nu: float,
+    eps_pose: float,
+) -> Tensor:
+    if pose_mu.dim() != 1 or pose_logvar.dim() != 1:
+        raise ValueError(
+            "pose_mu/pose_logvar must be shaped (B,), got "
+            f"{tuple(pose_mu.shape)} and {tuple(pose_logvar.shape)}."
+        )
+    y_pose = torch.log(torch.clamp(teacher_error, min=0.0) + float(eps_pose))
+    v_pose = torch.clamp(pose_logvar, min=float(v_min), max=float(v_max))
+    nu_val = max(float(nu), 1e-6)
+    sq = (y_pose - pose_mu) ** 2
+    nll = 0.5 * v_pose + ((nu_val + 1.0) * 0.5) * torch.log1p(
+        sq / (nu_val * torch.exp(v_pose))
+    )
+    return nll.mean()
 
 
 def _ensure_4d(x: Tensor, *, name: str) -> Tensor:
@@ -188,6 +260,8 @@ def _photometric_l1(
 def compute_pose_losses(
     *,
     pred_pose_rel: Tensor,
+    pred_pose_mu: Tensor,
+    pred_pose_logvar: Tensor,
     target_pose_rel: Tensor,
     rho_prev: Tensor,
     rho_curr: Tensor,
@@ -202,6 +276,16 @@ def compute_pose_losses(
         raise ValueError(
             "pred_pose_rel and target_pose_rel must match, "
             f"got {tuple(pred_pose_rel.shape)} vs {tuple(target_pose_rel.shape)}"
+        )
+    if (
+        pred_pose_mu.shape[0] != pred_pose_rel.shape[0]
+        or pred_pose_logvar.shape[0] != pred_pose_rel.shape[0]
+    ):
+        raise ValueError(
+            "pose uncertainty heads must match pose batch size, got "
+            f"pose_rel={tuple(pred_pose_rel.shape)}, "
+            f"pose_mu={tuple(pred_pose_mu.shape)}, "
+            f"pose_logvar={tuple(pred_pose_logvar.shape)}."
         )
 
     trans_scale = max(float(cfg.translation_scale), 1e-6)
@@ -238,7 +322,24 @@ def compute_pose_losses(
                 "warp_mask shape mismatch, "
                 f"expected {tuple(r_warp_hat.shape)}, got {tuple(mask.shape)}"
             )
-    loss_warp_hat = _safe_l1(torch.log1p(r_warp_hat), torch.log1p(warp_teacher_t), mask)
+    if mask is not None:
+        mask_t = mask.to(dtype=r_warp_hat.dtype)
+    else:
+        mask_t = None
+    warp_residual = torch.log1p(r_warp_hat) - torch.log1p(warp_teacher_t)
+    warp_scale = _mad_scale(warp_residual, mask_t)
+    warp_u = warp_residual / warp_scale
+    loss_warp = _masked_mean(_tukey_biweight(warp_u, cfg.tukey_c), mask_t)
+    teacher_pose_error = _masked_median_flat(torch.clamp(warp_teacher_t, min=0.0), mask_t)
+    loss_pose_nll = _pose_student_t_nll(
+        pose_mu=pred_pose_mu,
+        pose_logvar=pred_pose_logvar,
+        teacher_error=teacher_pose_error,
+        v_min=cfg.pose_v_min,
+        v_max=cfg.pose_v_max,
+        nu=cfg.pose_nu,
+        eps_pose=cfg.pose_eps,
+    )
 
     loss_photo = pred_pose_rel.new_zeros(())
     if cfg.lambda_photo > 0.0:
@@ -259,15 +360,17 @@ def compute_pose_losses(
     total = (
         cfg.lambda_trans * loss_trans
         + cfg.lambda_rot * loss_rot
-        + cfg.lambda_warp_hat * loss_warp_hat
+        + cfg.lambda_warp * loss_warp
         + cfg.lambda_photo * loss_photo
+        + cfg.lambda_pose_nll * loss_pose_nll
     )
     return {
         "total": total,
         "trans": loss_trans,
         "rot": loss_rot,
-        "warp_hat": loss_warp_hat,
+        "warp": loss_warp,
         "photo": loss_photo,
+        "pose_nll": loss_pose_nll,
     }
 
 

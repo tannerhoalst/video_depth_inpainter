@@ -70,7 +70,6 @@ _DEFAULTS = {
     "device": "cuda",
     "no_checkpoint_temporal": False,
     "low_res_factor": _MODEL_DEFAULTS.low_res_factor,
-    "rho_input_mode": _MODEL_DEFAULTS.rho_input_mode,
     "rho_log_mean": _MODEL_DEFAULTS.rho_log_mean,
     "rho_log_std": _MODEL_DEFAULTS.rho_log_std,
     "rho_log_eps": _MODEL_DEFAULTS.rho_log_eps,
@@ -118,7 +117,6 @@ _DEFAULTS = {
     "pose_conditioning_hidden": _MODEL_DEFAULTS.pose_conditioning_hidden,
     "pose_conditioning_gain": _MODEL_DEFAULTS.pose_conditioning_gain,
     "bidirectional_enabled": _MODEL_DEFAULTS.bidirectional_enabled,
-    "bidirectional_use_backward_in_streaming": True,
     "bidirectional_merge_residual": _MODEL_DEFAULTS.bidirectional_merge_residual,
     "stage2b_enable": False,
     "stage2b_teacher_prob": 0.5,
@@ -406,14 +404,7 @@ def _load_stage2b_pose_model(
     ckpt = load_pose_checkpoint(ckpt_path, require_optimizer=False)
     pose_cfg = resolve_pose_model_config(ckpt)
     pose_model = MambaRGBDPose(pose_cfg).to(device)
-    load_result = pose_model.load_state_dict(ckpt["model"], strict=False)
-    missing = [k for k in load_result.missing_keys if not k.startswith("q_head.")]
-    if missing or load_result.unexpected_keys:
-        raise RuntimeError(
-            "Stage2b pose checkpoint/model mismatch: "
-            f"missing={missing[:8]}, "
-            f"unexpected={load_result.unexpected_keys[:8]}"
-        )
+    pose_model.load_state_dict(ckpt["model"], strict=True)
     pose_model.eval()
     for param in pose_model.parameters():
         param.requires_grad_(False)
@@ -454,10 +445,7 @@ def _infer_stage2b_pose_branch(
                 rgb[:, t],
                 rho_pro[:, t].unsqueeze(1),
             )
-            if isinstance(pose_step_out, tuple):
-                pose_step, _q_pose_step = pose_step_out
-            else:
-                pose_step = pose_step_out
+            pose_step = pose_step_out.pose_rel
             r_step, _ = compute_r_warp_hat(
                 rho_prev=rho_pro[:, t - 1].unsqueeze(1),
                 rho_curr=rho_pro[:, t].unsqueeze(1),
@@ -1885,10 +1873,7 @@ def main() -> None:
 
     rho_log_mean = float(args.rho_log_mean)
     rho_log_std = float(args.rho_log_std)
-    if (
-        str(args.rho_input_mode).strip().lower() == "log_zscore"
-        and bool(args.rho_log_stats_from_data)
-    ):
+    if bool(args.rho_log_stats_from_data):
         rho_log_mean, rho_log_std = _compute_rho_log_stats(
             sequences,
             eps=float(args.rho_log_eps),
@@ -1901,7 +1886,6 @@ def main() -> None:
     model_cfg = SSMRefinerConfig(
         temporal_checkpoint=not args.no_checkpoint_temporal,
         low_res_factor=args.low_res_factor,
-        rho_input_mode=str(args.rho_input_mode),
         rho_log_mean=rho_log_mean,
         rho_log_std=max(float(rho_log_std), 1e-6),
         rho_log_eps=float(args.rho_log_eps),
@@ -1911,7 +1895,6 @@ def main() -> None:
         pose_conditioning_hidden=int(args.pose_conditioning_hidden),
         pose_conditioning_gain=float(args.pose_conditioning_gain),
         bidirectional_enabled=bool(args.bidirectional_enabled),
-        bidirectional_use_backward_in_streaming=bool(args.bidirectional_use_backward_in_streaming),
         bidirectional_merge_residual=bool(args.bidirectional_merge_residual),
     )
     model = SSMRefiner(model_cfg).to(device)

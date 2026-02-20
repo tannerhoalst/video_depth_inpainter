@@ -1,18 +1,10 @@
-"""Train ConfidenceNet with precomputed DepthPro features and labels.
-
-Requirements (run the precompute steps first):
-- DepthPro inverse depth (or depth) per frame
-- Confidence labels (c_depth, c_covis, e_u)
-- m_gt masks (optional; derived from GT depth in preprocessing)
-- m_covis_prev masks (optional; defaults to ones)
-
-See docs/confidence_todo.md (Phase 7) for loss definitions.
-"""
+"""Train ConfidenceNet with heteroscedastic uncertainty objectives."""
 
 from __future__ import annotations
 
 import argparse
 import json
+import math
 from contextlib import nullcontext
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -29,11 +21,8 @@ from confidence.dataset_confidence import ConfidenceDataset, ConfidenceDatasetCo
 from confidence.manifest_schema import load_manifest_sequences
 from confidence.network.confidence_net import ConfidenceNet, ConfidenceNetConfig
 from confidence.utils.appearance_augment import AppearanceAugmentConfig, ConfidenceAppearanceAugment
-from confidence.utils.u_scale import parse_u_scale_spec, resolve_u_scale
 from torch.utils.data import DataLoader
 from tqdm import tqdm
-
-# ----------------- losses ----------------- #
 
 
 def _apply_config_defaults(parser: argparse.ArgumentParser, defaults: Dict[str, object]) -> None:
@@ -46,225 +35,199 @@ def _apply_config_defaults(parser: argparse.ArgumentParser, defaults: Dict[str, 
     parser.set_defaults(**defaults)
 
 
+def _masked_sum(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+    return (x * w).sum() / (w.sum() + 1e-6)
+
+
+def _ensure_4d(x: torch.Tensor) -> torch.Tensor:
+    if x.dim() == 3:
+        return x.unsqueeze(1)
+    if x.dim() == 4:
+        return x
+    raise ValueError(f"Expected tensor with 3 or 4 dims, got {tuple(x.shape)}.")
+
+
 def masked_l1(pred: torch.Tensor, target: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
-    mask = mask.float()
-    if target.dim() == 3:
-        target = target.unsqueeze(1)
-    if mask.dim() == 3:
-        mask = mask.unsqueeze(1)
-    denom = mask.sum().clamp_min(1.0)
-    return (mask * (pred - target).abs()).sum() / denom
-
-
-def masked_bce(
-    pred: torch.Tensor, target: torch.Tensor, mask: torch.Tensor, eps: float = 1e-6
-) -> torch.Tensor:
-    mask = mask.float()
-    if mask.dim() == 3:
-        mask = mask.unsqueeze(1)
-    if target.dim() == 3:
-        target = target.unsqueeze(1)
-    pred = torch.clamp(pred, eps, 1.0 - eps)
-    loss = F.binary_cross_entropy(pred, target, reduction="none")
-    denom = mask.sum().clamp_min(1.0)
-    return (mask * loss).sum() / denom
-
-
-def weighted_covis_bce(
-    pred: torch.Tensor,
-    target: torch.Tensor,
-    mask: torch.Tensor,
-    m_covis_prev: torch.Tensor,
-    d_covis: torch.Tensor,
-    w_pos: float,
-    lambda_bnd: float,
-    sigma_bnd: float,
-    eps: float = 1e-6,
-) -> torch.Tensor:
-    mask = mask.float()
-    if mask.dim() == 3:
-        mask = mask.unsqueeze(1)
-    if target.dim() == 3:
-        target = target.unsqueeze(1)
-    if m_covis_prev.dim() == 3:
-        m_covis_prev = m_covis_prev.unsqueeze(1)
-    if d_covis.dim() == 3:
-        d_covis = d_covis.unsqueeze(1)
-
-    m_occ = 1.0 - m_covis_prev.float()
-    w_class = 1.0 + (float(w_pos) - 1.0) * m_occ
-    sigma = max(float(sigma_bnd), 1e-6)
-    w_bnd = 1.0 + float(lambda_bnd) * torch.exp(-d_covis.float() / sigma)
-    weight = w_class * w_bnd
-
-    pred = torch.clamp(pred, eps, 1.0 - eps)
-    loss = F.binary_cross_entropy(pred, target, reduction="none")
-    denom = (mask * weight).sum().clamp_min(1.0)
-    return (mask * weight * loss).sum() / denom
+    pred = _ensure_4d(pred)
+    target = _ensure_4d(target)
+    mask = _ensure_4d(mask).float()
+    return _masked_sum((pred - target).abs(), mask)
 
 
 def masked_huber(
-    pred: torch.Tensor, target: torch.Tensor, mask: torch.Tensor, delta: float = 1.0
+    pred: torch.Tensor,
+    target: torch.Tensor,
+    mask: torch.Tensor,
+    delta: float = 1.0,
 ) -> torch.Tensor:
-    mask = mask.float()
-    if target.dim() == 3:
-        target = target.unsqueeze(1)
-    if mask.dim() == 3:
-        mask = mask.unsqueeze(1)
-    diff = pred - target
-    abs_diff = diff.abs()
-    quad = torch.minimum(abs_diff, torch.tensor(delta, device=pred.device))
-    lin = abs_diff - quad
-    loss = 0.5 * quad * quad + delta * lin
-    denom = mask.sum().clamp_min(1.0)
-    return (mask * loss).sum() / denom
+    pred = _ensure_4d(pred)
+    target = _ensure_4d(target)
+    mask = _ensure_4d(mask).float()
+    diff = (pred - target).abs()
+    d = float(delta)
+    quad = torch.minimum(diff, torch.tensor(d, dtype=pred.dtype, device=pred.device))
+    lin = diff - quad
+    loss = 0.5 * quad * quad + d * lin
+    return _masked_sum(loss, mask)
 
 
-def edge_aware_smoothness(
-    pred: torch.Tensor, guide_g: torch.Tensor, alpha: float = 10.0
+def _student_t_nll(
+    mu: torch.Tensor,
+    target: torch.Tensor,
+    logvar: torch.Tensor,
+    weight: torch.Tensor,
+    nu: float,
 ) -> torch.Tensor:
-    """pred: Bx1xHxW, guide_g: Bx1xHxW gradient magnitude of Y."""
+    mu = _ensure_4d(mu)
+    target = _ensure_4d(target)
+    logvar = _ensure_4d(logvar)
+    weight = _ensure_4d(weight)
+    resid_sq = (target - mu).pow(2)
+    inv_scale = resid_sq / (float(nu) * torch.exp(logvar) + 1e-8)
+    nll = 0.5 * logvar + 0.5 * (float(nu) + 1.0) * torch.log1p(inv_scale)
+    return _masked_sum(nll, weight)
+
+
+def _weighted_bce(pred: torch.Tensor, target: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+    pred = _ensure_4d(pred)
+    target = _ensure_4d(target)
+    weight = _ensure_4d(weight)
+    bce = F.binary_cross_entropy(
+        torch.clamp(pred, 1e-6, 1.0 - 1e-6),
+        target,
+        reduction="none",
+    )
+    return _masked_sum(bce, weight)
+
+
+def _edge_aware_smoothness(pred: torch.Tensor, guide_g: torch.Tensor, alpha: float) -> torch.Tensor:
+    pred = _ensure_4d(pred)
+    guide_g = _ensure_4d(guide_g)
     gx = pred[..., :, :, 1:] - pred[..., :, :, :-1]
     gy = pred[..., :, 1:, :] - pred[..., :, :-1, :]
     gx = F.pad(gx, (0, 1, 0, 0))
     gy = F.pad(gy, (0, 0, 0, 1))
-    weight = torch.exp(-alpha * guide_g)
-    loss = (weight * gx.abs()).mean() + (weight * gy.abs()).mean()
-    return loss
+    w = torch.exp(-float(alpha) * guide_g)
+    return (w * gx.abs()).mean() + (w * gy.abs()).mean()
 
 
-def spatial_grad_norm(pred: torch.Tensor) -> torch.Tensor:
-    """Mean gradient magnitude of a confidence map."""
-    gx = pred[..., :, 1:] - pred[..., :, :-1]
-    gy = pred[..., 1:, :] - pred[..., :-1, :]
+def _spatial_grad_norm(pred: torch.Tensor) -> torch.Tensor:
+    pred = _ensure_4d(pred)
+    gx = pred[..., :, :, 1:] - pred[..., :, :, :-1]
+    gy = pred[..., :, 1:, :] - pred[..., :, :-1, :]
     gx = F.pad(gx, (0, 1, 0, 0))
     gy = F.pad(gy, (0, 0, 0, 1))
-    grad = torch.sqrt(gx * gx + gy * gy + 1e-12)
-    return grad.mean()
-
-
-def prior_reg(
-    pred: torch.Tensor, target_val: float, mask: torch.Tensor, weight_map: torch.Tensor
-) -> torch.Tensor:
-    mask = mask.float()
-    if mask.dim() == 3:
-        mask = mask.unsqueeze(1)
-    if weight_map.dim() == 3:
-        weight_map = weight_map.unsqueeze(1)
-    denom = mask.sum().clamp_min(1.0)
-    return (mask * weight_map * (pred - target_val).abs()).sum() / denom
-
-
-def prior_anneal_weight(epoch: int, anneal_epochs: int) -> float:
-    if anneal_epochs <= 0:
-        return 1.0
-    if anneal_epochs == 1:
-        return 0.0
-    progress = min(1.0, float(epoch) / float(max(1, anneal_epochs - 1)))
-    return max(0.0, 1.0 - progress)
-
-
-# ----------------- training step ----------------- #
+    return torch.sqrt(gx * gx + gy * gy + 1e-12).mean()
 
 
 def forward_loss(
     batch: Dict[str, torch.Tensor],
     model: ConfidenceNet,
     args: argparse.Namespace,
-    prior_weight: float,
 ) -> Dict[str, torch.Tensor]:
-    feats = batch["features"]
-    out = model(feats)
+    out = model(batch["features"])
 
-    m_gt = batch["m_gt"]
+    m_gt = batch["m_gt"].float()
+    m_eu = batch["labels_m_eu"].float()
+    m_valid_prev = batch["labels_valid_prev"].float()
+    m_valid_next = batch["labels_valid_next"].float()
+    m_base = m_gt
+    m_metric = m_gt
+    m_eu_invalid = m_base * (1.0 - m_eu)
 
-    # luminance gradient for edge-aware smoothness (center frame)
-    center_rgb = batch["rgb_seq"][:, 1]  # Bx3xHxW
-    guide_Y = (
-        0.299 * center_rgb[:, 0] + 0.587 * center_rgb[:, 1] + 0.114 * center_rgb[:, 2]
-    )  # BxHxW
-    guide_gx = guide_Y[..., :, 1:] - guide_Y[..., :, :-1]
-    guide_gy = guide_Y[..., 1:, :] - guide_Y[..., :-1, :]
-    guide_gx = F.pad(guide_gx, (0, 1, 0, 0))
-    guide_gy = F.pad(guide_gy, (0, 0, 0, 1))
-    guide_g = torch.sqrt(guide_gx.pow(2) + guide_gy.pow(2) + 1e-12).unsqueeze(1)  # Bx1xHxW
+    w_tex = batch.get("labels_w_tex")
+    if w_tex is None:
+        w_tex = torch.ones_like(m_gt)
+    w_eu = m_base * m_eu * (float(args.tex_weight_a) + float(args.tex_weight_b) * w_tex)
 
-    labels_covis = batch["labels_c_covis"]
-    labels_covis_prev = batch.get("labels_c_covis_prev", labels_covis)
-    labels_covis_next = batch.get("labels_c_covis_next", labels_covis)
-    labels_b_covis = batch["labels_b_covis"]
-    labels_covis_dist = batch["labels_covis_dist"]
-    labels_depth = batch["labels_c_depth"]
-    m_eu = batch.get("labels_m_eu", torch.ones_like(m_gt))
-    mask_depth_eu = m_gt * m_eu
+    y_m = batch["labels_y_m"]
+    y_u = batch["labels_y_u"]
 
-    if args.depth_loss == "bce":
-        loss_depth = masked_bce(out["c_depth"], labels_depth, mask_depth_eu)
-    elif args.depth_loss == "huber":
-        loss_depth = masked_huber(
-            out["c_depth"], labels_depth, mask_depth_eu, delta=args.depth_huber_delta
-        )
-    else:
-        loss_depth = masked_l1(out["c_depth"], labels_depth, mask_depth_eu)
+    v_m = torch.clamp(out["m_logvar"], min=float(args.v_m_min), max=float(args.v_m_max))
+    v_u = torch.clamp(out["eu_logvar"], min=float(args.v_u_min), max=float(args.v_u_max))
 
-    loss_covis_prev = weighted_covis_bce(
-        out["c_covis_prev"],
-        labels_covis_prev,
-        m_gt,
-        batch["m_covis_prev"],
-        labels_covis_dist,
-        w_pos=args.w_pos,
-        lambda_bnd=args.lambda_bnd,
-        sigma_bnd=args.sigma_bnd,
+    loss_metric_nll = _student_t_nll(
+        mu=out["m_mu"],
+        target=y_m,
+        logvar=v_m,
+        weight=m_metric,
+        nu=float(args.student_t_nu),
     )
-    m_covis_next = batch.get("m_covis_next", batch["m_covis_prev"])
-    loss_covis_next = weighted_covis_bce(
-        out["c_covis_next"],
-        labels_covis_next,
-        m_gt,
-        m_covis_next,
-        labels_covis_dist,
-        w_pos=args.w_pos,
-        lambda_bnd=args.lambda_bnd,
-        sigma_bnd=args.sigma_bnd,
+    loss_eu_nll = _student_t_nll(
+        mu=out["eu_mu"],
+        target=y_u,
+        logvar=v_u,
+        weight=w_eu,
+        nu=float(args.student_t_nu),
+    )
+
+    loss_sigma_m = _masked_sum(torch.exp(_ensure_4d(v_m)), _ensure_4d(m_metric))
+    loss_sigma_u = _masked_sum(torch.exp(_ensure_4d(v_u)), _ensure_4d(m_base * m_eu))
+
+    mu_default = math.log(float(args.e_u_cap) + float(args.eps_u))
+    loss_eu_invalid = _masked_sum(
+        (_ensure_4d(out["eu_mu"]) - mu_default).abs(),
+        _ensure_4d(m_eu_invalid),
+    )
+
+    d_covis = batch["labels_covis_dist"].float()
+    sigma_bnd = max(float(args.sigma_bnd), 1e-6)
+    w_bnd = 1.0 + float(args.lambda_bnd) * torch.exp(-d_covis / sigma_bnd)
+    w_prev = m_gt * (1.0 + (float(args.w_pos) - 1.0) * (1.0 - m_valid_prev)) * w_bnd
+    w_next = m_gt * (1.0 + (float(args.w_pos) - 1.0) * (1.0 - m_valid_next)) * w_bnd
+    loss_covis_prev = _weighted_bce(
+        out["c_covis_sharp_prev"],
+        batch["labels_c_covis_prev"],
+        w_prev,
+    )
+    loss_covis_next = _weighted_bce(
+        out["c_covis_sharp_next"],
+        batch["labels_c_covis_next"],
+        w_next,
     )
     loss_covis = 0.5 * (loss_covis_prev + loss_covis_next)
-    loss_boundary = masked_bce(out["b_covis"], labels_b_covis, m_gt)
-    labels_eu = batch["labels_e_u"]
-    pred_eu = out["e_u"]
-    target_eu = torch.log(labels_eu + args.eu_log_eps)
-    loss_eu = masked_huber(pred_eu, target_eu, mask_depth_eu, delta=1.0)
+    loss_boundary = _weighted_bce(out["b_covis"], batch["labels_b_covis"], m_gt)
 
-    loss_smooth = edge_aware_smoothness(
-        out["c_depth"], guide_g, alpha=args.alpha_smooth
-    ) + edge_aware_smoothness(out["c_covis_bi"], guide_g, alpha=args.alpha_smooth)
-
-    loss_prior = prior_reg(out["c_depth"], args.p0_depth, m_gt, torch.ones_like(m_gt))
+    guide_g = batch["features"][:, 5:6]
+    loss_smooth = (
+        _edge_aware_smoothness(out["eu_mu"], guide_g, alpha=float(args.alpha_smooth))
+        + 0.5 * _edge_aware_smoothness(out["m_mu"], guide_g, alpha=float(args.alpha_smooth))
+        + 0.5
+        * _edge_aware_smoothness(out["c_covis_sharp_prev"], guide_g, alpha=float(args.alpha_smooth))
+        + 0.5
+        * _edge_aware_smoothness(out["c_covis_sharp_next"], guide_g, alpha=float(args.alpha_smooth))
+        + 0.1 * _edge_aware_smoothness(v_u, guide_g, alpha=float(args.alpha_smooth))
+        + 0.1 * _edge_aware_smoothness(v_m, guide_g, alpha=float(args.alpha_smooth))
+    )
 
     total = (
-        loss_depth
-        + args.lambda_covis * loss_covis
-        + args.lambda_boundary * loss_boundary
-        + args.lambda_eu * loss_eu
-        + args.lambda_smooth * loss_smooth
-        + (args.lambda_prior * prior_weight) * loss_prior
+        float(args.lambda_metric) * loss_metric_nll
+        + float(args.lambda_sigma_m) * loss_sigma_m
+        + float(args.lambda_covis) * loss_covis
+        + float(args.lambda_boundary) * loss_boundary
+        + float(args.lambda_eu) * loss_eu_nll
+        + float(args.lambda_eu_invalid) * loss_eu_invalid
+        + float(args.lambda_sigma) * loss_sigma_u
+        + float(args.lambda_smooth) * loss_smooth
     )
+
     with torch.no_grad():
-        grad_norm_depth = spatial_grad_norm(out["c_depth"].detach())
+        gn_mu = _spatial_grad_norm(out["eu_mu"].detach())
+        gn_m = _spatial_grad_norm(out["m_mu"].detach())
 
     return {
         "total": total,
-        "depth": loss_depth,
-        "covis": loss_covis,
-        "eu": loss_eu,
-        "boundary": loss_boundary,
-        "smooth": loss_smooth,
-        "prior": loss_prior,
-        "grad_norm_depth": grad_norm_depth,
+        "m_nll": loss_metric_nll,
+        "c": loss_covis,
+        "b": loss_boundary,
+        "eu_nll": loss_eu_nll,
+        "eu_invalid": loss_eu_invalid,
+        "sreg": loss_sigma_u,
+        "m_sreg": loss_sigma_m,
+        "sm": loss_smooth,
+        "gn_mu": gn_mu,
+        "gn_m": gn_m,
     }
-
-
-# ----------------- main ----------------- #
 
 
 def parse_args() -> argparse.Namespace:
@@ -275,41 +238,20 @@ def parse_args() -> argparse.Namespace:
 
     p = argparse.ArgumentParser(description="Train ConfidenceNet.")
     p.add_argument("--config", type=Path, help="Optional YAML/JSON config.")
-    p.add_argument(
-        "--manifest", type=Path, help="JSON manifest for multi-sequence/multi-dataset training."
-    )
+    p.add_argument("--manifest", type=Path, help="JSON manifest for multi-sequence training.")
     p.add_argument("--rgb-dir", type=Path)
     p.add_argument("--depthpro-dir", type=Path)
     p.add_argument("--labels-dir", type=Path)
-    p.add_argument("--invdepth-dir", type=Path)
     p.add_argument("--mgt-dir", type=Path)
-    p.add_argument("--mcovis-dir", type=Path)
-    p.add_argument("--intrinsics-npy", type=Path)
-    p.add_argument("--fx", type=float)
-    p.add_argument("--fy", type=float)
-    p.add_argument("--cx", type=float)
-    p.add_argument("--cy", type=float)
-    p.add_argument("--baseline", type=float)
-    p.add_argument(
-        "--sigma-rho", type=Path, help="Optional explicit sigma_rho path; otherwise meta lookup."
-    )
-    p.add_argument(
-        "--u-scale-path", type=Path, help="Optional u_scale path (overrides labels/meta)."
-    )
-    p.add_argument(
-        "--u-scale", type=float, help="Optional fixed u_scale value (overrides labels/meta)."
-    )
+    p.add_argument("--mc-dir", type=Path)
+    p.add_argument("--mprev-dir", type=Path)
+    p.add_argument("--mnext-dir", type=Path)
+    p.add_argument("--invdepth-dir", type=Path)
+    p.add_argument("--ginvdepth-dir", type=Path)
     p.add_argument("--rho-scale", type=float, default=2.0)
-    p.add_argument("--lowres-factor", type=float, default=1.0)
     p.add_argument("--batch-size", type=int, default=4)
-    p.add_argument(
-        "--batches-per-epoch", type=int, help="When using --manifest, number of batches per epoch."
-    )
-    p.add_argument(
-        "--dataset-weights",
-        type=str,
-        help="When using --manifest, dataset sampling weights: 'hypersim=1.0'.",
-    )
+    p.add_argument("--batches-per-epoch", type=int)
+    p.add_argument("--dataset-weights", type=str)
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--epochs", type=int, default=5)
     p.add_argument("--lr", type=float, default=1e-3)
@@ -318,28 +260,34 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--device", default="cuda")
     p.add_argument("--log-interval", type=int, default=50)
     p.add_argument("--save-dir", type=Path, default=Path("checkpoints/confidence"))
-    p.add_argument("--precision", choices=["fp32", "bf16", "fp16"], default="fp32")
-    p.add_argument("--alpha-smooth", type=float, default=10.0)
-    p.add_argument("--p0-depth", type=float, default=0.5)
-    p.add_argument("--depth-loss", choices=["bce", "huber", "l1"], default="bce")
-    p.add_argument("--depth-huber-delta", type=float, default=1.0)
-    p.add_argument("--eu-log-eps", type=float, default=1e-3, help="Epsilon for log(E_u + eps).")
-    p.add_argument("--lambda-covis", type=float, default=1.0)
-    p.add_argument("--lambda-boundary", type=float, default=0.25)
-    p.add_argument("--lambda-eu", type=float, default=1.0)
-    p.add_argument("--lambda-smooth", type=float, default=0.02)
-    p.add_argument("--lambda-prior", type=float, default=0.01)
+    p.add_argument("--precision", choices=["fp32", "bf16", "fp16"], default="bf16")
+    p.add_argument("--ckpt", type=Path, help="Resume checkpoint.")
+    p.add_argument("--augment", action="store_true")
+    p.add_argument("--augment-config", type=Path)
+    p.add_argument("--in-channels", type=int, default=12)
+    p.add_argument("--base-channels", type=int, default=32)
+    p.add_argument("--student-t-nu", type=float, default=3.0)
+    p.add_argument("--eps-u", type=float, default=1e-2)
+    p.add_argument("--eps-m", type=float, default=1e-3)
+    p.add_argument("--e-u-cap", type=float, default=35.0)
+    p.add_argument("--v-u-min", type=float, default=2.0 * math.log(0.05))
+    p.add_argument("--v-u-max", type=float, default=2.0 * math.log(2.0))
+    p.add_argument("--v-m-min", type=float, default=2.0 * math.log(0.05))
+    p.add_argument("--v-m-max", type=float, default=2.0 * math.log(2.0))
+    p.add_argument("--tex-weight-a", type=float, default=0.2)
+    p.add_argument("--tex-weight-b", type=float, default=0.8)
     p.add_argument("--w-pos", type=float, default=3.0)
     p.add_argument("--lambda-bnd", type=float, default=2.0)
     p.add_argument("--sigma-bnd", type=float, default=4.0)
-    p.add_argument("--prior-anneal-epochs", type=int)
-    p.add_argument("--ckpt", type=Path, help="Resume from checkpoint.")
-    p.add_argument("--augment", action="store_true", help="Enable RGB appearance augmentations.")
-    p.add_argument(
-        "--augment-config",
-        type=Path,
-        help="Optional JSON file to override AppearanceAugmentConfig fields.",
-    )
+    p.add_argument("--alpha-smooth", type=float, default=10.0)
+    p.add_argument("--lambda-metric", type=float, default=1.0)
+    p.add_argument("--lambda-sigma-m", type=float, default=1e-4)
+    p.add_argument("--lambda-covis", type=float, default=1.0)
+    p.add_argument("--lambda-boundary", type=float, default=0.25)
+    p.add_argument("--lambda-eu", type=float, default=0.75)
+    p.add_argument("--lambda-eu-invalid", type=float, default=0.05)
+    p.add_argument("--lambda-sigma", type=float, default=1e-4)
+    p.add_argument("--lambda-smooth", type=float, default=0.05)
     _apply_config_defaults(p, defaults)
     return p.parse_args()
 
@@ -349,71 +297,46 @@ def _build_appearance_augment(args: argparse.Namespace) -> Optional[ConfidenceAp
         return None
     cfg = AppearanceAugmentConfig()
     if args.augment_config is not None:
-        data = json.loads(args.augment_config.read_text())
-        cfg = AppearanceAugmentConfig(**data)
+        cfg = AppearanceAugmentConfig(**json.loads(args.augment_config.read_text()))
     return ConfidenceAppearanceAugment(cfg)
 
 
-def _load_confidence_state_dict(
-    model: ConfidenceNet,
-    state_dict: Dict[str, torch.Tensor],
-) -> None:
-    patched = dict(state_dict)
-    if "head_covis.weight" in patched and "head_covis_prev.weight" not in patched:
-        patched["head_covis_prev.weight"] = patched["head_covis.weight"]
-        patched["head_covis_next.weight"] = patched["head_covis.weight"]
-    if "head_covis.bias" in patched and "head_covis_prev.bias" not in patched:
-        patched["head_covis_prev.bias"] = patched["head_covis.bias"]
-        patched["head_covis_next.bias"] = patched["head_covis.bias"]
-    result = model.load_state_dict(patched, strict=False)
-    if result.unexpected_keys:
-        raise RuntimeError(
-            "Confidence checkpoint/model mismatch: "
-            f"unexpected={result.unexpected_keys[:8]}"
-        )
-
-
 def _validate_single_dataset_args(args: argparse.Namespace) -> None:
-    missing = []
-    for name in ("rgb_dir", "depthpro_dir", "labels_dir", "baseline"):
-        if getattr(args, name) is None:
-            missing.append("--" + name.replace("_", "-"))
+    required = (
+        "rgb_dir",
+        "depthpro_dir",
+        "labels_dir",
+        "mgt_dir",
+        "mc_dir",
+        "mprev_dir",
+        "mnext_dir",
+    )
+    missing = [f"--{name.replace('_', '-')}" for name in required if getattr(args, name) is None]
     if missing:
         raise SystemExit(
             "Missing required args for single-dataset training: "
             + ", ".join(missing)
-            + " (or provide --manifest for multi-sequence training)."
+            + " (or provide --manifest)."
         )
 
 
 def create_dataset(args: argparse.Namespace) -> ConfidenceDataset:
     _validate_single_dataset_args(args)
-    intrinsics = None
-    if args.intrinsics_npy is None:
-        intrinsics = (args.fx, args.fy, args.cx, args.cy)
-
-    appearance_augment = _build_appearance_augment(args)
-
-    u_scale_value, u_scale_path = resolve_u_scale(args.u_scale, args.u_scale_path)
     cfg = ConfidenceDatasetConfig(
         rgb_dir=args.rgb_dir,
         depthpro_dir=args.depthpro_dir,
         labels_dir=args.labels_dir,
-        baseline=args.baseline,
-        intrinsics=intrinsics,
-        intrinsics_path=args.intrinsics_npy,
         invdepth_dir=args.invdepth_dir,
+        ginvdepth_dir=args.ginvdepth_dir,
         mgt_dir=args.mgt_dir,
-        mcovis_dir=args.mcovis_dir,
+        mc_dir=args.mc_dir,
+        mprev_dir=args.mprev_dir,
+        mnext_dir=args.mnext_dir,
         prefix="mono",
-        rho_scale=args.rho_scale,
-        lowres_factor=args.lowres_factor,
+        rho_scale=float(args.rho_scale),
         include_rgb_seq=True,
         include_inv_seq=True,
-        sigma_rho_path=args.sigma_rho,
-        u_scale_path=u_scale_path,
-        u_scale_value=u_scale_value,
-        appearance_augment=appearance_augment,
+        appearance_augment=_build_appearance_augment(args),
     )
     return ConfidenceDataset(cfg)
 
@@ -448,7 +371,6 @@ def create_multi_dataset_and_sampler(
 
     wrapped: List[Tuple[ConfidenceDataset, SequenceMeta]] = []
     appearance_augment = _build_appearance_augment(args)
-    override_u_scale_value, override_u_scale_path = resolve_u_scale(args.u_scale, args.u_scale_path)
     for s in sequences:
         dataset_key = str(s.get("dataset", "dataset"))
         sequence_key = str(s.get("name") or s.get("env") or s.get("sequence") or "seq")
@@ -458,50 +380,38 @@ def create_multi_dataset_and_sampler(
             dataset_key=dataset_key,
             sequence_key=sequence_key,
         )
-        if override_u_scale_value is not None or override_u_scale_path is not None:
-            u_scale_value, u_scale_path = override_u_scale_value, override_u_scale_path
-        else:
-            u_scale_value, u_scale_path = parse_u_scale_spec(s.get("u_scale"))
-            u_scale_value, u_scale_path = resolve_u_scale(u_scale_value, u_scale_path)
-        sigma_rho_raw = s.get("sigma_rho")
-        if not isinstance(sigma_rho_raw, str) or not sigma_rho_raw.strip():
-            raise ValueError(
-                f"Sequence {dataset_key}/{sequence_key} is missing required manifest field "
-                "'sigma_rho'. Inferred sigma_rho path fallback is disabled."
-            )
-        sigma_rho_path = Path(sigma_rho_raw.strip())
-        if not sigma_rho_path.exists():
-            raise FileNotFoundError(
-                f"Sequence {dataset_key}/{sequence_key} has non-existent sigma_rho path: "
-                f"{sigma_rho_path}"
-            )
+        required_path_keys = (
+            "rgb_dir",
+            "depthpro_dir",
+            "labels_dir",
+            "mgt_dir",
+            "mc_dir",
+            "mprev_dir",
+            "mnext_dir",
+        )
+        for key in required_path_keys:
+            if not isinstance(s.get(key), str) or not str(s[key]).strip():
+                raise ValueError(
+                    f"Sequence {dataset_key}/{sequence_key} is missing required manifest field "
+                    f"'{key}'."
+                )
 
         cfg = ConfidenceDatasetConfig(
             rgb_dir=Path(s["rgb_dir"]),
             depthpro_dir=Path(s["depthpro_dir"]),
             labels_dir=Path(s["labels_dir"]),
-            baseline=float(s["baseline"]),
-            intrinsics_path=Path(s["intrinsics_npy"]) if s.get("intrinsics_npy") else None,
-            intrinsics=tuple(s["intrinsics"]) if s.get("intrinsics") else None,
             invdepth_dir=Path(s["invdepth_dir"]) if s.get("invdepth_dir") else None,
-            mgt_dir=Path(s["mgt_dir"]) if s.get("mgt_dir") else None,
-            mcovis_dir=Path(s["mcovis_dir"]) if s.get("mcovis_dir") else None,
+            ginvdepth_dir=Path(s["ginvdepth_dir"]) if s.get("ginvdepth_dir") else None,
+            mgt_dir=Path(s["mgt_dir"]),
+            mc_dir=Path(s["mc_dir"]),
+            mprev_dir=Path(s["mprev_dir"]),
+            mnext_dir=Path(s["mnext_dir"]),
             prefix=prefix,
             rho_scale=float(s.get("rho_scale", args.rho_scale)),
-            lowres_factor=float(s.get("lowres_factor", 1.0)),
             include_rgb_seq=True,
             include_inv_seq=True,
-            sigma_rho_path=sigma_rho_path,
-            delta_u_tol=float(s["delta_u_tol"]) if s.get("delta_u_tol") is not None else None,
-            u_scale_path=u_scale_path,
-            u_scale_value=u_scale_value,
             appearance_augment=appearance_augment,
         )
-        if cfg.intrinsics_path is None and cfg.intrinsics is None:
-            raise ValueError(
-                f"Sequence {dataset_key}/{sequence_key} must provide "
-                "'intrinsics_npy' or 'intrinsics' (fx,fy,cx,cy)."
-            )
         wrapped.append(
             (
                 ConfidenceDataset(cfg),
@@ -510,14 +420,12 @@ def create_multi_dataset_and_sampler(
         )
 
     multi_ds = MultiSequenceConfidenceDataset(wrapped)
-
     weights = MultiDatasetSequenceBatchSampler.parse_dataset_weights(args.dataset_weights)
     total_len = len(multi_ds)
     default_batches = max(1, total_len // max(1, int(args.batch_size)))
     num_batches = (
         int(args.batches_per_epoch) if args.batches_per_epoch is not None else default_batches
     )
-
     sampler = MultiDatasetSequenceBatchSampler(
         dataset=multi_ds,
         batch_size=int(args.batch_size),
@@ -525,9 +433,7 @@ def create_multi_dataset_and_sampler(
         dataset_weights=weights,
         seed=int(args.seed),
     )
-
     args.dataset_keys = list(multi_ds.dataset_keys)
-
     return multi_ds, sampler
 
 
@@ -546,8 +452,6 @@ def _resolve_cuda_device(device_arg: str) -> torch.device:
 def main() -> None:
     args = parse_args()
     device = _resolve_cuda_device(args.device)
-    if args.prior_anneal_epochs is None:
-        args.prior_anneal_epochs = int(args.epochs)
 
     batch_sampler = None
     if args.manifest:
@@ -569,46 +473,50 @@ def main() -> None:
             drop_last=True,
         )
 
-    model = ConfidenceNet(ConfidenceNetConfig(in_channels=10)).to(device)
+    model_cfg = ConfidenceNetConfig(
+        in_channels=int(args.in_channels),
+        base_channels=int(args.base_channels),
+    )
+    model = ConfidenceNet(model_cfg).to(device)
 
     optim = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
-    amp_device = "cuda" if device.type == "cuda" else "cpu"
-    amp_enabled = args.precision != "fp32" and amp_device == "cuda"
+    amp_device = "cuda"
+    amp_enabled = args.precision != "fp32"
     scaler = torch.cuda.amp.GradScaler(enabled=amp_enabled)
+    dtype_map = {"fp32": torch.float32, "bf16": torch.bfloat16, "fp16": torch.float16}
+    amp_dtype = dtype_map[args.precision]
 
     if args.ckpt and args.ckpt.exists():
         with torch.serialization.safe_globals([ConfidenceNetConfig]):
             ckpt = torch.load(args.ckpt, map_location=device, weights_only=False)
-        _load_confidence_state_dict(model, ckpt["model"])
+        model.load_state_dict(ckpt["model"], strict=True)
         optim.load_state_dict(ckpt["optim"])
         scaler.load_state_dict(ckpt["scaler"])
         print(f"Resumed from {args.ckpt}")
 
     args.save_dir.mkdir(parents=True, exist_ok=True)
-
-    dtype_map = {"fp32": torch.float32, "bf16": torch.bfloat16, "fp16": torch.float16}
-    amp_dtype = dtype_map[args.precision]
-
     global_step = 0
     for epoch in range(args.epochs):
         if batch_sampler is not None:
             batch_sampler.set_epoch(epoch)
-        prior_weight = prior_anneal_weight(epoch, int(args.prior_anneal_epochs))
         model.train()
-        epoch_desc = f"Epoch {epoch + 1}/{args.epochs}"
-        progress = tqdm(loader, desc=epoch_desc, unit="batch", dynamic_ncols=True)
-        for batch_idx, batch in enumerate(progress):
+        progress = tqdm(
+            loader,
+            desc=f"Epoch {epoch + 1}/{args.epochs}",
+            unit="batch",
+            dynamic_ncols=True,
+        )
+        for batch in progress:
             batch = {
                 k: (v.to(device) if isinstance(v, torch.Tensor) else v) for k, v in batch.items()
             }
-
             autocast_ctx = (
                 torch.autocast(device_type=amp_device, enabled=True, dtype=amp_dtype)
                 if amp_enabled
                 else nullcontext()
             )
             with autocast_ctx:
-                losses = forward_loss(batch, model, args, prior_weight=prior_weight)
+                losses = forward_loss(batch, model, args)
                 total = losses["total"]
 
             optim.zero_grad(set_to_none=True)
@@ -619,17 +527,19 @@ def main() -> None:
             if global_step % args.log_interval == 0:
                 progress.set_postfix(
                     total=f"{losses['total'].item():.4f}",
-                    d=f"{losses['depth'].item():.4f}",
-                    c=f"{losses['covis'].item():.4f}",
-                    b=f"{losses['boundary'].item():.4f}",
-                    eu=f"{losses['eu'].item():.4f}",
-                    sm=f"{losses['smooth'].item():.4f}",
-                    pr=f"{losses['prior'].item():.4f}",
-                    gn=f"{losses['grad_norm_depth'].item():.4f}",
+                    m_nll=f"{losses['m_nll'].item():.4f}",
+                    c=f"{losses['c'].item():.4f}",
+                    b=f"{losses['b'].item():.4f}",
+                    eu_nll=f"{losses['eu_nll'].item():.4f}",
+                    eu_inv=f"{losses['eu_invalid'].item():.4f}",
+                    sreg=f"{losses['sreg'].item():.4f}",
+                    m_sreg=f"{losses['m_sreg'].item():.4f}",
+                    sm=f"{losses['sm'].item():.4f}",
+                    gn_mu=f"{losses['gn_mu'].item():.4f}",
+                    gn_m=f"{losses['gn_m'].item():.4f}",
                 )
             global_step += 1
 
-        # checkpoint per epoch
         ckpt_path = args.save_dir / f"confnet_epoch{epoch:03d}.pt"
         torch.save(
             {
@@ -638,7 +548,7 @@ def main() -> None:
                 "scaler": scaler.state_dict(),
                 "epoch": epoch,
                 "global_step": global_step,
-                "config": model.cfg,
+                "config": model_cfg,
                 "train_args": vars(args),
             },
             ckpt_path,

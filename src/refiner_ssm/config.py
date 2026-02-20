@@ -8,7 +8,8 @@ from typing import Dict, Tuple
 class SSMRefinerConfig:
     """Configuration for the VideoMamba-based SSM refiner."""
 
-    in_channels: int = 10
+    # Canonical refiner interface from docs/refiner_ssm.md Section 4.1.
+    in_channels: int = 11
     low_res_factor: int = 4
     spatial_channels: int = 64
     spatial_layers: int = 2
@@ -24,18 +25,15 @@ class SSMRefinerConfig:
     residual_in_fp32: bool = True
     bimamba: bool = True
     bidirectional_enabled: bool = True
-    bidirectional_use_backward_in_streaming: bool = False
     bidirectional_merge_residual: bool = True
 
     clamp_scale: float = 0.1
-    flicker_bias: float = 0.3
-    rho_input_mode: str = "log_zscore"  # "log_zscore" | "tanh"
     rho_log_mean: float = 0.0
     rho_log_std: float = 1.0
     rho_log_eps: float = 1e-6
-    rho_input_scale: float = 2.0
-    err_u_clip: float = 10.0
-    flicker_clip: float = 1.0
+    z_u_risk_clip: float = 8.0
+    f_flicker_clip: float = 1.0
+    masked_pool_eps: float = 1e-6
     c_final_floor: float = 0.0
     m_dyn_tau: float = 1.0
     m_dyn_k: float = 8.0
@@ -48,11 +46,6 @@ class SSMRefinerConfig:
     guided_filter_radius: int = 4
     guided_filter_eps: float = 1e-3
     guided_filter_pad: str = "reflect"
-    r_warp_soft: float = 0.02
-    res_gate_power: float = 1.0
-    static_mask_mode: str = "ssim"  # "luma" | "ssim"
-    static_tau_ssim: float = 0.9
-    static_window: int = 7
     luma_weights: Tuple[float, float, float] = (0.2126, 0.7152, 0.0722)
     temporal_checkpoint: bool = False
     pose_conditioning_enabled: bool = False

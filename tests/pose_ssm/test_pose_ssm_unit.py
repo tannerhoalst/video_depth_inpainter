@@ -12,7 +12,7 @@ from pose_ssm.checkpoint_io import (
 from pose_ssm.config import PoseCheckpointMetadata
 from pose_ssm.geometry import compute_r_warp_hat, pose_vec_to_matrix_np, relative_pose_vector
 from pose_ssm.losses import PoseLossConfig, compute_pose_losses
-from pose_ssm.model import MambaRGBDPose, MambaRGBDPoseConfig
+from pose_ssm.model import MambaRGBDPose, MambaRGBDPoseConfig, pose_weight_from_output
 
 
 def test_relative_pose_vector_identity_is_zero() -> None:
@@ -62,11 +62,16 @@ def test_pose_model_output_shape_cuda() -> None:
     rgb_curr = torch.rand((2, 3, 32, 32), dtype=torch.float32, device="cuda")
     inv_prev = torch.rand((2, 1, 32, 32), dtype=torch.float32, device="cuda")
     inv_curr = torch.rand((2, 1, 32, 32), dtype=torch.float32, device="cuda")
-    pose_rel, q_pose = model(rgb_prev, inv_prev, rgb_curr, inv_curr)
-    assert tuple(pose_rel.shape) == (2, 6)
-    assert torch.isfinite(pose_rel).all()
-    assert tuple(q_pose.shape) == (2,)
-    assert torch.isfinite(q_pose).all()
+    out = model(rgb_prev, inv_prev, rgb_curr, inv_curr)
+    assert tuple(out.pose_rel.shape) == (2, 6)
+    assert torch.isfinite(out.pose_rel).all()
+    assert tuple(out.pose_mu.shape) == (2,)
+    assert tuple(out.pose_logvar.shape) == (2,)
+    assert torch.isfinite(out.pose_mu).all()
+    assert torch.isfinite(out.pose_logvar).all()
+    w_pose = pose_weight_from_output(out, model.cfg)
+    assert tuple(w_pose.shape) == (2,)
+    assert torch.isfinite(w_pose).all()
 
 
 def test_pose_model_requires_coordinate_channels() -> None:
@@ -118,6 +123,8 @@ def test_pose_losses_return_finite_scalars() -> None:
     warp_teacher = torch.zeros((2, 8, 8), dtype=torch.float32)
     losses = compute_pose_losses(
         pred_pose_rel=pred_pose,
+        pred_pose_mu=torch.zeros((2,), dtype=torch.float32),
+        pred_pose_logvar=torch.zeros((2,), dtype=torch.float32),
         target_pose_rel=target_pose,
         rho_prev=rho_prev,
         rho_curr=rho_curr,
@@ -125,7 +132,7 @@ def test_pose_losses_return_finite_scalars() -> None:
         warp_teacher=warp_teacher,
         cfg=PoseLossConfig(),
     )
-    for key in ("total", "trans", "rot", "warp_hat", "photo"):
+    for key in ("total", "trans", "rot", "warp", "photo", "pose_nll"):
         assert key in losses
         assert torch.isfinite(losses[key])
 
@@ -139,6 +146,8 @@ def test_pose_losses_translation_scaling_amplifies_small_translation_error() -> 
     warp_teacher = torch.zeros((1, 8, 8), dtype=torch.float32)
     base = compute_pose_losses(
         pred_pose_rel=pred_pose,
+        pred_pose_mu=torch.zeros((1,), dtype=torch.float32),
+        pred_pose_logvar=torch.zeros((1,), dtype=torch.float32),
         target_pose_rel=target_pose,
         rho_prev=rho_prev,
         rho_curr=rho_curr,
@@ -148,6 +157,8 @@ def test_pose_losses_translation_scaling_amplifies_small_translation_error() -> 
     )
     scaled = compute_pose_losses(
         pred_pose_rel=pred_pose,
+        pred_pose_mu=torch.zeros((1,), dtype=torch.float32),
+        pred_pose_logvar=torch.zeros((1,), dtype=torch.float32),
         target_pose_rel=target_pose,
         rho_prev=rho_prev,
         rho_curr=rho_curr,
@@ -168,6 +179,8 @@ def test_pose_losses_photometric_identity_is_small() -> None:
     rgb = torch.rand((1, 3, 8, 8), dtype=torch.float32)
     losses = compute_pose_losses(
         pred_pose_rel=pred_pose,
+        pred_pose_mu=torch.zeros((1,), dtype=torch.float32),
+        pred_pose_logvar=torch.zeros((1,), dtype=torch.float32),
         target_pose_rel=target_pose,
         rho_prev=rho_prev,
         rho_curr=rho_curr,
@@ -180,7 +193,7 @@ def test_pose_losses_photometric_identity_is_small() -> None:
     assert float(losses["photo"]) < 1e-6
 
 
-def test_pose_checkpoint_supports_legacy_model_config_key(tmp_path) -> None:
+def test_pose_checkpoint_resolves_strict_config_contract(tmp_path) -> None:
     model = torch.nn.Linear(4, 2)
     optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3)
     ckpt_path = tmp_path / "pose.pt"
@@ -194,5 +207,6 @@ def test_pose_checkpoint_supports_legacy_model_config_key(tmp_path) -> None:
     )
     ckpt = load_pose_checkpoint(ckpt_path, require_optimizer=True)
     validate_pose_checkpoint_metadata(ckpt)
+    assert "model_config" not in ckpt
     cfg = resolve_pose_model_config(ckpt)
     assert cfg.d_model == 32

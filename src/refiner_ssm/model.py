@@ -43,6 +43,12 @@ class SSMInputs:
     conf_covis_sharp: torch.Tensor
     err_u: torch.Tensor
     f_flicker: torch.Tensor
+    z_u_risk: Optional[torch.Tensor] = None
+    support: Optional[torch.Tensor] = None
+    r_temporal: Optional[torch.Tensor] = None
+    r_temporal_max: Optional[torch.Tensor] = None
+    valid_prev: Optional[torch.Tensor] = None
+    valid_next: Optional[torch.Tensor] = None
     m_dyn: Optional[torch.Tensor] = None
     c_final: Optional[torch.Tensor] = None
     b_covis: Optional[torch.Tensor] = None
@@ -53,7 +59,7 @@ class SSMInputs:
     r_warp_feat_low: Optional[torch.Tensor] = None
     r_warp_raw: Optional[torch.Tensor] = None
     r_warp_raw_low: Optional[torch.Tensor] = None
-    q_pose: Optional[torch.Tensor] = None
+    w_pose: Optional[torch.Tensor] = None
     pose_rel: Optional[torch.Tensor] = None
     u_scale: Optional[torch.Tensor] = None
 
@@ -70,6 +76,12 @@ class SSMInputs:
             rho_pro=_slice_required(self.rho_pro),
             conf_depth=_slice_required(self.conf_depth),
             conf_covis_sharp=_slice_required(self.conf_covis_sharp),
+            z_u_risk=_slice_optional(self.z_u_risk),
+            support=_slice_optional(self.support),
+            r_temporal=_slice_optional(self.r_temporal),
+            r_temporal_max=_slice_optional(self.r_temporal_max),
+            valid_prev=_slice_optional(self.valid_prev),
+            valid_next=_slice_optional(self.valid_next),
             m_dyn=_slice_optional(self.m_dyn),
             c_final=_slice_optional(self.c_final),
             b_covis=_slice_optional(self.b_covis),
@@ -82,7 +94,7 @@ class SSMInputs:
             r_warp_feat_low=_slice_optional(self.r_warp_feat_low),
             r_warp_raw=_slice_optional(self.r_warp_raw),
             r_warp_raw_low=_slice_optional(self.r_warp_raw_low),
-            q_pose=_slice_optional(self.q_pose),
+            w_pose=_slice_optional(self.w_pose),
             pose_rel=_slice_optional(self.pose_rel),
             u_scale=self.u_scale,
         )
@@ -91,6 +103,8 @@ class SSMInputs:
 @dataclass
 class SSMRefinerOutput:
     rho_final: torch.Tensor
+    d_log_rho_low: torch.Tensor
+    d_log_rho_up: torch.Tensor
     delta_rho_low: torch.Tensor
     delta_rho_up: torch.Tensor
 
@@ -426,7 +440,6 @@ class ResidualHead(nn.Module):
         self,
         in_channels: int,
         clamp_scale: float,
-        flicker_bias: float,
         mask_channels: int = 0,
         mask_hidden_channels: int = 256,
         mask_guidance_channels: int = 0,
@@ -451,17 +464,13 @@ class ResidualHead(nn.Module):
                 nn.Conv2d(hidden, mask_channels, kernel_size=1),
             )
         self.clamp_scale = clamp_scale
-        self.flicker_bias = flicker_bias
 
     def forward(
         self,
         x: torch.Tensor,
-        flicker: Optional[torch.Tensor] = None,
         mask_guidance: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
         delta = self.delta_net(x)
-        if flicker is not None and self.flicker_bias != 0.0:
-            delta = delta * (1.0 + self.flicker_bias * flicker)
         if self.clamp_scale > 0:
             delta = torch.tanh(delta / self.clamp_scale) * self.clamp_scale
         mask = None
@@ -496,6 +505,44 @@ class PoseConditioning(nn.Module):
         return gamma, beta
 
 
+class LowResGuidanceEncoder(nn.Module):
+    """Encode full-res edge guidance into low-res mask features."""
+
+    def __init__(self, in_channels: int, out_channels: int, down_factor: int) -> None:
+        super().__init__()
+        if in_channels <= 0:
+            raise ValueError("Guidance encoder requires at least one input channel.")
+        if out_channels <= 0:
+            raise ValueError("Guidance encoder requires a positive output width.")
+        if down_factor < 1:
+            raise ValueError("down_factor must be >= 1.")
+
+        blocks: list[nn.Module] = []
+        curr = in_channels
+        remaining = int(down_factor)
+        hidden = min(max(out_channels // 2, 16), out_channels)
+        while remaining > 1:
+            stride = 2 if remaining % 2 == 0 else remaining
+            next_channels = out_channels if remaining <= 2 else hidden
+            blocks.extend(
+                [
+                    nn.Conv2d(curr, next_channels, kernel_size=3, stride=stride, padding=1),
+                    nn.GroupNorm(8 if next_channels % 8 == 0 else 1, next_channels),
+                    nn.SiLU(),
+                ]
+            )
+            curr = next_channels
+            remaining = int(math.ceil(remaining / float(stride)))
+        self.encoder = nn.Sequential(*blocks) if blocks else nn.Identity()
+        self.proj = nn.Conv2d(curr, out_channels, kernel_size=1)
+
+    def forward(self, x: torch.Tensor, target_size: Tuple[int, int]) -> torch.Tensor:
+        y = self.encoder(x)
+        if y.shape[-2:] != target_size:
+            y = F.interpolate(y, size=target_size, mode="bilinear", align_corners=False)
+        return self.proj(y)
+
+
 class SSMRefiner(nn.Module):
     def __init__(self, config: SSMRefinerConfig) -> None:
         super().__init__()
@@ -523,20 +570,28 @@ class SSMRefiner(nn.Module):
         )
         upsample_mode = config.guided_upsample_mode
         mask_channels = 0
-        mask_guidance_channels = 0
+        mask_guidance_in_channels = 0
+        mask_guidance_low_channels = 0
+        self.mask_guidance_encoder: Optional[LowResGuidanceEncoder] = None
         if upsample_mode == "convex":
             mask_channels = config.low_res_factor * config.low_res_factor * 9
             if bool(config.mask_use_highres_guidance):
-                mask_guidance_channels += 3
+                mask_guidance_in_channels += 3
             if bool(config.mask_include_b_covis_guidance):
-                mask_guidance_channels += 1
+                mask_guidance_in_channels += 1
+            if mask_guidance_in_channels > 0:
+                mask_guidance_low_channels = min(64, int(config.spatial_channels))
+                self.mask_guidance_encoder = LowResGuidanceEncoder(
+                    in_channels=mask_guidance_in_channels,
+                    out_channels=mask_guidance_low_channels,
+                    down_factor=int(config.low_res_factor),
+                )
         self.residual_head = ResidualHead(
             in_channels=config.spatial_channels,
             clamp_scale=config.clamp_scale,
-            flicker_bias=config.flicker_bias,
             mask_channels=mask_channels,
             mask_hidden_channels=config.mask_hidden_channels,
-            mask_guidance_channels=mask_guidance_channels if upsample_mode == "convex" else 0,
+            mask_guidance_channels=mask_guidance_low_channels if upsample_mode == "convex" else 0,
         )
         if upsample_mode == "convex":
             self.guided_upsampler = ConvexUpsampler(config.low_res_factor)
@@ -655,27 +710,30 @@ class SSMRefiner(nn.Module):
                 features * (1.0 + gamma.unsqueeze(-1).unsqueeze(-1))
                 + beta.unsqueeze(-1).unsqueeze(-1)
             )
-        flicker_low = pack["f_flicker_low"].reshape(bsz * time, 1, height_low, width_low)
-        mask_guidance = pack.get("mask_guidance_low")
+        mask_guidance = pack.get("mask_guidance_full")
         if mask_guidance is not None:
+            if self.mask_guidance_encoder is None:
+                raise RuntimeError("mask_guidance_full provided but guidance encoder is missing.")
             mask_guidance = mask_guidance.reshape(
                 bsz * time,
                 mask_guidance.shape[2],
-                height_low,
-                width_low,
+                height,
+                width,
             )
-        delta_low, up_mask = self.residual_head(
-            features, flicker=flicker_low, mask_guidance=mask_guidance
-        )
-        delta_low = delta_low.reshape(bsz, time, 1, height_low, width_low)
+            mask_guidance = self.mask_guidance_encoder(
+                mask_guidance,
+                target_size=(height_low, width_low),
+            )
+        d_log_rho_low, up_mask = self.residual_head(features, mask_guidance=mask_guidance)
+        d_log_rho_low = d_log_rho_low.reshape(bsz, time, 1, height_low, width_low)
 
         if isinstance(self.guided_upsampler, ConvexUpsampler):
             if up_mask is None:
                 raise ValueError("Convex upsampling requires a predicted mask.")
             up_mask = up_mask.reshape(bsz, time, -1, height_low, width_low)
-            delta_up = self.guided_upsampler(delta_low, up_mask)
-            if delta_up.shape[-2:] != (height, width):
-                delta_up = delta_up[..., :height, :width]
+            d_log_rho_up = self.guided_upsampler(d_log_rho_low, up_mask)
+            if d_log_rho_up.shape[-2:] != (height, width):
+                d_log_rho_up = d_log_rho_up[..., :height, :width]
         else:
             guide_full = pack["luma_full"]
             guide_low = pack["luma_low"]
@@ -686,9 +744,9 @@ class SSMRefiner(nn.Module):
             if b_covis_low is not None:
                 guide_low = torch.cat([guide_low, b_covis_low], dim=2)
             if isinstance(self.guided_upsampler, GuidedFilterUpsampler):
-                delta_up = self.guided_upsampler(delta_low, guide_full, guide_low)
+                d_log_rho_up = self.guided_upsampler(d_log_rho_low, guide_full, guide_low)
             else:
-                delta_up = self.guided_upsampler(delta_low, guide_full)
+                d_log_rho_up = self.guided_upsampler(d_log_rho_low, guide_full)
         rho_source = inputs.rho_pro
         if rho_source.dim() == 5:
             rho_source = rho_source[:, :, 0]
@@ -700,12 +758,17 @@ class SSMRefiner(nn.Module):
                     "c_final shape must match rho_pro after channel flattening; "
                     f"got {tuple(c_final.shape)} vs {tuple(rho_source.shape)}."
                 )
-        rho_final = rho_source + delta_up[:, :, 0]
+        d_log_rho_up_4d = d_log_rho_up[:, :, 0]
+        rho_final = rho_source * torch.exp(d_log_rho_up_4d)
+        delta_rho_up = (rho_final - rho_source).unsqueeze(2)
+        delta_rho_low = self._resize_tensor(delta_rho_up, (height_low, width_low))
 
         output = SSMRefinerOutput(
             rho_final=rho_final,
-            delta_rho_low=delta_low,
-            delta_rho_up=delta_up,
+            d_log_rho_low=d_log_rho_low,
+            d_log_rho_up=d_log_rho_up,
+            delta_rho_low=delta_rho_low,
+            delta_rho_up=delta_rho_up,
         )
         if return_state or ssm_state is not None:
             return output, state
@@ -716,12 +779,7 @@ class SSMRefiner(nn.Module):
         inputs: SSMInputs,
         state: Optional[Sequence[Any]] = None,
     ) -> Tuple[SSMRefinerOutput, Optional[Sequence[Any]]]:
-        out = self.forward(
-            inputs,
-            ssm_state=state,
-            return_state=True,
-            use_backward=bool(self.config.bidirectional_use_backward_in_streaming),
-        )
+        out = self.forward(inputs, ssm_state=state, return_state=True, use_backward=False)
         if not isinstance(out, tuple):
             raise RuntimeError("Expected tuple output in streaming mode.")
         return out
@@ -745,17 +803,13 @@ class SSMRefiner(nn.Module):
         )
         err_u = self._ensure_5d(inputs.err_u, name="err_u")
         f_flicker = self._ensure_5d(inputs.f_flicker, name="f_flicker")
-        q_pose = (
-            self._ensure_5d(inputs.q_pose, name="q_pose")
-            if inputs.q_pose is not None
-            else None
-        )
         pose_rel_t: Optional[torch.Tensor] = None
         require_prob_map("conf_depth", conf_depth[:, :, 0])
         require_prob_map("conf_covis_sharp", conf_covis_sharp[:, :, 0])
         if b_covis is not None:
             require_prob_map("b_covis", b_covis[:, :, 0])
         require_non_negative("err_u", err_u[:, :, 0])
+        require_non_negative("f_flicker", f_flicker[:, :, 0])
 
         bsz, time, _, height, width = rho_pro.shape
         height_low = max(1, math.ceil(height / self.config.low_res_factor))
@@ -780,70 +834,70 @@ class SSMRefiner(nn.Module):
         elif self.config.pose_conditioning_enabled:
             raise ValueError("pose_conditioning_enabled=True requires pose_rel in SSMInputs.")
 
+        if inputs.u_scale is None:
+            raise ValueError("u_scale is required to build standardized risk features.")
+        temporal_fallback = (
+            inputs.r_warp_raw if inputs.r_warp_raw is not None else inputs.r_warp_feat
+        )
+        temporal_max_fallback = (
+            inputs.r_warp_raw
+            if inputs.r_warp_raw is not None
+            else (inputs.r_warp_feat if inputs.r_warp_feat is not None else temporal_fallback)
+        )
+        z_u_risk_full = self._resolve_z_u_risk(inputs, err_u)
+        support_full = self._resolve_support(inputs, conf_depth, conf_covis_sharp)
+        r_temporal_full = self._resolve_temporal_channel(
+            primary=inputs.r_temporal,
+            fallback=temporal_fallback,
+            name="r_temporal",
+        )
+        r_temporal_max_full = self._resolve_temporal_channel(
+            primary=inputs.r_temporal_max,
+            fallback=temporal_max_fallback,
+            name="r_temporal_max",
+        )
+        valid_prev_full = self._resolve_validity_channel(
+            primary=inputs.valid_prev,
+            fallback=r_temporal_full,
+            name="valid_prev",
+        )
+        valid_next_full = self._resolve_validity_channel(
+            primary=inputs.valid_next,
+            fallback=r_temporal_max_full,
+            name="valid_next",
+        )
+        valid_temporal_full = torch.clamp(valid_prev_full + valid_next_full, 0.0, 1.0)
+        support_full = support_full * valid_temporal_full
+
         rho_low = self._resize_tensor(rho_pro, (height_low, width_low))
         rho_in_low = self._normalize_rho_input(rho_low)
-        conf_depth_low = self._pool_tensor(conf_depth, (height_low, width_low), mode="avg")
-        conf_covis_sharp_low = self._pool_tensor(
-            conf_covis_sharp, (height_low, width_low), mode="min"
+        z_u_risk_low = self._pool_tensor(z_u_risk_full, (height_low, width_low), mode="avg")
+        support_low = self._pool_tensor(support_full, (height_low, width_low), mode="avg")
+        valid_prev_low = self._pool_tensor(valid_prev_full, (height_low, width_low), mode="max")
+        valid_next_low = self._pool_tensor(valid_next_full, (height_low, width_low), mode="max")
+        valid_temporal_low = torch.clamp(valid_prev_low + valid_next_low, 0.0, 1.0)
+        support_low = support_low * valid_temporal_low
+        r_temporal_low = self._downsample_masked(
+            r_temporal_full,
+            valid_temporal_full,
+            (height_low, width_low),
         )
-        err_u_low = self._resize_tensor(err_u, (height_low, width_low))
-        f_flicker_low = self._resize_tensor(f_flicker, (height_low, width_low))
-        if q_pose is not None:
-            q_pose_low = self._resize_tensor(q_pose, (height_low, width_low))
-        else:
-            q_pose_low = torch.ones_like(f_flicker_low)
-        q_pose_low = torch.clamp(q_pose_low, 0.0, 1.0)
-
-        if self.config.err_u_clip > 0:
-            err_u_low = torch.clamp(err_u_low, max=self.config.err_u_clip)
-        if inputs.u_scale is None:
-            raise ValueError("u_scale is required for err_u normalization.")
-        scale = inputs.u_scale.to(device=err_u_low.device, dtype=err_u_low.dtype)
-        if scale.dim() == 0:
-            scale = scale.view(1, 1, 1, 1, 1)
-        elif scale.dim() == 1:
-            scale = scale.view(-1, 1, 1, 1, 1)
-        elif scale.dim() == 2 and scale.shape[1] == 1:
-            scale = scale.view(-1, 1, 1, 1, 1)
-        require_positive_scale("u_scale", scale)
-        err_u_low = torch.clamp(err_u_low / (scale + 1e-8), 0.0, 1.0)
-        f_flicker_low = self._normalize_clip(f_flicker_low, self.config.flicker_clip)
-
-        if inputs.r_warp_feat_low is not None:
-            r_warp_low = self._ensure_5d(inputs.r_warp_feat_low, name="r_warp_feat_low")
-            if (r_warp_low.shape[-2], r_warp_low.shape[-1]) != (height_low, width_low):
-                r_warp_low = self._resize_tensor(r_warp_low, (height_low, width_low))
-        elif inputs.r_warp_feat is None:
-            raise ValueError(
-                "SSM input contract requires r_warp features; expected "
-                "r_warp_feat_low or r_warp_feat."
-            )
-        else:
-            r_warp_low = self._resize_tensor(
-                self._ensure_5d(inputs.r_warp_feat, name="r_warp_feat"), (height_low, width_low)
-            )
+        r_temporal_max_low = self._downsample_masked(
+            r_temporal_max_full,
+            valid_temporal_full,
+            (height_low, width_low),
+        )
+        f_flicker_low = self._normalize_clip(
+            self._resize_tensor(f_flicker, (height_low, width_low)),
+            self.config.f_flicker_clip,
+        )
         if inputs.m_dyn is not None:
             m_dyn_low = self._ensure_5d(inputs.m_dyn, name="m_dyn")
             require_prob_map("m_dyn", m_dyn_low[:, :, 0])
             if (m_dyn_low.shape[-2], m_dyn_low.shape[-1]) != (height_low, width_low):
                 m_dyn_low = self._resize_tensor(m_dyn_low, (height_low, width_low))
         else:
-            if inputs.r_warp_raw_low is not None:
-                r_warp_dyn_low = self._ensure_5d(inputs.r_warp_raw_low, name="r_warp_raw_low")
-                if (r_warp_dyn_low.shape[-2], r_warp_dyn_low.shape[-1]) != (height_low, width_low):
-                    r_warp_dyn_low = self._resize_tensor(r_warp_dyn_low, (height_low, width_low))
-            elif inputs.r_warp_raw is not None:
-                r_warp_dyn_low = self._resize_tensor(
-                    self._ensure_5d(inputs.r_warp_raw, name="r_warp_raw"),
-                    (height_low, width_low),
-                )
-            else:
-                r_warp_dyn_low = r_warp_low
-            m_dyn_low = self._derive_m_dyn_low(
-                r_warp_dyn_low,
-                conf_depth_low,
-                conf_covis_sharp_low,
-            )
+            m_dyn_low = self._derive_m_dyn_low(r_temporal_max_low, support_low)
 
         luma_full = self._build_luma_full(inputs, height, width)
         luma_low = self._resize_tensor(luma_full, (height_low, width_low))
@@ -853,33 +907,42 @@ class SSMRefiner(nn.Module):
             b_covis_full = b_covis
             # Preserve thin 1-2px boundaries when mapping to low-res mask guidance.
             b_covis_low = self._pool_tensor(b_covis_full, (height_low, width_low), mode="max")
+        hf_guidance_full: Optional[torch.Tensor] = None
         hf_guidance_low: Optional[torch.Tensor] = None
         if self.config.guided_upsample_mode == "convex" and bool(
             self.config.mask_use_highres_guidance
         ):
-            hf_full = self._sobel_features(luma_full)
-            hf_guidance_low = self._pool_tensor(hf_full, (height_low, width_low), mode="max")
-
-        mask_guidance_parts = []
+            hf_guidance_full = self._sobel_features(luma_full)
+            hf_guidance_low = self._pool_tensor(
+                hf_guidance_full,
+                (height_low, width_low),
+                mode="max",
+            )
+        mask_guidance_parts_full = []
         if self.config.guided_upsample_mode == "convex":
             if bool(self.config.mask_use_highres_guidance):
-                if hf_guidance_low is None:
-                    hf_guidance_low = torch.zeros(
-                        (bsz, time, 3, height_low, width_low),
-                        dtype=luma_low.dtype,
-                        device=luma_low.device,
+                if hf_guidance_full is None:
+                    raise RuntimeError(
+                        "High-res guidance is enabled but Sobel features are missing."
                     )
-                mask_guidance_parts.append(hf_guidance_low)
+                mask_guidance_parts_full.append(hf_guidance_full)
             if bool(self.config.mask_include_b_covis_guidance):
-                if b_covis_low is None:
-                    b_covis_low = torch.zeros(
-                        (bsz, time, 1, height_low, width_low),
+                if b_covis_full is None:
+                    b_covis_full = torch.zeros(
+                        (bsz, time, 1, height, width),
                         dtype=luma_low.dtype,
                         device=luma_low.device,
                     )
-                mask_guidance_parts.append(b_covis_low)
+                mask_guidance_parts_full.append(b_covis_full)
+        mask_guidance_full = (
+            torch.cat(mask_guidance_parts_full, dim=2)
+            if mask_guidance_parts_full
+            else None
+        )
         mask_guidance_low = (
-            torch.cat(mask_guidance_parts, dim=2) if mask_guidance_parts else None
+            self._pool_tensor(mask_guidance_full, (height_low, width_low), mode="max")
+            if mask_guidance_full is not None
+            else None
         )
 
         if inputs.luma_grad is None:
@@ -888,51 +951,19 @@ class SSMRefiner(nn.Module):
             g_y_full = self._ensure_5d(inputs.luma_grad, name="luma_grad")
             g_y_low = self._resize_tensor(g_y_full, (height_low, width_low))
 
-        legacy_features = [
+        features_cat = [
             rho_in_low,
-            conf_depth_low,
-            conf_covis_sharp_low,
-            err_u_low,
-            r_warp_low,
-            luma_low,
-            g_y_low,
-            f_flicker_low,
-        ]
-        full_features = [
-            rho_in_low,
-            conf_depth_low,
-            conf_covis_sharp_low,
-            err_u_low,
-            r_warp_low,
+            z_u_risk_low,
+            support_low,
+            r_temporal_low,
+            r_temporal_max_low,
+            valid_prev_low,
+            valid_next_low,
             m_dyn_low,
             luma_low,
             g_y_low,
             f_flicker_low,
         ]
-        upgraded_features = [
-            rho_in_low,
-            conf_depth_low,
-            conf_covis_sharp_low,
-            err_u_low,
-            r_warp_low,
-            q_pose_low,
-            m_dyn_low,
-            luma_low,
-            g_y_low,
-            f_flicker_low,
-        ]
-        if int(self.config.in_channels) == 8:
-            features_cat = legacy_features
-        elif int(self.config.in_channels) == 9:
-            features_cat = full_features
-        elif int(self.config.in_channels) == 10:
-            features_cat = upgraded_features
-        else:
-            raise ValueError(
-                "Unsupported in_channels for SSM input pack; "
-                f"expected 8 (legacy), 9 (legacy+mdyn), or 10 (upgraded), "
-                f"got {self.config.in_channels}."
-            )
         x_low = torch.cat(features_cat, dim=2)
         if x_low.shape[2] != int(self.config.in_channels):
             raise RuntimeError(
@@ -944,39 +975,30 @@ class SSMRefiner(nn.Module):
         pack = {
             "luma_full": luma_full,
             "luma_low": luma_low,
-            "f_flicker_low": f_flicker_low,
-            "q_pose_low": q_pose_low,
-            "m_dyn_low": m_dyn_low,
             "b_covis_full": b_covis_full,
             "b_covis_low": b_covis_low,
             "hf_guidance_low": hf_guidance_low,
+            "mask_guidance_full": mask_guidance_full,
             "mask_guidance_low": mask_guidance_low,
             "pose_rel": pose_rel_t,
         }
         return x_low, pack
 
     def _normalize_rho_input(self, rho_low: torch.Tensor) -> torch.Tensor:
-        mode = str(getattr(self.config, "rho_input_mode", "log_zscore")).strip().lower()
-        if mode == "tanh":
-            scale = max(float(self.config.rho_input_scale), 1e-6)
-            return torch.tanh(rho_low / scale)
-        if mode == "log_zscore":
-            eps = max(float(self.config.rho_log_eps), 1e-8)
-            rho_log = torch.log(torch.clamp(rho_low, min=0.0) + eps)
-            mean = float(self.config.rho_log_mean)
-            std = max(float(self.config.rho_log_std), 1e-6)
-            return (rho_log - mean) / std
-        raise ValueError(f"Unsupported rho_input_mode={self.config.rho_input_mode!r}.")
+        eps = max(float(self.config.rho_log_eps), 1e-8)
+        rho_log = torch.log(torch.clamp(rho_low, min=0.0) + eps)
+        mean = float(self.config.rho_log_mean)
+        std = max(float(self.config.rho_log_std), 1e-6)
+        return (rho_log - mean) / std
 
     def _derive_m_dyn_low(
         self,
-        r_warp_low: torch.Tensor,
-        conf_depth_low: torch.Tensor,
-        conf_covis_sharp_low: torch.Tensor,
+        r_temporal_max_low: torch.Tensor,
+        support_low: torch.Tensor,
     ) -> torch.Tensor:
-        # m_dyn = sigmoid(k * (r_norm - tau)) * c_depth * c_covis_sharp
+        # m_dyn = sigmoid(k * (r_norm - tau)) * support
         # where r_norm is robustly normalized by a per-frame high quantile.
-        r = torch.clamp(r_warp_low, min=0.0)
+        r = torch.clamp(r_temporal_max_low, min=0.0)
         q = float(self.config.m_dyn_quantile)
         q = min(max(q, 0.5), 0.999)
         bsz, time, _, _, _ = r.shape
@@ -986,8 +1008,109 @@ class SSMRefiner(nn.Module):
         k_dyn = float(self.config.m_dyn_k)
         tau_dyn = float(self.config.m_dyn_tau)
         m_dyn = torch.sigmoid(k_dyn * (r_norm - tau_dyn))
-        m_dyn = m_dyn * conf_depth_low[:, :, 0] * conf_covis_sharp_low[:, :, 0]
+        m_dyn = m_dyn * support_low[:, :, 0]
         return torch.clamp(m_dyn, 0.0, 1.0).unsqueeze(2)
+
+    def _resolve_z_u_risk(self, inputs: SSMInputs, err_u: torch.Tensor) -> torch.Tensor:
+        if inputs.z_u_risk is not None:
+            z = self._ensure_5d(inputs.z_u_risk, name="z_u_risk")
+            return torch.clamp(
+                z,
+                min=-float(self.config.z_u_risk_clip),
+                max=float(self.config.z_u_risk_clip),
+            )
+        scale = self._expand_u_scale(inputs.u_scale, err_u)
+        err_norm = torch.clamp(err_u / (scale + 1e-8), min=0.0)
+        z = torch.log(err_norm + 1e-6)
+        z = torch.clamp(
+            z,
+            min=-float(self.config.z_u_risk_clip),
+            max=float(self.config.z_u_risk_clip),
+        )
+        return z
+
+    def _resolve_support(
+        self,
+        inputs: SSMInputs,
+        conf_depth: torch.Tensor,
+        conf_covis_sharp: torch.Tensor,
+    ) -> torch.Tensor:
+        if inputs.support is not None:
+            support = self._ensure_5d(inputs.support, name="support")
+            require_prob_map("support", support[:, :, 0])
+            return support
+        support = torch.clamp(conf_depth, 0.0, 1.0) * torch.clamp(conf_covis_sharp, 0.0, 1.0)
+        if inputs.w_pose is not None:
+            w_pose = self._ensure_5d(inputs.w_pose, name="w_pose")
+            require_prob_map("w_pose", w_pose[:, :, 0])
+            support = support * w_pose
+        return torch.clamp(support, 0.0, 1.0)
+
+    def _resolve_temporal_channel(
+        self,
+        *,
+        primary: Optional[torch.Tensor],
+        fallback: Optional[torch.Tensor],
+        name: str,
+    ) -> torch.Tensor:
+        if primary is not None:
+            channel = self._ensure_5d(primary, name=name)
+            require_non_negative(name, channel[:, :, 0])
+            return channel
+        if fallback is not None:
+            channel = self._ensure_5d(fallback, name=f"{name}_fallback")
+            require_non_negative(f"{name}_fallback", channel[:, :, 0])
+            return channel
+        raise ValueError(
+            "SSM input contract requires r_warp features; "
+            f"missing {name} and no temporal fallback channel was provided."
+        )
+
+    def _resolve_validity_channel(
+        self,
+        *,
+        primary: Optional[torch.Tensor],
+        fallback: Optional[torch.Tensor],
+        name: str,
+    ) -> torch.Tensor:
+        if primary is not None:
+            valid = self._ensure_5d(primary, name=name)
+            require_prob_map(name, valid[:, :, 0])
+            return (valid > 0.5).to(dtype=valid.dtype)
+        if fallback is None:
+            raise ValueError(f"{name} is required by the 11-channel refiner input contract.")
+        source = self._ensure_5d(fallback, name=f"{name}_fallback")
+        return (source > 0).to(dtype=source.dtype)
+
+    def _expand_u_scale(
+        self,
+        u_scale: Optional[torch.Tensor],
+        reference: torch.Tensor,
+    ) -> torch.Tensor:
+        if u_scale is None:
+            raise ValueError("u_scale is required for risk normalization.")
+        scale = u_scale.to(device=reference.device, dtype=reference.dtype)
+        if scale.dim() == 0:
+            scale = scale.view(1, 1, 1, 1, 1)
+        elif scale.dim() == 1:
+            scale = scale.view(-1, 1, 1, 1, 1)
+        elif scale.dim() == 2 and scale.shape[1] == 1:
+            scale = scale.view(-1, 1, 1, 1, 1)
+        require_positive_scale("u_scale", scale)
+        return scale
+
+    def _downsample_masked(
+        self,
+        x: torch.Tensor,
+        valid: torch.Tensor,
+        size: Tuple[int, int],
+    ) -> torch.Tensor:
+        weighted = self._pool_tensor(x * valid, size, mode="avg")
+        denom = self._pool_tensor(valid, size, mode="avg")
+        eps = max(float(self.config.masked_pool_eps), 1e-8)
+        out = weighted / (denom + eps)
+        valid_low = self._pool_tensor(valid, size, mode="max")
+        return torch.where(valid_low > 0.5, out, torch.zeros_like(out))
 
     def _build_luma_full(self, inputs: SSMInputs, height: int, width: int) -> torch.Tensor:
         if inputs.luma is not None:
