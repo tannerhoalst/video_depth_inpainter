@@ -11,6 +11,7 @@ This script writes into the same <seq>/ tree:
   depthpro/                    # DepthPro predictions + invdepth/ + m_gt/
   geometry/maps/               # dense prev-frame correspondence
   geometry/masks/              # covisibility masks (from vflag)
+  confidence/mc/               # motion-compensated depth residuals + validity
   confidence/labels + meta/    # upgraded confidence labels
 
 It calls the per-step implementations in-process so behavior stays consistent.
@@ -27,6 +28,8 @@ import numpy as np
 import precompute_dataset_confidence_labels as label_precompute
 import precompute_dataset_depthpro as depthpro_precompute
 import precompute_dataset_geometry as geometry_precompute
+import precompute_dataset_mc_features as mc_precompute
+import torch
 from tqdm import tqdm
 
 
@@ -63,7 +66,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--eps-m", type=float, default=1e-3)
     p.add_argument("--eps-d", type=float, default=1e-6)
     p.add_argument("--e-u-cap", type=float, default=35.0)
-    p.add_argument("--covis-band-px", type=float, default=-1.0)
+    p.add_argument("--covis-band-px", type=float, default=8.0)
     p.add_argument("--covis-smooth-eps", type=float, default=0.02)
     p.add_argument("--covis-depth-edge-quantile", type=float, default=0.9)
     p.add_argument("--u-scale", type=float, help="Optional fixed u_scale value.")
@@ -89,7 +92,7 @@ class SequenceConfig:
     eps_m: float = 1e-3
     eps_d: float = 1e-6
     e_u_cap: float = 35.0
-    covis_band_px: float = -1.0
+    covis_band_px: float = 8.0
     covis_smooth_eps: float = 0.02
     covis_depth_edge_quantile: float = 0.9
     u_scale: Optional[float] = None
@@ -243,6 +246,21 @@ def precompute_sequence(
             min_depth=cfg.min_depth,
             progress=progress,
             progress_desc=f"{seq_dir.name}: geometry",
+        )
+
+        mc_device = (
+            torch.device(f"cuda:{cfg.gpu_id}")
+            if torch.cuda.is_available()
+            else torch.device("cpu")
+        )
+        mc_precompute.precompute_mc_features_for_sequence(
+            seq_dir=seq_dir,
+            prefix=cfg.prefix,
+            invalid_fill=1.0,
+            device=mc_device,
+            dtype=torch.float32,
+            occlusion_tol=cfg.occlusion_tol,
+            min_depth=cfg.min_depth,
         )
 
         if not mcovis_dir.exists():

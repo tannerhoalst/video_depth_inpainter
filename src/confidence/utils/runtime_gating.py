@@ -31,14 +31,6 @@ def compute_c_covis_sharp_bidirectional(
     return c_prev, c_next, torch.maximum(c_prev, c_next)
 
 
-def compute_c_final(
-    c_depth_like: torch.Tensor,
-    c_covis_sharp: torch.Tensor,
-) -> torch.Tensor:
-    """Legacy refiner gate helper; in upgraded confidence, c_depth_like is typically p_safe."""
-    return torch.clamp(c_depth_like, 0.0, 1.0) * torch.clamp(c_covis_sharp, 0.0, 1.0)
-
-
 def masked_min(
     a: torch.Tensor,
     b: torch.Tensor,
@@ -47,12 +39,17 @@ def masked_min(
     *,
     fill: float = 0.0,
 ) -> torch.Tensor:
-    inf = torch.full_like(a, float("inf"))
-    a_eff = torch.where(valid_a > 0.5, a, inf)
-    b_eff = torch.where(valid_b > 0.5, b, inf)
-    out = torch.minimum(a_eff, b_eff)
-    valid = (valid_a > 0.5) | (valid_b > 0.5)
-    return torch.where(valid, out, torch.full_like(out, float(fill)))
+    valid_a_b = valid_a > 0.5
+    valid_b_b = valid_b > 0.5
+    both = valid_a_b & valid_b_b
+    only_a = valid_a_b & (~valid_b_b)
+    only_b = valid_b_b & (~valid_a_b)
+
+    out = torch.full_like(a, float(fill))
+    out = torch.where(both, torch.minimum(a, b), out)
+    out = torch.where(only_a, a, out)
+    out = torch.where(only_b, b, out)
+    return out
 
 
 def masked_max(
@@ -63,12 +60,17 @@ def masked_max(
     *,
     fill: float = 0.0,
 ) -> torch.Tensor:
-    ninf = torch.full_like(a, float("-inf"))
-    a_eff = torch.where(valid_a > 0.5, a, ninf)
-    b_eff = torch.where(valid_b > 0.5, b, ninf)
-    out = torch.maximum(a_eff, b_eff)
-    valid = (valid_a > 0.5) | (valid_b > 0.5)
-    return torch.where(valid, out, torch.full_like(out, float(fill)))
+    valid_a_b = valid_a > 0.5
+    valid_b_b = valid_b > 0.5
+    both = valid_a_b & valid_b_b
+    only_a = valid_a_b & (~valid_b_b)
+    only_b = valid_b_b & (~valid_a_b)
+
+    out = torch.full_like(a, float(fill))
+    out = torch.where(both, torch.maximum(a, b), out)
+    out = torch.where(only_a, a, out)
+    out = torch.where(only_b, b, out)
+    return out
 
 
 def compute_temporal_disagreement(
@@ -91,16 +93,48 @@ def _normal_cdf(x: torch.Tensor) -> torch.Tensor:
     return 0.5 * (1.0 + torch.erf(x / math.sqrt(2.0)))
 
 
+def _student_t_cdf_nu3(x: torch.Tensor) -> torch.Tensor:
+    """Exact Student-t CDF for nu=3."""
+    sqrt3 = math.sqrt(3.0)
+    x_sq = x * x
+    return 0.5 + (
+        torch.atan(x / sqrt3) + (x * sqrt3) / (x_sq + 3.0)
+    ) / math.pi
+
+
+def _student_t_cdf(x: torch.Tensor, *, nu: float) -> torch.Tensor:
+    nu_val = float(nu)
+    if not math.isfinite(nu_val) or nu_val <= 0.0:
+        raise ValueError(f"nu must be finite and > 0, got {nu}.")
+    if abs(nu_val - 3.0) < 1e-6:
+        return _student_t_cdf_nu3(x)
+    if abs(nu_val - 1.0) < 1e-6:
+        # Cauchy CDF.
+        return 0.5 + torch.atan(x) / math.pi
+    if nu_val >= 1e6:
+        return _normal_cdf(x)
+    if not hasattr(torch.special, "betainc"):
+        raise RuntimeError(
+            "torch.special.betainc is required for generic Student-t CDF evaluation."
+        )
+
+    # F_t(x; nu) = 1 - 0.5 * I_{nu/(nu+x^2)}(nu/2, 1/2) for x >= 0, mirrored for x < 0.
+    nu_t = torch.tensor(nu_val, dtype=x.dtype, device=x.device)
+    t = nu_t / (nu_t + x.square())
+    ibeta = torch.special.betainc(0.5 * nu_t, torch.tensor(0.5, dtype=x.dtype, device=x.device), t)
+    return torch.where(x >= 0, 1.0 - 0.5 * ibeta, 0.5 * ibeta)
+
+
 def compute_p_safe(
     mu_u: torch.Tensor,
     sigma_u: torch.Tensor,
     *,
     delta_u_tol: float,
     eps_u: float,
+    nu: float = 3.0,
 ) -> torch.Tensor:
     z = (math.log(float(delta_u_tol) + float(eps_u)) - mu_u) / torch.clamp(sigma_u, min=1e-6)
-    # Default fast approximation; calibration absorbs residual mismatch.
-    return torch.clamp(_normal_cdf(z), 0.0, 1.0)
+    return torch.clamp(_student_t_cdf(z, nu=nu), 0.0, 1.0)
 
 
 def compute_support(
@@ -132,7 +166,6 @@ __all__ = [
     "clamp_logvar_to_sigma",
     "compute_c_covis_sharp",
     "compute_c_covis_sharp_bidirectional",
-    "compute_c_final",
     "compute_p_safe",
     "compute_risk_median",
     "compute_risk_quantile",

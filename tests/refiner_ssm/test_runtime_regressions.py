@@ -98,19 +98,19 @@ def test_runtime_rejects_c_final_time_mismatch() -> None:
     assert model.training is True
 
 
-def test_runtime_rejects_confidence_time_mismatch_when_building_c_final() -> None:
+def test_runtime_allows_confidence_time_mismatch_when_c_final_is_unused() -> None:
     model = _DummyStreamingModel()
     inputs = _make_inputs(time=3, conf_time=2)
     cfg = SSMRuntimeConfig()
 
-    with pytest.raises(ValueError, match="conf_(depth|covis_sharp) time dimension mismatch"):
-        _ = refine_sequence_streaming(model, inputs, cfg)
+    out, _ = refine_sequence_streaming(model, inputs, cfg)
+    assert out.shape == (1, 3, 4, 4)
 
-    assert model.forward_calls == 0
+    assert model.forward_calls > 0
     assert model.training is True
 
 
-def test_runtime_rejects_multichannel_confidence_maps() -> None:
+def test_runtime_ignores_multichannel_confidence_maps_when_c_final_is_unused() -> None:
     model = _DummyStreamingModel()
     rho = torch.rand(1, 3, 4, 4)
     conf_depth = torch.rand(1, 3, 2, 4, 4)
@@ -127,10 +127,10 @@ def test_runtime_rejects_multichannel_confidence_maps() -> None:
     )
     cfg = SSMRuntimeConfig()
 
-    with pytest.raises(ValueError, match="conf_depth must have exactly one channel"):
-        _ = refine_sequence_streaming(model, inputs, cfg)
+    out, _ = refine_sequence_streaming(model, inputs, cfg)
+    assert out.shape == (1, 3, 4, 4)
 
-    assert model.forward_calls == 0
+    assert model.forward_calls > 0
     assert model.training is True
 
 

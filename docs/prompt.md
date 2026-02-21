@@ -7,7 +7,7 @@ docs/pose_ssm.md
 those docs describe the new architecture / technical pipeline we need, to achieve the
 product we are trying to build.
 
-please start with docs/pose_ssm.md , please ensure that the codebase is properly in alignment , with the new upgraded document. 
+please start with docs/confidence.md , please ensure that the codebase is properly in alignment , with the new upgraded document. 
 
 please analyze the codebase, and then if you see any outdated code please update it 
 

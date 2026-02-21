@@ -1,4 +1,4 @@
-"""Label diagnostics for ConfidenceNet (no checkpoint required)."""
+"""Label diagnostics for upgraded ConfidenceNet supervision."""
 
 from __future__ import annotations
 
@@ -6,7 +6,7 @@ import argparse
 import csv
 import json
 from pathlib import Path
-from typing import Dict, List
+from typing import Dict, List, Optional
 
 import numpy as np
 from confidence.manifest_schema import load_manifest_sequences
@@ -18,10 +18,13 @@ def _load_manifest_sequences(path: Path) -> List[dict]:
 
 
 def _infer_prefix(labels_dir: Path) -> str:
-    for cand in labels_dir.glob("*_c_depth_*.npy"):
-        name = cand.name
-        return name.split("_c_depth_")[0]
-    raise FileNotFoundError(f"No c_depth labels found in {labels_dir}")
+    candidates = sorted(labels_dir.glob("*_e_u_*.npy"))
+    if candidates:
+        return candidates[0].name.split("_e_u_")[0]
+    candidates = sorted(labels_dir.glob("*_c_covis_prev_*.npy"))
+    if candidates:
+        return candidates[0].name.split("_c_covis_prev_")[0]
+    raise FileNotFoundError(f"Unable to infer prefix in {labels_dir}")
 
 
 def _hist_quantile(edges: np.ndarray, counts: np.ndarray, q: float) -> float:
@@ -43,21 +46,32 @@ def _hist_quantile(edges: np.ndarray, counts: np.ndarray, q: float) -> float:
     return float(left + frac * (right - left))
 
 
-def _plot_histogram(edges: np.ndarray, counts: np.ndarray, out_path: Path, title: str) -> None:
+def _plot_histogram(
+    edges: np.ndarray,
+    counts: np.ndarray,
+    out_path: Path,
+    title: str,
+    *,
+    xlabel: str,
+) -> None:
     import matplotlib
 
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
 
-    centers = 0.5 * (edges[:-1] + edges[1:])
+    widths = edges[1:] - edges[:-1]
+    centers = edges[:-1] + 0.5 * widths
     fig = plt.figure(figsize=(4.5, 3.2))
-    plt.bar(centers, counts, width=(edges[1] - edges[0]), color="#37474f")
-    plt.title(title)
-    plt.xlabel(title)
-    plt.ylabel("count")
+    ax = fig.add_subplot(1, 1, 1)
+    total = counts.sum()
+    values = counts / total if total > 0 else counts
+    ax.bar(centers, values, width=widths, color="#37474f")
+    ax.set_title(title)
+    ax.set_xlabel(xlabel)
+    ax.set_ylabel("fraction")
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    plt.tight_layout()
-    plt.savefig(out_path, dpi=160)
+    fig.tight_layout()
+    fig.savefig(out_path, dpi=160)
     plt.close(fig)
 
 
@@ -104,8 +118,7 @@ class ScalarReservoir:
             idx_sorted = idx_sel[order]
             unique, counts = np.unique(j_sorted, return_counts=True)
             last_positions = np.cumsum(counts) - 1
-            last_idx = idx_sorted[last_positions]
-            src = start + last_idx
+            src = start + idx_sorted[last_positions]
             self.values[unique] = values[src]
         self.seen += remaining
 
@@ -133,10 +146,7 @@ def _sequence_entries(args: argparse.Namespace) -> List[dict]:
     return [
         {
             "name": seq_dir.name,
-            "rgb_dir": str(seq_dir / "image"),
-            "depthpro_dir": str(seq_dir / "depthpro"),
             "labels_dir": str(seq_dir / "confidence" / "labels"),
-            "mgt_dir": str(seq_dir / "depthpro" / "m_gt"),
             "prefix": args.prefix or "mono",
         }
     ]
@@ -147,7 +157,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--manifest", type=Path, help="Manifest JSON for sequences.")
     p.add_argument("--seq-dir", type=Path, help="Single prepared sequence dir.")
     p.add_argument("--prefix", type=str, default=None, help="Optional label prefix override.")
-    p.add_argument("--bins", type=int, default=200, help="Histogram bins for c_depth labels.")
+    p.add_argument("--bins", type=int, default=200, help="Histogram bins for covisibility labels.")
     p.add_argument(
         "--eu-percentiles",
         type=str,
@@ -164,10 +174,14 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--per-seq-csv", type=Path, help="Optional per-sequence CSV output.")
     p.add_argument("--plot-dir", type=Path, help="Write histogram plots here.")
     p.add_argument("--seed", type=int, default=0, help="Random seed for reservoir sampling.")
-    p.add_argument(
-        "--max-frames", type=int, default=0, help="Optional limit on frames per sequence."
-    )
+    p.add_argument("--max-frames", type=int, default=0, help="Optional frame limit per sequence.")
     return p.parse_args()
+
+
+def _load_optional(path: Path) -> Optional[np.ndarray]:
+    if not path.exists():
+        return None
+    return np.load(path).astype(np.float32)
 
 
 def main() -> None:
@@ -177,110 +191,104 @@ def main() -> None:
     percentiles = _parse_percentiles(args.eu_percentiles)
 
     bins = max(0, int(args.bins))
-    hist_edges = np.linspace(0.0, 1.0, bins + 1) if bins > 0 else None
-    hist_counts = np.zeros(bins, dtype=np.int64) if bins > 0 else None
+    covis_edges = np.linspace(0.0, 1.0, bins + 1) if bins > 0 else None
+    covis_counts = np.zeros(bins, dtype=np.int64) if bins > 0 else None
+
     eu_reservoir = ScalarReservoir(int(args.eu_samples), rng) if args.eu_samples > 0 else None
 
     per_seq_rows = []
     per_seq_stats: Dict[str, dict] = {}
 
-    seq_iter = tqdm(
-        entries,
-        desc="Sequences",
-        unit="seq",
-        position=0,
-        leave=True,
-        dynamic_ncols=True,
-    )
-    for entry in seq_iter:
-        name = entry.get("name") or Path(entry["rgb_dir"]).parent.name
-        labels_dir = Path(
-            entry.get("labels_dir") or (Path(entry["rgb_dir"]).parent / "confidence" / "labels")
-        )
+    for entry in tqdm(entries, desc="Sequences", unit="seq", dynamic_ncols=True):
+        name = str(entry.get("name") or "seq")
+        labels_dir = Path(entry.get("labels_dir") or "")
         if not labels_dir.exists():
             raise SystemExit(f"Missing labels_dir: {labels_dir}")
         prefix = args.prefix or entry.get("prefix") or _infer_prefix(labels_dir)
-        mgt_dir = Path(entry["mgt_dir"]) if entry.get("mgt_dir") else None
-        if mgt_dir and not mgt_dir.exists():
-            mgt_dir = None
 
-        files = sorted(labels_dir.glob(f"{prefix}_c_depth_*.npy"))
+        files = sorted(labels_dir.glob(f"{prefix}_e_u_*.npy"))
         if not files:
-            raise SystemExit(f"No label files for prefix {prefix} in {labels_dir}")
+            raise SystemExit(f"No E_u labels for prefix {prefix} in {labels_dir}")
         if args.max_frames > 0:
             files = files[: args.max_frames]
 
-        seq_hist = np.zeros(bins, dtype=np.int64) if bins > 0 else None
-        seq_reservoir = ScalarReservoir(int(args.eu_samples), rng) if args.eu_samples > 0 else None
+        seq_covis_counts = np.zeros(bins, dtype=np.int64) if bins > 0 else None
+        seq_eu_reservoir = (
+            ScalarReservoir(int(args.eu_samples), rng) if args.eu_samples > 0 else None
+        )
         total_pixels = 0
-        for path in tqdm(
-            files,
-            desc=name,
-            unit="frame",
-            position=1,
-            leave=False,
-            dynamic_ncols=True,
-        ):
-            idx = path.name.split("_")[-1].split(".")[0]
-            c_depth = np.load(path).astype(np.float32)
-            e_u_path = labels_dir / f"{prefix}_e_u_{idx}.npy"
-            if not e_u_path.exists():
-                raise SystemExit(f"Missing E_u label: {e_u_path}")
-            e_u = np.load(e_u_path).astype(np.float32)
-            if mgt_dir:
-                mgt_path = mgt_dir / f"{prefix}_m_gt_{idx}.npy"
-                m_gt = (
-                    np.load(mgt_path).astype(np.float32)
-                    if mgt_path.exists()
-                    else np.ones_like(c_depth, dtype=np.float32)
-                )
-            else:
-                m_gt = np.ones_like(c_depth, dtype=np.float32)
-            mask = m_gt > 0.5
-            if not np.any(mask):
-                continue
-            total_pixels += int(mask.sum())
-            if hist_counts is not None and hist_edges is not None:
-                hist_counts += np.histogram(c_depth[mask], bins=hist_edges)[0]
-            if seq_hist is not None and hist_edges is not None:
-                seq_hist += np.histogram(c_depth[mask], bins=hist_edges)[0]
-            if eu_reservoir is not None:
-                eu_reservoir.update(e_u[mask])
-            if seq_reservoir is not None:
-                seq_reservoir.update(e_u[mask])
 
-        seq_stats = {}
-        if seq_hist is not None and hist_edges is not None and seq_hist.sum() > 0:
-            seq_stats["c_depth"] = {
-                "p50": _hist_quantile(hist_edges, seq_hist, 0.5),
-                "p95": _hist_quantile(hist_edges, seq_hist, 0.95),
-                "bins": int(seq_hist.size),
+        for e_u_path in tqdm(files, desc=name, unit="frame", leave=False, dynamic_ncols=True):
+            idx = e_u_path.name.split("_")[-1].split(".")[0]
+            e_u = np.load(e_u_path).astype(np.float32)
+
+            m_eu_path = labels_dir / f"{prefix}_m_eu_{idx}.npy"
+            if m_eu_path.exists():
+                m_eu = np.load(m_eu_path).astype(np.float32) > 0.5
+            else:
+                m_eu = np.isfinite(e_u) & (e_u > 0.0)
+            if not np.any(m_eu):
+                continue
+
+            covis_prev = _load_optional(labels_dir / f"{prefix}_c_covis_prev_{idx}.npy")
+            covis_next = _load_optional(labels_dir / f"{prefix}_c_covis_next_{idx}.npy")
+            if covis_prev is None or covis_next is None:
+                raise SystemExit(
+                    f"Missing covis labels for frame {idx}: "
+                    f"{labels_dir / f'{prefix}_c_covis_prev_{idx}.npy'} / "
+                    f"{labels_dir / f'{prefix}_c_covis_next_{idx}.npy'}"
+                )
+            covis_bi = np.maximum(covis_prev, covis_next)
+
+            total_pixels += int(m_eu.sum())
+            if covis_counts is not None and covis_edges is not None:
+                covis_counts += np.histogram(covis_bi[m_eu], bins=covis_edges)[0]
+            if seq_covis_counts is not None and covis_edges is not None:
+                seq_covis_counts += np.histogram(covis_bi[m_eu], bins=covis_edges)[0]
+            if eu_reservoir is not None:
+                eu_reservoir.update(e_u[m_eu])
+            if seq_eu_reservoir is not None:
+                seq_eu_reservoir.update(e_u[m_eu])
+
+        seq_stats: Dict[str, object] = {"pixels": total_pixels}
+        if seq_covis_counts is not None and covis_edges is not None and seq_covis_counts.sum() > 0:
+            seq_stats["covis_bi"] = {
+                "p50": _hist_quantile(covis_edges, seq_covis_counts, 0.5),
+                "p95": _hist_quantile(covis_edges, seq_covis_counts, 0.95),
+                "bins": int(seq_covis_counts.size),
             }
-        if percentiles and seq_reservoir is not None and seq_reservoir.size > 0:
-            vals = seq_reservoir.values[: seq_reservoir.size]
+        if percentiles and seq_eu_reservoir is not None and seq_eu_reservoir.size > 0:
+            vals = seq_eu_reservoir.values[: seq_eu_reservoir.size]
             seq_stats["e_u"] = {
                 "percentiles": {
                     f"p{int(p)}": float(np.quantile(vals, p / 100.0)) for p in percentiles
                 },
-                "samples": int(seq_reservoir.size),
+                "samples": int(seq_eu_reservoir.size),
             }
-        seq_stats["pixels"] = total_pixels
+
         per_seq_stats[name] = seq_stats
+        covis_stats = seq_stats.get("covis_bi")
+        if isinstance(covis_stats, dict):
+            covis_p50 = covis_stats.get("p50")
+            covis_p95 = covis_stats.get("p95")
+        else:
+            covis_p50 = None
+            covis_p95 = None
         per_seq_rows.append(
             {
                 "sequence": name,
                 "pixels": total_pixels,
-                "c_depth_p50": seq_stats.get("c_depth", {}).get("p50"),
-                "c_depth_p95": seq_stats.get("c_depth", {}).get("p95"),
+                "covis_bi_p50": covis_p50,
+                "covis_bi_p95": covis_p95,
             }
         )
 
-    summary: Dict[str, object] = {}
-    if hist_counts is not None and hist_edges is not None and hist_counts.sum() > 0:
-        summary["c_depth"] = {
-            "p50": _hist_quantile(hist_edges, hist_counts, 0.5),
-            "p95": _hist_quantile(hist_edges, hist_counts, 0.95),
-            "bins": int(hist_counts.size),
+    summary: Dict[str, object] = {"per_sequence": per_seq_stats}
+    if covis_counts is not None and covis_edges is not None and covis_counts.sum() > 0:
+        summary["covis_bi"] = {
+            "p50": _hist_quantile(covis_edges, covis_counts, 0.5),
+            "p95": _hist_quantile(covis_edges, covis_counts, 0.95),
+            "bins": int(covis_counts.size),
         }
     if percentiles and eu_reservoir is not None and eu_reservoir.size > 0:
         vals = eu_reservoir.values[: eu_reservoir.size]
@@ -289,35 +297,44 @@ def main() -> None:
             "samples": int(eu_reservoir.size),
         }
 
-    out = {"summary": summary, "per_sequence": per_seq_stats}
-
-    if args.out:
-        args.out.parent.mkdir(parents=True, exist_ok=True)
-        args.out.write_text(json.dumps(out, indent=2))
-    else:
-        print(json.dumps(out, indent=2))
-
-    if args.per_seq_csv:
+    if args.per_seq_csv is not None:
         args.per_seq_csv.parent.mkdir(parents=True, exist_ok=True)
         with args.per_seq_csv.open("w", newline="") as fh:
             writer = csv.DictWriter(
-                fh, fieldnames=["sequence", "pixels", "c_depth_p50", "c_depth_p95"]
+                fh,
+                fieldnames=["sequence", "pixels", "covis_bi_p50", "covis_bi_p95"],
             )
             writer.writeheader()
             writer.writerows(per_seq_rows)
 
-    if args.plot_dir:
+    if args.plot_dir is not None:
         args.plot_dir.mkdir(parents=True, exist_ok=True)
-        if hist_counts is not None and hist_edges is not None and hist_counts.sum() > 0:
+        if covis_counts is not None and covis_edges is not None and covis_counts.sum() > 0:
             _plot_histogram(
-                hist_edges, hist_counts, args.plot_dir / "hist_label_c_depth.png", "c_depth label"
+                covis_edges,
+                covis_counts,
+                args.plot_dir / "hist_label_covis_bi.png",
+                "label covis_bi",
+                xlabel="covis_bi",
             )
-        if eu_reservoir is not None and eu_reservoir.size > 0 and args.eu_bins > 0:
-            vals = eu_reservoir.values[: eu_reservoir.size]
-            bins = int(args.eu_bins)
-            edges = np.linspace(float(vals.min()), float(vals.max()), bins + 1)
-            counts = np.histogram(vals, bins=edges)[0]
-            _plot_histogram(edges, counts, args.plot_dir / "hist_label_e_u.png", "e_u label")
+        if args.eu_bins > 0 and eu_reservoir is not None and eu_reservoir.size > 0:
+            eu_vals = eu_reservoir.values[: eu_reservoir.size]
+            eu_edges = np.linspace(0.0, float(np.nanmax(eu_vals)), int(args.eu_bins) + 1)
+            eu_counts = np.histogram(eu_vals, bins=eu_edges)[0]
+            _plot_histogram(
+                eu_edges,
+                eu_counts,
+                args.plot_dir / "hist_label_e_u.png",
+                "label E_u",
+                xlabel="E_u",
+            )
+
+    text = json.dumps(summary, indent=2)
+    if args.out is not None:
+        args.out.parent.mkdir(parents=True, exist_ok=True)
+        args.out.write_text(text + "\n")
+    else:
+        print(text)
 
 
 if __name__ == "__main__":

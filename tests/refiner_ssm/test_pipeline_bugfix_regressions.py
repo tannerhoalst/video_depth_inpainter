@@ -111,13 +111,11 @@ def test_train_curriculum_applies_hard_phases() -> None:
         lambda_temp=7.0,
         lambda_flicker=7.0,
         lambda_anchor=7.0,
-        lambda_res_gate=7.0,
         lambda_drift=7.0,
         lambda_smooth=7.0,
         lambda_dyn_spatial=7.0,
         lambda_edge_align=7.0,
         lambda_edge_static=7.0,
-        lambda_static=7.0,
     )
 
     phase1_cfg, phase1_name = _TRAIN_SCRIPT._loss_cfg_for_epoch(  # noqa: SLF001
@@ -128,8 +126,10 @@ def test_train_curriculum_applies_hard_phases() -> None:
         temporal_epochs=99,
     )
     assert phase1_name == "phase1_identity"
-    assert phase1_cfg.lambda_gt == pytest.approx(1.0)
+    assert phase1_cfg.lambda_identity == pytest.approx(1.0)
+    assert phase1_cfg.lambda_gt == pytest.approx(0.0)
     assert phase1_cfg.lambda_anchor == pytest.approx(1.0)
+    assert phase1_cfg.lambda_mv == pytest.approx(0.0)
     assert phase1_cfg.lambda_flicker == pytest.approx(0.0)
     assert phase1_cfg.lambda_temp == pytest.approx(0.0)
 
@@ -141,12 +141,24 @@ def test_train_curriculum_applies_hard_phases() -> None:
         temporal_epochs=0,
     )
     assert phase2_name == "phase2_temporal_stability"
-    assert phase2_cfg.lambda_gt == pytest.approx(0.5)
+    assert phase2_cfg.lambda_identity == pytest.approx(0.0)
+    assert phase2_cfg.lambda_gt == pytest.approx(0.0)
     assert phase2_cfg.lambda_anchor == pytest.approx(1.0)
+    assert phase2_cfg.lambda_mv == pytest.approx(0.0)
     assert phase2_cfg.lambda_flicker == pytest.approx(1.0)
     assert phase2_cfg.lambda_temp == pytest.approx(1.0)
     assert phase2_cfg.lambda_smooth == pytest.approx(0.0)
     assert phase2_cfg.lambda_drift == pytest.approx(0.0)
+
+    phase2b_cfg, _ = _TRAIN_SCRIPT._loss_cfg_for_epoch(  # noqa: SLF001
+        base,
+        epoch=9,
+        curriculum_enable=True,
+        warmup_epochs=0,
+        temporal_epochs=0,
+    )
+    assert phase2b_cfg.lambda_gt == pytest.approx(0.5)
+    assert phase2b_cfg.lambda_mv == pytest.approx(0.5)
 
     phase3_cfg, phase3_name = _TRAIN_SCRIPT._loss_cfg_for_epoch(  # noqa: SLF001
         base,
@@ -156,8 +168,10 @@ def test_train_curriculum_applies_hard_phases() -> None:
         temporal_epochs=0,
     )
     assert phase3_name == "phase3_full_refinement"
+    assert phase3_cfg.lambda_identity == pytest.approx(0.0)
     assert phase3_cfg.lambda_gt == pytest.approx(0.2)
     assert phase3_cfg.lambda_anchor == pytest.approx(1.0)
+    assert phase3_cfg.lambda_mv == pytest.approx(1.0)
     assert phase3_cfg.lambda_flicker == pytest.approx(1.0)
     assert phase3_cfg.lambda_temp == pytest.approx(1.0)
     assert phase3_cfg.lambda_smooth == pytest.approx(0.1)
@@ -210,9 +224,7 @@ def test_train_streaming_cfg_disables_runtime_f_flicker_recompute() -> None:
     assert cfg.allow_r_warp_hat_fallback is False
 
 
-def test_confidence_precompute_manifest_infers_confidence_dir_from_rgb_parent(
-    tmp_path: Path,
-) -> None:
+def test_confidence_precompute_manifest_requires_explicit_dirs(tmp_path: Path) -> None:
     manifest = tmp_path / "confidence_manifest.json"
     manifest.write_text(
         json.dumps(
@@ -223,21 +235,26 @@ def test_confidence_precompute_manifest_infers_confidence_dir_from_rgb_parent(
                         "name": "seq0",
                         "rgb_dir": "/tmp/seq0/image",
                         "depthpro_dir": "/tmp/seq0/depthpro",
-                        "intrinsics": [320.0, 320.0, 320.0, 320.0],
                         "prefix": "mono",
                     }
                 ],
             }
         )
     )
-    specs = _CONF_PRECOMP_SCRIPT._parse_manifest(manifest)  # noqa: SLF001
-    assert len(specs) == 1
-    assert specs[0].confidence_dir == Path("/tmp/seq0/confidence")
+    with pytest.raises(ValueError, match="missing required field 'confidence_dir'"):
+        _ = _CONF_PRECOMP_SCRIPT._parse_manifest(manifest)  # noqa: SLF001
 
 
 def test_confidence_precompute_manifest_uses_explicit_confidence_dir(tmp_path: Path) -> None:
     manifest = tmp_path / "confidence_manifest.json"
     expected_conf_dir = tmp_path / "seq0" / "confidence"
+    expected_mc_dir = tmp_path / "seq0" / "confidence" / "mc"
+    expected_mprev_dir = tmp_path / "seq0" / "geometry" / "maps_prev"
+    expected_mnext_dir = tmp_path / "seq0" / "geometry" / "maps_next"
+    meta_dir = expected_conf_dir / "meta"
+    meta_dir.mkdir(parents=True, exist_ok=True)
+    np.save(meta_dir / "mono_m_scale.npy", np.array([1.0], dtype=np.float32))
+    np.save(meta_dir / "mono_u_scale.npy", np.array([2.0], dtype=np.float32))
     manifest.write_text(
         json.dumps(
             {
@@ -248,7 +265,9 @@ def test_confidence_precompute_manifest_uses_explicit_confidence_dir(tmp_path: P
                         "rgb_dir": "/tmp/seq0/image",
                         "depthpro_dir": "/tmp/seq0/depthpro",
                         "confidence_dir": str(expected_conf_dir),
-                        "intrinsics": [320.0, 320.0, 320.0, 320.0],
+                        "mc_dir": str(expected_mc_dir),
+                        "mprev_dir": str(expected_mprev_dir),
+                        "mnext_dir": str(expected_mnext_dir),
                         "prefix": "mono",
                     }
                 ],
@@ -258,6 +277,11 @@ def test_confidence_precompute_manifest_uses_explicit_confidence_dir(tmp_path: P
     specs = _CONF_PRECOMP_SCRIPT._parse_manifest(manifest)  # noqa: SLF001
     assert len(specs) == 1
     assert specs[0].confidence_dir == expected_conf_dir
+    assert specs[0].mc_dir == expected_mc_dir
+    assert specs[0].mprev_dir == expected_mprev_dir
+    assert specs[0].mnext_dir == expected_mnext_dir
+    assert specs[0].m_scale == pytest.approx(1.0)
+    assert specs[0].u_scale == pytest.approx(2.0)
 
 
 def test_precompute_inputs_load_conf_rejects_invalid_probability_map(tmp_path: Path) -> None:
@@ -415,7 +439,7 @@ def test_build_inputs_uses_conf_covis_sharp_for_gating() -> None:
     torch.testing.assert_close(inputs.conf_covis_sharp, ones, rtol=0.0, atol=0.0)
 
 
-def test_build_inputs_requires_conf_covis_sharp() -> None:
+def test_build_inputs_allows_missing_conf_covis_sharp() -> None:
     rho = torch.ones((1, 2, 2, 2), dtype=torch.float32)
     zeros = torch.zeros_like(rho)
     batch = {
@@ -424,8 +448,20 @@ def test_build_inputs_requires_conf_covis_sharp() -> None:
         "err_u": zeros,
         "f_flicker": zeros,
     }
-    with pytest.raises(KeyError, match="conf_covis_sharp"):
-        _ = build_inputs_from_batch(batch)
+    inputs = build_inputs_from_batch(batch)
+    assert inputs.conf_covis_sharp is None
+
+
+def _canonical_pack_channels(*, zeros: torch.Tensor, ones: torch.Tensor) -> dict[str, torch.Tensor]:
+    return {
+        "z_u_risk": zeros,
+        "support": ones,
+        "r_temporal": zeros,
+        "r_temporal_max": zeros,
+        "valid_prev": ones,
+        "valid_next": ones,
+        "m_dyn": zeros,
+    }
 
 
 def test_model_pack_inputs_requires_r_warp_features() -> None:
@@ -441,6 +477,9 @@ def test_model_pack_inputs_requires_r_warp_features() -> None:
         )
     )
     zeros = torch.zeros((1, 2, 4, 4), dtype=torch.float32)
+    ones = torch.ones_like(zeros)
+    canonical = _canonical_pack_channels(zeros=zeros, ones=ones)
+    canonical.pop("r_temporal")
     inputs = SSMInputs(
         rho_pro=zeros,
         conf_depth=zeros,
@@ -449,12 +488,13 @@ def test_model_pack_inputs_requires_r_warp_features() -> None:
         f_flicker=zeros,
         rgb=torch.zeros((1, 2, 3, 4, 4), dtype=torch.float32),
         u_scale=torch.tensor(1.0, dtype=torch.float32),
+        **canonical,
     )
-    with pytest.raises(ValueError, match="requires r_warp features"):
+    with pytest.raises(ValueError, match="r_temporal is required"):
         _ = model._pack_inputs(inputs)  # noqa: SLF001
 
 
-def test_model_pack_inputs_rejects_out_of_range_confidence() -> None:
+def test_model_pack_inputs_ignores_unused_confidence_maps() -> None:
     model = SSMRefiner(
         SSMRefinerConfig(
             spatial_channels=8,
@@ -467,6 +507,7 @@ def test_model_pack_inputs_rejects_out_of_range_confidence() -> None:
         )
     )
     zeros = torch.zeros((1, 2, 4, 4), dtype=torch.float32)
+    ones = torch.ones_like(zeros)
     inputs = SSMInputs(
         rho_pro=zeros,
         conf_depth=torch.full_like(zeros, 1.1),
@@ -474,14 +515,14 @@ def test_model_pack_inputs_rejects_out_of_range_confidence() -> None:
         err_u=zeros,
         f_flicker=zeros,
         rgb=torch.zeros((1, 2, 3, 4, 4), dtype=torch.float32),
-        r_warp_feat=torch.zeros((1, 2, 4, 4), dtype=torch.float32),
         u_scale=torch.tensor(1.0, dtype=torch.float32),
+        **_canonical_pack_channels(zeros=zeros, ones=ones),
     )
-    with pytest.raises(ValueError, match="conf_depth must be in \\[0,1\\]"):
-        _ = model._pack_inputs(inputs)  # noqa: SLF001
+    x_low, _ = model._pack_inputs(inputs)  # noqa: SLF001
+    assert x_low.shape[2] == model.config.in_channels
 
 
-def test_model_pack_inputs_requires_positive_u_scale() -> None:
+def test_model_pack_inputs_does_not_require_u_scale() -> None:
     model = SSMRefiner(
         SSMRefinerConfig(
             spatial_channels=8,
@@ -494,6 +535,7 @@ def test_model_pack_inputs_requires_positive_u_scale() -> None:
         )
     )
     zeros = torch.zeros((1, 2, 4, 4), dtype=torch.float32)
+    ones = torch.ones_like(zeros)
     inputs = SSMInputs(
         rho_pro=zeros,
         conf_depth=zeros,
@@ -501,11 +543,11 @@ def test_model_pack_inputs_requires_positive_u_scale() -> None:
         err_u=zeros,
         f_flicker=zeros,
         rgb=torch.zeros((1, 2, 3, 4, 4), dtype=torch.float32),
-        r_warp_feat=torch.zeros((1, 2, 4, 4), dtype=torch.float32),
         u_scale=torch.tensor(0.0, dtype=torch.float32),
+        **_canonical_pack_channels(zeros=zeros, ones=ones),
     )
-    with pytest.raises(ValueError, match="u_scale must be > 0"):
-        _ = model._pack_inputs(inputs)  # noqa: SLF001
+    x_low, _ = model._pack_inputs(inputs)  # noqa: SLF001
+    assert x_low.shape[2] == model.config.in_channels
 
 
 def test_model_pack_inputs_normalizes_rho_with_log_zscore() -> None:
@@ -537,8 +579,8 @@ def test_model_pack_inputs_normalizes_rho_with_log_zscore() -> None:
         err_u=zeros,
         f_flicker=zeros,
         rgb=torch.zeros((1, 2, 3, 2, 2), dtype=torch.float32),
-        r_warp_feat=zeros,
         u_scale=torch.tensor(1.0, dtype=torch.float32),
+        **_canonical_pack_channels(zeros=zeros, ones=ones),
     )
     x_low, _ = model._pack_inputs(inputs)  # noqa: SLF001
     expected = torch.log(rho + 1e-6)
@@ -582,8 +624,8 @@ def test_model_pack_inputs_uses_max_pool_for_boundary_mask_guidance() -> None:
         err_u=zeros,
         f_flicker=zeros,
         rgb=torch.zeros((1, 1, 3, 4, 4), dtype=torch.float32),
-        r_warp_feat=zeros,
         u_scale=torch.tensor(1.0, dtype=torch.float32),
+        **_canonical_pack_channels(zeros=zeros, ones=ones),
     )
     _, pack = model._pack_inputs(inputs)  # noqa: SLF001
     b_covis_low = pack["b_covis_low"]
@@ -647,8 +689,8 @@ def test_model_pack_inputs_concats_highfreq_and_boundary_mask_guidance() -> None
         err_u=zeros,
         f_flicker=zeros,
         luma=luma,
-        r_warp_feat=zeros,
         u_scale=torch.tensor(1.0, dtype=torch.float32),
+        **_canonical_pack_channels(zeros=zeros, ones=ones),
     )
     _, pack = model._pack_inputs(inputs)  # noqa: SLF001
     mask_guidance = pack["mask_guidance_low"]
@@ -705,8 +747,8 @@ def test_model_forward_ignores_c_final_for_soft_anchoring() -> None:
         err_u=zeros,
         f_flicker=zeros,
         rgb=torch.zeros((1, 2, 3, 2, 2), dtype=torch.float32, device=device),
-        r_warp_feat=zeros,
         u_scale=torch.tensor(1.0, dtype=torch.float32, device=device),
+        **_canonical_pack_channels(zeros=zeros, ones=ones),
     )
     with torch.no_grad():
         out_zero = model(SSMInputs(**common_kwargs, c_final=zeros)).rho_final
@@ -1033,16 +1075,14 @@ def test_train_boundary_temporal_losses_cover_window_edges() -> None:
         lambda_temp=1.0,
         lambda_flicker=0.0,
         lambda_anchor=0.0,
-        lambda_res_gate=0.0,
         lambda_drift=0.0,
         lambda_smooth=0.0,
         lambda_edge_align=0.0,
         lambda_edge_static=0.0,
-        lambda_static=0.0,
     )
     bsz, time, height, width = 1, 1, 2, 2
-    rho_final = torch.ones(bsz, time, height, width)
-    rho_gt = torch.zeros_like(rho_final)
+    rho_final = torch.full((bsz, time, height, width), 2.0)
+    rho_gt = torch.ones_like(rho_final)
     depth_gt = torch.ones_like(rho_final)
     poses = torch.eye(4).view(1, 1, 4, 4).repeat(bsz, time, 1, 1)
     K = torch.eye(3).view(1, 3, 3)
@@ -1052,27 +1092,32 @@ def test_train_boundary_temporal_losses_cover_window_edges() -> None:
         "gt": rho_final.new_tensor(0.0),
         "temp": rho_final.new_tensor(0.0),
         "flicker_mc": rho_final.new_tensor(0.0),
-        "anchor": rho_final.new_tensor(0.0),
+        "anchor_total": rho_final.new_tensor(0.0),
         "res_gate": rho_final.new_tensor(0.0),
         "drift": rho_final.new_tensor(0.0),
         "smooth": rho_final.new_tensor(0.0),
         "edge_align": rho_final.new_tensor(0.0),
         "edge_static": rho_final.new_tensor(0.0),
-        "static": rho_final.new_tensor(0.0),
         "total": rho_final.new_tensor(0.0),
     }
     prev_ctx = {
-        "rho_final_last": torch.zeros(bsz, height, width),
-        "rho_gt_last": torch.zeros(bsz, height, width),
+        "rho_final_last": torch.ones(bsz, height, width),
+        "rho_gt_last": torch.ones(bsz, height, width),
         "depth_gt_last": torch.ones(bsz, height, width),
         "pose_last": torch.eye(4).view(1, 4, 4).repeat(bsz, 1, 1),
     }
+    u = torch.arange(width, dtype=torch.float32).view(1, 1, width).expand(1, height, width)
+    v = torch.arange(height, dtype=torch.float32).view(1, height, 1).expand(1, height, width)
+    valid = torch.ones((1, height, width), dtype=torch.float32)
+    m_map = torch.stack([u, v, valid], dim=1).unsqueeze(1)
     batch = {
         "depth_gt": depth_gt,
         "poses": poses,
         "K": K,
         "m_covis_prev": m_covis_prev,
         "m_gt": m_gt,
+        "M_prev": m_map,
+        "M_next": m_map,
     }
 
     out = _TRAIN_SCRIPT._apply_boundary_temporal_losses(  # noqa: SLF001
@@ -1083,7 +1128,7 @@ def test_train_boundary_temporal_losses_cover_window_edges() -> None:
         loss_cfg=cfg,
         prev_ctx=prev_ctx,
     )
-    assert float(out["temp"].item()) > 0.5
+    assert float(out["temp"].item()) >= 0.5
     assert float(out["total"].item()) == pytest.approx(float(out["temp"].item()))
 
 
@@ -1169,6 +1214,7 @@ def test_eval_streaming_resets_state_on_scene_cut_threshold(tmp_path: Path) -> N
     (tmp_path / "depthpro" / "m_gt").mkdir(parents=True, exist_ok=True)
     (tmp_path / "confidence" / "labels").mkdir(parents=True, exist_ok=True)
     (tmp_path / "confidence" / "meta").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "refiner_ssm").mkdir(parents=True, exist_ok=True)
     (tmp_path / "depth").mkdir(parents=True, exist_ok=True)
     (tmp_path / "geometry" / "masks").mkdir(parents=True, exist_ok=True)
     (tmp_path / "geometry" / "maps").mkdir(parents=True, exist_ok=True)
@@ -1190,11 +1236,59 @@ def test_eval_streaming_resets_state_on_scene_cut_threshold(tmp_path: Path) -> N
             np.ones((4, 4), dtype=np.float32),
         )
         np.save(
+            tmp_path / "confidence" / "labels" / f"mono_c_covis_sharp_bi_{idx:06d}.npy",
+            np.ones((4, 4), dtype=np.float32),
+        )
+        np.save(
             tmp_path / "confidence" / "labels" / f"mono_b_covis_{idx:06d}.npy",
             np.zeros((4, 4), dtype=np.float32),
         )
         np.save(
             tmp_path / "confidence" / "labels" / f"mono_e_u_{idx:06d}.npy",
+            np.zeros((4, 4), dtype=np.float32),
+        )
+        np.save(
+            tmp_path / "confidence" / "labels" / f"mono_z_u_risk_{idx:06d}.npy",
+            np.zeros((4, 4), dtype=np.float32),
+        )
+        np.save(
+            tmp_path / "confidence" / "labels" / f"mono_support_{idx:06d}.npy",
+            np.ones((4, 4), dtype=np.float32),
+        )
+        np.save(
+            tmp_path / "confidence" / "labels" / f"mono_r_temporal_{idx:06d}.npy",
+            np.zeros((4, 4), dtype=np.float32),
+        )
+        np.save(
+            tmp_path / "confidence" / "labels" / f"mono_r_temporal_max_{idx:06d}.npy",
+            np.zeros((4, 4), dtype=np.float32),
+        )
+        np.save(
+            tmp_path / "confidence" / "labels" / f"mono_warp_valid_prev_{idx:06d}.npy",
+            np.ones((4, 4), dtype=np.float32),
+        )
+        np.save(
+            tmp_path / "confidence" / "labels" / f"mono_warp_valid_next_{idx:06d}.npy",
+            np.ones((4, 4), dtype=np.float32),
+        )
+        np.save(
+            tmp_path / "refiner_ssm" / f"mono_f_flicker_{idx:06d}.npy",
+            np.zeros((4, 4), dtype=np.float32),
+        )
+        np.save(
+            tmp_path / "refiner_ssm" / f"mono_r_warp_raw_{idx:06d}.npy",
+            np.zeros((4, 4), dtype=np.float32),
+        )
+        np.save(
+            tmp_path / "refiner_ssm" / f"mono_r_warp_{idx:06d}.npy",
+            np.zeros((4, 4), dtype=np.float32),
+        )
+        np.save(
+            tmp_path / "refiner_ssm" / f"mono_m_dyn_{idx:06d}.npy",
+            np.zeros((4, 4), dtype=np.float32),
+        )
+        np.save(
+            tmp_path / "refiner_ssm" / f"mono_rho_pro_median_{idx:06d}.npy",
             np.zeros((4, 4), dtype=np.float32),
         )
         np.save(
@@ -1215,6 +1309,12 @@ def test_eval_streaming_resets_state_on_scene_cut_threshold(tmp_path: Path) -> N
             tmp_path / "geometry" / "maps" / f"mono_M_prev_{idx:06d}.npy",
             m_prev,
         )
+        m_next = np.zeros((4, 4, 3), dtype=np.float32)
+        m_next[..., 2] = 1.0
+        np.save(
+            tmp_path / "geometry" / "maps" / f"mono_M_next_{idx:06d}.npy",
+            m_next,
+        )
     np.save(
         tmp_path / "confidence" / "meta" / "mono_u_scale.npy",
         np.array([1.0], dtype=np.float32),
@@ -1231,6 +1331,7 @@ def test_eval_streaming_resets_state_on_scene_cut_threshold(tmp_path: Path) -> N
         rgb_dir=tmp_path / "image",
         depthpro_dir=tmp_path / "depthpro",
         confidence_dir=tmp_path / "confidence",
+        ssm_dir=tmp_path / "refiner_ssm",
         depth_gt_dir=tmp_path / "depth",
         geometry_dir=tmp_path / "geometry",
         K_path=tmp_path / "K.npy",
@@ -1273,7 +1374,7 @@ def test_eval_streaming_resets_state_on_scene_cut_threshold(tmp_path: Path) -> N
             return SimpleNamespace(rho_final=torch.stack(outs, dim=1)), [state_val]
 
     args = SimpleNamespace(
-        use_precomputed_ssm=False,
+        use_precomputed_ssm=True,
         confidence_subdir="labels",
         confidence_prefix="mono",
         covis_sharp_beta=0.5,

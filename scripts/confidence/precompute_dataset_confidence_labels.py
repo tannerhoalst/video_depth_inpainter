@@ -1,4 +1,4 @@
-"""Precompute upgraded confidence labels and MC artifacts."""
+"""Precompute upgraded confidence labels and metadata."""
 
 from __future__ import annotations
 
@@ -146,20 +146,6 @@ def _load_depth_pair(
     return load_depth(dp_path), load_depth(gt_path)
 
 
-def _load_invdepth(depth_pro_dir: Path, prefix: str, idx: int, eps: float) -> np.ndarray:
-    inv_path = depth_pro_dir / "invdepth" / f"{prefix}_invdepth_{idx:06d}.npy"
-    if inv_path.exists():
-        inv = np.load(inv_path).astype(np.float32)
-        if inv.ndim != 2:
-            raise ValueError(f"DepthPro invdepth must be HxW, got {inv.shape} at {inv_path}.")
-        return inv
-    depth = load_depth(depth_pro_dir / f"{prefix}_depth_{idx:06d}.npy")
-    inv = np.zeros_like(depth, dtype=np.float32)
-    valid = np.isfinite(depth) & (depth > 0.0)
-    inv[valid] = 1.0 / (depth[valid] + eps)
-    return inv
-
-
 def _compute_rel(curr_twc: np.ndarray, nbr_twc: np.ndarray) -> np.ndarray:
     return np.linalg.inv(nbr_twc) @ curr_twc
 
@@ -219,58 +205,6 @@ def _compute_directional_eu_raw(
     u_pro, v_pro, in_pro = _project_depth_under_transform(depth_pro, K, T_curr_to_nbr, eps=eps)
     e_raw = np.sqrt((u_pro - u_gt) ** 2 + (v_pro - v_gt) ** 2).astype(np.float32)
     return e_raw, in_gt, in_pro
-
-
-def _sample_map_bilinear(
-    image: np.ndarray,
-    u: np.ndarray,
-    v: np.ndarray,
-    valid: np.ndarray,
-) -> tuple[np.ndarray, np.ndarray]:
-    H, W = image.shape
-    out = np.zeros_like(image, dtype=np.float32)
-    out_valid = np.zeros_like(valid, dtype=bool)
-    if not np.any(valid):
-        return out, out_valid
-    u_valid = u[valid]
-    v_valid = v[valid]
-    u0 = np.floor(u_valid).astype(np.int32)
-    v0 = np.floor(v_valid).astype(np.int32)
-    u1 = np.clip(u0 + 1, 0, W - 1)
-    v1 = np.clip(v0 + 1, 0, H - 1)
-    inside = (u0 >= 0) & (v0 >= 0) & (u0 < W) & (v0 < H)
-    if not np.any(inside):
-        return out, out_valid
-    indices = np.flatnonzero(valid)[inside]
-    u0 = u0[inside]
-    v0 = v0[inside]
-    u1 = u1[inside]
-    v1 = v1[inside]
-    u_valid = u_valid[inside]
-    v_valid = v_valid[inside]
-    du = u_valid - u0.astype(np.float32)
-    dv = v_valid - v0.astype(np.float32)
-    w00 = (1.0 - du) * (1.0 - dv)
-    w01 = (1.0 - du) * dv
-    w10 = du * (1.0 - dv)
-    w11 = du * dv
-    s00 = image[v0, u0]
-    s01 = image[v1, u0]
-    s10 = image[v0, u1]
-    s11 = image[v1, u1]
-    finite = np.isfinite(s00) & np.isfinite(s01) & np.isfinite(s10) & np.isfinite(s11)
-    if not np.any(finite):
-        return out, out_valid
-    indices = indices[finite]
-    out_vals = (
-        w00[finite] * s00[finite]
-        + w01[finite] * s01[finite]
-        + w10[finite] * s10[finite]
-        + w11[finite] * s11[finite]
-    )
-    out.reshape(-1)[indices] = out_vals.astype(np.float32)
-    out_valid.reshape(-1)[indices] = True
-    return out, out_valid
 
 
 def _depth_edge_mask(
@@ -347,6 +281,27 @@ def _p95(values: List[np.ndarray], default: float) -> float:
     return float(np.quantile(cat, 0.95))
 
 
+def _masked_min_two(
+    a: np.ndarray,
+    b: np.ndarray,
+    valid_a: np.ndarray,
+    valid_b: np.ndarray,
+    *,
+    fill: float = 0.0,
+) -> np.ndarray:
+    """Finite masked min over two directional maps with explicit validity."""
+    if a.shape != b.shape or a.shape != valid_a.shape or a.shape != valid_b.shape:
+        raise ValueError("masked min input shapes must match.")
+    out = np.full_like(a, fill_value=np.float32(fill), dtype=np.float32)
+    both = valid_a & valid_b
+    only_a = valid_a & (~valid_b)
+    only_b = valid_b & (~valid_a)
+    out[both] = np.minimum(a[both], b[both]).astype(np.float32)
+    out[only_a] = a[only_a].astype(np.float32)
+    out[only_b] = b[only_b].astype(np.float32)
+    return out
+
+
 def _safe_log_error(x: np.ndarray, eps: float) -> np.ndarray:
     return np.log(np.maximum(x, 0.0) + eps).astype(np.float32)
 
@@ -377,10 +332,8 @@ def precompute_labels_for_sequence(
     poses = load_poses_file(seq_dir / "poses.npy")
 
     labels_dir = seq_dir / "confidence" / "labels"
-    mc_dir = seq_dir / "confidence" / "mc"
     meta_dir = seq_dir / "confidence" / "meta"
     labels_dir.mkdir(parents=True, exist_ok=True)
-    mc_dir.mkdir(parents=True, exist_ok=True)
     meta_dir.mkdir(parents=True, exist_ok=True)
 
     rgb_paths = list_rgb(rgb_dir)
@@ -437,8 +390,14 @@ def precompute_labels_for_sequence(
                 T_curr_to_nbr=T_curr_to_prev,
                 eps=eps,
             )
-            valid_prev = (m_prev[..., 2] > 0.5) & in_gt_prev & in_pro_prev & (m_gt > 0.5)
+            valid_prev = (m_prev[..., 2] > 0.5) & in_gt_prev & (m_gt > 0.5)
             e_prev_clip = np.minimum(e_prev_raw, float(e_u_cap)).astype(np.float32)
+            invalid_pro_prev = valid_prev & (~in_pro_prev)
+            if np.any(invalid_pro_prev):
+                e_prev_clip[invalid_pro_prev] = np.float32(e_u_cap)
+            invalid_prev_values = valid_prev & (~np.isfinite(e_prev_clip))
+            if np.any(invalid_prev_values):
+                e_prev_clip[invalid_prev_values] = np.float32(e_u_cap)
 
         if idx + 1 < n:
             T_curr_to_next = _compute_rel(poses[idx], poses[idx + 1])
@@ -449,14 +408,23 @@ def precompute_labels_for_sequence(
                 T_curr_to_nbr=T_curr_to_next,
                 eps=eps,
             )
-            valid_next = (m_next[..., 2] > 0.5) & in_gt_next & in_pro_next & (m_gt > 0.5)
+            valid_next = (m_next[..., 2] > 0.5) & in_gt_next & (m_gt > 0.5)
             e_next_clip = np.minimum(e_next_raw, float(e_u_cap)).astype(np.float32)
+            invalid_pro_next = valid_next & (~in_pro_next)
+            if np.any(invalid_pro_next):
+                e_next_clip[invalid_pro_next] = np.float32(e_u_cap)
+            invalid_next_values = valid_next & (~np.isfinite(e_next_clip))
+            if np.any(invalid_next_values):
+                e_next_clip[invalid_next_values] = np.float32(e_u_cap)
 
         valid_temporal = valid_prev | valid_next
-        e_prev_eff = np.where(valid_prev, e_prev_clip, np.float32(np.inf))
-        e_next_eff = np.where(valid_next, e_next_clip, np.float32(np.inf))
-        e_u = np.minimum(e_prev_eff, e_next_eff).astype(np.float32)
-        e_u = np.where(valid_temporal, e_u, 0.0).astype(np.float32)
+        e_u = _masked_min_two(
+            e_prev_clip,
+            e_next_clip,
+            valid_prev,
+            valid_next,
+            fill=0.0,
+        ).astype(np.float32)
         y_u = np.where(valid_temporal, _safe_log_error(e_u, eps_u), 0.0).astype(np.float32)
         m_eu = valid_temporal.astype(np.float32)
 
@@ -500,40 +468,6 @@ def precompute_labels_for_sequence(
             eps,
         )
 
-        rho_t = _load_invdepth(depth_pro_dir, prefix, idx, eps)
-        rho_resid_prev_filled = np.ones_like(rho_t, dtype=np.float32)
-        rho_resid_next_filled = np.ones_like(rho_t, dtype=np.float32)
-        mc_valid_prev = np.zeros_like(rho_t, dtype=np.float32)
-        mc_valid_next = np.zeros_like(rho_t, dtype=np.float32)
-
-        if idx > 0:
-            rho_prev = _load_invdepth(depth_pro_dir, prefix, idx - 1, eps)
-            rho_prev_warp, warp_valid_prev = _sample_map_bilinear(
-                rho_prev,
-                m_prev[..., 0].astype(np.float32),
-                m_prev[..., 1].astype(np.float32),
-                m_prev[..., 2] > 0.5,
-            )
-            valid_prev_mc = warp_valid_prev & np.isfinite(rho_t)
-            mc_valid_prev[valid_prev_mc] = 1.0
-            rho_resid_prev_filled[valid_prev_mc] = np.abs(
-                rho_t[valid_prev_mc] - rho_prev_warp[valid_prev_mc]
-            )
-
-        if idx + 1 < n:
-            rho_next = _load_invdepth(depth_pro_dir, prefix, idx + 1, eps)
-            rho_next_warp, warp_valid_next = _sample_map_bilinear(
-                rho_next,
-                m_next[..., 0].astype(np.float32),
-                m_next[..., 1].astype(np.float32),
-                m_next[..., 2] > 0.5,
-            )
-            valid_next_mc = warp_valid_next & np.isfinite(rho_t)
-            mc_valid_next[valid_next_mc] = 1.0
-            rho_resid_next_filled[valid_next_mc] = np.abs(
-                rho_t[valid_next_mc] - rho_next_warp[valid_next_mc]
-            )
-
         np.save(labels_dir / f"{prefix}_c_covis_prev_{idx:06d}.npy", covis_prev.astype(np.float32))
         np.save(labels_dir / f"{prefix}_c_covis_next_{idx:06d}.npy", covis_next.astype(np.float32))
         np.save(labels_dir / f"{prefix}_covis_boundary_{idx:06d}.npy", b_covis.astype(np.float32))
@@ -549,17 +483,6 @@ def precompute_labels_for_sequence(
             labels_dir / f"{prefix}_valid_temporal_{idx:06d}.npy",
             valid_temporal.astype(np.float32),
         )
-
-        np.save(
-            mc_dir / f"{prefix}_rho_resid_prev_filled_{idx:06d}.npy",
-            rho_resid_prev_filled.astype(np.float32),
-        )
-        np.save(
-            mc_dir / f"{prefix}_rho_resid_next_filled_{idx:06d}.npy",
-            rho_resid_next_filled.astype(np.float32),
-        )
-        np.save(mc_dir / f"{prefix}_mc_valid_prev_{idx:06d}.npy", mc_valid_prev.astype(np.float32))
-        np.save(mc_dir / f"{prefix}_mc_valid_next_{idx:06d}.npy", mc_valid_next.astype(np.float32))
 
         if np.any(m_eu > 0.5):
             u_values.append(e_u[m_eu > 0.5].astype(np.float32))

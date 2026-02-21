@@ -192,19 +192,18 @@ def _combine_temporal(
     valid_prev_b = valid_prev > 0.5
     valid_next_b = valid_next > 0.5
     valid_temporal = np.logical_or(valid_prev_b, valid_next_b).astype(np.float32)
+    both = np.logical_and(valid_prev_b, valid_next_b)
+    only_prev = np.logical_and(valid_prev_b, ~valid_next_b)
+    only_next = np.logical_and(valid_next_b, ~valid_prev_b)
 
-    inf = np.full_like(r_prev_clip, np.inf, dtype=np.float32)
-    ninf = np.full_like(r_prev_clip, -np.inf, dtype=np.float32)
-    r_min = np.minimum(
-        np.where(valid_prev_b, r_prev_clip, inf),
-        np.where(valid_next_b, r_next_clip, inf),
-    )
-    r_max_out = np.maximum(
-        np.where(valid_prev_b, r_prev_clip, ninf),
-        np.where(valid_next_b, r_next_clip, ninf),
-    )
-    r_min = np.where(valid_temporal > 0.5, r_min, 0.0).astype(np.float32)
-    r_max_out = np.where(valid_temporal > 0.5, r_max_out, 0.0).astype(np.float32)
+    r_min = np.zeros_like(r_prev_clip, dtype=np.float32)
+    r_max_out = np.zeros_like(r_prev_clip, dtype=np.float32)
+    r_min = np.where(both, np.minimum(r_prev_clip, r_next_clip), r_min)
+    r_max_out = np.where(both, np.maximum(r_prev_clip, r_next_clip), r_max_out)
+    r_min = np.where(only_prev, r_prev_clip, r_min)
+    r_max_out = np.where(only_prev, r_prev_clip, r_max_out)
+    r_min = np.where(only_next, r_next_clip, r_min)
+    r_max_out = np.where(only_next, r_next_clip, r_max_out)
     return r_min, r_max_out, valid_temporal
 
 

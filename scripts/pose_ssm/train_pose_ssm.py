@@ -44,6 +44,7 @@ _DEFAULTS = {
     "lambda_trans": 1.0,
     "lambda_rot": 2.0,
     "lambda_warp": 2.0,
+    "lambda_feat": 1.0,
     "lambda_photo": 0.0,
     "lambda_pose_nll": 1.0,
     "translation_scale": 10.0,
@@ -109,6 +110,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--lambda-trans", type=float)
     p.add_argument("--lambda-rot", type=float)
     p.add_argument("--lambda-warp", type=float)
+    p.add_argument("--lambda-feat", type=float)
     p.add_argument("--lambda-photo", type=float)
     p.add_argument("--lambda-pose-nll", type=float)
     p.add_argument("--translation-scale", type=float)
@@ -177,6 +179,7 @@ def _make_loss_cfg(args: argparse.Namespace, mode: str) -> PoseLossConfig:
         lambda_trans=float(args.lambda_trans),
         lambda_rot=float(args.lambda_rot),
         lambda_warp=warp_weight,
+        lambda_feat=float(args.lambda_feat),
         lambda_photo=float(args.lambda_photo),
         lambda_pose_nll=float(args.lambda_pose_nll),
         translation_scale=float(args.translation_scale),
@@ -206,7 +209,15 @@ def _run_epoch(
     else:
         model.eval()
 
-    totals = {"total": 0.0, "trans": 0.0, "rot": 0.0, "warp": 0.0, "photo": 0.0, "pose_nll": 0.0}
+    totals = {
+        "total": 0.0,
+        "trans": 0.0,
+        "rot": 0.0,
+        "warp": 0.0,
+        "feat_warp": 0.0,
+        "photo": 0.0,
+        "pose_nll": 0.0,
+    }
     count = 0
     autocast_ctx = (
         torch.autocast(device_type=device.type, dtype=amp_dtype)

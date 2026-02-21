@@ -83,10 +83,10 @@ def _parse_args() -> argparse.Namespace:
     p.add_argument("--skip-precompute", action="store_true", help="Skip precompute step.")
     p.add_argument("--force", action="store_true", help="Rerun even if metrics already exist.")
     p.add_argument(
-        "--max-ece", type=float, default=None, help="Max allowed ece_c_depth for deployment."
+        "--max-ece", type=float, default=None, help="Max allowed ece_p_safe for deployment."
     )
     p.add_argument(
-        "--max-brier", type=float, default=None, help="Max allowed brier_c_depth for deployment."
+        "--max-brier", type=float, default=None, help="Max allowed brier_p_safe for deployment."
     )
     p.add_argument(
         "--max-ause", type=float, default=None, help="Max allowed ause_E_u for deployment."
@@ -94,8 +94,8 @@ def _parse_args() -> argparse.Namespace:
     p.add_argument(
         "--primary-metric",
         type=str,
-        default="ece_c_depth",
-        choices=["ece_c_depth", "brier_c_depth", "ause_E_u"],
+        default="ece_p_safe",
+        choices=["ece_p_safe", "brier_p_safe", "ause_E_u"],
         help="Primary metric to minimize among constrained Pareto configs.",
     )
     return p.parse_args()
@@ -320,8 +320,8 @@ def _prepare_eval_config(
 def _parse_metrics(metrics_path: Path) -> Tuple[float, float, float]:
     metrics = json.loads(metrics_path.read_text())
     try:
-        ece = float(metrics["ece"]["c_depth"])
-        brier = float(metrics["brier"]["c_depth"])
+        ece = float(metrics["ece"]["p_safe"])
+        brier = float(metrics["brier"]["p_safe"])
         ause = float(metrics["ause"]["E_u"])
     except KeyError as exc:
         raise KeyError(f"Missing expected metric in {metrics_path}: {exc}") from exc
@@ -329,7 +329,7 @@ def _parse_metrics(metrics_path: Path) -> Tuple[float, float, float]:
 
 
 def _metric_tuple(row: Dict[str, Any]) -> Tuple[float, float, float]:
-    return float(row["ece_c_depth"]), float(row["brier_c_depth"]), float(row["ause_E_u"])
+    return float(row["ece_p_safe"]), float(row["brier_p_safe"]), float(row["ause_E_u"])
 
 
 def _is_dominated(a: Dict[str, Any], b: Dict[str, Any]) -> bool:
@@ -431,7 +431,7 @@ def main() -> None:
             roots.append(root)
 
     results: List[Dict[str, Any]] = []
-    summary_headers = ["delta_u_tol", "lambda_eu", "ece_c_depth", "brier_c_depth", "ause_E_u"]
+    summary_headers = ["delta_u_tol", "lambda_eu", "ece_p_safe", "brier_p_safe", "ause_E_u"]
 
     for delta_u in args.delta_u_tol:
         du_token = _format_token(delta_u)
@@ -479,8 +479,8 @@ def main() -> None:
                 row = {
                     "delta_u_tol": float(delta_u),
                     "lambda_eu": float(lambda_eu),
-                    "ece_c_depth": ece,
-                    "brier_c_depth": brier,
+                    "ece_p_safe": ece,
+                    "brier_p_safe": brier,
                     "ause_E_u": ause,
                     "run_dir": str(run_dir),
                 }
@@ -560,8 +560,8 @@ def main() -> None:
             row = {
                 "delta_u_tol": float(delta_u),
                 "lambda_eu": float(lambda_eu),
-                "ece_c_depth": ece,
-                "brier_c_depth": brier,
+                "ece_p_safe": ece,
+                "brier_p_safe": brier,
                 "ause_E_u": ause,
                 "run_dir": str(run_dir),
             }
@@ -573,7 +573,7 @@ def main() -> None:
         _write_json(summary_path, results)
 
         summary_csv = out_root / "summary.csv"
-        header = ["delta_u_tol", "lambda_eu", "ece_c_depth", "brier_c_depth", "ause_E_u", "run_dir"]
+        header = ["delta_u_tol", "lambda_eu", "ece_p_safe", "brier_p_safe", "ause_E_u", "run_dir"]
         rows = [header]
         for r in results:
             rows.append([str(r.get(h, "")) for h in header])
@@ -595,7 +595,7 @@ def main() -> None:
     _print_table(constrained, summary_headers, "Pareto Front (Constrained)")
 
     primary = args.primary_metric
-    metric_order = ["ece_c_depth", "brier_c_depth", "ause_E_u"]
+    metric_order = ["ece_p_safe", "brier_p_safe", "ause_E_u"]
     metric_order.remove(primary)
 
     def _selection_key(row: Dict[str, Any]) -> Tuple[float, float, float]:

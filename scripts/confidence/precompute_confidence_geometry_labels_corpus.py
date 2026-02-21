@@ -11,6 +11,8 @@ from typing import List, Tuple
 
 import precompute_dataset_confidence_labels as labels_precompute
 import precompute_dataset_geometry as geometry_precompute
+import precompute_dataset_mc_features as mc_precompute
+import torch
 from confidence.config_io import load_config
 from confidence.utils.u_scale import resolve_u_scale_value
 from tqdm import tqdm
@@ -111,8 +113,11 @@ def main() -> None:
                     missing.append("poses.npy")
                 depthpro_dir = d / "depthpro"
                 sentinel = depthpro_dir / f"{args.prefix}_depth_000000.npy"
+                inv_sentinel = depthpro_dir / "invdepth" / f"{args.prefix}_invdepth_000000.npy"
                 if not sentinel.exists():
                     missing.append(f"depthpro/{sentinel.name}")
+                if not inv_sentinel.exists():
+                    missing.append(f"depthpro/invdepth/{inv_sentinel.name}")
                 if missing:
                     msg = f"Missing {', '.join(missing)}"
                     failures.append((str(d), msg))
@@ -135,6 +140,18 @@ def main() -> None:
                     min_depth=float(args.min_depth),
                     progress=micro,
                     progress_desc=f"{d.name}: geometry",
+                )
+                mc_device = (
+                    torch.device("cuda") if torch.cuda.is_available() else torch.device("cpu")
+                )
+                mc_precompute.precompute_mc_features_for_sequence(
+                    seq_dir=d,
+                    prefix=args.prefix,
+                    invalid_fill=1.0,
+                    device=mc_device,
+                    dtype=torch.float32,
+                    occlusion_tol=float(args.occlusion_tol),
+                    min_depth=float(args.min_depth),
                 )
 
                 labels_precompute.precompute_labels_for_sequence(

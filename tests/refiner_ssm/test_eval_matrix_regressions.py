@@ -75,12 +75,40 @@ def _write_minimal_sequence(
             np.ones((4, 4), dtype=np.float32),
         )
         np.save(
+            root / "confidence" / "labels" / f"mono_c_covis_sharp_bi_{idx:06d}.npy",
+            np.ones((4, 4), dtype=np.float32),
+        )
+        np.save(
             root / "confidence" / "labels" / f"mono_b_covis_{idx:06d}.npy",
             np.zeros((4, 4), dtype=np.float32),
         )
         np.save(
             root / "confidence" / "labels" / f"mono_e_u_{idx:06d}.npy",
             np.zeros((4, 4), dtype=np.float32),
+        )
+        np.save(
+            root / "confidence" / "labels" / f"mono_z_u_risk_{idx:06d}.npy",
+            np.zeros((4, 4), dtype=np.float32),
+        )
+        np.save(
+            root / "confidence" / "labels" / f"mono_support_{idx:06d}.npy",
+            np.ones((4, 4), dtype=np.float32),
+        )
+        np.save(
+            root / "confidence" / "labels" / f"mono_r_temporal_{idx:06d}.npy",
+            np.zeros((4, 4), dtype=np.float32),
+        )
+        np.save(
+            root / "confidence" / "labels" / f"mono_r_temporal_max_{idx:06d}.npy",
+            np.zeros((4, 4), dtype=np.float32),
+        )
+        np.save(
+            root / "confidence" / "labels" / f"mono_warp_valid_prev_{idx:06d}.npy",
+            np.ones((4, 4), dtype=np.float32),
+        )
+        np.save(
+            root / "confidence" / "labels" / f"mono_warp_valid_next_{idx:06d}.npy",
+            np.ones((4, 4), dtype=np.float32),
         )
 
         if with_precomputed_ssm:
@@ -92,6 +120,18 @@ def _write_minimal_sequence(
                 root / "refiner_ssm" / f"mono_r_warp_raw_{idx:06d}.npy",
                 np.zeros((4, 4), dtype=np.float32),
             )
+            np.save(
+                root / "refiner_ssm" / f"mono_f_flicker_{idx:06d}.npy",
+                np.zeros((4, 4), dtype=np.float32),
+            )
+            np.save(
+                root / "refiner_ssm" / f"mono_m_dyn_{idx:06d}.npy",
+                np.zeros((4, 4), dtype=np.float32),
+            )
+            np.save(
+                root / "refiner_ssm" / f"mono_rho_pro_median_{idx:06d}.npy",
+                np.zeros((4, 4), dtype=np.float32),
+            )
         if with_geometry:
             np.save(
                 root / "geometry" / "masks" / f"mono_m_covis_prev_{idx:06d}.npy",
@@ -100,6 +140,9 @@ def _write_minimal_sequence(
             m_prev = np.zeros((4, 4, 3), dtype=np.float32)
             m_prev[..., 2] = 1.0
             np.save(root / "geometry" / "maps" / f"mono_M_prev_{idx:06d}.npy", m_prev)
+            m_next = np.zeros((4, 4, 3), dtype=np.float32)
+            m_next[..., 2] = 1.0
+            np.save(root / "geometry" / "maps" / f"mono_M_next_{idx:06d}.npy", m_next)
 
     np.save(root / "confidence" / "meta" / "mono_u_scale.npy", np.array([1.0], dtype=np.float32))
 
@@ -131,9 +174,7 @@ def _write_minimal_sequence(
 @pytest.mark.parametrize("streaming_mode", [False, True], ids=["clip", "streaming"])
 @pytest.mark.parametrize("with_geometry", [False, True], ids=["no_geom", "geom"])
 @pytest.mark.parametrize("with_k_poses", [False, True], ids=["no_kposes", "kposes"])
-@pytest.mark.parametrize(
-    "use_precomputed_ssm", [False, True], ids=["no_precomputed", "precomputed"]
-)
+@pytest.mark.parametrize("use_precomputed_ssm", [True], ids=["precomputed"])
 def test_eval_r_warp_policy_matrix_loads_samples(
     tmp_path: Path,
     streaming_mode: bool,
@@ -152,7 +193,7 @@ def test_eval_r_warp_policy_matrix_loads_samples(
         use_precomputed_ssm=use_precomputed_ssm,
     )
 
-    expected_compute_r_warp = with_k_poses or use_precomputed_ssm
+    expected_compute_r_warp = True
     assert compute_r_warp is expected_compute_r_warp
 
     if streaming_mode:
@@ -165,10 +206,6 @@ def test_eval_r_warp_policy_matrix_loads_samples(
             compute_f_flicker=False,
             use_precomputed_ssm=use_precomputed_ssm,
         )
-        if compute_r_warp and not use_precomputed_ssm:
-            with pytest.raises(ValueError, match="requires precomputed temporal features"):
-                _ = SSMStreamingDataset(seq, cfg)
-            return
         dataset = SSMStreamingDataset(seq, cfg)
     else:
         cfg = SSMClipDatasetConfig(
@@ -216,7 +253,7 @@ def test_eval_r_warp_policy_is_strict_for_incomplete_precompute_without_kposes(
         compute_f_flicker=False,
         use_precomputed_ssm=True,
     )
-    with pytest.raises(FileNotFoundError, match="complete precomputed r_warp_raw coverage"):
+    with pytest.raises(FileNotFoundError, match="Incomplete r_warp_raw coverage"):
         _ = SSMClipDataset(seq, cfg)[0]
 
 

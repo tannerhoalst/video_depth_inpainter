@@ -79,6 +79,8 @@ def test_precompute_sequence_passes_fixed_scales_to_label_stage(tmp_path: Path) 
         (out_dir / "maps").mkdir(parents=True, exist_ok=True)
 
     geometry_mod.precompute_geometry = _precompute_geometry  # type: ignore[attr-defined]
+    mc_mod = ModuleType("precompute_dataset_mc_features")
+    mc_mod.precompute_mc_features_for_sequence = lambda **kwargs: None  # type: ignore[attr-defined]
 
     module = _load_script_module(
         "scripts/confidence/precompute_confidence_sequence.py",
@@ -87,6 +89,7 @@ def test_precompute_sequence_passes_fixed_scales_to_label_stage(tmp_path: Path) 
             "precompute_dataset_confidence_labels": labels_mod,
             "precompute_dataset_depthpro": depthpro_mod,
             "precompute_dataset_geometry": geometry_mod,
+            "precompute_dataset_mc_features": mc_mod,
         },
     )
 
@@ -161,87 +164,12 @@ def test_compute_u_scale_accepts_sequence_root(tmp_path: Path) -> None:
     assert seqs_nested == [seq_a, seq_b]
 
 
-def test_eval_histogram_uses_configured_axis(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_eval_histogram_helper_removed() -> None:
     module = _load_script_module(
         "scripts/confidence/eval_confidence_net.py",
         "eval_confidence_net_script_for_tests",
     )
-
-    class _DummyAx:
-        def __init__(self) -> None:
-            self.xlim = None
-            self.xlabel = None
-
-        def bar(self, *args: object, **kwargs: object) -> None:
-            return None
-
-        def set_xlim(self, lo: float, hi: float) -> None:
-            self.xlim = (float(lo), float(hi))
-
-        def set_xlabel(self, value: str) -> None:
-            self.xlabel = value
-
-        def set_ylabel(self, value: str) -> None:
-            return None
-
-        def set_title(self, value: str) -> None:
-            return None
-
-    class _DummyFig:
-        def __init__(self, ax: _DummyAx) -> None:
-            self._ax = ax
-
-        def add_subplot(self, *args: object, **kwargs: object) -> _DummyAx:
-            return self._ax
-
-        def tight_layout(self) -> None:
-            return None
-
-        def savefig(self, *args: object, **kwargs: object) -> None:
-            return None
-
-    class _DummyPlt:
-        def __init__(self) -> None:
-            self.last_ax: _DummyAx | None = None
-
-        def figure(self, *args: object, **kwargs: object) -> _DummyFig:
-            self.last_ax = _DummyAx()
-            return _DummyFig(self.last_ax)
-
-        def close(self, *args: object, **kwargs: object) -> None:
-            return None
-
-    dummy = _DummyPlt()
-    monkeypatch.setattr(module, "_require_matplotlib", lambda: dummy)
-
-    edges = np.array([0.2, 0.6, 1.0], dtype=np.float32)
-    counts = np.array([2, 1], dtype=np.int64)
-
-    module._plot_histogram(
-        edges,
-        counts,
-        tmp_path / "hist_eu.png",
-        "label e_u",
-        xlabel="label e_u (px)",
-        xlim=None,
-    )
-    assert dummy.last_ax is not None
-    assert dummy.last_ax.xlim == pytest.approx((0.2, 1.0))
-    assert dummy.last_ax.xlabel == "label e_u (px)"
-
-    module._plot_histogram(
-        edges,
-        counts,
-        tmp_path / "hist_cfinal.png",
-        "c_final",
-        xlabel="c_final",
-        xlim=(0.0, 1.0),
-    )
-    assert dummy.last_ax is not None
-    assert dummy.last_ax.xlim == (0.0, 1.0)
-    assert dummy.last_ax.xlabel == "c_final"
+    assert not hasattr(module, "_plot_histogram")
 
 
 def test_precompute_geometry_error_message_mentions_valid_modes(
@@ -795,7 +723,7 @@ def test_manifest_collect_split_raises_for_missing_sequences() -> None:
         module._collect_split("train", splits, sequences, split_default="train")
 
 
-def test_prediction_manifest_infers_confidence_dir_from_labels_dir(tmp_path: Path) -> None:
+def test_prediction_manifest_requires_explicit_confidence_dir(tmp_path: Path) -> None:
     module = _load_script_module(
         "scripts/confidence/precompute_confidence_predictions.py",
         "precompute_confidence_predictions_script_for_manifest_contract_tests",
@@ -813,7 +741,7 @@ def test_prediction_manifest_infers_confidence_dir_from_labels_dir(tmp_path: Pat
                         "name": "seq0",
                         "rgb_dir": str(seq / "image"),
                         "depthpro_dir": str(seq / "depthpro"),
-                        "labels_dir": str(seq / "confidence" / "labels"),
+                        "confidence_dir": str(seq / "confidence"),
                         "mc_dir": str(seq / "confidence" / "mc"),
                         "mprev_dir": str(seq / "geometry" / "maps"),
                         "mnext_dir": str(seq / "geometry" / "maps"),
@@ -828,7 +756,7 @@ def test_prediction_manifest_infers_confidence_dir_from_labels_dir(tmp_path: Pat
     assert specs[0].confidence_dir == tmp_path / "seq0" / "confidence"
 
 
-def test_prediction_manifest_requires_labels_dir(tmp_path: Path) -> None:
+def test_prediction_manifest_requires_confidence_dir(tmp_path: Path) -> None:
     module = _load_script_module(
         "scripts/confidence/precompute_confidence_predictions.py",
         "precompute_confidence_predictions_script_for_rgb_fallback_tests",
@@ -855,7 +783,7 @@ def test_prediction_manifest_requires_labels_dir(tmp_path: Path) -> None:
             )
         )
     )
-    with pytest.raises(ValueError, match="missing required field 'labels_dir'"):
+    with pytest.raises(ValueError, match="missing required field 'confidence_dir'"):
         module._parse_manifest(manifest)  # noqa: SLF001
 
 
@@ -874,6 +802,9 @@ def test_prediction_manifest_requires_explicit_prefix(tmp_path: Path) -> None:
                         "rgb_dir": str(tmp_path / "seq0" / "image"),
                         "depthpro_dir": str(tmp_path / "seq0" / "depthpro"),
                         "confidence_dir": str(tmp_path / "seq0" / "confidence"),
+                        "mc_dir": str(tmp_path / "seq0" / "confidence" / "mc"),
+                        "mprev_dir": str(tmp_path / "seq0" / "geometry" / "maps"),
+                        "mnext_dir": str(tmp_path / "seq0" / "geometry" / "maps"),
                     }
                 ]
             )
@@ -1080,24 +1011,19 @@ def test_calib_eval_multi_dataset_requires_manifest_sigma_rho(
 
     labels_dir = tmp_path / "confidence" / "labels"
     labels_dir.mkdir(parents=True, exist_ok=True)
+    seq_payload: dict[str, object] = {
+        "dataset": "toy",
+        "name": "seq",
+        "rgb_dir": str(tmp_path / "image"),
+        "depthpro_dir": str(tmp_path / "depthpro"),
+        "labels_dir": str(labels_dir),
+        "baseline": 0.065,
+        "intrinsics": [320.0, 320.0, 320.0, 320.0],
+        "prefix": "mono",
+    }
     manifest = tmp_path / "manifest.json"
     manifest.write_text(
-        json.dumps(
-            _confidence_manifest_payload(
-                [
-                    {
-                        "dataset": "toy",
-                        "name": "seq",
-                        "rgb_dir": str(tmp_path / "image"),
-                        "depthpro_dir": str(tmp_path / "depthpro"),
-                        "labels_dir": str(labels_dir),
-                        "baseline": 0.065,
-                        "intrinsics": [320.0, 320.0, 320.0, 320.0],
-                        "prefix": "mono",
-                    }
-                ]
-            )
-        )
+        json.dumps(_confidence_manifest_payload([seq_payload]))
     )
 
     args = ModuleType("args")
@@ -1106,7 +1032,7 @@ def test_calib_eval_multi_dataset_requires_manifest_sigma_rho(
     args.u_scale_path = None
     args.rho_scale = 2.0
 
-    with pytest.raises(ValueError, match="missing required manifest field 'sigma_rho'"):
+    with pytest.raises(ValueError, match="missing required manifest field 'mgt_dir'"):
         module._create_multi_dataset(args)  # noqa: SLF001
 
 

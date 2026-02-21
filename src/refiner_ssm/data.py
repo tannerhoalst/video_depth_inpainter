@@ -1,19 +1,19 @@
 from __future__ import annotations
 
 import math
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, cast
 
 import numpy as np
 import torch
-from confidence.utils.runtime_gating import compute_c_covis_sharp
 from PIL import Image
 from torch.nn import functional as F
 from torch.utils.data import Dataset
 
 from .confidence_contract import require_finite, require_non_negative, require_prob_map
-from .geometry import compute_r_warp, forward_warp, relative_transform, scale_intrinsics
+from .geometry import compute_r_warp, relative_transform, scale_intrinsics
 from .io_common import (
     apply_camera_convention,
     list_rgb_frames,
@@ -54,7 +54,7 @@ class SSMClipDatasetConfig:
     confidence_subdir: str = "labels"
     confidence_prefix: str = "mono"
     covis_sharp_beta: float = 0.5
-    prefer_precomputed_covis_sharp: bool = False
+    prefer_precomputed_covis_sharp: bool = True
     rho_diff_scale: float = 0.1
     rho_diff_scale_per_second: Optional[float] = None
     input_fps: Optional[float] = None
@@ -65,7 +65,7 @@ class SSMClipDatasetConfig:
     include_masks: bool = True
     compute_r_warp: bool = True
     compute_f_flicker: bool = True
-    recompute_f_flicker_with_runtime_covis: bool = True
+    recompute_f_flicker_with_runtime_covis: bool = False
     r_warp_lowres_factor: Optional[int] = None
     r_warp_downsample: str = "bilinear"
     r_warp_pool_percentile: float = 0.9
@@ -73,9 +73,9 @@ class SSMClipDatasetConfig:
     m_dyn_tau: float = 1.0
     m_dyn_k: float = 8.0
     m_dyn_quantile: float = 0.95
-    allow_r_warp_hat_fallback: bool = True
+    allow_r_warp_hat_fallback: bool = False
     use_pose_rel: bool = False
-    require_pose_rel_on_fallback: bool = False
+    require_pose_rel_on_fallback: bool = True
     pose_scale_align: bool = True
     pose_scale_align_on_external: bool = False
     pose_scale_conf_depth_min: float = 0.7
@@ -86,7 +86,8 @@ class SSMClipDatasetConfig:
     pose_scale_max: float = 4.0
     pose_scale_search_radius_log: float = 0.7
     pose_scale_num_candidates: int = 9
-    use_precomputed_ssm: bool = False
+    use_precomputed_ssm: bool = True
+    strict_refiner_pack: bool = True
     anchor_median_half_window: int = 5
     pose_noise_enable: bool = False
     pose_noise_rot_deg: float = 0.0
@@ -104,7 +105,7 @@ class SSMStreamingDatasetConfig:
     confidence_subdir: str = "labels"
     confidence_prefix: str = "mono"
     covis_sharp_beta: float = 0.5
-    prefer_precomputed_covis_sharp: bool = False
+    prefer_precomputed_covis_sharp: bool = True
     rho_diff_scale: float = 0.1
     rho_diff_scale_per_second: Optional[float] = None
     input_fps: Optional[float] = None
@@ -115,7 +116,7 @@ class SSMStreamingDatasetConfig:
     include_masks: bool = True
     compute_r_warp: bool = True
     compute_f_flicker: bool = True
-    recompute_f_flicker_with_runtime_covis: bool = True
+    recompute_f_flicker_with_runtime_covis: bool = False
     r_warp_lowres_factor: Optional[int] = None
     r_warp_downsample: str = "bilinear"
     r_warp_pool_percentile: float = 0.9
@@ -123,9 +124,9 @@ class SSMStreamingDatasetConfig:
     m_dyn_tau: float = 1.0
     m_dyn_k: float = 8.0
     m_dyn_quantile: float = 0.95
-    allow_r_warp_hat_fallback: bool = True
+    allow_r_warp_hat_fallback: bool = False
     use_pose_rel: bool = False
-    require_pose_rel_on_fallback: bool = False
+    require_pose_rel_on_fallback: bool = True
     pose_scale_align: bool = True
     pose_scale_align_on_external: bool = False
     pose_scale_conf_depth_min: float = 0.7
@@ -136,7 +137,8 @@ class SSMStreamingDatasetConfig:
     pose_scale_max: float = 4.0
     pose_scale_search_radius_log: float = 0.7
     pose_scale_num_candidates: int = 9
-    use_precomputed_ssm: bool = False
+    use_precomputed_ssm: bool = True
+    strict_refiner_pack: bool = True
     anchor_median_half_window: int = 5
     pose_noise_enable: bool = False
     pose_noise_rot_deg: float = 0.0
@@ -176,14 +178,17 @@ class SSMClipDataset(Dataset):
     def __init__(self, seq: SSMSequence, cfg: SSMClipDatasetConfig) -> None:
         self.seq = seq
         self.cfg = cfg
-        if (
-            cfg.use_precomputed_ssm
-            and cfg.compute_f_flicker
-            and cfg.recompute_f_flicker_with_runtime_covis
-        ):
+        if not cfg.use_precomputed_ssm:
             raise ValueError(
-                "use_precomputed_ssm=True forbids runtime f_flicker recomputation; "
-                "set recompute_f_flicker_with_runtime_covis=False."
+                "Canonical refiner dataset requires use_precomputed_ssm=True."
+            )
+        if not cfg.strict_refiner_pack:
+            raise ValueError(
+                "Canonical refiner dataset requires strict_refiner_pack=True."
+            )
+        if cfg.recompute_f_flicker_with_runtime_covis:
+            raise ValueError(
+                "Runtime recomputation of f_flicker is disabled by the canonical artifact contract."
             )
         self.rgb_paths = list_rgb_frames(seq.rgb_dir)
         self.n_frames = len(self.rgb_paths)
@@ -193,7 +198,7 @@ class SSMClipDataset(Dataset):
         self.conf_dir = seq.confidence_dir / cfg.confidence_subdir
         self._is_pred_conf_subdir = str(cfg.confidence_subdir).strip().lower().startswith("pred")
         self.geometry_dir = seq.geometry_dir
-        self.ssm_dir = self._resolve_ssm_dir(seq) if cfg.use_precomputed_ssm else None
+        self.ssm_dir = self._resolve_ssm_dir(seq)
         self.u_scale = self._load_u_scale()
         self._pose_scale_cfg = PoseScaleAlignmentConfig(
             enabled=bool(cfg.pose_scale_align),
@@ -268,13 +273,15 @@ class SSMClipDataset(Dataset):
         end = min(start + self.clip_len, self.n_frames)
         ids = list(range(start, end))
         poses_override = self._resolve_poses_for_ids(ids)
-        force_online_r_warp = bool(self.cfg.pose_noise_enable and self.cfg.compute_r_warp)
+        force_online_r_warp = False
 
         rho_pro = []
         conf_depth = []
         conf_covis_sharp = []
         b_covis = []
         err_u = []
+        e_m_risk_norm = []
+        p_metric_safe = []
         z_u_risk = []
         support = []
         r_temporal = []
@@ -303,6 +310,8 @@ class SSMClipDataset(Dataset):
                 conf_covis_sharp_i,
                 b_covis_i,
                 err_u_i,
+                e_m_risk_norm_i,
+                p_metric_safe_i,
                 z_u_risk_i,
                 support_i,
                 r_temporal_i,
@@ -317,6 +326,8 @@ class SSMClipDataset(Dataset):
             conf_covis_sharp.append(conf_covis_sharp_i)
             b_covis.append(b_covis_i)
             err_u.append(err_u_i)
+            e_m_risk_norm.append(e_m_risk_norm_i)
+            p_metric_safe.append(p_metric_safe_i)
             z_u_risk.append(z_u_risk_i)
             support.append(support_i)
             r_temporal.append(r_temporal_i)
@@ -345,11 +356,9 @@ class SSMClipDataset(Dataset):
                 m_next.append(m_next_map)
 
             m_dyn.append(self._load_ssm("m_dyn", frame_idx))
-            if self.cfg.compute_r_warp:
-                r_warp_feat.append(self._load_ssm("r_warp", frame_idx))
-                r_warp_raw.append(self._load_ssm("r_warp_raw", frame_idx))
-            if self.cfg.compute_f_flicker:
-                f_flicker.append(self._load_ssm("f_flicker", frame_idx))
+            r_warp_feat.append(self._load_ssm("r_warp", frame_idx))
+            r_warp_raw.append(self._load_ssm("r_warp_raw", frame_idx))
+            f_flicker.append(self._load_ssm("f_flicker", frame_idx))
             rho_pro_median.append(self._load_ssm("rho_pro_median", frame_idx))
 
         rho_pro_t = torch.stack(rho_pro, dim=0)  # TxHxW
@@ -357,6 +366,8 @@ class SSMClipDataset(Dataset):
         conf_covis_sharp_t = torch.stack(conf_covis_sharp, dim=0)
         b_covis_t = torch.stack(b_covis, dim=0)
         err_u_t = torch.stack(err_u, dim=0)
+        e_m_risk_norm_t = self._stack_optional_maps(ids, e_m_risk_norm, name="e_m_risk_norm")
+        p_metric_safe_t = self._stack_optional_maps(ids, p_metric_safe, name="p_metric_safe")
 
         f_flicker_t = self._resolve_f_flicker(ids, rho_pro_t, conf_covis_sharp_t, f_flicker)
         r_warp_raw_t, r_warp_raw_low_t, r_warp_feat_t, r_warp_feat_low_t = self._resolve_r_warp(
@@ -387,6 +398,9 @@ class SSMClipDataset(Dataset):
             valid_next,
             fallback_reference=r_warp_raw_t,
         )
+        w_pose_t_complete: Optional[torch.Tensor] = None
+        if all(v is not None for v in w_pose):
+            w_pose_t_complete = torch.stack([cast(torch.Tensor, v) for v in w_pose], dim=0)
         support_t = self._resolve_support(
             ids,
             conf_depth_t,
@@ -394,6 +408,7 @@ class SSMClipDataset(Dataset):
             valid_prev_t,
             valid_next_t,
             support,
+            w_pose=w_pose_t_complete,
         )
         r_temporal_t, r_temporal_max_t = self._resolve_temporal_disagreement(
             ids,
@@ -427,6 +442,10 @@ class SSMClipDataset(Dataset):
             "rho_pro_median": rho_pro_median_t,
             "index_start": torch.tensor(start, dtype=torch.int32),
         }
+        if e_m_risk_norm_t is not None:
+            sample["e_m_risk_norm"] = e_m_risk_norm_t
+        if p_metric_safe_t is not None:
+            sample["p_metric_safe"] = p_metric_safe_t
         if any(v is not None for v in r_warp_hat):
             if any(v is None for v in r_warp_hat):
                 missing = [ids[i] for i, v in enumerate(r_warp_hat) if v is None]
@@ -540,6 +559,65 @@ class SSMClipDataset(Dataset):
             raise FileNotFoundError(f"Missing confidence map: {path}")
         return None
 
+    def _load_conf_array_candidates(
+        self,
+        idx: int,
+        names: Tuple[str, ...],
+        *,
+        required: bool = False,
+    ) -> Optional[np.ndarray]:
+        for name in names:
+            arr = self._load_conf_array(name, idx, required=False)
+            if arr is not None:
+                return arr
+        if required:
+            primary = self.conf_dir / f"{self.cfg.confidence_prefix}_{names[0]}_{idx:06d}.npy"
+            if len(names) == 1:
+                raise FileNotFoundError(f"Missing confidence map: {primary}")
+            aliases = ", ".join(
+                str(self.conf_dir / f"{self.cfg.confidence_prefix}_{name}_{idx:06d}.npy")
+                for name in names[1:]
+            )
+            raise FileNotFoundError(
+                f"Missing confidence map: {primary} (accepted aliases: {aliases})"
+            )
+        return None
+
+    def _load_quantile_conf_array(self, stem: str, idx: int) -> Optional[np.ndarray]:
+        pattern = f"{self.cfg.confidence_prefix}_{stem}_q*_{idx:06d}.npy"
+        candidates = sorted(self.conf_dir.glob(pattern))
+        if not candidates:
+            return None
+
+        best_path: Optional[Path] = None
+        best_q = -1
+        token = f"_{stem}_q"
+        for path in candidates:
+            name = path.name
+            start = name.find(token)
+            if start < 0:
+                continue
+            start += len(token)
+            end = name.find("_", start)
+            if end < 0:
+                continue
+            q_str = name[start:end]
+            if not re.fullmatch(r"\d+", q_str):
+                continue
+            q_val = int(q_str)
+            if q_val > best_q:
+                best_q = q_val
+                best_path = path
+        if best_path is None:
+            best_path = candidates[-1]
+
+        arr = np.load(best_path).astype(np.float32)
+        if arr.ndim != 2:
+            raise ValueError(
+                f"Confidence map {best_path.name} must be 2D (H,W), got shape {tuple(arr.shape)}."
+            )
+        return arr
+
     def _load_confidence_bundle(
         self,
         idx: int,
@@ -557,23 +635,100 @@ class SSMClipDataset(Dataset):
         Optional[torch.Tensor],
         Optional[torch.Tensor],
         Optional[torch.Tensor],
+        Optional[torch.Tensor],
+        Optional[torch.Tensor],
     ]:
-        c_depth = self._load_conf_array("c_depth", idx, required=True)
-        c_covis_prev = self._load_conf_array("c_covis_prev", idx, required=False)
-        c_covis_next = self._load_conf_array("c_covis_next", idx, required=False)
-        c_covis_bi = self._load_conf_array("c_covis_bi", idx, required=False)
-        c_covis = self._load_conf_array("c_covis", idx, required=False)
-        b_covis = self._load_conf_array("b_covis", idx, required=True)
-        c_covis_sharp_bi_pre = self._load_conf_array("c_covis_sharp_bi", idx, required=False)
-        c_covis_sharp_pre = self._load_conf_array("c_covis_sharp", idx, required=False)
-        e_u = self._load_conf_array("e_u", idx, required=True)
-        z_u_risk = self._load_conf_array("z_u_risk", idx, required=False)
-        support = self._load_conf_array("support", idx, required=False)
-        r_temporal = self._load_conf_array("r_temporal", idx, required=False)
-        r_temporal_max = self._load_conf_array("r_temporal_max", idx, required=False)
-        valid_prev = self._load_conf_array("warp_valid_prev", idx, required=False)
-        valid_next = self._load_conf_array("warp_valid_next", idx, required=False)
-        r_warp_hat = self._load_conf_array("r_warp_hat", idx, required=False)
+        if self._is_pred_conf_subdir:
+            c_depth = self._load_conf_array("p_safe", idx, required=True)
+            c_covis_prev = None
+            c_covis_next = None
+            c_covis_bi = self._load_conf_array("c_covis_sharp_bi", idx, required=True)
+            c_covis = None
+            c_covis_sharp_bi_pre = c_covis_bi
+            c_covis_sharp_pre = None
+            b_covis = self._load_conf_array("b_covis", idx, required=True)
+            e_u = self._load_quantile_conf_array("e_u_risk", idx)
+            if e_u is None:
+                pattern = self.conf_dir / f"{self.cfg.confidence_prefix}_e_u_risk_q*_{idx:06d}.npy"
+                raise FileNotFoundError(
+                    "Missing confidence map required by strict pred schema: "
+                    f"{pattern}"
+                )
+        else:
+            c_depth = self._load_conf_array_candidates(idx, ("c_depth", "p_safe"), required=True)
+            c_covis_prev = self._load_conf_array_candidates(
+                idx,
+                ("c_covis_prev", "c_covis_sharp_prev"),
+                required=False,
+            )
+            c_covis_next = self._load_conf_array_candidates(
+                idx,
+                ("c_covis_next", "c_covis_sharp_next"),
+                required=False,
+            )
+            c_covis_bi = self._load_conf_array_candidates(
+                idx,
+                ("c_covis_bi", "c_covis_sharp_bi"),
+                required=False,
+            )
+            c_covis = self._load_conf_array_candidates(
+                idx,
+                ("c_covis", "c_covis_sharp"),
+                required=False,
+            )
+            b_covis = self._load_conf_array("b_covis", idx, required=True)
+            c_covis_sharp_bi_pre = self._load_conf_array("c_covis_sharp_bi", idx, required=False)
+            c_covis_sharp_pre = self._load_conf_array("c_covis_sharp", idx, required=False)
+            e_u = self._load_conf_array("e_u", idx, required=False)
+            if e_u is None:
+                e_u = self._load_quantile_conf_array("e_u_risk", idx)
+            if e_u is None:
+                e_u = self._load_conf_array("e_u_med", idx, required=False)
+            if e_u is None:
+                expected = self.conf_dir / f"{self.cfg.confidence_prefix}_e_u_{idx:06d}.npy"
+                raise FileNotFoundError(
+                    "Missing confidence map: "
+                    f"{expected} (accepted aliases: *_e_u_risk_qXX_*.npy, *_e_u_med_*.npy)"
+                )
+        e_m_risk_norm = self._load_conf_array("e_m_risk_norm", idx, required=False)
+        p_metric_safe = self._load_conf_array("p_metric_safe", idx, required=False)
+        z_u_risk = self._load_conf_array("z_u_risk", idx, required=True)
+        support = self._load_conf_array("support", idx, required=True)
+        r_temporal = self._load_conf_array("r_temporal", idx, required=True)
+        r_temporal_max = self._load_conf_array("r_temporal_max", idx, required=True)
+        valid_prev = self._load_conf_array("warp_valid_prev", idx, required=True)
+        valid_next = self._load_conf_array("warp_valid_next", idx, required=True)
+        r_warp_hat = None
+        if not self._is_pred_conf_subdir:
+            r_warp_hat = self._load_conf_array("r_warp_hat", idx, required=False)
+        r_warp_hat_prev = self._load_conf_array("r_warp_hat_prev", idx, required=False)
+        r_warp_hat_next = self._load_conf_array("r_warp_hat_next", idx, required=False)
+        if r_warp_hat is None and (r_warp_hat_prev is not None or r_warp_hat_next is not None):
+            if r_warp_hat_prev is None:
+                r_warp_hat = cast(np.ndarray, r_warp_hat_next)
+            elif r_warp_hat_next is None:
+                r_warp_hat = r_warp_hat_prev
+            else:
+                valid_prev_arr = (
+                    valid_prev
+                    if valid_prev is not None
+                    else np.ones_like(r_warp_hat_prev, dtype=np.float32)
+                )
+                valid_next_arr = (
+                    valid_next
+                    if valid_next is not None
+                    else np.ones_like(r_warp_hat_next, dtype=np.float32)
+                )
+                valid_prev_b = valid_prev_arr > 0.5
+                valid_next_b = valid_next_arr > 0.5
+                both = valid_prev_b & valid_next_b
+                only_prev = valid_prev_b & (~valid_next_b)
+                only_next = valid_next_b & (~valid_prev_b)
+                merged = np.zeros_like(r_warp_hat_prev, dtype=np.float32)
+                merged = np.where(both, np.maximum(r_warp_hat_prev, r_warp_hat_next), merged)
+                merged = np.where(only_prev, r_warp_hat_prev, merged)
+                merged = np.where(only_next, r_warp_hat_next, merged)
+                r_warp_hat = merged.astype(np.float32, copy=False)
         w_pose = self._load_conf_array("w_pose", idx, required=False)
         pose_rel = self._load_conf_array("pose_rel", idx, required=False)
         if c_depth is None or b_covis is None or e_u is None:
@@ -663,6 +818,16 @@ class SSMClipDataset(Dataset):
             return out
 
         z_u_risk_t = _optional_conf_map(z_u_risk, name="z_u_risk")
+        e_m_risk_norm_t = _optional_conf_map(
+            e_m_risk_norm,
+            name="e_m_risk_norm",
+            expect_non_negative=True,
+        )
+        p_metric_safe_t = _optional_conf_map(
+            p_metric_safe,
+            name="p_metric_safe",
+            expect_prob=True,
+        )
         support_t = _optional_conf_map(support, name="support", expect_prob=True)
         r_temporal_t = _optional_conf_map(
             r_temporal,
@@ -677,35 +842,29 @@ class SSMClipDataset(Dataset):
         valid_prev_t = _optional_conf_map(valid_prev, name="warp_valid_prev", expect_prob=True)
         valid_next_t = _optional_conf_map(valid_next, name="warp_valid_next", expect_prob=True)
 
-        # Strict `pred` contract: consume precomputed c_covis_sharp directly to avoid
-        # train/eval/runtime beta drift.
         if self._is_pred_conf_subdir:
+            sharp_src = c_covis_sharp_bi_pre
+            if sharp_src is None:
+                expected = (
+                    self.conf_dir / f"{self.cfg.confidence_prefix}_c_covis_sharp_bi_{idx:06d}.npy"
+                )
+                raise FileNotFoundError(
+                    "Missing required confidence map for strict pred schema: "
+                    f"{expected}"
+                )
+        else:
             sharp_src = (
-                c_covis_sharp_bi_pre
-                if c_covis_sharp_bi_pre is not None
-                else c_covis_sharp_pre
+                c_covis_sharp_bi_pre if c_covis_sharp_bi_pre is not None else c_covis_sharp_pre
             )
             if sharp_src is None:
                 expected = (
-                    self.conf_dir
-                    / f"{self.cfg.confidence_prefix}_c_covis_sharp_{idx:06d}.npy"
+                    self.conf_dir / f"{self.cfg.confidence_prefix}_c_covis_sharp_bi_{idx:06d}.npy"
                 )
                 raise FileNotFoundError(
-                    "Missing confidence map required by strict SSM pred schema: "
+                    "Missing required confidence map for canonical refiner pack: "
                     f"{expected}"
                 )
-            c_covis_sharp_t = _to_tensor(cast(np.ndarray, sharp_src)).float()
-        elif self.cfg.prefer_precomputed_covis_sharp and (
-            c_covis_sharp_bi_pre is not None or c_covis_sharp_pre is not None
-        ):
-            sharp_src = (
-                c_covis_sharp_bi_pre
-                if c_covis_sharp_bi_pre is not None
-                else c_covis_sharp_pre
-            )
-            c_covis_sharp_t = _to_tensor(cast(np.ndarray, sharp_src)).float()
-        else:
-            c_covis_sharp_t = compute_c_covis_sharp(c_covis_t).to(dtype=torch.float32)
+        c_covis_sharp_t = _to_tensor(cast(np.ndarray, sharp_src)).float()
         if c_covis_sharp_t.shape != c_depth_t.shape:
             raise ValueError(
                 "Confidence map shape mismatch: "
@@ -725,6 +884,8 @@ class SSMClipDataset(Dataset):
             c_covis_sharp_t,
             b_covis_t,
             e_u_t,
+            e_m_risk_norm_t,
+            p_metric_safe_t,
             z_u_risk_t,
             support_t,
             r_temporal_t,
@@ -797,17 +958,13 @@ class SSMClipDataset(Dataset):
             raise FileNotFoundError("geometry_dir is required for M_next.")
         maps_dir = self.geometry_dir / "maps"
         path = maps_dir / f"{self.seq.prefix}_M_next_{idx:06d}.npy"
-        if path.exists():
-            arr = np.load(path).astype(np.float32)
-            if arr.ndim != 3 or arr.shape[-1] != 3:
-                raise ValueError(f"Expected M_next shaped (H,W,3) at {path}, got {arr.shape}")
-            if arr.shape[:2] != shape:
-                raise ValueError(f"M_next shape {arr.shape[:2]} does not match expected {shape}")
-            return _to_tensor(arr)
-        # Backward-compatible fallback: invalid correspondence map.
-        arr = np.zeros((shape[0], shape[1], 3), dtype=np.float32)
-        arr[..., 0] = -1.0
-        arr[..., 1] = -1.0
+        if not path.exists():
+            raise FileNotFoundError(f"Missing M_next map at {path}")
+        arr = np.load(path).astype(np.float32)
+        if arr.ndim != 3 or arr.shape[-1] != 3:
+            raise ValueError(f"Expected M_next shaped (H,W,3) at {path}, got {arr.shape}")
+        if arr.shape[:2] != shape:
+            raise ValueError(f"M_next shape {arr.shape[:2]} does not match expected {shape}")
         return _to_tensor(arr)
 
     def _resolve_ssm_dir(self, seq: SSMSequence) -> Optional[Path]:
@@ -939,34 +1096,15 @@ class SSMClipDataset(Dataset):
         c_covis: torch.Tensor,
         precomputed: List[Optional[torch.Tensor]],
     ) -> torch.Tensor:
-        if not self.cfg.compute_f_flicker:
-            return torch.zeros_like(rho_seq)
+        del c_covis
         expected_hw = (int(rho_seq.shape[-2]), int(rho_seq.shape[-1]))
         self._validate_precomputed_shape("f_flicker", ids, precomputed, expected_hw)
-        if self.cfg.recompute_f_flicker_with_runtime_covis:
-            return self._compute_f_flicker_with_runtime_covis(ids, rho_seq, c_covis)
-        needs_compute = any(v is None for v in precomputed)
-        if self.cfg.use_precomputed_ssm and needs_compute:
-            missing = [ids[i] for i, v in enumerate(precomputed) if v is None]
-            preview = ", ".join(str(idx) for idx in missing[:8])
-            suffix = " ..." if len(missing) > 8 else ""
+        stacked = self._stack_optional_maps(ids, precomputed, name="f_flicker")
+        if stacked is None:
             raise FileNotFoundError(
-                "use_precomputed_ssm=True requires complete precomputed f_flicker coverage; "
-                f"missing frame indices: {preview}{suffix}"
+                "Canonical refiner pack requires complete precomputed f_flicker coverage."
             )
-        computed = self._compute_f_flicker(ids, rho_seq, c_covis) if needs_compute else None
-        if needs_compute and computed is None:
-            raise RuntimeError("Failed to compute fallback f_flicker maps.")
-        out: List[torch.Tensor] = []
-        for i in range(len(ids)):
-            precomputed_i = precomputed[i]
-            if precomputed_i is not None:
-                out.append(precomputed_i)
-            else:
-                if computed is None:
-                    raise RuntimeError("Missing computed f_flicker tensor.")
-                out.append(computed[i])
-        return torch.stack(out, dim=0)
+        return stacked
 
     def _compute_f_flicker_with_runtime_covis(
         self,
@@ -1019,72 +1157,12 @@ class SSMClipDataset(Dataset):
     ) -> torch.Tensor:
         expected_hw = (int(rho_seq.shape[-2]), int(rho_seq.shape[-1]))
         self._validate_precomputed_shape("rho_pro_median", ids, precomputed, expected_hw)
-        if all(v is not None for v in precomputed):
-            return torch.stack([cast(torch.Tensor, v) for v in precomputed], dim=0)
-
-        half_window = max(0, int(getattr(self.cfg, "anchor_median_half_window", 0)))
-        if half_window == 0:
-            return rho_seq.clone()
-
-        cache: Dict[int, torch.Tensor] = {}
-
-        def _rho_at(frame_idx: int) -> torch.Tensor:
-            if frame_idx not in cache:
-                cache[frame_idx] = self._load_invdepth(frame_idx).to(
-                    dtype=rho_seq.dtype,
-                    device=rho_seq.device,
-                )
-            return cache[frame_idx]
-        # Upgraded path: median over motion-compensated neighbor inverse depths in frame-t coords.
-        if self._K_torch is not None and self._poses_torch is not None:
-            K = self._K_torch.unsqueeze(0).to(device=rho_seq.device, dtype=rho_seq.dtype)
-            medians: List[torch.Tensor] = []
-            for local_idx, frame_idx in enumerate(ids):
-                lo = max(0, int(frame_idx) - half_window)
-                hi = min(self.n_frames - 1, int(frame_idx) + half_window)
-                target = rho_seq[local_idx]
-                samples = [target]
-                valids = [target > 0]
-                T_twc = self._poses_torch[frame_idx].to(device=rho_seq.device, dtype=rho_seq.dtype)
-                for nbr_idx in range(lo, hi + 1):
-                    if nbr_idx == frame_idx:
-                        continue
-                    rho_src = _rho_at(nbr_idx)
-                    depth_src = torch.where(
-                        rho_src > 0,
-                        1.0 / torch.clamp(rho_src, min=1e-8),
-                        torch.zeros_like(rho_src),
-                    )
-                    T_srcwc = self._poses_torch[nbr_idx].to(
-                        device=rho_seq.device, dtype=rho_seq.dtype
-                    )
-                    T_src_to_t = relative_transform(T_srcwc.unsqueeze(0), T_twc.unsqueeze(0))
-                    rho_src_warp, valid_src_warp = forward_warp(
-                        rho_src.unsqueeze(0).unsqueeze(0),
-                        depth_src.unsqueeze(0).unsqueeze(0),
-                        T_src_to_t,
-                        K,
-                        occlusion_tol=float(self.cfg.occlusion_tol),
-                        min_depth=float(self.cfg.min_depth),
-                    )
-                    samples.append(rho_src_warp[0, 0])
-                    valids.append(valid_src_warp[0, 0] > 0)
-                stack = torch.stack(samples, dim=0)
-                valid_stack = torch.stack(valids, dim=0)
-                nan_stack = torch.where(valid_stack, stack, torch.full_like(stack, float("nan")))
-                median = torch.nanmedian(nan_stack, dim=0).values
-                median = torch.where(torch.isfinite(median), median, target)
-                medians.append(median)
-            return torch.stack(medians, dim=0)
-
-        # Fallback path when geometry is unavailable.
-        medians = []
-        for frame_idx in ids:
-            lo = max(0, int(frame_idx) - half_window)
-            hi = min(self.n_frames - 1, int(frame_idx) + half_window)
-            window = [_rho_at(i) for i in range(lo, hi + 1)]
-            medians.append(torch.median(torch.stack(window, dim=0), dim=0).values)
-        return torch.stack(medians, dim=0)
+        stacked = self._stack_optional_maps(ids, precomputed, name="rho_pro_median")
+        if stacked is None:
+            raise FileNotFoundError(
+                "Canonical refiner pack requires complete precomputed rho_pro_median coverage."
+            )
+        return stacked
 
     @staticmethod
     def _validate_precomputed_shape(
@@ -1121,128 +1199,28 @@ class SSMClipDataset(Dataset):
         poses_override: Optional[torch.Tensor] = None,
         force_online_geometry: bool = False,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        if not self.cfg.compute_r_warp:
-            height_low, width_low = self._lowres_size(rho_seq.shape[-2], rho_seq.shape[-1])
-            low = torch.zeros((rho_seq.shape[0], height_low, width_low), dtype=rho_seq.dtype)
-            zero = torch.zeros_like(rho_seq)
-            return zero, low, zero, low
+        del conf_depth, proxy_raw, pose_rel, poses_override, force_online_geometry
         expected_hw = (int(rho_seq.shape[-2]), int(rho_seq.shape[-1]))
         self._validate_precomputed_shape("r_warp", ids, precomputed_feat, expected_hw)
         self._validate_precomputed_shape("r_warp_raw", ids, precomputed_raw, expected_hw)
-        self._validate_precomputed_shape("r_warp_hat", ids, proxy_raw, expected_hw)
-        mode = str(self.cfg.r_warp_downsample).lower()
-        if self.cfg.use_precomputed_ssm and not force_online_geometry:
-            missing_raw = [ids[i] for i in range(len(ids)) if precomputed_raw[i] is None]
-            if missing_raw:
-                missing = sorted(set(missing_raw))
-                preview = ", ".join(str(idx) for idx in missing[:8])
-                suffix = " ..." if len(missing) > 8 else ""
-                raise FileNotFoundError(
-                    "use_precomputed_ssm=True requires complete precomputed r_warp_raw coverage; "
-                    f"missing frame indices: {preview}{suffix}"
-                )
-            raw_frames = [precomputed_raw[i] for i in range(len(ids))]
-            if any(frame is None for frame in raw_frames):
-                raise RuntimeError(
-                    "Unexpected missing precomputed r_warp_raw frame after validation."
-                )
-            r_warp_raw_full = torch.stack(
-                [cast(torch.Tensor, frame) for frame in raw_frames],
-                dim=0,
+        r_warp_feat_full = self._stack_optional_maps(ids, precomputed_feat, name="r_warp")
+        r_warp_raw_full = self._stack_optional_maps(ids, precomputed_raw, name="r_warp_raw")
+        if r_warp_feat_full is None or r_warp_raw_full is None:
+            raise FileNotFoundError(
+                "Canonical refiner pack requires complete precomputed "
+                "r_warp and r_warp_raw coverage."
             )
-            r_warp_raw_low = None
-        else:
-            has_geometry = self.K is not None and (
-                poses_override is not None or self.poses is not None
-            )
-            height, width = rho_seq.shape[-2], rho_seq.shape[-1]
-            height_low, width_low = self._lowres_size(height, width)
-            if has_geometry:
-                # Keep runtime/precompute numerics aligned by always resolving from full-res
-                # geometry first, then deriving low-res features from the same tensor.
-                r_warp_raw_full = self._compute_r_warp_full(
-                    ids,
-                    rho_seq,
-                    conf_depth=conf_depth,
-                    c_covis=c_covis,
-                    poses_override=poses_override,
-                )
-                r_warp_raw_low = None
-            else:
-                if not self.cfg.allow_r_warp_hat_fallback:
-                    raise FileNotFoundError(
-                        "r_warp computation requires geometry (K.npy + poses.npy). "
-                        "Proxy fallback is disabled by configuration."
-                    )
-                can_recompute_from_pose = (
-                    self.K is not None and bool(self.cfg.pose_scale_align)
-                )
-                if can_recompute_from_pose:
-                    missing_pose = [ids[i] for i, v in enumerate(pose_rel) if v is None]
-                    if missing_pose:
-                        preview = ", ".join(str(idx) for idx in missing_pose[:8])
-                        suffix = " ..." if len(missing_pose) > 8 else ""
-                        raise FileNotFoundError(
-                            "Pose-scale-aligned fallback requires pose_rel artifacts in "
-                            "confidence/pred when intrinsics are available; "
-                            f"missing frame indices: {preview}{suffix}"
-                        )
-                    pose_rel_frames = [cast(torch.Tensor, frame) for frame in pose_rel]
-                    r_warp_raw_full = self._compute_r_warp_from_pose_rel(
-                        ids,
-                        rho_seq,
-                        pose_rel_frames,
-                        conf_depth=conf_depth,
-                        c_covis=c_covis,
-                    )
-                    r_warp_raw_low = None
-                else:
-                    missing_proxy = [ids[i] for i, v in enumerate(proxy_raw) if v is None]
-                    if missing_proxy:
-                        preview = ", ".join(str(idx) for idx in missing_proxy[:8])
-                        suffix = " ..." if len(missing_proxy) > 8 else ""
-                        raise FileNotFoundError(
-                            "r_warp requires either geometry (K.npy + poses.npy) or "
-                            "confidence/pred r_warp_hat coverage; missing proxy frame indices: "
-                            f"{preview}{suffix}"
-                        )
-                    proxy_frames = [cast(torch.Tensor, frame) for frame in proxy_raw]
-                    if self.cfg.require_pose_rel_on_fallback:
-                        missing_pose = [ids[i] for i, v in enumerate(pose_rel) if v is None]
-                        if missing_pose:
-                            preview = ", ".join(str(idx) for idx in missing_pose[:8])
-                            suffix = " ..." if len(missing_pose) > 8 else ""
-                            raise FileNotFoundError(
-                                "r_warp fallback requires pose_rel artifacts in confidence/pred; "
-                                f"missing frame indices: {preview}{suffix}"
-                            )
-                    r_warp_raw_full = torch.stack(proxy_frames, dim=0)
-                    r_warp_raw_low = None
 
         height, width = rho_seq.shape[-2], rho_seq.shape[-1]
         height_low, width_low = self._lowres_size(height, width)
-        if r_warp_raw_low is None:
-            r_warp_raw_low = self._downsample_r_warp(r_warp_raw_full, height_low, width_low)
-        if mode == "multiscale" and not self.cfg.use_precomputed_ssm:
-            r_warp_low_alt = self._compute_r_warp_low(
-                ids,
-                rho_seq,
-                height_low,
-                width_low,
-                poses_override=poses_override,
-            )
-            r_warp_raw_low = torch.maximum(r_warp_raw_low, r_warp_low_alt)
-            r_warp_raw_full = self._resize_hw(r_warp_raw_low, (height, width))
-
-        r_warp_feat_full = self._apply_covis_gate(r_warp_raw_full, c_covis, ids)
+        r_warp_raw_low = self._downsample_r_warp(r_warp_raw_full, height_low, width_low)
         c_covis_low = self._pool_hw(c_covis, (height_low, width_low), mode="min")
         r_warp_feat_low = self._apply_covis_gate(r_warp_raw_low, c_covis_low, ids)
-        if self.cfg.use_precomputed_ssm:
-            self._validate_precomputed_r_warp_feat_consistency(
-                ids,
-                precomputed_feat,
-                r_warp_feat_full,
-            )
+        self._validate_precomputed_r_warp_feat_consistency(
+            ids,
+            precomputed_feat,
+            self._apply_covis_gate(r_warp_raw_full, c_covis, ids),
+        )
 
         return r_warp_raw_full, r_warp_raw_low, r_warp_feat_full, r_warp_feat_low
 
@@ -1271,13 +1249,13 @@ class SSMClipDataset(Dataset):
         err_u: torch.Tensor,
         precomputed: List[Optional[torch.Tensor]],
     ) -> torch.Tensor:
+        del err_u
         stacked = self._stack_optional_maps(ids, precomputed, name="z_u_risk")
-        if stacked is not None:
-            return stacked
-        if self.u_scale is None:
-            raise ValueError("u_scale is required to derive z_u_risk.")
-        denom = max(float(self.u_scale), 1e-6)
-        return torch.log(torch.clamp(err_u / denom, min=0.0) + 1e-6)
+        if stacked is None:
+            raise FileNotFoundError(
+                "Canonical refiner pack requires complete precomputed z_u_risk coverage."
+            )
+        return stacked
 
     def _resolve_temporal_validity(
         self,
@@ -1289,18 +1267,13 @@ class SSMClipDataset(Dataset):
         *,
         fallback_reference: torch.Tensor,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
+        del m_prev, m_next, fallback_reference
         prev = self._stack_optional_maps(ids, precomputed_prev, name="warp_valid_prev")
         next_ = self._stack_optional_maps(ids, precomputed_next, name="warp_valid_next")
-        if prev is None:
-            if m_prev:
-                prev = torch.stack([torch.clamp(m[2], 0.0, 1.0) for m in m_prev], dim=0)
-            else:
-                prev = (fallback_reference > 0).to(dtype=fallback_reference.dtype)
-        if next_ is None:
-            if m_next:
-                next_ = torch.stack([torch.clamp(m[2], 0.0, 1.0) for m in m_next], dim=0)
-            else:
-                next_ = torch.zeros_like(prev)
+        if prev is None or next_ is None:
+            raise FileNotFoundError(
+                "Canonical refiner pack requires complete warp_valid_prev/warp_valid_next coverage."
+            )
         return prev, next_
 
     def _resolve_support(
@@ -1311,10 +1284,14 @@ class SSMClipDataset(Dataset):
         valid_prev: torch.Tensor,
         valid_next: torch.Tensor,
         precomputed: List[Optional[torch.Tensor]],
+        w_pose: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
+        del conf_depth, conf_covis_sharp, w_pose
         support = self._stack_optional_maps(ids, precomputed, name="support")
         if support is None:
-            support = conf_depth * conf_covis_sharp
+            raise FileNotFoundError(
+                "Canonical refiner pack requires complete precomputed support coverage."
+            )
         valid_temporal = ((valid_prev > 0.5) | (valid_next > 0.5)).to(dtype=support.dtype)
         return torch.clamp(support * valid_temporal, 0.0, 1.0)
 
@@ -1328,16 +1305,15 @@ class SSMClipDataset(Dataset):
         valid_prev: torch.Tensor,
         valid_next: torch.Tensor,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
+        del r_warp_feat, r_warp_raw
         r_min = self._stack_optional_maps(ids, precomputed_min, name="r_temporal")
         r_max = self._stack_optional_maps(ids, precomputed_max, name="r_temporal_max")
-        if r_min is None:
-            r_min = torch.clamp(r_warp_feat, min=0.0)
-        else:
-            r_min = torch.clamp(r_min, min=0.0)
-        if r_max is None:
-            r_max = torch.clamp(r_warp_raw, min=0.0)
-        else:
-            r_max = torch.clamp(r_max, min=0.0)
+        if r_min is None or r_max is None:
+            raise FileNotFoundError(
+                "Canonical refiner pack requires complete r_temporal/r_temporal_max coverage."
+            )
+        r_min = torch.clamp(r_min, min=0.0)
+        r_max = torch.clamp(r_max, min=0.0)
         valid_temporal = ((valid_prev > 0.5) | (valid_next > 0.5)).to(dtype=r_min.dtype)
         r_min = torch.where(valid_temporal > 0.5, r_min, torch.zeros_like(r_min))
         r_max = torch.where(valid_temporal > 0.5, r_max, torch.zeros_like(r_max))
@@ -1351,24 +1327,16 @@ class SSMClipDataset(Dataset):
         conf_covis_sharp: torch.Tensor,
         precomputed: List[Optional[torch.Tensor]],
     ) -> torch.Tensor:
+        del conf_depth, conf_covis_sharp
         expected_hw = (int(r_warp_raw.shape[-2]), int(r_warp_raw.shape[-1]))
         self._validate_precomputed_shape("m_dyn", ids, precomputed, expected_hw)
-        needs_compute = any(v is None for v in precomputed)
-        computed = (
-            self._compute_m_dyn(r_warp_raw, conf_depth, conf_covis_sharp)
-            if needs_compute
-            else None
-        )
-        out: List[torch.Tensor] = []
-        for i in range(len(ids)):
-            value = precomputed[i]
-            if value is None:
-                if computed is None:
-                    raise RuntimeError("Missing computed m_dyn tensor.")
-                value = computed[i]
-            require_prob_map("m_dyn", value)
-            out.append(value)
-        return torch.stack(out, dim=0)
+        stacked = self._stack_optional_maps(ids, precomputed, name="m_dyn")
+        if stacked is None:
+            raise FileNotFoundError(
+                "Canonical refiner pack requires complete precomputed m_dyn coverage."
+            )
+        require_prob_map("m_dyn", stacked)
+        return stacked
 
     def _compute_m_dyn(
         self,
@@ -1796,12 +1764,12 @@ class SSMStreamingDataset(SSMClipDataset):
                 "SSMStreamingDataset stride must equal (window_len - window_overlap); "
                 f"got stride={cfg.stride}, expected={window_stride}."
             )
-        if not cfg.use_precomputed_ssm and (cfg.compute_f_flicker or cfg.compute_r_warp):
+        if not cfg.use_precomputed_ssm:
             raise ValueError(
-                "SSMStreamingDataset requires precomputed temporal features when "
-                "compute_f_flicker/compute_r_warp are enabled. Online computation in "
-                "windowed streaming mode is boundary-inconsistent."
+                "SSMStreamingDataset requires use_precomputed_ssm=True."
             )
+        if not cfg.strict_refiner_pack:
+            raise ValueError("SSMStreamingDataset requires strict_refiner_pack=True.")
         self.streaming_cfg = cfg
         self.window_stride = window_stride
         clip_cfg = SSMClipDatasetConfig(
@@ -1845,6 +1813,7 @@ class SSMStreamingDataset(SSMClipDataset):
             pose_scale_search_radius_log=cfg.pose_scale_search_radius_log,
             pose_scale_num_candidates=cfg.pose_scale_num_candidates,
             use_precomputed_ssm=cfg.use_precomputed_ssm,
+            strict_refiner_pack=cfg.strict_refiner_pack,
             anchor_median_half_window=cfg.anchor_median_half_window,
             pose_noise_enable=cfg.pose_noise_enable,
             pose_noise_rot_deg=cfg.pose_noise_rot_deg,
@@ -1873,9 +1842,6 @@ class SSMStreamingDataset(SSMClipDataset):
             self.starts = self.starts[: cfg.max_samples]
 
     def _validate_streaming_precomputed_coverage(self) -> None:
-        cfg = self.streaming_cfg
-        if not cfg.use_precomputed_ssm:
-            return
         if self.ssm_dir is None:
             raise FileNotFoundError(
                 "use_precomputed_ssm=True requires an existing SSM directory "
@@ -1883,21 +1849,20 @@ class SSMStreamingDataset(SSMClipDataset):
             )
         missing: List[str] = []
         prefix = self.seq.prefix
+        required_names = ("f_flicker", "r_warp", "r_warp_raw", "m_dyn", "rho_pro_median")
         for idx in range(self.n_frames):
-            if cfg.compute_f_flicker:
-                f_path = self.ssm_dir / f"{prefix}_f_flicker_{idx:06d}.npy"
-                if not f_path.exists():
-                    missing.append(str(f_path))
-            if cfg.compute_r_warp:
-                raw_path = self.ssm_dir / f"{prefix}_r_warp_raw_{idx:06d}.npy"
-                if not raw_path.exists():
-                    missing.append(str(raw_path))
+            for name in required_names:
+                artifact_path = self.ssm_dir / f"{prefix}_{name}_{idx:06d}.npy"
+                if not artifact_path.exists():
+                    missing.append(str(artifact_path))
+                    if len(missing) >= 8:
+                        break
             if len(missing) >= 8:
                 break
         if missing:
             details = "\n".join(missing)
             raise FileNotFoundError(
-                "Streaming mode requires complete precomputed temporal SSM inputs "
+                "Streaming mode requires complete canonical precomputed SSM inputs "
                 "(missing paths shown below):\n"
                 f"{details}"
             )

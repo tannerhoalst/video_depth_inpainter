@@ -39,11 +39,16 @@ def compute_c_final_for_gating(
 
 
 def build_inputs_from_batch(batch: Dict[str, Tensor]) -> SSMInputs:
-    conf_depth = batch["conf_depth"]
-    require_prob_map("conf_depth", conf_depth[:, :, 0] if conf_depth.dim() == 5 else conf_depth)
-    conf_covis_sharp = resolve_conf_covis_sharp_for_gating(batch)
+    conf_depth = batch.get("conf_depth")
+    if isinstance(conf_depth, torch.Tensor):
+        require_prob_map("conf_depth", conf_depth[:, :, 0] if conf_depth.dim() == 5 else conf_depth)
+    conf_covis_sharp = batch.get("conf_covis_sharp")
+    if isinstance(conf_covis_sharp, torch.Tensor):
+        covis = conf_covis_sharp[:, :, 0] if conf_covis_sharp.dim() == 5 else conf_covis_sharp
+        require_prob_map("conf_covis_sharp", covis)
     return SSMInputs(
         rho_pro=batch["rho_pro"],
+        f_flicker=batch["f_flicker"],
         conf_depth=conf_depth,
         conf_covis_sharp=conf_covis_sharp,
         z_u_risk=batch.get("z_u_risk"),
@@ -54,8 +59,7 @@ def build_inputs_from_batch(batch: Dict[str, Tensor]) -> SSMInputs:
         valid_next=batch.get("valid_next"),
         m_dyn=batch.get("m_dyn"),
         c_final=batch.get("c_final"),
-        err_u=batch["err_u"],
-        f_flicker=batch["f_flicker"],
+        err_u=batch.get("err_u"),
         b_covis=batch.get("b_covis"),
         rgb=batch.get("rgb"),
         r_warp_feat=batch.get("r_warp_feat"),

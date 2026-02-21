@@ -13,7 +13,6 @@ from torch.utils import checkpoint as ckpt
 from .confidence_contract import (
     flatten_bt_hw,
     require_non_negative,
-    require_positive_scale,
     require_prob_map,
 )
 from .config import SSMRefinerConfig
@@ -39,10 +38,10 @@ else:
 @dataclass
 class SSMInputs:
     rho_pro: torch.Tensor
-    conf_depth: torch.Tensor
-    conf_covis_sharp: torch.Tensor
-    err_u: torch.Tensor
     f_flicker: torch.Tensor
+    conf_depth: Optional[torch.Tensor] = None
+    conf_covis_sharp: Optional[torch.Tensor] = None
+    err_u: Optional[torch.Tensor] = None
     z_u_risk: Optional[torch.Tensor] = None
     support: Optional[torch.Tensor] = None
     r_temporal: Optional[torch.Tensor] = None
@@ -74,8 +73,8 @@ class SSMInputs:
 
         return SSMInputs(
             rho_pro=_slice_required(self.rho_pro),
-            conf_depth=_slice_required(self.conf_depth),
-            conf_covis_sharp=_slice_required(self.conf_covis_sharp),
+            conf_depth=_slice_optional(self.conf_depth),
+            conf_covis_sharp=_slice_optional(self.conf_covis_sharp),
             z_u_risk=_slice_optional(self.z_u_risk),
             support=_slice_optional(self.support),
             r_temporal=_slice_optional(self.r_temporal),
@@ -85,7 +84,7 @@ class SSMInputs:
             m_dyn=_slice_optional(self.m_dyn),
             c_final=_slice_optional(self.c_final),
             b_covis=_slice_optional(self.b_covis),
-            err_u=_slice_required(self.err_u),
+            err_u=_slice_optional(self.err_u),
             f_flicker=_slice_required(self.f_flicker),
             rgb=_slice_optional(self.rgb),
             luma=_slice_optional(self.luma),
@@ -796,19 +795,13 @@ class SSMRefiner(nn.Module):
 
     def _pack_inputs(self, inputs: SSMInputs) -> Tuple[torch.Tensor, dict]:
         rho_pro = self._ensure_5d(inputs.rho_pro, name="rho_pro")
-        conf_depth = self._ensure_5d(inputs.conf_depth, name="conf_depth")
-        conf_covis_sharp = self._ensure_5d(inputs.conf_covis_sharp, name="conf_covis_sharp")
         b_covis = (
             self._ensure_5d(inputs.b_covis, name="b_covis") if inputs.b_covis is not None else None
         )
-        err_u = self._ensure_5d(inputs.err_u, name="err_u")
         f_flicker = self._ensure_5d(inputs.f_flicker, name="f_flicker")
         pose_rel_t: Optional[torch.Tensor] = None
-        require_prob_map("conf_depth", conf_depth[:, :, 0])
-        require_prob_map("conf_covis_sharp", conf_covis_sharp[:, :, 0])
         if b_covis is not None:
             require_prob_map("b_covis", b_covis[:, :, 0])
-        require_non_negative("err_u", err_u[:, :, 0])
         require_non_negative("f_flicker", f_flicker[:, :, 0])
 
         bsz, time, _, height, width = rho_pro.shape
@@ -834,36 +827,22 @@ class SSMRefiner(nn.Module):
         elif self.config.pose_conditioning_enabled:
             raise ValueError("pose_conditioning_enabled=True requires pose_rel in SSMInputs.")
 
-        if inputs.u_scale is None:
-            raise ValueError("u_scale is required to build standardized risk features.")
-        temporal_fallback = (
-            inputs.r_warp_raw if inputs.r_warp_raw is not None else inputs.r_warp_feat
-        )
-        temporal_max_fallback = (
-            inputs.r_warp_raw
-            if inputs.r_warp_raw is not None
-            else (inputs.r_warp_feat if inputs.r_warp_feat is not None else temporal_fallback)
-        )
-        z_u_risk_full = self._resolve_z_u_risk(inputs, err_u)
-        support_full = self._resolve_support(inputs, conf_depth, conf_covis_sharp)
+        z_u_risk_full = self._resolve_z_u_risk(inputs)
+        support_full = self._resolve_support(inputs)
         r_temporal_full = self._resolve_temporal_channel(
-            primary=inputs.r_temporal,
-            fallback=temporal_fallback,
+            channel=inputs.r_temporal,
             name="r_temporal",
         )
         r_temporal_max_full = self._resolve_temporal_channel(
-            primary=inputs.r_temporal_max,
-            fallback=temporal_max_fallback,
+            channel=inputs.r_temporal_max,
             name="r_temporal_max",
         )
         valid_prev_full = self._resolve_validity_channel(
-            primary=inputs.valid_prev,
-            fallback=r_temporal_full,
+            channel=inputs.valid_prev,
             name="valid_prev",
         )
         valid_next_full = self._resolve_validity_channel(
-            primary=inputs.valid_next,
-            fallback=r_temporal_max_full,
+            channel=inputs.valid_next,
             name="valid_next",
         )
         valid_temporal_full = torch.clamp(valid_prev_full + valid_next_full, 0.0, 1.0)
@@ -891,13 +870,12 @@ class SSMRefiner(nn.Module):
             self._resize_tensor(f_flicker, (height_low, width_low)),
             self.config.f_flicker_clip,
         )
-        if inputs.m_dyn is not None:
-            m_dyn_low = self._ensure_5d(inputs.m_dyn, name="m_dyn")
-            require_prob_map("m_dyn", m_dyn_low[:, :, 0])
-            if (m_dyn_low.shape[-2], m_dyn_low.shape[-1]) != (height_low, width_low):
-                m_dyn_low = self._resize_tensor(m_dyn_low, (height_low, width_low))
-        else:
-            m_dyn_low = self._derive_m_dyn_low(r_temporal_max_low, support_low)
+        if inputs.m_dyn is None:
+            raise ValueError("m_dyn is required by the canonical 11-channel refiner contract.")
+        m_dyn_low = self._ensure_5d(inputs.m_dyn, name="m_dyn")
+        require_prob_map("m_dyn", m_dyn_low[:, :, 0])
+        if (m_dyn_low.shape[-2], m_dyn_low.shape[-1]) != (height_low, width_low):
+            m_dyn_low = self._resize_tensor(m_dyn_low, (height_low, width_low))
 
         luma_full = self._build_luma_full(inputs, height, width)
         luma_low = self._resize_tensor(luma_full, (height_low, width_low))
@@ -1011,17 +989,10 @@ class SSMRefiner(nn.Module):
         m_dyn = m_dyn * support_low[:, :, 0]
         return torch.clamp(m_dyn, 0.0, 1.0).unsqueeze(2)
 
-    def _resolve_z_u_risk(self, inputs: SSMInputs, err_u: torch.Tensor) -> torch.Tensor:
-        if inputs.z_u_risk is not None:
-            z = self._ensure_5d(inputs.z_u_risk, name="z_u_risk")
-            return torch.clamp(
-                z,
-                min=-float(self.config.z_u_risk_clip),
-                max=float(self.config.z_u_risk_clip),
-            )
-        scale = self._expand_u_scale(inputs.u_scale, err_u)
-        err_norm = torch.clamp(err_u / (scale + 1e-8), min=0.0)
-        z = torch.log(err_norm + 1e-6)
+    def _resolve_z_u_risk(self, inputs: SSMInputs) -> torch.Tensor:
+        if inputs.z_u_risk is None:
+            raise ValueError("z_u_risk is required by the canonical 11-channel refiner contract.")
+        z = self._ensure_5d(inputs.z_u_risk, name="z_u_risk")
         z = torch.clamp(
             z,
             min=-float(self.config.z_u_risk_clip),
@@ -1029,75 +1000,36 @@ class SSMRefiner(nn.Module):
         )
         return z
 
-    def _resolve_support(
-        self,
-        inputs: SSMInputs,
-        conf_depth: torch.Tensor,
-        conf_covis_sharp: torch.Tensor,
-    ) -> torch.Tensor:
-        if inputs.support is not None:
-            support = self._ensure_5d(inputs.support, name="support")
-            require_prob_map("support", support[:, :, 0])
-            return support
-        support = torch.clamp(conf_depth, 0.0, 1.0) * torch.clamp(conf_covis_sharp, 0.0, 1.0)
-        if inputs.w_pose is not None:
-            w_pose = self._ensure_5d(inputs.w_pose, name="w_pose")
-            require_prob_map("w_pose", w_pose[:, :, 0])
-            support = support * w_pose
-        return torch.clamp(support, 0.0, 1.0)
+    def _resolve_support(self, inputs: SSMInputs) -> torch.Tensor:
+        if inputs.support is None:
+            raise ValueError("support is required by the canonical 11-channel refiner contract.")
+        support = self._ensure_5d(inputs.support, name="support")
+        require_prob_map("support", support[:, :, 0])
+        return support
 
     def _resolve_temporal_channel(
         self,
         *,
-        primary: Optional[torch.Tensor],
-        fallback: Optional[torch.Tensor],
+        channel: Optional[torch.Tensor],
         name: str,
     ) -> torch.Tensor:
-        if primary is not None:
-            channel = self._ensure_5d(primary, name=name)
-            require_non_negative(name, channel[:, :, 0])
-            return channel
-        if fallback is not None:
-            channel = self._ensure_5d(fallback, name=f"{name}_fallback")
-            require_non_negative(f"{name}_fallback", channel[:, :, 0])
-            return channel
-        raise ValueError(
-            "SSM input contract requires r_warp features; "
-            f"missing {name} and no temporal fallback channel was provided."
-        )
+        if channel is None:
+            raise ValueError(f"{name} is required by the canonical 11-channel refiner contract.")
+        channel_5d = self._ensure_5d(channel, name=name)
+        require_non_negative(name, channel_5d[:, :, 0])
+        return channel_5d
 
     def _resolve_validity_channel(
         self,
         *,
-        primary: Optional[torch.Tensor],
-        fallback: Optional[torch.Tensor],
+        channel: Optional[torch.Tensor],
         name: str,
     ) -> torch.Tensor:
-        if primary is not None:
-            valid = self._ensure_5d(primary, name=name)
-            require_prob_map(name, valid[:, :, 0])
-            return (valid > 0.5).to(dtype=valid.dtype)
-        if fallback is None:
+        if channel is None:
             raise ValueError(f"{name} is required by the 11-channel refiner input contract.")
-        source = self._ensure_5d(fallback, name=f"{name}_fallback")
-        return (source > 0).to(dtype=source.dtype)
-
-    def _expand_u_scale(
-        self,
-        u_scale: Optional[torch.Tensor],
-        reference: torch.Tensor,
-    ) -> torch.Tensor:
-        if u_scale is None:
-            raise ValueError("u_scale is required for risk normalization.")
-        scale = u_scale.to(device=reference.device, dtype=reference.dtype)
-        if scale.dim() == 0:
-            scale = scale.view(1, 1, 1, 1, 1)
-        elif scale.dim() == 1:
-            scale = scale.view(-1, 1, 1, 1, 1)
-        elif scale.dim() == 2 and scale.shape[1] == 1:
-            scale = scale.view(-1, 1, 1, 1, 1)
-        require_positive_scale("u_scale", scale)
-        return scale
+        valid = self._ensure_5d(channel, name=name)
+        require_prob_map(name, valid[:, :, 0])
+        return (valid > 0.5).to(dtype=valid.dtype)
 
     def _downsample_masked(
         self,

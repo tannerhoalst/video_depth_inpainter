@@ -28,12 +28,6 @@ def parse_args() -> argparse.Namespace:
         help="Prepared dataset root(s) containing per-sequence folders.",
     )
     p.add_argument("--prefix", default="mono", help="Filename prefix used in saved files.")
-    p.add_argument(
-        "--baseline-default",
-        type=float,
-        default=0.065,
-        help="Fallback baseline B in meters when baseline.txt is missing.",
-    )
     p.add_argument("--percentile", type=float, default=95.0, help="Percentile for u_scale.")
     p.add_argument(
         "--max-samples",
@@ -102,29 +96,6 @@ def _iter_sequence_dirs(
     return seqs
 
 
-def _gt_path_for_frame(rgb_path: Path, gt_dir: Path, prefix: str, idx: int) -> Path:
-    exts = (".npy", ".npz", ".png")
-    stems = [
-        rgb_path.stem,
-        f"{idx:06d}",
-        f"{prefix}_depth_{idx:06d}",
-        f"{prefix}_depth_{rgb_path.stem}",
-    ]
-    dedup_stems: List[str] = []
-    for stem in stems:
-        if stem not in dedup_stems:
-            dedup_stems.append(stem)
-    tried: List[Path] = []
-    for stem in dedup_stems:
-        for ext in exts:
-            cand = gt_dir / f"{stem}{ext}"
-            tried.append(cand)
-            if cand.exists():
-                return cand
-    tried_txt = ", ".join(str(p.name) for p in tried)
-    raise FileNotFoundError(f"Missing GT depth for frame {idx} in {gt_dir}. Tried: {tried_txt}")
-
-
 def _sample_values(
     values: np.ndarray, sample_count: Optional[int], rng: np.random.Generator
 ) -> np.ndarray:
@@ -139,13 +110,9 @@ def _collect_samples(
     seq_dir: Path,
     *,
     prefix: str,
-    baseline_default: float,
     samples_per_frame: Optional[int],
     rng: np.random.Generator,
-    eps: float = 1e-8,
 ) -> List[np.ndarray]:
-    _ = baseline_default  # legacy arg retained for CLI compatibility
-    _ = eps
     labels_dir = seq_dir / "confidence" / "labels"
     if not labels_dir.exists():
         raise FileNotFoundError(f"Missing {labels_dir}")
@@ -205,7 +172,6 @@ def main() -> None:
             _collect_samples(
                 seq_dir,
                 prefix=args.prefix,
-                baseline_default=args.baseline_default,
                 samples_per_frame=samples_per_frame,
                 rng=rng,
             )

@@ -8,7 +8,7 @@ import torch
 from torch import Tensor
 from torch.nn import functional as F
 
-from .geometry import compute_r_warp_hat, pose_vec_to_matrix_torch
+from .geometry import pose_vec_to_matrix_torch
 
 
 @dataclass(frozen=True)
@@ -16,6 +16,7 @@ class PoseLossConfig:
     lambda_trans: float = 1.0
     lambda_rot: float = 2.0
     lambda_warp: float = 2.0
+    lambda_feat: float = 0.0
     lambda_photo: float = 0.0
     lambda_pose_nll: float = 1.0
     translation_scale: float = 10.0
@@ -257,6 +258,117 @@ def _photometric_l1(
     return (per_pixel * mask).sum() / denom
 
 
+def _backward_warp_prev_to_curr_invdepth(
+    *,
+    rho_prev: Tensor,
+    rho_curr: Tensor,
+    K: Tensor,
+    pose_rel: Tensor,
+    min_depth: float,
+    occlusion_tol: float,
+) -> tuple[Tensor, Tensor, Tensor]:
+    rho_prev = _ensure_4d(rho_prev, name="rho_prev")
+    rho_curr = _ensure_4d(rho_curr, name="rho_curr")
+    if rho_prev.shape != rho_curr.shape:
+        raise ValueError(
+            "rho_prev and rho_curr must match, got "
+            f"{tuple(rho_prev.shape)} vs {tuple(rho_curr.shape)}."
+        )
+    if K.dim() == 2:
+        K = K.unsqueeze(0)
+    if K.dim() != 3 or K.shape[1:] != (3, 3):
+        raise ValueError(f"K must be shaped (B,3,3), got {tuple(K.shape)}.")
+    if pose_rel.dim() != 2 or pose_rel.shape[-1] != 6:
+        raise ValueError(f"pose_rel must be shaped (B,6), got {tuple(pose_rel.shape)}.")
+
+    bsz, _, height, width = rho_curr.shape
+    if K.shape[0] == 1 and bsz > 1:
+        K = K.expand(bsz, -1, -1)
+    if K.shape[0] != bsz:
+        raise ValueError(f"K batch mismatch: expected {bsz}, got {K.shape[0]}.")
+
+    dtype = rho_curr.dtype
+    device = rho_curr.device
+    K = K.to(device=device, dtype=dtype)
+    rho_prev = rho_prev.to(device=device, dtype=dtype)
+    rho_curr = rho_curr.to(device=device, dtype=dtype)
+
+    depth_curr = torch.where(
+        rho_curr > 0,
+        1.0 / torch.clamp(rho_curr, min=1e-8),
+        torch.zeros_like(rho_curr),
+    ).detach()
+
+    ys = torch.arange(height, device=device, dtype=dtype)
+    xs = torch.arange(width, device=device, dtype=dtype)
+    grid_y, grid_x = torch.meshgrid(ys, xs, indexing="ij")
+    pix = torch.stack([grid_x, grid_y, torch.ones_like(grid_x)], dim=0).view(1, 3, -1)
+    pix = pix.expand(bsz, -1, -1)
+
+    K_inv = torch.linalg.inv(K)
+    xyz_curr = (K_inv @ pix) * depth_curr.view(bsz, 1, -1)
+
+    T_prev_to_curr = pose_vec_to_matrix_torch(pose_rel.to(dtype=dtype))
+    T_curr_to_prev = torch.linalg.inv(T_prev_to_curr)
+    R = T_curr_to_prev[:, :3, :3]
+    t = T_curr_to_prev[:, :3, 3:4]
+    xyz_prev = R @ xyz_curr + t
+
+    z_prev = xyz_prev[:, 2:3]
+    z_safe = torch.clamp(z_prev, min=1e-8)
+    x_prev = xyz_prev[:, 0:1] / z_safe
+    y_prev = xyz_prev[:, 1:2] / z_safe
+
+    fx = K[:, 0:1, 0:1]
+    fy = K[:, 1:2, 1:2]
+    cx = K[:, 0:1, 2:3]
+    cy = K[:, 1:2, 2:3]
+    u_prev = fx * x_prev + cx
+    v_prev = fy * y_prev + cy
+
+    denom_x = max(width - 1, 1)
+    denom_y = max(height - 1, 1)
+    grid = torch.stack(
+        [
+            (2.0 * u_prev / float(denom_x) - 1.0).view(bsz, height, width),
+            (2.0 * v_prev / float(denom_y) - 1.0).view(bsz, height, width),
+        ],
+        dim=-1,
+    )
+
+    rho_prev_warp = F.grid_sample(
+        rho_prev,
+        grid,
+        mode="bilinear",
+        padding_mode="zeros",
+        align_corners=True,
+    )
+
+    valid = (
+        torch.isfinite(depth_curr)
+        & (depth_curr > float(min_depth))
+        & torch.isfinite(z_prev.view(bsz, 1, height, width))
+        & (z_prev.view(bsz, 1, height, width) > float(min_depth))
+    )
+    valid = (
+        valid
+        & torch.isfinite(grid[..., 0].unsqueeze(1))
+        & torch.isfinite(grid[..., 1].unsqueeze(1))
+    )
+    valid = valid & (grid[..., 0].unsqueeze(1) >= -1.0) & (grid[..., 0].unsqueeze(1) <= 1.0)
+    valid = valid & (grid[..., 1].unsqueeze(1) >= -1.0) & (grid[..., 1].unsqueeze(1) <= 1.0)
+
+    if occlusion_tol > 0.0:
+        rho_prev_from_curr = torch.where(
+            z_prev.view(bsz, 1, height, width) > float(min_depth),
+            1.0 / torch.clamp(z_prev.view(bsz, 1, height, width), min=1e-8),
+            torch.zeros_like(z_prev.view(bsz, 1, height, width)),
+        )
+        valid = valid & (rho_prev_warp - rho_prev_from_curr).abs().le(float(occlusion_tol))
+
+    return rho_prev_warp[:, 0], valid[:, 0], grid
+
+
 def compute_pose_losses(
     *,
     pred_pose_rel: Tensor,
@@ -296,14 +408,15 @@ def compute_pose_losses(
     )
     loss_rot = _smooth_l1(pred_pose_rel[:, 3:], target_pose_rel[:, 3:], cfg.huber_delta)
 
-    r_warp_hat, _ = compute_r_warp_hat(
-        rho_prev,
-        rho_curr,
-        pred_pose_rel,
-        K,
-        occlusion_tol=cfg.occlusion_tol,
+    r_warp_prev, valid_prev, grid_prev = _backward_warp_prev_to_curr_invdepth(
+        rho_prev=rho_prev,
+        rho_curr=rho_curr,
+        K=K,
+        pose_rel=pred_pose_rel,
         min_depth=cfg.min_depth,
+        occlusion_tol=cfg.occlusion_tol,
     )
+    r_warp_hat = (rho_curr[:, 0] - r_warp_prev).abs()
     warp_teacher_t = warp_teacher
     if warp_teacher_t.dim() == 4 and warp_teacher_t.shape[1] == 1:
         warp_teacher_t = warp_teacher_t[:, 0]
@@ -323,9 +436,9 @@ def compute_pose_losses(
                 f"expected {tuple(r_warp_hat.shape)}, got {tuple(mask.shape)}"
             )
     if mask is not None:
-        mask_t = mask.to(dtype=r_warp_hat.dtype)
+        mask_t = mask.to(dtype=r_warp_hat.dtype) * valid_prev.to(dtype=r_warp_hat.dtype)
     else:
-        mask_t = None
+        mask_t = valid_prev.to(dtype=r_warp_hat.dtype)
     warp_residual = torch.log1p(r_warp_hat) - torch.log1p(warp_teacher_t)
     warp_scale = _mad_scale(warp_residual, mask_t)
     warp_u = warp_residual / warp_scale
@@ -342,6 +455,27 @@ def compute_pose_losses(
     )
 
     loss_photo = pred_pose_rel.new_zeros(())
+    loss_feat = pred_pose_rel.new_zeros(())
+    if cfg.lambda_feat > 0.0:
+        if rgb_prev is None or rgb_curr is None:
+            raise ValueError("lambda_feat > 0 requires rgb_prev and rgb_curr.")
+        luma_prev = (
+            0.2126 * rgb_prev[:, 0:1] + 0.7152 * rgb_prev[:, 1:2] + 0.0722 * rgb_prev[:, 2:3]
+        )
+        luma_curr = (
+            0.2126 * rgb_curr[:, 0:1] + 0.7152 * rgb_curr[:, 1:2] + 0.0722 * rgb_curr[:, 2:3]
+        )
+        luma_prev_warp = F.grid_sample(
+            luma_prev,
+            grid_prev,
+            mode="bilinear",
+            padding_mode="zeros",
+            align_corners=True,
+        )
+        feat_residual = (luma_curr[:, 0] - luma_prev_warp[:, 0]).abs()
+        feat_scale = _mad_scale(feat_residual, mask_t)
+        feat_u = feat_residual / feat_scale
+        loss_feat = _masked_mean(_tukey_biweight(feat_u, cfg.tukey_c), mask_t)
     if cfg.lambda_photo > 0.0:
         if rgb_prev is None or rgb_curr is None:
             raise ValueError("lambda_photo > 0 requires rgb_prev and rgb_curr.")
@@ -361,6 +495,7 @@ def compute_pose_losses(
         cfg.lambda_trans * loss_trans
         + cfg.lambda_rot * loss_rot
         + cfg.lambda_warp * loss_warp
+        + cfg.lambda_feat * loss_feat
         + cfg.lambda_photo * loss_photo
         + cfg.lambda_pose_nll * loss_pose_nll
     )
@@ -369,6 +504,7 @@ def compute_pose_losses(
         "trans": loss_trans,
         "rot": loss_rot,
         "warp": loss_warp,
+        "feat_warp": loss_feat,
         "photo": loss_photo,
         "pose_nll": loss_pose_nll,
     }

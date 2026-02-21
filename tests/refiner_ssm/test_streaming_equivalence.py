@@ -21,17 +21,29 @@ def _build_inputs(
     rho_pro = torch.rand(batch, time, height, width, device=device)
     conf_depth = torch.rand(batch, time, height, width, device=device)
     conf_covis_sharp = torch.rand(batch, time, height, width, device=device)
+    z_u_risk = torch.randn(batch, time, height, width, device=device)
+    support = torch.rand(batch, time, height, width, device=device)
+    r_temporal = torch.rand(batch, time, height, width, device=device)
+    r_temporal_max = torch.rand(batch, time, height, width, device=device)
+    valid_prev = torch.ones(batch, time, height, width, device=device)
+    valid_next = torch.ones(batch, time, height, width, device=device)
+    m_dyn = torch.rand(batch, time, height, width, device=device)
     err_u = torch.rand(batch, time, height, width, device=device)
     f_flicker = torch.rand(batch, time, height, width, device=device)
-    r_warp = torch.rand(batch, time, height, width, device=device)
     rgb = torch.rand(batch, time, 3, height, width, device=device)
     return SSMInputs(
         rho_pro=rho_pro,
         conf_depth=conf_depth,
         conf_covis_sharp=conf_covis_sharp,
+        z_u_risk=z_u_risk,
+        support=support,
+        r_temporal=r_temporal,
+        r_temporal_max=r_temporal_max,
+        valid_prev=valid_prev,
+        valid_next=valid_next,
+        m_dyn=m_dyn,
         err_u=err_u,
         f_flicker=f_flicker,
-        r_warp_feat=r_warp,
         rgb=rgb,
         u_scale=torch.tensor(1.0, device=device),
     )

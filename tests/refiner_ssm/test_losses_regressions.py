@@ -7,7 +7,7 @@ from refiner_ssm.losses import SSMLossConfig, _split_m_prev, compute_supervised_
 
 def test_static_loss_default_is_disabled():
     cfg = SSMLossConfig()
-    assert cfg.lambda_static == pytest.approx(0.0)
+    assert cfg.lambda_edge_static == pytest.approx(0.05)
 
 
 def test_split_m_prev_requires_channel_first_layout():
@@ -37,12 +37,10 @@ def test_compute_supervised_losses_skips_zero_weight_terms():
         lambda_temp=0.0,
         lambda_flicker=0.0,
         lambda_anchor=0.0,
-        lambda_res_gate=0.0,
         lambda_drift=0.0,
         lambda_smooth=0.0,
         lambda_edge_align=0.0,
         lambda_edge_static=0.0,
-        lambda_static=0.0,
     )
 
     losses = compute_supervised_losses(
@@ -69,14 +67,12 @@ def test_compute_supervised_losses_skips_zero_weight_terms():
     assert torch.equal(losses["total"], losses["gt"])
     assert losses["temp"].item() == 0.0
     assert losses["flicker_mc"].item() == 0.0
-    assert losses["anchor"].item() == 0.0
-    assert losses["res_gate"].item() == 0.0
+    assert losses["anchor_total"].item() == 0.0
     assert losses["drift"].item() == 0.0
     assert losses["smooth"].item() == 0.0
     assert losses["dyn_spatial"].item() == 0.0
     assert losses["edge_align"].item() == 0.0
     assert losses["edge_static"].item() == 0.0
-    assert losses["static"].item() == 0.0
 
 
 def test_compute_supervised_losses_honors_lambda_gt_weight() -> None:
@@ -94,12 +90,10 @@ def test_compute_supervised_losses_honors_lambda_gt_weight() -> None:
         lambda_temp=0.0,
         lambda_flicker=0.0,
         lambda_anchor=0.0,
-        lambda_res_gate=0.0,
         lambda_drift=0.0,
         lambda_smooth=0.0,
         lambda_edge_align=0.0,
         lambda_edge_static=0.0,
-        lambda_static=0.0,
     )
 
     losses = compute_supervised_losses(
@@ -126,7 +120,7 @@ def test_compute_supervised_losses_honors_lambda_gt_weight() -> None:
     assert losses["total"].item() == pytest.approx(0.0, abs=1e-7)
 
 
-def test_compute_supervised_losses_requires_mcovis_for_temp():
+def test_compute_supervised_losses_requires_temporal_geometry_for_temp():
     bsz, time, height, width = 1, 2, 4, 4
     rho_final = torch.zeros(bsz, time, height, width)
     rho_pro = torch.zeros_like(rho_final)
@@ -135,22 +129,17 @@ def test_compute_supervised_losses_requires_mcovis_for_temp():
     delta_rho_up = torch.zeros(bsz, time, 1, height, width)
     rgb = torch.zeros(bsz, time, 3, height, width)
     c_final = torch.zeros_like(rho_final)
-    poses = torch.eye(4).view(1, 1, 4, 4).repeat(bsz, time, 1, 1)
-    K = torch.eye(3).view(1, 3, 3)
-
     cfg = SSMLossConfig(
         lambda_temp=1.0,
         lambda_flicker=0.0,
         lambda_anchor=0.0,
-        lambda_res_gate=0.0,
         lambda_drift=0.0,
         lambda_smooth=0.0,
         lambda_edge_align=0.0,
         lambda_edge_static=0.0,
-        lambda_static=0.0,
     )
 
-    with pytest.raises(ValueError, match="L_temp requires m_covis_prev"):
+    with pytest.raises(ValueError, match="L_temp requires M_prev and M_next"):
         _ = compute_supervised_losses(
             rho_final=rho_final,
             rho_pro=rho_pro,
@@ -167,8 +156,8 @@ def test_compute_supervised_losses_requires_mcovis_for_temp():
             u_scale=None,
             f_flicker=None,
             r_warp_raw_low=None,
-            poses=poses,
-            K=K,
+            poses=None,
+            K=None,
             cfg=cfg,
         )
 
@@ -188,12 +177,10 @@ def test_compute_supervised_losses_rejects_multichannel_b_covis() -> None:
         lambda_temp=0.0,
         lambda_flicker=0.0,
         lambda_anchor=0.0,
-        lambda_res_gate=0.0,
         lambda_drift=0.0,
         lambda_smooth=0.0,
         lambda_edge_align=1.0,
         lambda_edge_static=0.0,
-        lambda_static=0.0,
     )
 
     with pytest.raises(ValueError, match="b_covis must have exactly one channel"):
@@ -241,7 +228,9 @@ def test_compute_supervised_losses_requires_flicker_artifacts(
     c_final = torch.zeros_like(rho_final)
 
     m_prev = torch.zeros(bsz, time, 3, height, width)
+    m_next = torch.zeros(bsz, time, 3, height, width)
     m_prev[:, :, 2] = 1.0
+    m_next[:, :, 2] = 1.0
     r_warp_raw_low = torch.zeros_like(rho_final)
     err_u = torch.zeros_like(rho_final)
     f_flicker = torch.zeros_like(rho_final)
@@ -249,6 +238,7 @@ def test_compute_supervised_losses_requires_flicker_artifacts(
 
     kwargs: dict[str, object] = {
         "m_prev": m_prev,
+        "m_next": m_next,
         "r_warp_raw_low": r_warp_raw_low,
         "err_u": err_u,
         "u_scale": u_scale,
@@ -260,12 +250,10 @@ def test_compute_supervised_losses_requires_flicker_artifacts(
         lambda_temp=0.0,
         lambda_flicker=1.0,
         lambda_anchor=0.0,
-        lambda_res_gate=0.0,
         lambda_drift=0.0,
         lambda_smooth=0.0,
         lambda_edge_align=0.0,
         lambda_edge_static=0.0,
-        lambda_static=0.0,
     )
 
     with pytest.raises(ValueError, match=message):
@@ -287,7 +275,7 @@ def test_compute_supervised_losses_requires_flicker_artifacts(
         )
 
 
-def test_transition_valid_masks_flicker_and_static_terms() -> None:
+def test_transition_valid_masks_flicker_term() -> None:
     bsz, time, height, width = 1, 2, 2, 2
     rho_final = torch.zeros(bsz, time, height, width)
     rho_final[:, 1] = 1.0
@@ -312,23 +300,25 @@ def test_transition_valid_masks_flicker_and_static_terms() -> None:
     m_prev[:, 1, 0] = u[:, 0]
     m_prev[:, 1, 1] = v[:, 0]
     m_prev[:, 1, 2] = 1.0
+    m_next = torch.zeros_like(m_prev)
+    m_next[:, 0, 0] = u[:, 0]
+    m_next[:, 0, 1] = v[:, 0]
+    m_next[:, 0, 2] = 1.0
 
     cfg = SSMLossConfig(
         lambda_temp=0.0,
         lambda_flicker=1.0,
         lambda_anchor=0.0,
-        lambda_res_gate=0.0,
         lambda_drift=0.0,
         lambda_smooth=0.0,
         lambda_edge_align=0.0,
         lambda_edge_static=0.0,
-        lambda_static=1.0,
-        static_mask_mode="luma",
     )
     kwargs = dict(
         m_gt=torch.ones_like(rho_final),
         m_covis_prev=None,
         m_prev=m_prev,
+        m_next=m_next,
         b_covis=torch.zeros_like(rho_final),
         err_u=torch.zeros_like(rho_final),
         u_scale=torch.tensor(1.0),
@@ -351,10 +341,8 @@ def test_transition_valid_masks_flicker_and_static_terms() -> None:
         **kwargs,
     )
     assert float(losses_unmasked["flicker_mc"].item()) > 0.5
-    assert float(losses_unmasked["static"].item()) > 0.5
 
-    transition_valid = torch.ones_like(rho_final)
-    transition_valid[:, 1] = 0.0
+    transition_valid = torch.zeros_like(rho_final)
     losses_masked = compute_supervised_losses(
         rho_final=rho_final,
         rho_pro=rho_pro,
@@ -367,4 +355,3 @@ def test_transition_valid_masks_flicker_and_static_terms() -> None:
         **kwargs,
     )
     assert losses_masked["flicker_mc"].item() == pytest.approx(0.0, abs=1e-6)
-    assert losses_masked["static"].item() == pytest.approx(0.0, abs=1e-6)

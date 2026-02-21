@@ -7,7 +7,7 @@ from typing import Any, Optional, Sequence, Tuple
 import torch
 from torch import Tensor
 
-from .confidence_contract import compute_c_final, require_prob_map
+from .confidence_contract import require_prob_map
 from .model import SSMInputs
 from .streaming_common import (
     compute_scene_cut_boundaries,
@@ -20,8 +20,8 @@ from .streaming_common import (
 
 @dataclass
 class SSMRuntimeConfig:
-    state_decay: float = 0.05
-    state_decay_interval: int = 256
+    state_decay: float = 0.0
+    state_decay_interval: int = 0
     state_decay_interval_seconds: Optional[float] = None
     state_reset_interval: int = 0
     state_reset_interval_seconds: Optional[float] = None
@@ -44,16 +44,7 @@ def refine_sequence(
     ssm_state: Optional[Sequence[Any]] = None,
     start_frame_idx: int = 0,
 ) -> Tuple[Tensor, Optional[Sequence[Any]]]:
-    if bool(cfg.offline_enable) or int(cfg.offline_window_overlap) > 0:
-        return refine_sequence_offline(
-            model,
-            inputs,
-            cfg,
-            c_final=c_final,
-            ssm_state=ssm_state,
-            start_frame_idx=start_frame_idx,
-        )
-    return refine_sequence_streaming(
+    return refine_sequence_offline(
         model,
         inputs,
         cfg,
@@ -121,25 +112,6 @@ def refine_sequence_offline(
     ssm_state: Optional[Sequence[Any]] = None,
     start_frame_idx: int = 0,
 ) -> Tuple[Tensor, Optional[Sequence[Any]]]:
-    state_decay_interval = resolve_interval_frames(
-        interval_frames=int(cfg.state_decay_interval),
-        interval_seconds=cfg.state_decay_interval_seconds,
-        fps=cfg.reference_fps,
-        name="state_decay_interval",
-    )
-    state_reset_interval = resolve_interval_frames(
-        interval_frames=int(cfg.state_reset_interval),
-        interval_seconds=cfg.state_reset_interval_seconds,
-        fps=cfg.reference_fps,
-        name="state_reset_interval",
-    )
-    validate_state_controls(
-        state_decay=cfg.state_decay,
-        state_decay_interval=state_decay_interval,
-        state_reset_interval=state_reset_interval,
-        scene_cut_rho_threshold=cfg.scene_cut_rho_threshold,
-        scene_cut_luma_threshold=cfg.scene_cut_luma_threshold,
-    )
     was_training = model.training
     model.eval()
     try:
@@ -155,15 +127,15 @@ def refine_sequence_offline(
                 )
             return rho_pro[:, :0], ssm_state
 
-        if c_final is None and inputs.c_final is not None:
-            c_final = inputs.c_final
         if c_final is None:
-            c_final = _compute_c_final_from_inputs(model, inputs, time)
-        else:
+            c_final = inputs.c_final
+        if c_final is not None:
             c_final = _flatten_temporal_input("c_final", c_final)
             _validate_time_axis("c_final", c_final, time)
             require_prob_map("c_final", c_final)
-        inputs_for_model = replace(inputs, c_final=c_final)
+            inputs_for_model = replace(inputs, c_final=c_final)
+        else:
+            inputs_for_model = inputs
 
         if ssm_state is None:
             ssm_state = _init_streaming_state(
@@ -178,6 +150,11 @@ def refine_sequence_offline(
             window_len = int(cfg.streaming_chunk_len) if int(cfg.streaming_chunk_len) > 0 else time
         window_len = max(1, min(window_len, time))
         overlap = max(0, int(cfg.offline_window_overlap))
+        if overlap <= 0 and window_len > 1:
+            overlap = max(1, int(round(window_len * 0.25)))
+        overlap = min(overlap, max(0, window_len - 1))
+        if overlap <= 0 and window_len > 1:
+            raise ValueError("offline overlap resolution failed; expected overlap > 0.")
         if overlap >= window_len:
             raise ValueError(
                 "offline_window_overlap must be < offline_window_len, "
@@ -193,10 +170,11 @@ def refine_sequence_offline(
             for i, start in enumerate(starts):
                 end = min(time, start + window_len)
                 chunk_inputs = inputs_for_model.slice_time(start, end)
-                if hasattr(model, "forward_offline_window"):
-                    out, ssm_state = model.forward_offline_window(chunk_inputs, ssm_state)
-                else:
-                    out, ssm_state = model.forward_streaming(chunk_inputs, ssm_state)
+                if not hasattr(model, "forward_offline_window"):
+                    raise AttributeError(
+                        "Model must implement forward_offline_window for offline overlap inference."
+                    )
+                out, ssm_state = model.forward_offline_window(chunk_inputs, ssm_state)
                 rho_chunk = out.rho_final
                 w = _window_weights(
                     end - start,
@@ -209,21 +187,6 @@ def refine_sequence_offline(
                 ).view(1, -1, 1, 1)
                 acc[:, start:end] = acc[:, start:end] + rho_chunk * w
                 weight_sum[:, start:end] = weight_sum[:, start:end] + w
-
-                global_end = int(start_frame_idx) + end
-                if state_reset_interval > 0 and global_end % state_reset_interval == 0:
-                    ssm_state = _init_streaming_state(
-                        model,
-                        inputs,
-                        device=rho_pro.device,
-                        dtype=rho_pro.dtype,
-                    )
-                elif (
-                    state_decay_interval > 0
-                    and cfg.state_decay > 0.0
-                    and global_end % state_decay_interval == 0
-                ):
-                    decay_streaming_state(ssm_state, cfg.state_decay)
         rho_out = acc / torch.clamp(weight_sum, min=1e-8)
         return rho_out, ssm_state
     finally:
@@ -268,22 +231,6 @@ def _validate_time_axis(name: str, x: Tensor, expected_time: int) -> None:
         raise ValueError(
             f"{name} time dimension mismatch: expected {expected_time}, got {x.shape[1]}."
         )
-
-
-def _resolve_conf_covis_sharp_for_gating(inputs: SSMInputs) -> Tensor:
-    return _flatten_temporal_input("conf_covis_sharp", inputs.conf_covis_sharp)
-
-
-def _compute_c_final_from_inputs(model: Any, inputs: SSMInputs, time: int) -> Tensor:
-    conf_depth = _flatten_temporal_input("conf_depth", inputs.conf_depth)
-    conf_covis_sharp = _resolve_conf_covis_sharp_for_gating(inputs)
-    _validate_time_axis("conf_depth", conf_depth, time)
-    _validate_time_axis("conf_covis_sharp", conf_covis_sharp, time)
-    return compute_c_final(
-        conf_depth,
-        conf_covis_sharp,
-        floor=float(model.config.c_final_floor),
-    )
 
 
 def _resolve_luma_for_scene_cut(inputs: SSMInputs) -> Optional[Tensor]:
@@ -342,15 +289,15 @@ def refine_sequence_streaming(
         if time == 0:
             return rho_pro[:, :0], ssm_state
 
-        if c_final is None and inputs.c_final is not None:
-            c_final = inputs.c_final
         if c_final is None:
-            c_final = _compute_c_final_from_inputs(model, inputs, time)
-        else:
+            c_final = inputs.c_final
+        if c_final is not None:
             c_final = _flatten_temporal_input("c_final", c_final)
             _validate_time_axis("c_final", c_final, time)
             require_prob_map("c_final", c_final)
-        inputs_for_model = replace(inputs, c_final=c_final)
+            inputs_for_model = replace(inputs, c_final=c_final)
+        else:
+            inputs_for_model = inputs
 
         outputs = []
         chunk_len = cfg.streaming_chunk_len if cfg.streaming_chunk_len > 0 else time

@@ -59,7 +59,7 @@ _DEFAULTS = {
     "rho_diff_scale": 0.1,
     "rho_diff_scale_per_second": 1.0,
     "input_fps": 10.0,
-    "use_precomputed_ssm": False,
+    "use_precomputed_ssm": True,
     "r_warp_downsample": "bilinear",
     "r_warp_percentile": 0.9,
     "r_warp_multiscale_pool": "max_pool",
@@ -78,16 +78,16 @@ _DEFAULTS = {
     "out_dir": Path("reports/refiner_ssm"),
     "ema_alpha": 0.9,
     "streaming_chunk_len": 0,
-    "state_decay": 0.05,
-    "state_decay_interval": 256,
-    "state_decay_interval_seconds": 25.6,
+    "state_decay": 0.0,
+    "state_decay_interval": 0,
+    "state_decay_interval_seconds": None,
     "state_reset_interval": 0,
     "state_reset_interval_seconds": None,
     "reference_fps": 10.0,
     "scene_cut_rho_threshold": 0.5,
     "scene_cut_luma_threshold": 0.0,
     "c_final_floor": None,
-    "offline_enable": False,
+    "offline_enable": True,
     "offline_window_len": 0,
     "offline_window_overlap": 0,
     "offline_blend_mode": "linear",
@@ -394,6 +394,8 @@ def _load_chunk(
     conf_covis_sharp = []
     b_covis = []
     err_u = []
+    e_m_risk_norm = []
+    p_metric_safe = []
     z_u_risk = []
     support = []
     r_temporal = []
@@ -420,10 +422,12 @@ def _load_chunk(
         (
             conf_depth_i,
             conf_covis_sharp_i,
-            b_covis_i,
-            err_u_i,
-            z_u_risk_i,
-            support_i,
+                b_covis_i,
+                err_u_i,
+                e_m_risk_norm_i,
+                p_metric_safe_i,
+                z_u_risk_i,
+                support_i,
             r_temporal_i,
             r_temporal_max_i,
             valid_prev_i,
@@ -436,6 +440,8 @@ def _load_chunk(
         conf_covis_sharp.append(conf_covis_sharp_i)
         b_covis.append(b_covis_i)
         err_u.append(err_u_i)
+        e_m_risk_norm.append(e_m_risk_norm_i)
+        p_metric_safe.append(p_metric_safe_i)
         z_u_risk.append(z_u_risk_i)
         support.append(support_i)
         r_temporal.append(r_temporal_i)
@@ -471,6 +477,16 @@ def _load_chunk(
     conf_covis_sharp_t = torch.stack(conf_covis_sharp, dim=0)
     b_covis_t = torch.stack(b_covis, dim=0)
     err_u_t = torch.stack(err_u, dim=0)
+    e_m_risk_norm_t = dataset._stack_optional_maps(
+        ids_ctx,
+        e_m_risk_norm,
+        name="e_m_risk_norm",
+    )
+    p_metric_safe_t = dataset._stack_optional_maps(
+        ids_ctx,
+        p_metric_safe,
+        name="p_metric_safe",
+    )
 
     f_flicker_t = dataset._resolve_f_flicker(ids_ctx, rho_pro_t, conf_covis_sharp_t, f_flicker)
     r_warp_raw_t, r_warp_raw_low_t, r_warp_feat_t, r_warp_feat_low_t = dataset._resolve_r_warp(
@@ -499,6 +515,9 @@ def _load_chunk(
         valid_next,
         fallback_reference=r_warp_raw_t,
     )
+    w_pose_t_complete: Optional[torch.Tensor] = None
+    if all(v is not None for v in w_pose):
+        w_pose_t_complete = torch.stack([cast(torch.Tensor, v) for v in w_pose], dim=0)
     support_t = dataset._resolve_support(
         ids_ctx,
         conf_depth_t,
@@ -506,6 +525,7 @@ def _load_chunk(
         valid_prev_t,
         valid_next_t,
         support,
+        w_pose=w_pose_t_complete,
     )
     r_temporal_t, r_temporal_max_t = dataset._resolve_temporal_disagreement(
         ids_ctx,
@@ -539,6 +559,10 @@ def _load_chunk(
         "rho_pro_median": rho_pro_median_t,
         "index_start": torch.tensor(start, dtype=torch.int32),
     }
+    if e_m_risk_norm_t is not None:
+        sample["e_m_risk_norm"] = e_m_risk_norm_t
+    if p_metric_safe_t is not None:
+        sample["p_metric_safe"] = p_metric_safe_t
     if any(v is not None for v in pose_rel):
         if any(v is None for v in pose_rel):
             raise FileNotFoundError("Incomplete pose_rel coverage for eval chunk.")
@@ -1001,6 +1025,7 @@ def _evaluate_sequence_streaming(
         ),
         input_fps=None if input_fps is None else float(input_fps),
         use_precomputed_ssm=args.use_precomputed_ssm,
+        strict_refiner_pack=bool(args.use_precomputed_ssm),
         recompute_f_flicker_with_runtime_covis=not bool(args.use_precomputed_ssm),
         include_depth_gt=True,
         include_masks=True,
@@ -1281,6 +1306,7 @@ def _evaluate_sequence(
         ),
         input_fps=None if input_fps is None else float(input_fps),
         use_precomputed_ssm=args.use_precomputed_ssm,
+        strict_refiner_pack=bool(args.use_precomputed_ssm),
         recompute_f_flicker_with_runtime_covis=not bool(args.use_precomputed_ssm),
         include_depth_gt=True,
         include_masks=True,

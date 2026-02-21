@@ -27,6 +27,7 @@ from confidence.utils.runtime_gating import (
 from PIL import Image
 from pose_ssm.checkpoint_io import load_pose_checkpoint, resolve_pose_model_config
 from pose_ssm.model import MambaRGBDPose, pose_weight_from_output
+from scipy.stats import t as scipy_student_t
 from tqdm import tqdm
 
 
@@ -36,7 +37,8 @@ class SequenceSpec:
     rgb_dir: Path
     depthpro_dir: Path
     confidence_dir: Path
-    maps_dir: Path
+    mprev_dir: Path
+    mnext_dir: Path
     mc_dir: Path
     prefix: str
     m_scale: float
@@ -88,65 +90,43 @@ def _parse_manifest(path: Path) -> List[SequenceSpec]:
     for idx, entry in enumerate(entries):
         if not isinstance(entry, dict):
             raise ValueError(f"Manifest entry {idx} must be a mapping.")
-        required = ("rgb_dir", "depthpro_dir", "prefix")
+        required = (
+            "rgb_dir",
+            "depthpro_dir",
+            "confidence_dir",
+            "mc_dir",
+            "mprev_dir",
+            "mnext_dir",
+            "prefix",
+        )
         for key in required:
             value = entry.get(key)
             if not isinstance(value, str) or not value.strip():
                 raise ValueError(f"Manifest entry {idx} missing required field '{key}'.")
         rgb_dir = Path(str(entry["rgb_dir"]).strip())
         depthpro_dir = Path(str(entry["depthpro_dir"]).strip())
-        labels_dir_raw = entry.get("labels_dir")
-        legacy_geometry_keys = ("mc_dir", "mprev_dir", "mnext_dir")
-        has_legacy_geometry = any(
-            isinstance(entry.get(key), str) and str(entry.get(key)).strip()
-            for key in legacy_geometry_keys
-        )
-        if has_legacy_geometry and not (
-            isinstance(labels_dir_raw, str) and labels_dir_raw.strip()
-        ):
-            raise ValueError(f"Manifest entry {idx} missing required field 'labels_dir'.")
-
-        confidence_dir_raw = entry.get("confidence_dir")
-        if isinstance(confidence_dir_raw, str) and confidence_dir_raw.strip():
-            confidence_dir = Path(confidence_dir_raw.strip())
-        elif isinstance(labels_dir_raw, str) and labels_dir_raw.strip():
-            confidence_dir = Path(labels_dir_raw.strip()).parent
-        else:
-            confidence_dir = rgb_dir.parent / "confidence"
-
-        mc_dir_raw = entry.get("mc_dir")
-        if isinstance(mc_dir_raw, str) and mc_dir_raw.strip():
-            mc_dir = Path(mc_dir_raw.strip())
-        else:
-            mc_dir = confidence_dir / "mc"
-
-        maps_dir_raw = entry.get("mprev_dir")
-        if isinstance(maps_dir_raw, str) and maps_dir_raw.strip():
-            maps_dir = Path(maps_dir_raw.strip())
-        else:
-            maps_dir = rgb_dir.parent / "geometry" / "maps"
-
+        confidence_dir = Path(str(entry["confidence_dir"]).strip())
+        mc_dir = Path(str(entry["mc_dir"]).strip())
+        mprev_dir = Path(str(entry["mprev_dir"]).strip())
+        mnext_dir = Path(str(entry["mnext_dir"]).strip())
         prefix = str(entry["prefix"]).strip()
         meta_dir = confidence_dir / "meta"
         m_scale_path = meta_dir / f"{prefix}_m_scale.npy"
         u_scale_path = meta_dir / f"{prefix}_u_scale.npy"
-        m_scale = (
-            float(np.load(m_scale_path).reshape(-1)[0])
-            if m_scale_path.exists()
-            else 1.0
-        )
-        u_scale = (
-            float(np.load(u_scale_path).reshape(-1)[0])
-            if u_scale_path.exists()
-            else 1.0
-        )
+        if not m_scale_path.exists():
+            raise FileNotFoundError(f"Missing required scale artifact: {m_scale_path}")
+        if not u_scale_path.exists():
+            raise FileNotFoundError(f"Missing required scale artifact: {u_scale_path}")
+        m_scale = float(np.load(m_scale_path).reshape(-1)[0])
+        u_scale = float(np.load(u_scale_path).reshape(-1)[0])
         specs.append(
             SequenceSpec(
                 name=str(entry.get("name", rgb_dir.parent.name)),
                 rgb_dir=rgb_dir,
                 depthpro_dir=depthpro_dir,
                 confidence_dir=confidence_dir,
-                maps_dir=maps_dir,
+                mprev_dir=mprev_dir,
+                mnext_dir=mnext_dir,
                 mc_dir=mc_dir,
                 prefix=prefix,
                 m_scale=m_scale,
@@ -280,6 +260,13 @@ def _process_sequence(
         n_frames = min(n_frames, args.max_frames)
     if n_frames == 0:
         return
+    t_quantile_u = float(scipy_student_t.ppf(float(args.q_u), df=float(args.student_nu)))
+    t_quantile_m = float(scipy_student_t.ppf(float(args.q_m), df=float(args.student_nu)))
+    if not np.isfinite(t_quantile_u) or not np.isfinite(t_quantile_m):
+        raise ValueError(
+            "Failed to compute finite Student-t quantiles from "
+            f"q_u={args.q_u}, q_m={args.q_m}, nu={args.student_nu}."
+        )
 
     prev_frame = _load_frame(rgb_paths, 0, spec.depthpro_dir, spec.prefix, device)
     curr_frame = prev_frame
@@ -295,8 +282,8 @@ def _process_sequence(
         else contextlib.nullcontext()
     )
     for idx in tqdm(range(n_frames), desc=f"Predict {spec.name}", leave=False):
-        m_prev = _load_motion_map(spec.maps_dir, spec.prefix, idx, "M_prev").to(device)
-        m_next = _load_motion_map(spec.maps_dir, spec.prefix, idx, "M_next").to(device)
+        m_prev = _load_motion_map(spec.mprev_dir, spec.prefix, idx, "M_prev").to(device)
+        m_next = _load_motion_map(spec.mnext_dir, spec.prefix, idx, "M_next").to(device)
 
         rho_resid_prev = _load_mc(spec, idx, "rho_resid_prev_filled").to(device)
         rho_resid_next = _load_mc(spec, idx, "rho_resid_next_filled").to(device)
@@ -378,14 +365,14 @@ def _process_sequence(
         e_u_risk = compute_risk_quantile(
             eu_mu,
             sigma_u,
-            t_quantile=float(args.t_quantile_u),
+            t_quantile=t_quantile_u,
             eps=float(args.eps_u),
         )
         e_m_med = compute_risk_median(m_mu, eps=float(args.eps_m))
         e_m_risk = compute_risk_quantile(
             m_mu,
             sigma_m,
-            t_quantile=float(args.t_quantile_m),
+            t_quantile=t_quantile_m,
             eps=float(args.eps_m),
         )
         p_safe = compute_p_safe(
@@ -393,12 +380,14 @@ def _process_sequence(
             sigma_u,
             delta_u_tol=float(args.delta_u_tol),
             eps_u=float(args.eps_u),
+            nu=float(args.student_nu),
         )
         p_metric_safe = compute_p_safe(
             m_mu,
             sigma_m,
             delta_u_tol=float(args.delta_rel_tol),
             eps_u=float(args.eps_m),
+            nu=float(args.student_nu),
         )
 
         r_temporal, r_temporal_max, valid_temporal = compute_temporal_disagreement(
@@ -421,6 +410,11 @@ def _process_sequence(
             torch.full_like(z_u_risk, float(args.z_u_risk_max)),
         )
         e_u_risk_norm = torch.clamp(e_u_risk / max(spec.u_scale, 1e-6), 0.0, 1.0)
+        e_u_risk_norm = torch.where(
+            valid_temporal > 0.5,
+            e_u_risk_norm,
+            torch.ones_like(e_u_risk_norm),
+        )
         e_m_risk_norm = torch.clamp(e_m_risk / max(spec.m_scale, 1e-6), 0.0, 1.0)
 
         outputs: Dict[str, torch.Tensor] = {
@@ -483,7 +477,8 @@ def _iter_sequences(args: argparse.Namespace) -> List[SequenceSpec]:
             rgb_dir=seq_dir / "image",
             depthpro_dir=seq_dir / "depthpro",
             confidence_dir=seq_dir / "confidence",
-            maps_dir=seq_dir / "geometry" / "maps",
+            mprev_dir=seq_dir / "geometry" / "maps",
+            mnext_dir=seq_dir / "geometry" / "maps",
             mc_dir=seq_dir / "confidence" / "mc",
             prefix=prefix,
             m_scale=m_scale,
@@ -519,10 +514,9 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--v-u-max", type=float, default=2.0 * np.log(2.0))
     p.add_argument("--v-m-min", type=float, default=2.0 * np.log(0.05))
     p.add_argument("--v-m-max", type=float, default=2.0 * np.log(2.0))
+    p.add_argument("--student-nu", type=float, default=3.0)
     p.add_argument("--q-u", type=float, default=0.90)
     p.add_argument("--q-m", type=float, default=0.90)
-    p.add_argument("--t-quantile-u", type=float, default=1.637744)
-    p.add_argument("--t-quantile-m", type=float, default=1.637744)
     p.add_argument("--mu-u-logrisk-train", type=float, default=0.0)
     p.add_argument("--sigma-u-logrisk-train", type=float, default=1.0)
     p.add_argument("--z-u-risk-max", type=float, default=5.0)
