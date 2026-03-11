@@ -88,6 +88,7 @@ def build_confidence_feature_stack(
     valid_prev_mc: torch.Tensor,
     valid_next_mc: torch.Tensor,
     rho_scale: float = 2.0,
+    rho_resid_scale: float = 1.0,
 ) -> torch.Tensor:
     """Return the mandatory 12-channel feature tensor for center frame t."""
     tensors = (
@@ -114,6 +115,19 @@ def build_confidence_feature_stack(
     g_y_t = grad_mag(y_t)
 
     rho_norm_t = torch.clamp(inv_t / max(float(rho_scale), 1e-8), 0.0, 1.0)
+    rho_resid_scale_safe = max(float(rho_resid_scale), 1e-8)
+    rho_resid_prev_norm = torch.clamp(
+        torch.nan_to_num(rho_resid_prev_filled, nan=1.0, posinf=1.0, neginf=0.0)
+        / rho_resid_scale_safe,
+        0.0,
+        1.0,
+    )
+    rho_resid_next_norm = torch.clamp(
+        torch.nan_to_num(rho_resid_next_filled, nan=1.0, posinf=1.0, neginf=0.0)
+        / rho_resid_scale_safe,
+        0.0,
+        1.0,
+    )
     valid_prev = (valid_prev_mc > 0.5).to(dtype=torch.float32)
     valid_next = (valid_next_mc > 0.5).to(dtype=torch.float32)
     u_norm, v_norm = normalized_uv_grid(h, w, device=inv_t.device)
@@ -122,8 +136,8 @@ def build_confidence_feature_stack(
         [
             rho_norm_t,
             g_inv_t,
-            rho_resid_prev_filled,
-            rho_resid_next_filled,
+            rho_resid_prev_norm,
+            rho_resid_next_norm,
             y_t,
             g_y_t,
             y_resid_prev_filled,

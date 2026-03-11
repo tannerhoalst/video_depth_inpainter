@@ -111,16 +111,13 @@ _TIME_MAJOR_KEYS = {
     "b_covis",
     "err_u",
     "f_flicker",
-    "r_warp_raw",
-    "r_warp_raw_low",
-    "r_warp_feat",
-    "r_warp_feat_low",
     "w_pose",
     "pose_rel",
     "rgb",
     "depth_gt",
     "m_gt",
     "m_covis_prev",
+    "m_covis_next",
     "M_prev",
     "M_next",
     "rho_pro_median",
@@ -409,10 +406,9 @@ def _load_chunk(
     depth_gt = []
     m_gt = []
     m_covis_prev = []
+    m_covis_next = []
     m_prev = []
     m_next = []
-    r_warp_feat = []
-    r_warp_raw = []
     m_dyn = []
     f_flicker = []
     rho_pro_median = []
@@ -461,13 +457,11 @@ def _load_chunk(
 
         if dataset.cfg.include_masks:
             m_covis_prev.append(dataset._load_m_covis_prev(frame_idx, rho_pro[-1].shape[-2:]))
+            m_covis_next.append(dataset._load_m_covis_next(frame_idx, rho_pro[-1].shape[-2:]))
             m_prev.append(dataset._load_m_prev(frame_idx, rho_pro[-1].shape[-2:]))
             m_next.append(dataset._load_m_next(frame_idx, rho_pro[-1].shape[-2:]))
 
         m_dyn.append(dataset._load_ssm("m_dyn", frame_idx))
-        if dataset.cfg.compute_r_warp:
-            r_warp_feat.append(dataset._load_ssm("r_warp", frame_idx))
-            r_warp_raw.append(dataset._load_ssm("r_warp_raw", frame_idx))
         if dataset.cfg.compute_f_flicker:
             f_flicker.append(dataset._load_ssm("f_flicker", frame_idx))
         rho_pro_median.append(dataset._load_ssm("rho_pro_median", frame_idx))
@@ -489,19 +483,9 @@ def _load_chunk(
     )
 
     f_flicker_t = dataset._resolve_f_flicker(ids_ctx, rho_pro_t, conf_covis_sharp_t, f_flicker)
-    r_warp_raw_t, r_warp_raw_low_t, r_warp_feat_t, r_warp_feat_low_t = dataset._resolve_r_warp(
-        ids_ctx,
-        rho_pro_t,
-        conf_depth_t,
-        conf_covis_sharp_t,
-        r_warp_hat,
-        pose_rel,
-        r_warp_feat,
-        r_warp_raw,
-    )
     m_dyn_t = dataset._resolve_m_dyn(
         ids_ctx,
-        r_warp_raw_t,
+        rho_pro_t,
         conf_depth_t,
         conf_covis_sharp_t,
         m_dyn,
@@ -509,11 +493,8 @@ def _load_chunk(
     z_u_risk_t = dataset._resolve_z_u_risk(ids_ctx, err_u_t, z_u_risk)
     valid_prev_t, valid_next_t = dataset._resolve_temporal_validity(
         ids_ctx,
-        m_prev,
-        m_next,
         valid_prev,
         valid_next,
-        fallback_reference=r_warp_raw_t,
     )
     w_pose_t_complete: Optional[torch.Tensor] = None
     if all(v is not None for v in w_pose):
@@ -529,8 +510,6 @@ def _load_chunk(
     )
     r_temporal_t, r_temporal_max_t = dataset._resolve_temporal_disagreement(
         ids_ctx,
-        r_warp_feat_t,
-        r_warp_raw_t,
         r_temporal,
         r_temporal_max,
         valid_prev_t,
@@ -551,10 +530,6 @@ def _load_chunk(
         "valid_prev": valid_prev_t,
         "valid_next": valid_next_t,
         "f_flicker": f_flicker_t,
-        "r_warp_raw": r_warp_raw_t,
-        "r_warp_raw_low": r_warp_raw_low_t,
-        "r_warp_feat": r_warp_feat_t,
-        "r_warp_feat_low": r_warp_feat_low_t,
         "m_dyn": m_dyn_t,
         "rho_pro_median": rho_pro_median_t,
         "index_start": torch.tensor(start, dtype=torch.int32),
@@ -581,6 +556,8 @@ def _load_chunk(
         sample["m_gt"] = torch.stack(m_gt, dim=0)
     if dataset.cfg.include_masks and m_covis_prev:
         sample["m_covis_prev"] = torch.stack(m_covis_prev, dim=0)
+    if dataset.cfg.include_masks and m_covis_next:
+        sample["m_covis_next"] = torch.stack(m_covis_next, dim=0)
     if dataset.cfg.include_masks and m_prev:
         sample["M_prev"] = torch.stack(m_prev, dim=0)
     if dataset.cfg.include_masks and m_next:
@@ -1034,9 +1011,7 @@ def _evaluate_sequence_streaming(
         r_warp_downsample=args.r_warp_downsample,
         r_warp_pool_percentile=args.r_warp_percentile,
         r_warp_multiscale_pool=args.r_warp_multiscale_pool,
-        allow_r_warp_hat_fallback=True,
         use_pose_rel=bool(model_cfg.pose_conditioning_enabled),
-        require_pose_rel_on_fallback=bool(model_cfg.pose_conditioning_enabled),
         pose_scale_align=bool(getattr(args, "pose_scale_align", True)),
         pose_scale_align_on_external=bool(getattr(args, "pose_scale_align_on_external", False)),
         pose_scale_conf_depth_min=float(getattr(args, "pose_scale_conf_depth_min", 0.7)),
@@ -1315,9 +1290,7 @@ def _evaluate_sequence(
         r_warp_downsample=args.r_warp_downsample,
         r_warp_pool_percentile=args.r_warp_percentile,
         r_warp_multiscale_pool=args.r_warp_multiscale_pool,
-        allow_r_warp_hat_fallback=True,
         use_pose_rel=bool(model_cfg.pose_conditioning_enabled),
-        require_pose_rel_on_fallback=bool(model_cfg.pose_conditioning_enabled),
         pose_scale_align=bool(getattr(args, "pose_scale_align", True)),
         pose_scale_align_on_external=bool(getattr(args, "pose_scale_align_on_external", False)),
         pose_scale_conf_depth_min=float(getattr(args, "pose_scale_conf_depth_min", 0.7)),

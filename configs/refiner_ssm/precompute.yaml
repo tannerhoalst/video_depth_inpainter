@@ -12,8 +12,6 @@ save_r_warp_raw: true
 m_dyn_tau: 1.0
 m_dyn_k: 8.0
 m_dyn_quantile: 0.95
-allow_r_warp_hat_fallback: false
-require_pose_rel_on_fallback: true
 pose_scale_align: true
 pose_scale_align_on_external: false
 pose_scale_conf_depth_min: 0.7

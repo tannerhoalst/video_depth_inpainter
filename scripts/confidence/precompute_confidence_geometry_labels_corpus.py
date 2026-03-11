@@ -141,9 +141,9 @@ def main() -> None:
                     progress=micro,
                     progress_desc=f"{d.name}: geometry",
                 )
-                mc_device = (
-                    torch.device("cuda") if torch.cuda.is_available() else torch.device("cpu")
-                )
+                if not torch.cuda.is_available():
+                    raise RuntimeError("CUDA is required for confidence MC feature precompute.")
+                mc_device = torch.device("cuda")
                 mc_precompute.precompute_mc_features_for_sequence(
                     seq_dir=d,
                     prefix=args.prefix,

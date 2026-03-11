@@ -137,6 +137,10 @@ def _write_minimal_sequence(
                 root / "geometry" / "masks" / f"mono_m_covis_prev_{idx:06d}.npy",
                 np.ones((4, 4), dtype=np.float32),
             )
+            np.save(
+                root / "geometry" / "masks" / f"mono_m_covis_next_{idx:06d}.npy",
+                np.ones((4, 4), dtype=np.float32),
+            )
             m_prev = np.zeros((4, 4, 3), dtype=np.float32)
             m_prev[..., 2] = 1.0
             np.save(root / "geometry" / "maps" / f"mono_M_prev_{idx:06d}.npy", m_prev)
@@ -222,7 +226,8 @@ def test_eval_r_warp_policy_matrix_loads_samples(
 
     sample = dataset[0]
     assert sample["rho_pro"].shape[0] >= 1
-    assert "r_warp_raw" in sample
+    assert "r_temporal" in sample
+    assert "r_temporal_max" in sample
 
 
 def test_eval_r_warp_policy_is_strict_for_incomplete_precompute_without_kposes(
@@ -234,7 +239,7 @@ def test_eval_r_warp_policy_is_strict_for_incomplete_precompute_without_kposes(
         with_k_poses=False,
         with_precomputed_ssm=True,
     )
-    missing_idx = seq.ssm_dir / "mono_r_warp_raw_000001.npy"  # type: ignore[operator]
+    missing_idx = seq.ssm_dir / "mono_m_dyn_000001.npy"  # type: ignore[operator]
     missing_idx.unlink()
 
     compute_r_warp = _EVAL_SCRIPT._should_enable_r_warp(  # noqa: SLF001
@@ -253,7 +258,7 @@ def test_eval_r_warp_policy_is_strict_for_incomplete_precompute_without_kposes(
         compute_f_flicker=False,
         use_precomputed_ssm=True,
     )
-    with pytest.raises(FileNotFoundError, match="Incomplete r_warp_raw coverage"):
+    with pytest.raises(FileNotFoundError, match="m_dyn coverage"):
         _ = SSMClipDataset(seq, cfg)[0]
 
 
@@ -386,9 +391,16 @@ def test_joint_manifest_builder_requires_complete_indexed_artifacts(tmp_path: Pa
             seq_dir / "geometry" / "masks" / f"mono_m_covis_prev_{idx:06d}.npy",
             np.ones((4, 4), dtype=np.float32),
         )
+        np.save(
+            seq_dir / "geometry" / "masks" / f"mono_m_covis_next_{idx:06d}.npy",
+            np.ones((4, 4), dtype=np.float32),
+        )
         m_prev = np.zeros((4, 4, 3), dtype=np.float32)
         m_prev[..., 2] = 1.0
         np.save(seq_dir / "geometry" / "maps" / f"mono_M_prev_{idx:06d}.npy", m_prev)
+        m_next = np.zeros((4, 4, 3), dtype=np.float32)
+        m_next[..., 2] = 1.0
+        np.save(seq_dir / "geometry" / "maps" / f"mono_M_next_{idx:06d}.npy", m_next)
     np.save(
         seq_dir / "depthpro" / "m_gt" / "mono_m_gt_000000.npy",
         np.ones((4, 4), dtype=np.float32),

@@ -2,13 +2,18 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict
+from typing import Dict, Optional
 
 import numpy as np
 import torch
 from torch import Tensor
 
-from .geometry import compute_r_warp_hat_with_valid
+from .geometry import (
+    backward_warp_invdepth_with_transform,
+    compute_bidirectional_temporal_disagreement,
+    compute_r_warp_hat_with_valid,
+    pose_vec_to_matrix_torch,
+)
 from .model import MambaRGBDPose, PoseSSMOutput, pose_weight_from_output
 
 
@@ -19,7 +24,12 @@ class PoseInferenceOutput:
     pose_logvar: Tensor
     w_pose: Tensor
     r_warp_hat_prev: Tensor
+    r_warp_hat_next: Tensor
+    r_temporal: Tensor
+    r_temporal_max: Tensor
     valid_prev: Tensor
+    valid_next: Tensor
+    valid_temporal: Tensor
 
 
 @torch.inference_mode()
@@ -31,8 +41,11 @@ def infer_pose_pair(
     rgb_curr: Tensor,
     invdepth_curr: Tensor,
     K: Tensor,
+    rgb_next: Optional[Tensor] = None,
+    invdepth_next: Optional[Tensor] = None,
     occlusion_tol: float = 0.01,
     min_depth: float = 1e-4,
+    r_max: float = 1.0,
 ) -> PoseInferenceOutput:
     pred: PoseSSMOutput = model(rgb_prev, invdepth_prev, rgb_curr, invdepth_curr)
     r_warp_prev, valid_prev, _ = compute_r_warp_hat_with_valid(
@@ -43,6 +56,40 @@ def infer_pose_pair(
         occlusion_tol=occlusion_tol,
         min_depth=min_depth,
     )
+
+    r_warp_next = torch.zeros_like(r_warp_prev)
+    valid_next = torch.zeros_like(valid_prev)
+    if rgb_next is not None or invdepth_next is not None:
+        if rgb_next is None or invdepth_next is None:
+            raise ValueError("rgb_next and invdepth_next must be provided together.")
+        pred_curr_to_next = model(rgb_curr, invdepth_curr, rgb_next, invdepth_next)
+        T_curr_to_next = pose_vec_to_matrix_torch(pred_curr_to_next.pose_rel)
+        T_next_to_curr = torch.linalg.inv(T_curr_to_next)
+        rho_next_warp, valid_next_4d = backward_warp_invdepth_with_transform(
+            rho_src=invdepth_next,
+            rho_tgt=invdepth_curr,
+            T_src_to_tgt=T_next_to_curr,
+            K=K,
+            occlusion_tol=occlusion_tol,
+            min_depth=min_depth,
+        )
+        rho_curr_4d = invdepth_curr if invdepth_curr.dim() == 4 else invdepth_curr.unsqueeze(1)
+        r_warp_next_4d = (rho_curr_4d - rho_next_warp).abs()
+        r_warp_next_4d = torch.where(
+            valid_next_4d > 0,
+            r_warp_next_4d,
+            torch.zeros_like(r_warp_next_4d),
+        )
+        r_warp_next = r_warp_next_4d[:, 0]
+        valid_next = valid_next_4d[:, 0]
+
+    r_temporal, r_temporal_max, valid_temporal = compute_bidirectional_temporal_disagreement(
+        r_prev=r_warp_prev,
+        r_next=r_warp_next,
+        valid_prev=valid_prev,
+        valid_next=valid_next,
+        r_max=float(r_max),
+    )
     w_pose_scalar = pose_weight_from_output(pred, model.cfg)
     w_pose = w_pose_scalar.view(-1, 1, 1).expand_as(valid_prev)
     return PoseInferenceOutput(
@@ -51,8 +98,22 @@ def infer_pose_pair(
         pose_logvar=pred.pose_logvar,
         w_pose=w_pose,
         r_warp_hat_prev=r_warp_prev,
+        r_warp_hat_next=r_warp_next,
+        r_temporal=r_temporal,
+        r_temporal_max=r_temporal_max,
         valid_prev=valid_prev,
+        valid_next=valid_next,
+        valid_temporal=valid_temporal,
     )
+
+
+def _to_numpy_squeezed(x: Tensor, *, keep_batch_if_gt1: bool = True) -> np.ndarray:
+    out = x.detach().float().cpu().numpy().astype(np.float32)
+    if keep_batch_if_gt1 and out.shape[0] > 1:
+        return out
+    if out.shape[0] == 1:
+        return out[0]
+    return out
 
 
 def save_pose_artifacts(
@@ -65,7 +126,12 @@ def save_pose_artifacts(
     pose_logvar: Tensor,
     w_pose: Tensor,
     r_warp_hat_prev: Tensor,
+    r_warp_hat_next: Tensor,
+    r_temporal: Tensor,
+    r_temporal_max: Tensor,
     valid_prev: Tensor,
+    valid_next: Tensor,
+    valid_temporal: Tensor,
 ) -> Dict[str, Path]:
     out_dir.mkdir(parents=True, exist_ok=True)
     paths = {
@@ -74,32 +140,24 @@ def save_pose_artifacts(
         "pose_logvar": out_dir / f"{prefix}_pose_logvar_{frame_idx:06d}.npy",
         "w_pose": out_dir / f"{prefix}_w_pose_{frame_idx:06d}.npy",
         "r_warp_hat_prev": out_dir / f"{prefix}_r_warp_hat_prev_{frame_idx:06d}.npy",
+        "r_warp_hat_next": out_dir / f"{prefix}_r_warp_hat_next_{frame_idx:06d}.npy",
+        "r_temporal": out_dir / f"{prefix}_r_temporal_{frame_idx:06d}.npy",
+        "r_temporal_max": out_dir / f"{prefix}_r_temporal_max_{frame_idx:06d}.npy",
         "warp_valid_prev": out_dir / f"{prefix}_warp_valid_prev_{frame_idx:06d}.npy",
+        "warp_valid_next": out_dir / f"{prefix}_warp_valid_next_{frame_idx:06d}.npy",
+        "warp_valid_temporal": out_dir / f"{prefix}_warp_valid_temporal_{frame_idx:06d}.npy",
     }
-    pose_np = pose_rel.detach().float().cpu().numpy().astype(np.float32)
-    if pose_np.ndim == 2 and pose_np.shape[0] == 1:
-        pose_np = pose_np[0]
-    mu_np = pose_mu.detach().float().cpu().numpy().astype(np.float32)
-    if mu_np.ndim == 1 and mu_np.shape[0] == 1:
-        mu_np = mu_np[0]
-    logvar_np = pose_logvar.detach().float().cpu().numpy().astype(np.float32)
-    if logvar_np.ndim == 1 and logvar_np.shape[0] == 1:
-        logvar_np = logvar_np[0]
-    w_pose_np = w_pose.detach().float().cpu().numpy().astype(np.float32)
-    valid_prev_np = valid_prev.detach().float().cpu().numpy().astype(np.float32)
-    warp_np = r_warp_hat_prev.detach().float().cpu().numpy().astype(np.float32)
-    if w_pose_np.ndim == 3 and w_pose_np.shape[0] == 1:
-        w_pose_np = w_pose_np[0]
-    if valid_prev_np.ndim == 3 and valid_prev_np.shape[0] == 1:
-        valid_prev_np = valid_prev_np[0]
-    if warp_np.ndim == 3 and warp_np.shape[0] == 1:
-        warp_np = warp_np[0]
-    np.save(paths["pose_rel"], pose_np)
-    np.save(paths["pose_mu"], mu_np)
-    np.save(paths["pose_logvar"], logvar_np)
-    np.save(paths["w_pose"], w_pose_np)
-    np.save(paths["r_warp_hat_prev"], warp_np)
-    np.save(paths["warp_valid_prev"], valid_prev_np)
+    np.save(paths["pose_rel"], _to_numpy_squeezed(pose_rel))
+    np.save(paths["pose_mu"], _to_numpy_squeezed(pose_mu, keep_batch_if_gt1=False))
+    np.save(paths["pose_logvar"], _to_numpy_squeezed(pose_logvar, keep_batch_if_gt1=False))
+    np.save(paths["w_pose"], _to_numpy_squeezed(w_pose))
+    np.save(paths["r_warp_hat_prev"], _to_numpy_squeezed(r_warp_hat_prev))
+    np.save(paths["r_warp_hat_next"], _to_numpy_squeezed(r_warp_hat_next))
+    np.save(paths["r_temporal"], _to_numpy_squeezed(r_temporal))
+    np.save(paths["r_temporal_max"], _to_numpy_squeezed(r_temporal_max))
+    np.save(paths["warp_valid_prev"], _to_numpy_squeezed(valid_prev))
+    np.save(paths["warp_valid_next"], _to_numpy_squeezed(valid_next))
+    np.save(paths["warp_valid_temporal"], _to_numpy_squeezed(valid_temporal))
     return paths
 
 

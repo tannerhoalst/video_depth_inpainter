@@ -58,7 +58,8 @@ def test_compute_supervised_losses_skips_zero_weight_terms():
         err_u=None,
         u_scale=None,
         f_flicker=None,
-        r_warp_raw_low=None,
+        r_temporal=None,
+        r_temporal_max=None,
         poses=None,
         K=None,
         cfg=cfg,
@@ -111,7 +112,8 @@ def test_compute_supervised_losses_honors_lambda_gt_weight() -> None:
         err_u=None,
         u_scale=None,
         f_flicker=None,
-        r_warp_raw_low=None,
+        r_temporal=None,
+        r_temporal_max=None,
         poses=None,
         K=None,
         cfg=cfg,
@@ -139,7 +141,7 @@ def test_compute_supervised_losses_requires_temporal_geometry_for_temp():
         lambda_edge_static=0.0,
     )
 
-    with pytest.raises(ValueError, match="L_temp requires M_prev and M_next"):
+    with pytest.raises(ValueError, match="L_temp requires poses and K"):
         _ = compute_supervised_losses(
             rho_final=rho_final,
             rho_pro=rho_pro,
@@ -155,7 +157,8 @@ def test_compute_supervised_losses_requires_temporal_geometry_for_temp():
             err_u=None,
             u_scale=None,
             f_flicker=None,
-            r_warp_raw_low=None,
+            r_temporal=None,
+            r_temporal_max=None,
             poses=None,
             K=None,
             cfg=cfg,
@@ -199,7 +202,55 @@ def test_compute_supervised_losses_rejects_multichannel_b_covis() -> None:
             err_u=None,
             u_scale=None,
             f_flicker=None,
-            r_warp_raw_low=None,
+            r_temporal=None,
+            r_temporal_max=None,
+            poses=None,
+            K=None,
+            cfg=cfg,
+        )
+
+
+def test_compute_supervised_losses_requires_metric_anchor_confidence() -> None:
+    bsz, time, height, width = 1, 2, 4, 4
+    rho_final = torch.zeros(bsz, time, height, width)
+    rho_pro = torch.zeros_like(rho_final)
+    rho_gt = torch.zeros_like(rho_final)
+    depth_gt = torch.ones_like(rho_final)
+    delta_rho_up = torch.zeros(bsz, time, 1, height, width)
+    rgb = torch.zeros(bsz, time, 3, height, width)
+    c_final = torch.zeros_like(rho_final)
+
+    cfg = SSMLossConfig(
+        lambda_temp=0.0,
+        lambda_flicker=0.0,
+        lambda_anchor=1.0,
+        lambda_drift=0.0,
+        lambda_smooth=0.0,
+        lambda_edge_align=0.0,
+        lambda_edge_static=0.0,
+    )
+
+    with pytest.raises(
+        ValueError,
+        match="L_anchor_frame requires one calibrated metric confidence signal",
+    ):
+        _ = compute_supervised_losses(
+            rho_final=rho_final,
+            rho_pro=rho_pro,
+            rho_gt=rho_gt,
+            depth_gt=depth_gt,
+            delta_rho_up=delta_rho_up,
+            rgb=rgb,
+            c_final=c_final,
+            m_gt=None,
+            m_covis_prev=None,
+            m_prev=None,
+            b_covis=None,
+            err_u=None,
+            u_scale=None,
+            f_flicker=None,
+            r_temporal=None,
+            r_temporal_max=None,
             poses=None,
             K=None,
             cfg=cfg,
@@ -231,7 +282,8 @@ def test_compute_supervised_losses_requires_flicker_artifacts(
     m_next = torch.zeros(bsz, time, 3, height, width)
     m_prev[:, :, 2] = 1.0
     m_next[:, :, 2] = 1.0
-    r_warp_raw_low = torch.zeros_like(rho_final)
+    r_temporal = torch.zeros_like(rho_final)
+    r_temporal_max = torch.zeros_like(rho_final)
     err_u = torch.zeros_like(rho_final)
     f_flicker = torch.zeros_like(rho_final)
     u_scale = torch.tensor(1.0)
@@ -239,7 +291,8 @@ def test_compute_supervised_losses_requires_flicker_artifacts(
     kwargs: dict[str, object] = {
         "m_prev": m_prev,
         "m_next": m_next,
-        "r_warp_raw_low": r_warp_raw_low,
+        "r_temporal": r_temporal,
+        "r_temporal_max": r_temporal_max,
         "err_u": err_u,
         "u_scale": u_scale,
         "f_flicker": f_flicker,
@@ -323,7 +376,8 @@ def test_transition_valid_masks_flicker_term() -> None:
         err_u=torch.zeros_like(rho_final),
         u_scale=torch.tensor(1.0),
         f_flicker=torch.zeros_like(rho_final),
-        r_warp_raw_low=torch.zeros_like(rho_final),
+        r_temporal=torch.zeros_like(rho_final),
+        r_temporal_max=torch.zeros_like(rho_final),
         poses=None,
         K=None,
         cfg=cfg,

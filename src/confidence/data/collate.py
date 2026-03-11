@@ -28,6 +28,10 @@ _SPATIAL_KEYS = {
     "labels_valid_next",
     "labels_valid_temporal",
     "m_gt",
+    "features_prev_center",
+    "tc_prev_u",
+    "tc_prev_v",
+    "tc_prev_valid",
     "rgb_seq",
     "invdepth_seq",
 }

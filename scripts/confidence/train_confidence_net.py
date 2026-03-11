@@ -120,6 +120,47 @@ def _spatial_grad_norm(pred: torch.Tensor) -> torch.Tensor:
     return torch.sqrt(gx * gx + gy * gy + 1e-12).mean()
 
 
+def _warp_prev_prediction(
+    prev_pred: torch.Tensor,
+    u: torch.Tensor,
+    v: torch.Tensor,
+    valid_hint: torch.Tensor,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    prev_pred = _ensure_4d(prev_pred)
+    u = _ensure_4d(u)
+    v = _ensure_4d(v)
+    valid_hint = _ensure_4d(valid_hint)
+    if prev_pred.shape[0] != u.shape[0] or prev_pred.shape[-2:] != u.shape[-2:]:
+        raise ValueError(
+            "Temporal warp shape mismatch between prev prediction and warp coordinates: "
+            f"{tuple(prev_pred.shape)} vs {tuple(u.shape)}."
+        )
+    h = int(prev_pred.shape[-2])
+    w = int(prev_pred.shape[-1])
+    u_s = u[:, 0]
+    v_s = v[:, 0]
+    if w > 1:
+        grid_x = 2.0 * (u_s / float(w - 1)) - 1.0
+    else:
+        grid_x = torch.zeros_like(u_s)
+    if h > 1:
+        grid_y = 2.0 * (v_s / float(h - 1)) - 1.0
+    else:
+        grid_y = torch.zeros_like(v_s)
+    grid = torch.stack([grid_x, grid_y], dim=-1)
+    sampled = F.grid_sample(
+        prev_pred,
+        grid,
+        mode="bilinear",
+        padding_mode="zeros",
+        align_corners=True,
+    )
+    finite = torch.isfinite(u_s) & torch.isfinite(v_s)
+    in_bounds = (u_s >= 0.0) & (u_s <= float(w - 1)) & (v_s >= 0.0) & (v_s <= float(h - 1))
+    valid = (valid_hint[:, 0] > 0.5) & finite & in_bounds
+    return sampled, valid.to(dtype=sampled.dtype).unsqueeze(1)
+
+
 def forward_loss(
     batch: Dict[str, torch.Tensor],
     model: ConfidenceNet,
@@ -188,6 +229,56 @@ def forward_loss(
     loss_covis = 0.5 * (loss_covis_prev + loss_covis_next)
     loss_boundary = _weighted_bce(out["b_covis"], batch["labels_b_covis"], m_gt)
 
+    zero = out["m_mu"].new_zeros(())
+    loss_ct_m = zero
+    loss_ct_bnd = zero
+    loss_ct_eu = zero
+    if (
+        float(args.lambda_conf_temp_m) > 0.0
+        or float(args.lambda_conf_temp_bnd) > 0.0
+        or float(args.lambda_conf_temp_eu) > 0.0
+    ):
+        if "features_prev_center" not in batch:
+            raise ValueError(
+                "Temporal consistency losses require dataset key 'features_prev_center'."
+            )
+        if "tc_prev_u" not in batch or "tc_prev_v" not in batch or "tc_prev_valid" not in batch:
+            raise ValueError(
+                "Temporal consistency losses require tc_prev_u/tc_prev_v/tc_prev_valid in batch."
+            )
+        out_prev = model(batch["features_prev_center"])
+        _, tc_valid = _warp_prev_prediction(
+            out_prev["m_mu"],
+            batch["tc_prev_u"],
+            batch["tc_prev_v"],
+            batch["tc_prev_valid"],
+        )
+        tc_mask = _ensure_4d(m_gt) * tc_valid
+        if float(args.lambda_conf_temp_m) > 0.0:
+            prev_mu_m_warp, _ = _warp_prev_prediction(
+                out_prev["m_mu"],
+                batch["tc_prev_u"],
+                batch["tc_prev_v"],
+                batch["tc_prev_valid"],
+            )
+            loss_ct_m = masked_l1(out["m_mu"], prev_mu_m_warp, tc_mask)
+        if float(args.lambda_conf_temp_bnd) > 0.0:
+            prev_bnd_warp, _ = _warp_prev_prediction(
+                out_prev["b_covis"],
+                batch["tc_prev_u"],
+                batch["tc_prev_v"],
+                batch["tc_prev_valid"],
+            )
+            loss_ct_bnd = masked_l1(out["b_covis"], prev_bnd_warp, tc_mask)
+        if float(args.lambda_conf_temp_eu) > 0.0:
+            prev_mu_u_warp, _ = _warp_prev_prediction(
+                out_prev["eu_mu"],
+                batch["tc_prev_u"],
+                batch["tc_prev_v"],
+                batch["tc_prev_valid"],
+            )
+            loss_ct_eu = masked_l1(out["eu_mu"], prev_mu_u_warp, tc_mask)
+
     guide_g = batch["features"][:, 5:6]
     loss_smooth = (
         _edge_aware_smoothness(out["eu_mu"], guide_g, alpha=float(args.alpha_smooth))
@@ -208,6 +299,9 @@ def forward_loss(
         + float(args.lambda_eu) * loss_eu_nll
         + float(args.lambda_eu_invalid) * loss_eu_invalid
         + float(args.lambda_sigma) * loss_sigma_u
+        + float(args.lambda_conf_temp_m) * loss_ct_m
+        + float(args.lambda_conf_temp_bnd) * loss_ct_bnd
+        + float(args.lambda_conf_temp_eu) * loss_ct_eu
         + float(args.lambda_smooth) * loss_smooth
     )
 
@@ -224,6 +318,9 @@ def forward_loss(
         "eu_invalid": loss_eu_invalid,
         "sreg": loss_sigma_u,
         "m_sreg": loss_sigma_m,
+        "ct_m": loss_ct_m,
+        "ct_bnd": loss_ct_bnd,
+        "ct_eu": loss_ct_eu,
         "sm": loss_smooth,
         "gn_mu": gn_mu,
         "gn_m": gn_m,
@@ -249,6 +346,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--invdepth-dir", type=Path)
     p.add_argument("--ginvdepth-dir", type=Path)
     p.add_argument("--rho-scale", type=float, default=2.0)
+    p.add_argument("--rho-resid-scale", type=float, default=1.0)
     p.add_argument("--batch-size", type=int, default=4)
     p.add_argument("--batches-per-epoch", type=int)
     p.add_argument("--dataset-weights", type=str)
@@ -287,6 +385,9 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--lambda-eu", type=float, default=0.75)
     p.add_argument("--lambda-eu-invalid", type=float, default=0.05)
     p.add_argument("--lambda-sigma", type=float, default=1e-4)
+    p.add_argument("--lambda-conf-temp-m", type=float, default=0.0)
+    p.add_argument("--lambda-conf-temp-bnd", type=float, default=0.0)
+    p.add_argument("--lambda-conf-temp-eu", type=float, default=0.0)
     p.add_argument("--lambda-smooth", type=float, default=0.05)
     _apply_config_defaults(p, defaults)
     return p.parse_args()
@@ -299,6 +400,14 @@ def _build_appearance_augment(args: argparse.Namespace) -> Optional[ConfidenceAp
     if args.augment_config is not None:
         cfg = AppearanceAugmentConfig(**json.loads(args.augment_config.read_text()))
     return ConfidenceAppearanceAugment(cfg)
+
+
+def _temporal_consistency_enabled(args: argparse.Namespace) -> bool:
+    return (
+        float(getattr(args, "lambda_conf_temp_m", 0.0)) > 0.0
+        or float(getattr(args, "lambda_conf_temp_bnd", 0.0)) > 0.0
+        or float(getattr(args, "lambda_conf_temp_eu", 0.0)) > 0.0
+    )
 
 
 def _validate_single_dataset_args(args: argparse.Namespace) -> None:
@@ -322,6 +431,7 @@ def _validate_single_dataset_args(args: argparse.Namespace) -> None:
 
 def create_dataset(args: argparse.Namespace) -> ConfidenceDataset:
     _validate_single_dataset_args(args)
+    include_prev_center_features = _temporal_consistency_enabled(args)
     cfg = ConfidenceDatasetConfig(
         rgb_dir=args.rgb_dir,
         depthpro_dir=args.depthpro_dir,
@@ -334,8 +444,10 @@ def create_dataset(args: argparse.Namespace) -> ConfidenceDataset:
         mnext_dir=args.mnext_dir,
         prefix="mono",
         rho_scale=float(args.rho_scale),
+        rho_resid_scale=float(args.rho_resid_scale),
         include_rgb_seq=True,
         include_inv_seq=True,
+        include_prev_center_features=include_prev_center_features,
         appearance_augment=_build_appearance_augment(args),
     )
     return ConfidenceDataset(cfg)
@@ -371,6 +483,7 @@ def create_multi_dataset_and_sampler(
 
     wrapped: List[Tuple[ConfidenceDataset, SequenceMeta]] = []
     appearance_augment = _build_appearance_augment(args)
+    include_prev_center_features = _temporal_consistency_enabled(args)
     for s in sequences:
         dataset_key = str(s.get("dataset", "dataset"))
         sequence_key = str(s.get("name") or s.get("env") or s.get("sequence") or "seq")
@@ -408,8 +521,10 @@ def create_multi_dataset_and_sampler(
             mnext_dir=Path(s["mnext_dir"]),
             prefix=prefix,
             rho_scale=float(s.get("rho_scale", args.rho_scale)),
+            rho_resid_scale=float(s.get("rho_resid_scale", args.rho_resid_scale)),
             include_rgb_seq=True,
             include_inv_seq=True,
+            include_prev_center_features=include_prev_center_features,
             appearance_augment=appearance_augment,
         )
         wrapped.append(
@@ -534,6 +649,9 @@ def main() -> None:
                     eu_inv=f"{losses['eu_invalid'].item():.4f}",
                     sreg=f"{losses['sreg'].item():.4f}",
                     m_sreg=f"{losses['m_sreg'].item():.4f}",
+                    ct_m=f"{losses['ct_m'].item():.4f}",
+                    ct_bnd=f"{losses['ct_bnd'].item():.4f}",
+                    ct_eu=f"{losses['ct_eu'].item():.4f}",
                     sm=f"{losses['sm'].item():.4f}",
                     gn_mu=f"{losses['gn_mu'].item():.4f}",
                     gn_m=f"{losses['gn_m'].item():.4f}",

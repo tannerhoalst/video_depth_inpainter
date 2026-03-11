@@ -340,3 +340,6 @@ ___________________________________________________________________________
 
 
 Ltotal​=Lgt​+λflicker​+λtemp​+λanchor​+λres_gate​+λdrift​+λsmooth​+λedge_align​+λedge_static​
+
+
+

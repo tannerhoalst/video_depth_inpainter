@@ -40,37 +40,25 @@ def _list_rgb_paths(rgb_dir: Path) -> List[Path]:
 
 def _load_intrinsics(entry: Dict[str, Any], seq_name: str) -> np.ndarray:
     intrinsics_npy = entry.get("intrinsics_npy")
-    if isinstance(intrinsics_npy, str) and intrinsics_npy.strip():
-        path = Path(intrinsics_npy.strip())
-        if not path.exists():
-            raise FileNotFoundError(f"{seq_name}: intrinsics_npy missing at {path}")
-        K = np.load(path).astype(np.float32)
-    elif isinstance(entry.get("intrinsics"), (list, tuple)) and len(entry["intrinsics"]) == 4:
-        fx, fy, cx, cy = [float(v) for v in entry["intrinsics"]]
-        K = np.array([[fx, 0.0, cx], [0.0, fy, cy], [0.0, 0.0, 1.0]], dtype=np.float32)
-    else:
-        raise ValueError(
-            f"{seq_name}: pose pipeline requires 'intrinsics_npy' or 'intrinsics' in manifest."
-        )
+    if not isinstance(intrinsics_npy, str) or not intrinsics_npy.strip():
+        raise ValueError(f"{seq_name}: missing required manifest field 'intrinsics_npy'.")
+    path = Path(intrinsics_npy.strip())
+    if not path.exists():
+        raise FileNotFoundError(f"{seq_name}: intrinsics_npy missing at {path}")
+    K = np.load(path).astype(np.float32)
     if K.shape != (3, 3):
         raise ValueError(f"{seq_name}: intrinsics must be shape (3,3), got {K.shape}")
     return K
 
 
-def _resolve_poses_path(entry: Dict[str, Any], rgb_dir: Path, seq_name: str) -> Path:
-    for key in ("poses_npy", "poses_path"):
-        raw = entry.get(key)
-        if isinstance(raw, str) and raw.strip():
-            path = Path(raw.strip())
-            if not path.exists():
-                raise FileNotFoundError(f"{seq_name}: {key} missing at {path}")
-            return path
-    inferred = rgb_dir.parent / "poses.npy"
-    if inferred.exists():
-        return inferred
-    raise FileNotFoundError(
-        f"{seq_name}: pose pipeline requires poses_npy/poses_path, or poses.npy at {inferred}."
-    )
+def _resolve_poses_path(entry: Dict[str, Any], seq_name: str) -> Path:
+    poses_npy = entry.get("poses_npy")
+    if not isinstance(poses_npy, str) or not poses_npy.strip():
+        raise ValueError(f"{seq_name}: missing required manifest field 'poses_npy'.")
+    path = Path(poses_npy.strip())
+    if not path.exists():
+        raise FileNotFoundError(f"{seq_name}: poses_npy missing at {path}")
+    return path
 
 
 def load_pose_manifest(path: Path) -> List[PoseSequenceSpec]:
@@ -104,7 +92,7 @@ def load_pose_manifest(path: Path) -> List[PoseSequenceSpec]:
             conf_dir = Path(conf_raw.strip())
 
         K = _load_intrinsics(entry, name)
-        poses_path = _resolve_poses_path(entry, rgb_dir, name)
+        poses_path = _resolve_poses_path(entry, name)
 
         specs.append(
             PoseSequenceSpec(

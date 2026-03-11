@@ -9,6 +9,7 @@ Shared encoder-decoder trunk with heads:
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from typing import Dict, Iterable, Tuple
 
@@ -172,6 +173,15 @@ class ConfidenceNet(nn.Module):
             elif isinstance(m, (nn.BatchNorm2d, nn.GroupNorm)):
                 nn.init.ones_(m.weight)
                 nn.init.zeros_(m.bias)
+        # Confidence v-heads should start from a stable prior variance:
+        # v = log(sigma^2), sigma ~= 0.25 in log-error space.
+        logvar_init = 2.0 * math.log(0.25)
+        nn.init.zeros_(self.head_eu_logvar.weight)
+        nn.init.zeros_(self.head_m_logvar.weight)
+        if self.head_eu_logvar.bias is not None:
+            nn.init.constant_(self.head_eu_logvar.bias, logvar_init)
+        if self.head_m_logvar.bias is not None:
+            nn.init.constant_(self.head_m_logvar.bias, logvar_init)
 
     def forward(self, x: torch.Tensor) -> Dict[str, torch.Tensor]:
         # x: B x Cin x H x W

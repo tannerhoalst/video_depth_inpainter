@@ -42,8 +42,6 @@ class PrecomputeSSMInputsConfig:
     m_dyn_tau: float = 1.0
     m_dyn_k: float = 8.0
     m_dyn_quantile: float = 0.95
-    allow_r_warp_hat_fallback: bool = True
-    require_pose_rel_on_fallback: bool = False
     pose_scale_align: bool = True
     pose_scale_align_on_external: bool = False
     pose_scale_conf_depth_min: float = 0.7
@@ -169,6 +167,8 @@ def precompute_sequence(seq_dir: Path, cfg: PrecomputeSSMInputsConfig) -> Path:
         raise SystemExit(f"Missing {conf_dir}")
     if cfg.compute_r_warp and not cfg.save_r_warp_raw:
         raise ValueError("compute_r_warp requires save_r_warp_raw=True for strict SSM format.")
+    if cfg.compute_m_dyn and not cfg.compute_r_warp:
+        raise ValueError("compute_m_dyn=True requires compute_r_warp=True.")
 
     out_dir = cfg.out_dir or canonical_sequence_ssm_dir(seq_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -180,10 +180,8 @@ def precompute_sequence(seq_dir: Path, cfg: PrecomputeSSMInputsConfig) -> Path:
     poses_path = seq_dir / "poses.npy"
     K = np.load(K_path).astype(np.float32) if K_path.exists() else None
     poses = load_poses(poses_path) if poses_path.exists() else None
-    if cfg.compute_r_warp and not cfg.allow_r_warp_hat_fallback and (K is None or poses is None):
-        raise FileNotFoundError(
-            "compute_r_warp with allow_r_warp_hat_fallback=False requires K.npy and poses.npy."
-        )
+    if cfg.compute_r_warp and K is None:
+        raise FileNotFoundError("compute_r_warp requires intrinsics (K.npy).")
     if poses is not None and cfg.camera_forward_neg_z:
         poses = apply_camera_convention(poses)
 
@@ -253,74 +251,46 @@ def precompute_sequence(seq_dir: Path, cfg: PrecomputeSSMInputsConfig) -> Path:
             depth_prev = np.zeros_like(rho_prev, dtype=np.float32)
             valid = rho_prev > 0
             depth_prev[valid] = 1.0 / (rho_prev[valid] + 1e-8)
-            if K is not None and poses is not None:
+            if poses is not None:
                 T_raw = compute_rel(poses[idx - 1], poses[idx]).astype(np.float32)
-                if bool(cfg.pose_scale_align) and bool(cfg.pose_scale_align_on_external):
-                    c_depth = load_conf(conf_dir, cfg.prefix, "c_depth", idx)
-                    c_covis_sharp = load_conf(conf_dir, cfg.prefix, "c_covis_sharp", idx)
-                    _, pose_scale, r_warp_raw = align_pose_translation_scale_np(
-                        rho_prev=rho_prev,
-                        rho_curr=rho,
-                        depth_prev=depth_prev,
-                        T_raw=T_raw,
-                        K=K,
-                        c_depth=c_depth,
-                        c_covis_sharp=c_covis_sharp,
-                        cfg=align_cfg,
-                        occlusion_tol=cfg.occlusion_tol,
-                        min_depth=cfg.min_depth,
-                    )
-                else:
-                    rho_warp, warp_mask = forward_warp_rho(
-                        rho_prev,
-                        depth_prev,
-                        T_raw,
-                        K,
-                        occlusion_tol=cfg.occlusion_tol,
-                        min_depth=cfg.min_depth,
-                    )
-                    r_warp_raw = np.abs(rho - rho_warp)
-                    r_warp_raw = np.where(warp_mask > 0, r_warp_raw, 0.0)
             else:
-                if not cfg.allow_r_warp_hat_fallback:
-                    raise FileNotFoundError(
-                        "Missing geometry for r_warp computation and "
-                        "allow_r_warp_hat_fallback=False."
+                pose_rel = load_conf(conf_dir, cfg.prefix, "pose_rel", idx)
+                pose_rel_flat = pose_rel.reshape(-1)
+                if pose_rel_flat.shape[0] != 6:
+                    raise ValueError(
+                        "pose_rel fallback contract requires 6-DoF vectors; "
+                        f"got shape {tuple(pose_rel.shape)} at frame {idx}."
                     )
-                pose_rel: Optional[np.ndarray] = None
-                if K is not None and bool(cfg.pose_scale_align):
-                    pose_rel = load_conf(conf_dir, cfg.prefix, "pose_rel", idx)
-                    pose_rel_flat = pose_rel.reshape(-1)
-                    if pose_rel_flat.shape[0] != 6:
-                        raise ValueError(
-                            "pose_rel fallback contract requires 6-DoF vectors; "
-                            f"got shape {tuple(pose_rel.shape)} at frame {idx}."
-                        )
-                    T_raw = pose_vec_to_matrix_np(pose_rel_flat.astype(np.float32))
-                    c_depth = load_conf(conf_dir, cfg.prefix, "c_depth", idx)
-                    c_covis_sharp = load_conf(conf_dir, cfg.prefix, "c_covis_sharp", idx)
-                    _, pose_scale, r_warp_raw = align_pose_translation_scale_np(
-                        rho_prev=rho_prev,
-                        rho_curr=rho,
-                        depth_prev=depth_prev,
-                        T_raw=T_raw,
-                        K=K,
-                        c_depth=c_depth,
-                        c_covis_sharp=c_covis_sharp,
-                        cfg=align_cfg,
-                        occlusion_tol=cfg.occlusion_tol,
-                        min_depth=cfg.min_depth,
-                    )
-                else:
-                    # Backward-compatible fallback when intrinsics are unavailable.
-                    r_warp_raw = load_conf(conf_dir, cfg.prefix, "r_warp_hat", idx)
-                    if cfg.require_pose_rel_on_fallback:
-                        pose_rel = load_conf(conf_dir, cfg.prefix, "pose_rel", idx)
-                        if pose_rel.reshape(-1).shape[0] != 6:
-                            raise ValueError(
-                                "pose_rel fallback contract requires 6-DoF vectors; "
-                                f"got shape {tuple(pose_rel.shape)} at frame {idx}."
-                            )
+                T_raw = pose_vec_to_matrix_np(pose_rel_flat.astype(np.float32))
+            use_scale_align = bool(cfg.pose_scale_align) and (
+                poses is None or bool(cfg.pose_scale_align_on_external)
+            )
+            if use_scale_align:
+                c_depth = load_conf(conf_dir, cfg.prefix, "c_depth", idx)
+                c_covis_sharp = load_conf(conf_dir, cfg.prefix, "c_covis_sharp", idx)
+                _, pose_scale, r_warp_raw = align_pose_translation_scale_np(
+                    rho_prev=rho_prev,
+                    rho_curr=rho,
+                    depth_prev=depth_prev,
+                    T_raw=T_raw,
+                    K=K,
+                    c_depth=c_depth,
+                    c_covis_sharp=c_covis_sharp,
+                    cfg=align_cfg,
+                    occlusion_tol=cfg.occlusion_tol,
+                    min_depth=cfg.min_depth,
+                )
+            else:
+                rho_warp, warp_mask = forward_warp_rho(
+                    rho_prev,
+                    depth_prev,
+                    T_raw,
+                    K,
+                    occlusion_tol=cfg.occlusion_tol,
+                    min_depth=cfg.min_depth,
+                )
+                r_warp_raw = np.abs(rho - rho_warp)
+                r_warp_raw = np.where(warp_mask > 0, r_warp_raw, 0.0)
             r_warp_raw_curr = r_warp_raw.astype(np.float32, copy=False)
 
             if cfg.save_r_warp_raw:
@@ -354,7 +324,10 @@ def precompute_sequence(seq_dir: Path, cfg: PrecomputeSSMInputsConfig) -> Path:
                 if idx == 0:
                     r_warp_raw_curr = np.zeros_like(rho, dtype=np.float32)
                 else:
-                    r_warp_raw_curr = load_conf(conf_dir, cfg.prefix, "r_warp_hat", idx)
+                    raise RuntimeError(
+                        "compute_m_dyn requires r_warp_raw for all non-boundary frames; "
+                        "enable compute_r_warp."
+                    )
             c_depth = load_conf(conf_dir, cfg.prefix, "c_depth", idx)
             c_covis_sharp = load_conf(conf_dir, cfg.prefix, "c_covis_sharp", idx)
             if (

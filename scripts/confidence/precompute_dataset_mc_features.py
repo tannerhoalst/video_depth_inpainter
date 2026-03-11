@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import argparse
+import math
 from pathlib import Path
 from typing import List
 
 import numpy as np
 import torch
 from refiner_ssm.geometry import forward_warp
+from refiner_ssm.pose_scale_alignment import pose_vec_to_matrix_np
 from tqdm import tqdm
 
 
@@ -33,6 +35,38 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--device", default="cuda")
     p.add_argument("--occlusion-tol", type=float, default=0.01)
     p.add_argument("--min-depth", type=float, default=1e-4)
+    p.add_argument(
+        "--pose-source",
+        choices=["gt", "gt_perturbed", "mambapose", "mixed"],
+        default="gt",
+        help=(
+            "Pose source for MC residual generation. "
+            "'mixed' samples from gt, gt_perturbed, and mambapose using --pose-mix-probs."
+        ),
+    )
+    p.add_argument(
+        "--pose-rel-subdir",
+        default="confidence/pred",
+        help="Relative path under each sequence root that stores <prefix>_pose_rel_*.npy.",
+    )
+    p.add_argument(
+        "--pose-mix-probs",
+        default="0.4,0.3,0.3",
+        help="Comma-separated probabilities for mixed mode: gt,gt_perturbed,mambapose.",
+    )
+    p.add_argument(
+        "--pose-noise-rot-deg",
+        type=float,
+        default=0.5,
+        help="Stddev (degrees) for random rotation in gt_perturbed mode.",
+    )
+    p.add_argument(
+        "--pose-noise-trans",
+        type=float,
+        default=0.01,
+        help="Stddev (meters) for random translation in gt_perturbed mode.",
+    )
+    p.add_argument("--pose-seed", type=int, default=0, help="RNG seed for pose source sampling.")
     p.add_argument(
         "--precision",
         choices=["float32", "bfloat16", "float16"],
@@ -106,6 +140,69 @@ def _compute_rel(prev_twc: np.ndarray, curr_twc: np.ndarray) -> np.ndarray:
     return (np.linalg.inv(curr_twc) @ prev_twc).astype(np.float32)
 
 
+def _parse_pose_mix_probs(raw: str) -> tuple[float, float, float]:
+    parts = [p.strip() for p in str(raw).split(",") if p.strip()]
+    if len(parts) != 3:
+        raise ValueError(
+            "pose-mix-probs must contain exactly 3 comma-separated values: "
+            "gt,gt_perturbed,mambapose."
+        )
+    vals = np.asarray([float(p) for p in parts], dtype=np.float64)
+    if not np.isfinite(vals).all() or np.any(vals < 0.0):
+        raise ValueError(f"pose-mix-probs must be finite and non-negative, got {raw!r}.")
+    s = float(vals.sum())
+    if s <= 0.0:
+        raise ValueError(f"pose-mix-probs must sum to > 0, got {raw!r}.")
+    vals = vals / s
+    return float(vals[0]), float(vals[1]), float(vals[2])
+
+
+def _axis_angle_to_matrix(axis_angle: np.ndarray) -> np.ndarray:
+    theta = float(np.linalg.norm(axis_angle))
+    if theta < 1e-12:
+        return np.eye(3, dtype=np.float32)
+    axis = axis_angle / theta
+    x, y, z = float(axis[0]), float(axis[1]), float(axis[2])
+    c = math.cos(theta)
+    s = math.sin(theta)
+    one_c = 1.0 - c
+    return np.array(
+        [
+            [c + x * x * one_c, x * y * one_c - z * s, x * z * one_c + y * s],
+            [y * x * one_c + z * s, c + y * y * one_c, y * z * one_c - x * s],
+            [z * x * one_c - y * s, z * y * one_c + x * s, c + z * z * one_c],
+        ],
+        dtype=np.float32,
+    )
+
+
+def _perturb_transform(
+    T_gt: np.ndarray,
+    *,
+    rng: np.random.Generator,
+    rot_deg_std: float,
+    trans_std: float,
+) -> np.ndarray:
+    rot_rad_std = math.radians(max(float(rot_deg_std), 0.0))
+    aa = rng.normal(loc=0.0, scale=rot_rad_std, size=(3,)).astype(np.float32)
+    R_noise = _axis_angle_to_matrix(aa)
+    t_noise = rng.normal(loc=0.0, scale=max(float(trans_std), 0.0), size=(3,)).astype(np.float32)
+    noise = np.eye(4, dtype=np.float32)
+    noise[:3, :3] = R_noise
+    noise[:3, 3] = t_noise
+    return (noise @ T_gt).astype(np.float32)
+
+
+def _load_pose_rel_matrix(pose_rel_dir: Path, prefix: str, idx: int) -> np.ndarray:
+    path = pose_rel_dir / f"{prefix}_pose_rel_{idx:06d}.npy"
+    if not path.exists():
+        raise FileNotFoundError(f"Missing pose_rel artifact: {path}")
+    vec = np.load(path).astype(np.float32).reshape(-1)
+    if vec.shape[0] != 6:
+        raise ValueError(f"pose_rel must contain 6 values at {path}, got shape {vec.shape}.")
+    return pose_vec_to_matrix_np(vec).astype(np.float32)
+
+
 def _compute_directional_residual(
     rho_src: torch.Tensor,
     rho_t: torch.Tensor,
@@ -149,6 +246,12 @@ def precompute_mc_features_for_sequence(
     dtype: torch.dtype,
     occlusion_tol: float,
     min_depth: float,
+    pose_source: str = "gt",
+    pose_rel_subdir: str = "confidence/pred",
+    pose_mix_probs: tuple[float, float, float] = (0.4, 0.3, 0.3),
+    pose_noise_rot_deg: float = 0.5,
+    pose_noise_trans: float = 0.01,
+    pose_seed: int = 0,
 ) -> None:
     rgb_paths = list_rgb(seq_dir / "image")
     depthpro_dir = seq_dir / "depthpro"
@@ -159,6 +262,52 @@ def precompute_mc_features_for_sequence(
     poses_np = _load_poses(seq_dir / "poses.npy")
     if poses_np.shape[0] < len(rgb_paths):
         raise ValueError(f"Poses count {poses_np.shape[0]} < frame count {len(rgb_paths)}.")
+    pose_source_mode = str(pose_source).lower()
+    if pose_source_mode not in {"gt", "gt_perturbed", "mambapose", "mixed"}:
+        raise ValueError(f"Unsupported pose_source={pose_source!r}.")
+    pose_rel_dir = seq_dir / str(pose_rel_subdir)
+    if pose_source_mode in {"mambapose", "mixed"} and not pose_rel_dir.exists():
+        raise FileNotFoundError(
+            f"pose_source={pose_source_mode} requires pose_rel artifacts in {pose_rel_dir}."
+        )
+    probs_gt, probs_pert, probs_pose = pose_mix_probs
+    source_names = np.array(["gt", "gt_perturbed", "mambapose"], dtype=object)
+    probs = np.asarray([probs_gt, probs_pert, probs_pose], dtype=np.float64)
+    seq_seed = (int(pose_seed) + sum(seq_dir.as_posix().encode("utf-8"))) % (2**32)
+    rng = np.random.default_rng(seq_seed)
+
+    def _sample_source() -> str:
+        if pose_source_mode != "mixed":
+            return pose_source_mode
+        choice = rng.choice(source_names, p=probs)
+        return str(choice)
+
+    def _direction_transform(src_idx: int, dst_idx: int) -> np.ndarray:
+        src = _sample_source()
+        T_gt = _compute_rel(poses_np[src_idx], poses_np[dst_idx])
+        if src == "gt":
+            return T_gt
+        if src == "gt_perturbed":
+            return _perturb_transform(
+                T_gt,
+                rng=rng,
+                rot_deg_std=float(pose_noise_rot_deg),
+                trans_std=float(pose_noise_trans),
+            )
+        if src != "mambapose":
+            raise RuntimeError(f"Unexpected pose source {src!r}.")
+        if src_idx + 1 == dst_idx:
+            # pose_rel at dst_idx is expected to encode (dst_idx-1) -> dst_idx.
+            return _load_pose_rel_matrix(pose_rel_dir, prefix, dst_idx)
+        if dst_idx + 1 == src_idx:
+            # pose_rel at src_idx encodes dst_idx -> src_idx, invert for src_idx -> dst_idx.
+            return np.linalg.inv(_load_pose_rel_matrix(pose_rel_dir, prefix, src_idx)).astype(
+                np.float32
+            )
+        raise ValueError(
+            "mambapose source only supports adjacent frame pairs, got "
+            f"src={src_idx}, dst={dst_idx}."
+        )
 
     K = torch.from_numpy(K_np).to(device=device, dtype=dtype).unsqueeze(0)
     frame_iter = tqdm(
@@ -181,7 +330,7 @@ def precompute_mc_features_for_sequence(
             rho_prev_np = _load_invdepth(depthpro_dir, prefix, idx - 1)
             rho_prev = torch.from_numpy(rho_prev_np).to(device=device, dtype=dtype)
             rho_prev = rho_prev.unsqueeze(0).unsqueeze(0)
-            T_prev_to_t = torch.from_numpy(_compute_rel(poses_np[idx - 1], poses_np[idx])).to(
+            T_prev_to_t = torch.from_numpy(_direction_transform(idx - 1, idx)).to(
                 device=device,
                 dtype=dtype,
             ).unsqueeze(0)
@@ -199,7 +348,7 @@ def precompute_mc_features_for_sequence(
             rho_next_np = _load_invdepth(depthpro_dir, prefix, idx + 1)
             rho_next = torch.from_numpy(rho_next_np).to(device=device, dtype=dtype)
             rho_next = rho_next.unsqueeze(0).unsqueeze(0)
-            T_next_to_t = torch.from_numpy(_compute_rel(poses_np[idx + 1], poses_np[idx])).to(
+            T_next_to_t = torch.from_numpy(_direction_transform(idx + 1, idx)).to(
                 device=device,
                 dtype=dtype,
             ).unsqueeze(0)
@@ -268,6 +417,12 @@ def main() -> None:
                     dtype=dtype,
                     occlusion_tol=float(args.occlusion_tol),
                     min_depth=float(args.min_depth),
+                    pose_source=str(args.pose_source),
+                    pose_rel_subdir=str(args.pose_rel_subdir),
+                    pose_mix_probs=_parse_pose_mix_probs(str(args.pose_mix_probs)),
+                    pose_noise_rot_deg=float(args.pose_noise_rot_deg),
+                    pose_noise_trans=float(args.pose_noise_trans),
+                    pose_seed=int(args.pose_seed),
                 )
                 total_sequences += 1
             except Exception as exc:  # noqa: BLE001

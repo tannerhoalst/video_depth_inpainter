@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import json
+
 import numpy as np
 import pytest
 import torch
@@ -12,6 +14,7 @@ from pose_ssm.checkpoint_io import (
 from pose_ssm.config import PoseCheckpointMetadata
 from pose_ssm.geometry import compute_r_warp_hat, pose_vec_to_matrix_np, relative_pose_vector
 from pose_ssm.losses import PoseLossConfig, compute_pose_losses
+from pose_ssm.manifest_schema import load_pose_manifest_sequences
 from pose_ssm.model import MambaRGBDPose, MambaRGBDPoseConfig, pose_weight_from_output
 
 
@@ -210,3 +213,17 @@ def test_pose_checkpoint_resolves_strict_config_contract(tmp_path) -> None:
     assert "model_config" not in ckpt
     cfg = resolve_pose_model_config(ckpt)
     assert cfg.d_model == 32
+
+
+def test_pose_manifest_loader_rejects_non_pose_schema(tmp_path) -> None:
+    manifest_path = tmp_path / "bad_manifest.json"
+    manifest_path.write_text(
+        json.dumps(
+            {
+                "meta": {"schema_version": "confidence_manifest/v1"},
+                "sequences": [],
+            }
+        )
+    )
+    with pytest.raises(ValueError, match="Unsupported pose manifest schema_version"):
+        _ = load_pose_manifest_sequences(manifest_path)

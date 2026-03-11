@@ -316,6 +316,7 @@ def _process_sequence(
             valid_prev_mc=valid_prev,
             valid_next_mc=valid_next,
             rho_scale=float(args.rho_scale),
+            rho_resid_scale=float(args.rho_resid_scale),
         ).unsqueeze(0)
 
         w_pose = torch.ones_like(valid_prev, device=device) * float(args.w_pose_default)
@@ -404,16 +405,15 @@ def _process_sequence(
             torch.log(e_u_risk + float(args.eps_u))
             - float(args.mu_u_logrisk_train)
         ) / max(float(args.sigma_u_logrisk_train), 1e-6)
+        z_u_risk = torch.clamp(
+            z_u_risk,
+            min=-float(args.z_u_risk_max),
+            max=float(args.z_u_risk_max),
+        )
         z_u_risk = torch.where(
             valid_temporal > 0.5,
             z_u_risk,
             torch.full_like(z_u_risk, float(args.z_u_risk_max)),
-        )
-        e_u_risk_norm = torch.clamp(e_u_risk / max(spec.u_scale, 1e-6), 0.0, 1.0)
-        e_u_risk_norm = torch.where(
-            valid_temporal > 0.5,
-            e_u_risk_norm,
-            torch.ones_like(e_u_risk_norm),
         )
         e_m_risk_norm = torch.clamp(e_m_risk / max(spec.m_scale, 1e-6), 0.0, 1.0)
 
@@ -422,7 +422,6 @@ def _process_sequence(
             "eu_logvar": eu_logvar,
             "e_u_med": e_u_med,
             f"e_u_risk_q{int(round(float(args.q_u) * 100)):02d}": e_u_risk,
-            "e_u_risk_norm": e_u_risk_norm,
             "z_u_risk": z_u_risk,
             "p_safe": p_safe,
             "support": support,
@@ -503,6 +502,7 @@ def parse_args() -> argparse.Namespace:
         default="auto",
     )
     p.add_argument("--rho-scale", type=float, default=2.0)
+    p.add_argument("--rho-resid-scale", type=float, default=1.0)
     p.add_argument("--local-norm-ksize", type=int, default=5)
     p.add_argument("--max-frames", type=int, default=0)
     p.add_argument("--pose-ckpt", type=Path)

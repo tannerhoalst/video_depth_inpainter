@@ -221,7 +221,6 @@ def test_train_streaming_cfg_disables_runtime_f_flicker_recompute() -> None:
         low_res_factor=4,
     )
     assert cfg.recompute_f_flicker_with_runtime_covis is False
-    assert cfg.allow_r_warp_hat_fallback is False
 
 
 def test_confidence_precompute_manifest_requires_explicit_dirs(tmp_path: Path) -> None:
@@ -756,8 +755,8 @@ def test_model_forward_ignores_c_final_for_soft_anchoring() -> None:
     torch.testing.assert_close(out_zero, out_one, rtol=0.0, atol=1e-6)
 
 
-def test_determinism_loader_requires_geometry_when_not_precomputed(tmp_path: Path) -> None:
-    with pytest.raises(FileNotFoundError, match="requires either geometry"):
+def test_determinism_loader_requires_precomputed_mode(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="requires use_precomputed_ssm=True"):
         _DETERMINISM_SCRIPT._load_batch(  # noqa: SLF001
             seq_dir=tmp_path,
             confidence_subdir="pred",
@@ -788,6 +787,7 @@ def test_determinism_loader_enforces_temporal_feature_config(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    (tmp_path / "refiner_ssm").mkdir(parents=True, exist_ok=True)
     np.save(tmp_path / "K.npy", np.eye(3, dtype=np.float32))
     np.save(tmp_path / "poses.npy", np.repeat(np.eye(4, dtype=np.float32)[None], 2, axis=0))
     captured: dict[str, object] = {}
@@ -815,7 +815,7 @@ def test_determinism_loader_enforces_temporal_feature_config(
     _ = _DETERMINISM_SCRIPT._load_batch(  # noqa: SLF001
         seq_dir=tmp_path,
         confidence_subdir="pred",
-        use_precomputed_ssm=False,
+        use_precomputed_ssm=True,
         r_warp_downsample="bilinear",
         r_warp_percentile=0.9,
         r_warp_multiscale_pool="max_pool",
@@ -823,9 +823,11 @@ def test_determinism_loader_enforces_temporal_feature_config(
         low_res_factor=4,
     )
     cfg = captured["cfg"]
+    assert getattr(cfg, "strict_refiner_pack") is True
     assert getattr(cfg, "compute_r_warp") is True
     assert getattr(cfg, "compute_f_flicker") is True
-    assert getattr(cfg, "recompute_f_flicker_with_runtime_covis") is True
+    assert getattr(cfg, "recompute_f_flicker_with_runtime_covis") is False
+    assert not hasattr(cfg, "allow_r_warp_hat_fallback")
 
 
 def test_determinism_loader_disables_runtime_f_flicker_recompute_in_precomputed_mode(
@@ -866,7 +868,9 @@ def test_determinism_loader_disables_runtime_f_flicker_recompute_in_precomputed_
         low_res_factor=4,
     )
     cfg = captured["cfg"]
+    assert getattr(cfg, "strict_refiner_pack") is True
     assert getattr(cfg, "recompute_f_flicker_with_runtime_covis") is False
+    assert not hasattr(cfg, "allow_r_warp_hat_fallback")
 
 
 def test_benchmark_sequence_contract_requires_r_warp_sources() -> None:
@@ -936,6 +940,9 @@ def test_train_chunk_rollout_matches_full_grad_when_detach_disabled() -> None:
             delta = torch.zeros_like(rho_out).unsqueeze(2)
             return SimpleNamespace(rho_final=rho_out, delta_rho_up=delta), next_state
 
+        def forward_offline_window(self, inputs, state):
+            return self.forward_streaming(inputs, state)
+
     def _batch() -> dict[str, torch.Tensor]:
         rho = torch.arange(16, dtype=torch.float32).view(1, 4, 2, 2)
         zeros = torch.zeros_like(rho)
@@ -1000,6 +1007,9 @@ def test_train_streaming_chunks_reset_state_on_scene_cut_threshold() -> None:
             rho_out = torch.stack(outs, dim=1)
             delta = torch.zeros_like(rho_out).unsqueeze(2)
             return SimpleNamespace(rho_final=rho_out, delta_rho_up=delta), state_val
+
+        def forward_offline_window(self, inputs: SSMInputs, state):
+            return self.forward_streaming(inputs, state)
 
     rho = (
         torch.tensor([0.0, 0.0, 10.0, 10.0], dtype=torch.float32)
@@ -1181,6 +1191,15 @@ def test_benchmark_manual_streaming_requires_luma_or_rgb_for_luma_scene_cut() ->
         ) -> tuple[SimpleNamespace, list[torch.Tensor]]:
             return SimpleNamespace(rho_final=inputs.rho_pro), state
 
+        def forward_offline_window(
+            self,
+            inputs: SSMInputs,
+            state: list[torch.Tensor] | None,
+        ) -> tuple[SimpleNamespace, list[torch.Tensor] | None]:
+            if state is None:
+                return SimpleNamespace(rho_final=inputs.rho_pro), None
+            return self.forward_streaming(inputs, state)
+
     model = _DummyStreamingModel()
     zeros = torch.zeros((1, 4, 2, 2), dtype=torch.float32)
     inputs = SSMInputs(
@@ -1303,6 +1322,10 @@ def test_eval_streaming_resets_state_on_scene_cut_threshold(tmp_path: Path) -> N
             tmp_path / "geometry" / "masks" / f"mono_m_covis_prev_{idx:06d}.npy",
             np.ones((4, 4), dtype=np.float32),
         )
+        np.save(
+            tmp_path / "geometry" / "masks" / f"mono_m_covis_next_{idx:06d}.npy",
+            np.ones((4, 4), dtype=np.float32),
+        )
         m_prev = np.zeros((4, 4, 3), dtype=np.float32)
         m_prev[..., 2] = 1.0
         np.save(
@@ -1372,6 +1395,15 @@ def test_eval_streaming_resets_state_on_scene_cut_threshold(tmp_path: Path) -> N
                 state_val = state_val + 1.0
                 outs.append(state_val[:, 0])
             return SimpleNamespace(rho_final=torch.stack(outs, dim=1)), [state_val]
+
+        def forward_offline_window(
+            self,
+            inputs: SSMInputs,
+            state: list[torch.Tensor] | None,
+        ) -> tuple[SimpleNamespace, list[torch.Tensor] | None]:
+            if state is None:
+                return SimpleNamespace(rho_final=inputs.rho_pro), None
+            return self.forward_streaming(inputs, state)
 
     args = SimpleNamespace(
         use_precomputed_ssm=True,
@@ -1674,6 +1706,9 @@ def test_train_eval_temporal_mc_skips_cross_reset_transition(
 
         def forward_streaming(self, inputs, state):
             return SimpleNamespace(rho_final=inputs.rho_pro), state
+
+        def forward_offline_window(self, inputs, state):
+            return self.forward_streaming(inputs, state)
 
     monkeypatch.setattr(_TRAIN_SCRIPT, "SSMStreamingDataset", _DummyStreamingDataset)
     args = SimpleNamespace(

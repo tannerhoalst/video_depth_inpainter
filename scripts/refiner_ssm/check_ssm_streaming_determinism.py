@@ -1,4 +1,4 @@
-"""Compare full-sequence vs streaming SSM inference outputs."""
+"""Compare one-shot vs overlap-window offline SSM inference outputs."""
 
 from __future__ import annotations
 
@@ -8,9 +8,10 @@ import json
 import pathlib
 from dataclasses import replace
 from pathlib import Path
+from typing import Tuple
 
 import torch
-from refiner_ssm.runtime import SSMRuntimeConfig, refine_sequence_streaming
+from refiner_ssm.runtime import SSMRuntimeConfig, refine_sequence
 from refiner_ssm.training import build_inputs_from_batch
 
 from refiner_ssm import (
@@ -23,7 +24,9 @@ from refiner_ssm import (
 
 
 def parse_args() -> argparse.Namespace:
-    p = argparse.ArgumentParser(description="Check streaming vs full-sequence determinism.")
+    p = argparse.ArgumentParser(
+        description="Check one-shot vs overlap-window offline determinism."
+    )
     p.add_argument("--seq-dir", type=Path, required=True)
     p.add_argument("--checkpoint", type=Path, required=True)
     p.add_argument("--device", type=str, default="cuda")
@@ -31,7 +34,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument(
         "--use-precomputed-ssm",
         action="store_true",
-        help="Load r_warp/f_flicker from seq/refiner_ssm.",
+        help="Load canonical precomputed SSM artifacts from seq/refiner_ssm.",
     )
     p.add_argument(
         "--r-warp-downsample",
@@ -57,7 +60,28 @@ def parse_args() -> argparse.Namespace:
         "--streaming-chunk-len",
         type=int,
         default=0,
-        help="Chunk length for streaming inference (0 uses full sequence chunks).",
+        help="Deprecated alias. When >0 and --offline-window-len <= 0, used as offline window len.",
+    )
+    p.add_argument(
+        "--offline-window-len",
+        type=int,
+        default=0,
+        help="Overlap inference window length (0 auto-resolves from sequence length).",
+    )
+    p.add_argument(
+        "--offline-window-overlap",
+        type=int,
+        default=0,
+        help="Overlap between neighboring windows (0 auto-resolves to 25%% of window length).",
+    )
+    p.add_argument(
+        "--center-trim",
+        type=int,
+        default=-1,
+        help=(
+            "Frames trimmed on both sequence boundaries for center-valid comparison "
+            "(-1 resolves to overlap//2)."
+        ),
     )
     p.add_argument("--max-abs-tol", type=float, default=1e-3)
     p.add_argument("--mean-abs-tol", type=float, default=1e-4)
@@ -93,6 +117,11 @@ def _load_batch(
     device: torch.device,
     low_res_factor: int,
 ):
+    if not bool(use_precomputed_ssm):
+        raise ValueError(
+            "Determinism check requires use_precomputed_ssm=True under the canonical "
+            "offline overlap contract."
+        )
     depth_gt_dir = seq_dir / "depth"
     geometry_dir = seq_dir / "geometry"
     ssm_dir = seq_dir / "refiner_ssm"
@@ -110,27 +139,18 @@ def _load_batch(
         poses_path=poses_path if poses_path.exists() else None,
         prefix="mono",
     )
-    if use_precomputed_ssm:
-        if seq.ssm_dir is None:
-            raise FileNotFoundError(
-                "Determinism check with --use-precomputed-ssm requires seq/refiner_ssm to exist."
-            )
-    elif seq.K_path is None or seq.poses_path is None:
-        proxy_dir = seq.confidence_dir / confidence_subdir
-        proxy_glob = f"{seq.prefix}_r_warp_hat_*.npy"
-        has_proxy = proxy_dir.exists() and any(proxy_dir.glob(proxy_glob))
-        if not has_proxy:
-            raise FileNotFoundError(
-                "Determinism check requires either geometry (K.npy + poses.npy) or "
-                f"confidence proxy maps ({proxy_dir / proxy_glob})."
-            )
+    if seq.ssm_dir is None:
+        raise FileNotFoundError(
+            "Determinism check with --use-precomputed-ssm requires seq/refiner_ssm to exist."
+        )
     cfg = SSMClipDatasetConfig(
         clip_len=1_000_000,
         stride=1,
         random_start=False,
         confidence_subdir=confidence_subdir,
         use_precomputed_ssm=use_precomputed_ssm,
-        recompute_f_flicker_with_runtime_covis=not bool(use_precomputed_ssm),
+        strict_refiner_pack=True,
+        recompute_f_flicker_with_runtime_covis=False,
         include_depth_gt=False,
         include_masks=False,
         compute_r_warp=True,
@@ -139,7 +159,6 @@ def _load_batch(
         r_warp_downsample=r_warp_downsample,
         r_warp_pool_percentile=r_warp_percentile,
         r_warp_multiscale_pool=r_warp_multiscale_pool,
-        allow_r_warp_hat_fallback=True,
     )
     dataset = SSMClipDataset(seq, cfg)
     batch = dataset[0]
@@ -171,6 +190,37 @@ def _model_config_from_checkpoint(ckpt: dict) -> SSMRefinerConfig:
     return SSMRefinerConfig()
 
 
+def _resolve_offline_window(time: int, args: argparse.Namespace) -> Tuple[int, int]:
+    if time <= 0:
+        return 1, 0
+    window_len = int(args.offline_window_len)
+    if window_len <= 0 and int(args.streaming_chunk_len) > 0:
+        window_len = int(args.streaming_chunk_len)
+    if window_len <= 0:
+        window_len = min(time, 128)
+    window_len = max(1, min(window_len, time))
+    overlap = int(args.offline_window_overlap)
+    if window_len > 1 and overlap <= 0:
+        overlap = max(1, int(round(window_len * 0.25)))
+    overlap = max(0, min(overlap, max(0, window_len - 1)))
+    if window_len > 1 and overlap <= 0:
+        raise ValueError("offline_window_overlap must resolve to > 0 when window_len > 1.")
+    return window_len, overlap
+
+
+def _resolve_center_slice(time: int, *, overlap: int, center_trim: int) -> Tuple[int, int]:
+    if time <= 0:
+        return 0, 0
+    trim = int(center_trim)
+    if trim < 0:
+        trim = max(0, overlap // 2)
+    if trim == 0:
+        return 0, time
+    start = min(trim, time)
+    end = max(start, time - trim)
+    return start, end
+
+
 def main() -> None:
     args = parse_args()
     device = _resolve_cuda_device(args.device)
@@ -199,25 +249,46 @@ def main() -> None:
         )
     model.eval()
 
+    time = int(inputs.rho_pro.shape[1])
+    window_len, overlap = _resolve_offline_window(time, args)
+    center_start, center_end = _resolve_center_slice(
+        time,
+        overlap=overlap,
+        center_trim=int(args.center_trim),
+    )
+
     runtime_cfg_base = SSMRuntimeConfig(
+        offline_enable=True,
+        offline_window_len=max(1, time),
+        offline_window_overlap=0,
+        offline_blend_mode="linear",
         scene_cut_rho_threshold=float(args.scene_cut_rho_threshold),
         scene_cut_luma_threshold=float(args.scene_cut_luma_threshold),
-        streaming_chunk_len=0,
     )
     runtime_cfg_test = SSMRuntimeConfig(
+        offline_enable=True,
+        offline_window_len=window_len,
+        offline_window_overlap=overlap,
+        offline_blend_mode="linear",
         scene_cut_rho_threshold=float(args.scene_cut_rho_threshold),
         scene_cut_luma_threshold=float(args.scene_cut_luma_threshold),
-        streaming_chunk_len=args.streaming_chunk_len,
     )
-    rho_base, _ = refine_sequence_streaming(model, inputs, runtime_cfg_base)
-    rho_test, _ = refine_sequence_streaming(model, inputs, runtime_cfg_test)
+    rho_base, _ = refine_sequence(model, inputs, runtime_cfg_base)
+    rho_test, _ = refine_sequence(model, inputs, runtime_cfg_test)
 
-    diff = (rho_base - rho_test).abs()
-    mean_abs = float(diff.mean().item()) if diff.numel() > 0 else 0.0
-    max_abs = float(diff.max().item()) if diff.numel() > 0 else 0.0
-    p99_abs = float(torch.quantile(diff, 0.99).item()) if diff.numel() > 0 else 0.0
+    diff_full = (rho_base - rho_test).abs()
+    mean_abs_full = float(diff_full.mean().item()) if diff_full.numel() > 0 else 0.0
+    max_abs_full = float(diff_full.max().item()) if diff_full.numel() > 0 else 0.0
+    p99_abs_full = float(torch.quantile(diff_full, 0.99).item()) if diff_full.numel() > 0 else 0.0
 
-    passed = mean_abs <= args.mean_abs_tol and max_abs <= args.max_abs_tol
+    diff_center = diff_full[:, center_start:center_end]
+    mean_abs_center = float(diff_center.mean().item()) if diff_center.numel() > 0 else 0.0
+    max_abs_center = float(diff_center.max().item()) if diff_center.numel() > 0 else 0.0
+    p99_abs_center = (
+        float(torch.quantile(diff_center, 0.99).item()) if diff_center.numel() > 0 else 0.0
+    )
+
+    passed = mean_abs_center <= args.mean_abs_tol and max_abs_center <= args.max_abs_tol
     result = {
         "sequence": str(args.seq_dir),
         "checkpoint": str(args.checkpoint),
@@ -226,17 +297,27 @@ def main() -> None:
         "runtime": {
             "scene_cut_rho_threshold": float(args.scene_cut_rho_threshold),
             "scene_cut_luma_threshold": float(args.scene_cut_luma_threshold),
-            "base_streaming_chunk_len": 0,
-            "streaming_chunk_len": args.streaming_chunk_len,
+            "base_offline_window_len": int(max(1, time)),
+            "base_offline_window_overlap": 0,
+            "offline_window_len": int(window_len),
+            "offline_window_overlap": int(overlap),
+            "center_trim": int(max(0, center_start)),
+            "center_valid_range": [int(center_start), int(center_end)],
         },
         "tolerances": {
             "mean_abs": args.mean_abs_tol,
             "max_abs": args.max_abs_tol,
         },
-        "diff": {
-            "mean_abs": mean_abs,
-            "max_abs": max_abs,
-            "p99_abs": p99_abs,
+        "diff_full": {
+            "mean_abs": mean_abs_full,
+            "max_abs": max_abs_full,
+            "p99_abs": p99_abs_full,
+        },
+        "diff_center_valid": {
+            "mean_abs": mean_abs_center,
+            "max_abs": max_abs_center,
+            "p99_abs": p99_abs_center,
+            "numel": int(diff_center.numel()),
         },
         "passed": passed,
     }
@@ -246,7 +327,11 @@ def main() -> None:
     out_path.write_text(json.dumps(result, indent=2, sort_keys=True))
 
     status = "PASS" if passed else "FAIL"
-    print(f"{status}: mean_abs={mean_abs:.6g} max_abs={max_abs:.6g} p99_abs={p99_abs:.6g}")
+    print(
+        f"{status}: center_mean_abs={mean_abs_center:.6g} center_max_abs={max_abs_center:.6g} "
+        f"center_p99_abs={p99_abs_center:.6g} "
+        f"(full_mean_abs={mean_abs_full:.6g}, full_max_abs={max_abs_full:.6g})"
+    )
     print(f"Wrote report to {out_path}")
 
 

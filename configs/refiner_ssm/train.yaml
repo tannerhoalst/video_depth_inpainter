@@ -52,13 +52,11 @@ checkpoint_max_drift_regression: 0.10
 lambda_gt: 1.0
 lambda_temp: 4.0
 lambda_anchor: 0.2
-lambda_res_gate: 0.0
 lambda_drift: 0.1
 lambda_smooth: 0.1
 lambda_dyn_spatial: 0.05
 lambda_edge_align: 0.1
 lambda_edge_static: 1.0
-lambda_static: 0.5
 lambda_flicker: 4.0
 tau_warp: 0.02
 beta: 0.5

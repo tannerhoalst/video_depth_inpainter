@@ -57,7 +57,10 @@ def _load_script_module(
                 sys.modules[name] = previous
 
 
-def test_precompute_sequence_passes_fixed_scales_to_label_stage(tmp_path: Path) -> None:
+def test_precompute_sequence_passes_fixed_scales_to_label_stage(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     captured: dict[str, float] = {}
 
     labels_mod = ModuleType("precompute_dataset_confidence_labels")
@@ -67,6 +70,7 @@ def test_precompute_sequence_passes_fixed_scales_to_label_stage(tmp_path: Path) 
         captured["m_scale"] = float(kwargs["fixed_m_scale"])
 
     labels_mod.precompute_labels_for_sequence = _precompute_labels_for_sequence  # type: ignore[attr-defined]
+    labels_mod.load_intrinsics_file = lambda path: np.load(path).astype(np.float32)  # type: ignore[attr-defined]
 
     depthpro_mod = ModuleType("precompute_dataset_depthpro")
     depthpro_mod.process_dataset_dir = lambda *args, **kwargs: None  # type: ignore[attr-defined]
@@ -92,6 +96,7 @@ def test_precompute_sequence_passes_fixed_scales_to_label_stage(tmp_path: Path) 
             "precompute_dataset_mc_features": mc_mod,
         },
     )
+    monkeypatch.setattr(module.torch.cuda, "is_available", lambda: True)
 
     seq_dir = tmp_path / "sequence"
     (seq_dir / "image").mkdir(parents=True, exist_ok=True)

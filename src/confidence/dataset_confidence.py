@@ -45,9 +45,11 @@ class ConfidenceDatasetConfig:
     mnext_dir: Optional[Path] = None
     prefix: str = "mono"
     rho_scale: float = 2.0
+    rho_resid_scale: float = 1.0
     local_norm_ksize: int = 5
     include_rgb_seq: bool = True
     include_inv_seq: bool = True
+    include_prev_center_features: bool = False
     appearance_augment: Optional[Callable[[Sequence[torch.Tensor]], Sequence[torch.Tensor]]] = None
     transform: Optional[Callable[[Dict[str, torch.Tensor]], Dict[str, torch.Tensor]]] = None
     device: Optional[torch.device] = None
@@ -89,10 +91,21 @@ class ConfidenceDataset(Dataset):
     def __getitem__(self, idx: int) -> Dict[str, torch.Tensor]:
         t = idx + 1
         ids = [t - 1, t, t + 1]
+        include_prev_center = bool(self.cfg.include_prev_center_features)
+        has_prev_center = include_prev_center and t >= 2
 
-        rgb_seq = [self._load_rgb(self.rgb_paths[i]) for i in ids]
+        rgb_cache: Dict[int, torch.Tensor] = {}
+        if has_prev_center:
+            aug_ids = [t - 2, t - 1, t, t + 1]
+        else:
+            aug_ids = ids
+        rgb_seq_aug = [self._load_rgb(self.rgb_paths[i]) for i in aug_ids]
         if self.cfg.appearance_augment is not None:
-            rgb_seq = list(self.cfg.appearance_augment(rgb_seq))
+            rgb_seq_aug = list(self.cfg.appearance_augment(rgb_seq_aug))
+        for i, rgb in zip(aug_ids, rgb_seq_aug):
+            rgb_cache[i] = rgb
+
+        rgb_seq = [rgb_cache[i] for i in ids]
         inv_seq = [self._load_invdepth(i) for i in ids]
         g_inv_t = self._load_g_invdepth(t)
 
@@ -103,6 +116,16 @@ class ConfidenceDataset(Dataset):
         rho_resid_next_filled = self._load_mc_map("rho_resid_next_filled", t)
         valid_prev_mc = self._load_mc_map("mc_valid_prev", t)
         valid_next_mc = self._load_mc_map("mc_valid_next", t)
+        m_prev_curr = self._load_motion_map(
+            prev=True,
+            idx=t,
+            shape=(int(inv_seq[1].shape[0]), int(inv_seq[1].shape[1])),
+        )
+        m_next_curr = self._load_motion_map(
+            prev=False,
+            idx=t,
+            shape=(int(inv_seq[1].shape[0]), int(inv_seq[1].shape[1])),
+        )
         y_resid_prev_filled, y_resid_next_filled = self._compute_online_y_residuals(
             rgb_prev=rgb_seq[0],
             rgb_t=rgb_seq[1],
@@ -110,6 +133,8 @@ class ConfidenceDataset(Dataset):
             idx=t,
             valid_prev_mc=valid_prev_mc,
             valid_next_mc=valid_next_mc,
+            m_prev=m_prev_curr,
+            m_next=m_next_curr,
         )
 
         feats = build_confidence_feature_stack(
@@ -123,6 +148,7 @@ class ConfidenceDataset(Dataset):
             valid_prev_mc=valid_prev_mc,
             valid_next_mc=valid_next_mc,
             rho_scale=self.cfg.rho_scale,
+            rho_resid_scale=self.cfg.rho_resid_scale,
         )
 
         sample: Dict[str, torch.Tensor] = {
@@ -143,6 +169,54 @@ class ConfidenceDataset(Dataset):
             "m_gt": m_gt,
             "index": torch.tensor(t, dtype=torch.int32),
         }
+        if include_prev_center:
+            if has_prev_center:
+                t_prev = t - 1
+                rgb_seq_prev = [rgb_cache[t - 2], rgb_cache[t - 1], rgb_cache[t]]
+                inv_prev = self._load_invdepth(t_prev)
+                g_inv_prev = self._load_g_invdepth(t_prev)
+                rho_resid_prev_prev = self._load_mc_map("rho_resid_prev_filled", t_prev)
+                rho_resid_next_prev = self._load_mc_map("rho_resid_next_filled", t_prev)
+                valid_prev_mc_prev = self._load_mc_map("mc_valid_prev", t_prev)
+                valid_next_mc_prev = self._load_mc_map("mc_valid_next", t_prev)
+                m_prev_prev = self._load_motion_map(
+                    prev=True,
+                    idx=t_prev,
+                    shape=(int(inv_prev.shape[0]), int(inv_prev.shape[1])),
+                )
+                m_next_prev = self._load_motion_map(
+                    prev=False,
+                    idx=t_prev,
+                    shape=(int(inv_prev.shape[0]), int(inv_prev.shape[1])),
+                )
+                y_resid_prev_prev, y_resid_next_prev = self._compute_online_y_residuals(
+                    rgb_prev=rgb_seq_prev[0],
+                    rgb_t=rgb_seq_prev[1],
+                    rgb_next=rgb_seq_prev[2],
+                    idx=t_prev,
+                    valid_prev_mc=valid_prev_mc_prev,
+                    valid_next_mc=valid_next_mc_prev,
+                    m_prev=m_prev_prev,
+                    m_next=m_next_prev,
+                )
+                sample["features_prev_center"] = build_confidence_feature_stack(
+                    inv_t=inv_prev,
+                    g_inv_t=g_inv_prev,
+                    rgb_t=rgb_seq_prev[1],
+                    rho_resid_prev_filled=rho_resid_prev_prev,
+                    rho_resid_next_filled=rho_resid_next_prev,
+                    y_resid_prev_filled=y_resid_prev_prev,
+                    y_resid_next_filled=y_resid_next_prev,
+                    valid_prev_mc=valid_prev_mc_prev,
+                    valid_next_mc=valid_next_mc_prev,
+                    rho_scale=self.cfg.rho_scale,
+                    rho_resid_scale=self.cfg.rho_resid_scale,
+                )
+            else:
+                sample["features_prev_center"] = torch.zeros_like(feats)
+            sample["tc_prev_u"] = m_prev_curr[..., 0]
+            sample["tc_prev_v"] = m_prev_curr[..., 1]
+            sample["tc_prev_valid"] = (m_prev_curr[..., 2] > 0.5).to(dtype=torch.float32)
         if self.cfg.include_rgb_seq:
             sample["rgb_seq"] = torch.stack(rgb_seq, dim=0)
         if self.cfg.include_inv_seq:
@@ -300,13 +374,17 @@ class ConfidenceDataset(Dataset):
         idx: int,
         valid_prev_mc: torch.Tensor,
         valid_next_mc: torch.Tensor,
+        m_prev: Optional[torch.Tensor] = None,
+        m_next: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         y_prev = local_contrast_normalize(self._luma(rgb_prev), ksize=self.cfg.local_norm_ksize)
         y_t = local_contrast_normalize(self._luma(rgb_t), ksize=self.cfg.local_norm_ksize)
         y_next = local_contrast_normalize(self._luma(rgb_next), ksize=self.cfg.local_norm_ksize)
         h, w = y_t.shape
-        m_prev = self._load_motion_map(prev=True, idx=idx, shape=(h, w))
-        m_next = self._load_motion_map(prev=False, idx=idx, shape=(h, w))
+        if m_prev is None:
+            m_prev = self._load_motion_map(prev=True, idx=idx, shape=(h, w))
+        if m_next is None:
+            m_next = self._load_motion_map(prev=False, idx=idx, shape=(h, w))
         y_resid_prev = self._compute_single_y_residual(
             y_src=y_prev,
             y_t=y_t,

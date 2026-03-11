@@ -46,6 +46,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--manifest", type=Path)
     p.add_argument("--out", type=Path)
     p.add_argument("--rho-scale", type=float, default=2.0)
+    p.add_argument("--rho-resid-scale", type=float, default=1.0)
     p.add_argument("--batch-size", type=int, default=2)
     p.add_argument("--num-workers", type=int, default=2)
     p.add_argument("--device", default="cuda")
@@ -126,6 +127,7 @@ def _create_multi_dataset(args: argparse.Namespace) -> MultiSequenceConfidenceDa
             mnext_dir=Path(str(s["mnext_dir"])),
             prefix=prefix,
             rho_scale=float(s.get("rho_scale", args.rho_scale)),
+            rho_resid_scale=float(s.get("rho_resid_scale", args.rho_resid_scale)),
             include_rgb_seq=True,
             include_inv_seq=True,
         )

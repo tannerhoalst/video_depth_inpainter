@@ -8,6 +8,7 @@
 """
 
 import argparse
+import json
 import shutil
 import subprocess
 from pathlib import Path
@@ -93,6 +94,47 @@ def parse_args() -> argparse.Namespace:
         "--intrinsics-npy",
         type=Path,
         help="Optional 3x3 intrinsics file for --rgb-dir mode (uses fx as f_px).",
+    )
+    parser.add_argument(
+        "--auto-focal",
+        action="store_true",
+        help="Let DepthPro estimate per-frame focal length (passes f_px=None to model.infer).",
+    )
+    parser.add_argument(
+        "--focal-lock-mode",
+        choices=["none", "median", "piecewise"],
+        default="none",
+        help="Apply focal locking schedule to saved depth maps.",
+    )
+    parser.add_argument(
+        "--zoom-window",
+        type=int,
+        default=31,
+        help="Centered window size for local log-focal median in piecewise mode.",
+    )
+    parser.add_argument(
+        "--zoom-threshold-log",
+        type=float,
+        default=0.08,
+        help="Persistent |log(f)-local_median| threshold for zoom change detection.",
+    )
+    parser.add_argument(
+        "--zoom-min-run",
+        type=int,
+        default=6,
+        help="Minimum run length for persistent zoom candidates in piecewise mode.",
+    )
+    parser.add_argument(
+        "--focal-clip-min-ratio",
+        type=float,
+        default=0.5,
+        help="Clamp locked focal to at least this ratio times image width.",
+    )
+    parser.add_argument(
+        "--focal-clip-max-ratio",
+        type=float,
+        default=2.0,
+        help="Clamp locked focal to at most this ratio times image width.",
     )
     parser.add_argument("--gpu-id", type=int, default=0, help="CUDA GPU id to use.")
     parser.add_argument("--bitrate", default="10M", help="Target bitrate for encoded mp4.")
@@ -196,6 +238,102 @@ def _resolve_f_px(intrinsics_npy: Optional[Path], fallback_f_px: float) -> float
     return fx
 
 
+def _rolling_median_1d(values: np.ndarray, window: int) -> np.ndarray:
+    n = int(values.size)
+    if n == 0:
+        return values.astype(np.float32, copy=True)
+    w = max(1, int(window))
+    if w == 1:
+        return values.astype(np.float32, copy=True)
+    half = w // 2
+    out = np.empty(n, dtype=np.float32)
+    for i in range(n):
+        lo = max(0, i - half)
+        hi = min(n, i + half + 1)
+        out[i] = float(np.median(values[lo:hi]))
+    return out
+
+
+def _persistent_runs(mask: np.ndarray, min_len: int) -> np.ndarray:
+    out = np.zeros_like(mask, dtype=bool)
+    n = int(mask.size)
+    i = 0
+    while i < n:
+        if not bool(mask[i]):
+            i += 1
+            continue
+        j = i + 1
+        while j < n and bool(mask[j]):
+            j += 1
+        if (j - i) >= int(max(1, min_len)):
+            out[i:j] = True
+        i = j
+    return out
+
+
+def _compute_focal_lock(
+    f_pred: np.ndarray,
+    *,
+    width: int,
+    mode: str,
+    zoom_window: int,
+    zoom_threshold_log: float,
+    zoom_min_run: int,
+    clip_min_ratio: float,
+    clip_max_ratio: float,
+) -> tuple[np.ndarray, np.ndarray]:
+    if f_pred.ndim != 1:
+        raise ValueError(f"Expected 1D focal sequence, got {f_pred.shape}.")
+    if f_pred.size == 0:
+        return f_pred.astype(np.float32), np.zeros(0, dtype=np.int32)
+    f_safe = np.maximum(f_pred.astype(np.float32), 1e-6)
+    log_f = np.log(f_safe).astype(np.float32)
+    locked = np.empty_like(f_safe, dtype=np.float32)
+    segments = np.zeros_like(f_safe, dtype=np.int32)
+
+    mode_l = str(mode).lower()
+    if mode_l == "none":
+        locked[:] = f_safe
+        return locked.astype(np.float32), segments.astype(np.int32)
+    elif mode_l == "median":
+        f_lock = float(np.exp(np.median(log_f)))
+        locked[:] = f_lock
+    elif mode_l == "piecewise":
+        local_med = _rolling_median_1d(log_f, max(1, int(zoom_window)))
+        candidate = np.abs(log_f - local_med) > float(max(0.0, zoom_threshold_log))
+        persistent = _persistent_runs(candidate, max(1, int(zoom_min_run)))
+        boundaries = {0, int(f_safe.size)}
+        i = 0
+        while i < persistent.size:
+            if not bool(persistent[i]):
+                i += 1
+                continue
+            j = i + 1
+            while j < persistent.size and bool(persistent[j]):
+                j += 1
+            boundaries.add(i)
+            boundaries.add(j)
+            i = j
+        points = sorted(boundaries)
+        seg_id = 0
+        for lo, hi in zip(points[:-1], points[1:]):
+            if hi <= lo:
+                continue
+            seg_lock = float(np.exp(np.median(log_f[lo:hi])))
+            locked[lo:hi] = seg_lock
+            segments[lo:hi] = seg_id
+            seg_id += 1
+    else:
+        raise ValueError(f"Unsupported focal lock mode: {mode}")
+
+    f_min = float(clip_min_ratio) * float(width)
+    f_max = float(clip_max_ratio) * float(width)
+    if f_max <= f_min:
+        raise ValueError(f"Invalid focal clamp range: min={f_min}, max={f_max}.")
+    locked = np.clip(locked, f_min, f_max).astype(np.float32)
+    return locked, segments.astype(np.int32)
+
+
 def create_lut(device: torch.device) -> torch.Tensor:
     """Inferno colormap LUT as uint8 on the given device."""
     lut_np = (colormaps["inferno"](np.linspace(0, 1, 256))[:, :3] * 255).astype("uint8")
@@ -277,7 +415,14 @@ def process_dataset_dir(
     model: depth_pro.DepthPro,
     autocast_dtype: torch.dtype,
     device: torch.device,
-    f_px: float,
+    f_px: Optional[float],
+    auto_focal: bool = False,
+    focal_lock_mode: str = "none",
+    zoom_window: int = 31,
+    zoom_threshold_log: float = 0.08,
+    zoom_min_run: int = 6,
+    focal_clip_min_ratio: float = 0.5,
+    focal_clip_max_ratio: float = 2.0,
     progress: Optional[tqdm] = None,
     progress_label: Optional[str] = None,
 ) -> None:
@@ -310,8 +455,12 @@ def process_dataset_dir(
     if has_gt and gt_dir is not None and not gt_dir.exists():
         raise FileNotFoundError(f"GT dir not found: {gt_dir}")
 
+    focal_pred_series: List[float] = []
+    frame_width: Optional[int] = None
     for idx, rgb_path in enumerate(rgb_paths):
         frame_uint8 = load_rgb_image(rgb_path, device=device)
+        if frame_width is None:
+            frame_width = int(frame_uint8.shape[-1])
         inp = preprocess_frame(frame_uint8, precision=torch.float32)
         with (
             torch.no_grad(),
@@ -321,11 +470,29 @@ def process_dataset_dir(
                 enabled=(autocast_dtype != torch.float32),
             ),
         ):
-            pred = model.infer(inp, f_px=float(f_px))
+            pred = model.infer(inp, f_px=None if auto_focal else float(cast(float, f_px)))
         depth = pred["depth"].squeeze(0).detach().cpu().numpy()
+        focal_pred_raw = pred.get("focallength_px")
+        if focal_pred_raw is None:
+            if auto_focal:
+                raise RuntimeError(
+                    "DepthPro infer did not return focallength_px in auto-focal mode."
+                )
+            focal_pred = float(cast(float, f_px))
+        elif torch.is_tensor(focal_pred_raw):
+            focal_pred = float(focal_pred_raw.detach().float().cpu().reshape(-1)[0].item())
+        else:
+            focal_pred = float(focal_pred_raw)
+        if not np.isfinite(focal_pred) or focal_pred <= 0.0:
+            raise ValueError(f"Invalid predicted focal at frame {idx}: {focal_pred}.")
+        focal_pred_series.append(focal_pred)
 
         depth_fname = depth_dir / f"{prefix}_depth_{idx:06d}.npy"
         np.save(depth_fname, depth)
+        np.save(
+            depth_dir / f"{prefix}_focal_px_{idx:06d}.npy",
+            np.array([focal_pred], dtype=np.float32),
+        )
 
         inv = np.zeros_like(depth, dtype=np.float32)
         valid = np.isfinite(depth) & (depth > 0)
@@ -355,6 +522,56 @@ def process_dataset_dir(
             progress.update(1)
         elif (idx + 1) % 50 == 0:
             print(f"Processed {idx + 1}/{len(rgb_paths)} frames", end="\r")
+
+    focal_pred_np = np.asarray(focal_pred_series, dtype=np.float32)
+    if frame_width is None:
+        raise RuntimeError("No RGB frames were processed.")
+    lock_mode = str(focal_lock_mode).lower()
+    focal_locked_np, segment_ids = _compute_focal_lock(
+        focal_pred_np,
+        width=int(frame_width),
+        mode=lock_mode,
+        zoom_window=int(zoom_window),
+        zoom_threshold_log=float(zoom_threshold_log),
+        zoom_min_run=int(zoom_min_run),
+        clip_min_ratio=float(focal_clip_min_ratio),
+        clip_max_ratio=float(focal_clip_max_ratio),
+    )
+    np.save(depth_dir / f"{prefix}_focal_px_series.npy", focal_pred_np)
+    np.save(depth_dir / f"{prefix}_focal_locked_px_series.npy", focal_locked_np)
+    np.save(depth_dir / f"{prefix}_focal_segment_id.npy", segment_ids)
+    for idx, f_lock in enumerate(focal_locked_np):
+        np.save(
+            depth_dir / f"{prefix}_focal_locked_px_{idx:06d}.npy",
+            np.array([float(f_lock)], dtype=np.float32),
+        )
+
+    if not np.allclose(focal_pred_np, focal_locked_np, rtol=0.0, atol=1e-6):
+        for idx, (f_pred, f_lock) in enumerate(zip(focal_pred_np, focal_locked_np)):
+            scale = float(f_lock / max(f_pred, 1e-6))
+            if abs(scale - 1.0) < 1e-6:
+                continue
+            depth_path = depth_dir / f"{prefix}_depth_{idx:06d}.npy"
+            depth = np.load(depth_path).astype(np.float32)
+            depth = depth * scale
+            np.save(depth_path, depth)
+            inv = np.zeros_like(depth, dtype=np.float32)
+            valid = np.isfinite(depth) & (depth > 0)
+            inv[valid] = 1.0 / (depth[valid] + 1e-8)
+            if inv_dir:
+                np.save(inv_dir / f"{prefix}_invdepth_{idx:06d}.npy", inv)
+            g_inv = _grad_mag(inv)
+            np.save(depth_dir / f"{prefix}_g_invdepth_{idx:06d}.npy", g_inv)
+
+    meta = {
+        "mode": lock_mode,
+        "zoom_window": int(zoom_window),
+        "zoom_threshold_log": float(zoom_threshold_log),
+        "zoom_min_run": int(zoom_min_run),
+        "clip_min_ratio": float(focal_clip_min_ratio),
+        "clip_max_ratio": float(focal_clip_max_ratio),
+    }
+    (depth_dir / f"{prefix}_focal_lock_meta.json").write_text(json.dumps(meta, indent=2) + "\n")
 
     if progress is None:
         print(f"Finished dataset mode: {len(rgb_paths)} frames → {depth_dir}")
@@ -479,7 +696,9 @@ def main() -> None:
                 out_dir = seq_dir / "depthpro"
                 gt_dir = seq_dir / "depth"
                 seq_intrinsics = seq_dir / "K.npy"
-                if seq_intrinsics.exists():
+                if args.auto_focal:
+                    f_px = None
+                elif seq_intrinsics.exists():
                     f_px = _resolve_f_px(seq_intrinsics, args.f_px)
                 else:
                     f_px = float(args.f_px)
@@ -495,6 +714,13 @@ def main() -> None:
                     autocast_dtype=autocast_dtype,
                     device=device,
                     f_px=f_px,
+                    auto_focal=bool(args.auto_focal),
+                    focal_lock_mode=str(args.focal_lock_mode),
+                    zoom_window=int(args.zoom_window),
+                    zoom_threshold_log=float(args.zoom_threshold_log),
+                    zoom_min_run=int(args.zoom_min_run),
+                    focal_clip_min_ratio=float(args.focal_clip_min_ratio),
+                    focal_clip_max_ratio=float(args.focal_clip_max_ratio),
                     progress=micro_bar,
                     progress_label=seq_dir.name,
                 )
@@ -505,7 +731,7 @@ def main() -> None:
     if args.rgb_dir is not None:
         if args.out_dir is None:
             raise ValueError("--out-dir is required with --rgb-dir.")
-        f_px = _resolve_f_px(args.intrinsics_npy, args.f_px)
+        f_px = None if args.auto_focal else _resolve_f_px(args.intrinsics_npy, args.f_px)
         with (
             tqdm(
                 total=1,
@@ -536,6 +762,13 @@ def main() -> None:
                 autocast_dtype=autocast_dtype,
                 device=device,
                 f_px=f_px,
+                auto_focal=bool(args.auto_focal),
+                focal_lock_mode=str(args.focal_lock_mode),
+                zoom_window=int(args.zoom_window),
+                zoom_threshold_log=float(args.zoom_threshold_log),
+                zoom_min_run=int(args.zoom_min_run),
+                focal_clip_min_ratio=float(args.focal_clip_min_ratio),
+                focal_clip_max_ratio=float(args.focal_clip_max_ratio),
                 progress=micro_bar,
                 progress_label=args.rgb_dir.name,
             )
@@ -559,6 +792,7 @@ def main() -> None:
     frame_idx = 0
     total_frames: Optional[int] = None
     npy_dir = None
+    focal_pred_video: List[float] = []
 
     cuda_ctx.push()
     cuda_stream = cuda_api.Stream()
@@ -644,10 +878,26 @@ def main() -> None:
             ):
                 pred = model.infer(inp, f_px=None)
             depth = pred["depth"]
+            focal_pred_raw = pred.get("focallength_px")
+            if focal_pred_raw is None:
+                raise RuntimeError("DepthPro infer did not return focallength_px in video mode.")
+            if torch.is_tensor(focal_pred_raw):
+                focal_pred = float(focal_pred_raw.detach().float().cpu().reshape(-1)[0].item())
+            else:
+                focal_pred = float(focal_pred_raw)
+            if not np.isfinite(focal_pred) or focal_pred <= 0.0:
+                raise ValueError(
+                    f"Invalid predicted focal at video frame {frame_idx}: {focal_pred}."
+                )
+            focal_pred_video.append(focal_pred)
 
             if args.format == "npy":
                 assert npy_dir is not None
                 np.save(npy_dir / f"depth_{frame_idx:06d}.npy", depth.cpu().numpy())
+                np.save(
+                    npy_dir / f"focal_px_{frame_idx:06d}.npy",
+                    np.array([focal_pred], dtype=np.float32),
+                )
             else:
                 vis_chw = depth_to_colormap_cuda(depth, lut)
                 vis_hwc = vis_chw.permute(1, 2, 0).contiguous()
@@ -713,6 +963,48 @@ def main() -> None:
         else:
             print(f"Remux to MP4 failed; raw stream left at: {raw_path}")
     elif args.format == "npy":
+        assert npy_dir is not None
+        focal_pred_np = np.asarray(focal_pred_video, dtype=np.float32)
+        focal_locked_np, segment_ids = _compute_focal_lock(
+            focal_pred_np,
+            width=int(width),
+            mode=str(args.focal_lock_mode).lower(),
+            zoom_window=int(args.zoom_window),
+            zoom_threshold_log=float(args.zoom_threshold_log),
+            zoom_min_run=int(args.zoom_min_run),
+            clip_min_ratio=float(args.focal_clip_min_ratio),
+            clip_max_ratio=float(args.focal_clip_max_ratio),
+        )
+        np.save(npy_dir / "focal_px_series.npy", focal_pred_np)
+        np.save(npy_dir / "focal_locked_px_series.npy", focal_locked_np)
+        np.save(npy_dir / "focal_segment_id.npy", segment_ids)
+        for idx, f_lock in enumerate(focal_locked_np):
+            np.save(
+                npy_dir / f"focal_locked_px_{idx:06d}.npy",
+                np.array([float(f_lock)], dtype=np.float32),
+            )
+        if not np.allclose(focal_pred_np, focal_locked_np, rtol=0.0, atol=1e-6):
+            for idx, (f_pred, f_lock) in enumerate(zip(focal_pred_np, focal_locked_np)):
+                scale = float(f_lock / max(f_pred, 1e-6))
+                if abs(scale - 1.0) < 1e-6:
+                    continue
+                path = npy_dir / f"depth_{idx:06d}.npy"
+                depth_arr = np.load(path).astype(np.float32) * scale
+                np.save(path, depth_arr)
+        (npy_dir / "focal_lock_meta.json").write_text(
+            json.dumps(
+                {
+                    "mode": str(args.focal_lock_mode).lower(),
+                    "zoom_window": int(args.zoom_window),
+                    "zoom_threshold_log": float(args.zoom_threshold_log),
+                    "zoom_min_run": int(args.zoom_min_run),
+                    "clip_min_ratio": float(args.focal_clip_min_ratio),
+                    "clip_max_ratio": float(args.focal_clip_max_ratio),
+                },
+                indent=2,
+            )
+            + "\n"
+        )
         print(f"Wrote per-frame depth .npy maps to: {npy_dir}")
 
 

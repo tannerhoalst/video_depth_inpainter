@@ -169,7 +169,13 @@ def _tartanair_entries(root: Path) -> Tuple[List[Dict[str, Any]], Dict[str, List
                     geometry_masks_dir,
                     "mono_m_covis_prev_{idx:06d}.npy",
                 ),
+                (
+                    "geometry/masks/",
+                    geometry_masks_dir,
+                    "mono_m_covis_next_{idx:06d}.npy",
+                ),
                 ("geometry/maps/", geometry_maps_dir, "mono_M_prev_{idx:06d}.npy"),
+                ("geometry/maps/", geometry_maps_dir, "mono_M_next_{idx:06d}.npy"),
             ]
             for label, base_dir, template in per_frame_specs:
                 missing_count, preview = _missing_indexed_files(

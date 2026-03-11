@@ -969,26 +969,6 @@ class SSMRefiner(nn.Module):
         std = max(float(self.config.rho_log_std), 1e-6)
         return (rho_log - mean) / std
 
-    def _derive_m_dyn_low(
-        self,
-        r_temporal_max_low: torch.Tensor,
-        support_low: torch.Tensor,
-    ) -> torch.Tensor:
-        # m_dyn = sigmoid(k * (r_norm - tau)) * support
-        # where r_norm is robustly normalized by a per-frame high quantile.
-        r = torch.clamp(r_temporal_max_low, min=0.0)
-        q = float(self.config.m_dyn_quantile)
-        q = min(max(q, 0.5), 0.999)
-        bsz, time, _, _, _ = r.shape
-        r_flat = r[:, :, 0].reshape(bsz, time, -1)
-        qv = torch.quantile(r_flat, q, dim=-1, keepdim=True).clamp_min(1e-6)
-        r_norm = (r_flat / qv).reshape_as(r[:, :, 0])
-        k_dyn = float(self.config.m_dyn_k)
-        tau_dyn = float(self.config.m_dyn_tau)
-        m_dyn = torch.sigmoid(k_dyn * (r_norm - tau_dyn))
-        m_dyn = m_dyn * support_low[:, :, 0]
-        return torch.clamp(m_dyn, 0.0, 1.0).unsqueeze(2)
-
     def _resolve_z_u_risk(self, inputs: SSMInputs) -> torch.Tensor:
         if inputs.z_u_risk is None:
             raise ValueError("z_u_risk is required by the canonical 11-channel refiner contract.")

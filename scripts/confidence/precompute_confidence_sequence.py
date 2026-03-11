@@ -179,14 +179,7 @@ def precompute_sequence(
     depthpro_dir = seq_dir / "depthpro"
     geometry_out = seq_dir / "geometry"
     mcovis_dir = geometry_out / "masks"
-    if hasattr(label_precompute, "load_intrinsics_file"):
-        K = label_precompute.load_intrinsics_file(intrinsics)
-    else:
-        K = np.load(intrinsics).astype(np.float32)
-        if K.ndim == 3 and K.shape[0] == 1:
-            K = K[0]
-        if K.shape != (3, 3):
-            raise ValueError(f"Expected intrinsics 3x3, got {K.shape}")
+    K = label_precompute.load_intrinsics_file(intrinsics)
     owns_progress = False
     if progress is None:
         progress = tqdm(
@@ -248,11 +241,9 @@ def precompute_sequence(
             progress_desc=f"{seq_dir.name}: geometry",
         )
 
-        mc_device = (
-            torch.device(f"cuda:{cfg.gpu_id}")
-            if torch.cuda.is_available()
-            else torch.device("cpu")
-        )
+        if not torch.cuda.is_available():
+            raise RuntimeError("CUDA is required for confidence MC feature precompute.")
+        mc_device = torch.device(f"cuda:{cfg.gpu_id}")
         mc_precompute.precompute_mc_features_for_sequence(
             seq_dir=seq_dir,
             prefix=cfg.prefix,

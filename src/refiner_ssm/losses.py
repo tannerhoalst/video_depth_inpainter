@@ -169,22 +169,31 @@ def _quantile_bt(x: Tensor, q: float) -> Tensor:
 
 def _resolve_dynamic_terms(
     *,
-    r_warp_raw_low: Tensor,
+    r_temporal: Tensor,
+    r_temporal_max: Tensor,
+    support: Optional[Tensor],
     size: Tuple[int, int],
-    c_final: Optional[Tensor],
     cfg: SSMLossConfig,
     m_dyn: Optional[Tensor] = None,
 ) -> Tuple[Tensor, Tensor, Tensor]:
-    r_warp = _strip_channel(r_warp_raw_low, name="r_warp_raw_low")
-    if r_warp is None:
-        raise ValueError("r_warp_raw_low is required for dynamic weighting.")
-    if r_warp.shape[-2:] != size:
-        r_warp = _upsample_weight(r_warp, size)
-        if r_warp is None:
-            raise RuntimeError("Failed to upsample r_warp_raw_low.")
+    r_geo = _strip_channel(r_temporal, name="r_temporal")
+    if r_geo is None:
+        raise ValueError("r_temporal is required for dynamic weighting.")
+    r_geo_max = _strip_channel(r_temporal_max, name="r_temporal_max")
+    if r_geo_max is None:
+        raise ValueError("r_temporal_max is required for dynamic weighting.")
+    if r_geo.shape[-2:] != size:
+        r_geo = _upsample_weight(r_geo, size)
+        if r_geo is None:
+            raise RuntimeError("Failed to upsample r_temporal.")
+    if r_geo_max.shape[-2:] != size:
+        r_geo_max = _upsample_weight(r_geo_max, size)
+        if r_geo_max is None:
+            raise RuntimeError("Failed to upsample r_temporal_max.")
 
-    cap = _quantile_bt(r_warp, cfg.r_warp_cap_quantile)
-    r_geo = torch.minimum(torch.clamp(r_warp, min=0.0), cap)
+    cap = _quantile_bt(r_geo, cfg.r_warp_cap_quantile)
+    r_geo = torch.minimum(torch.clamp(r_geo, min=0.0), cap)
+    r_geo_max = torch.clamp(r_geo_max, min=0.0)
     w_geo = torch.exp(-r_geo / max(cfg.tau_warp, 1e-6))
 
     if m_dyn is not None:
@@ -193,14 +202,14 @@ def _resolve_dynamic_terms(
             raise RuntimeError("Failed to upsample m_dyn.")
         m_dyn_map = torch.clamp(m_dyn_map, 0.0, 1.0)
     else:
-        q = _quantile_bt(torch.clamp(r_warp, min=0.0), cfg.m_dyn_quantile)
-        r_norm = r_warp / (q + 1e-6)
+        q = _quantile_bt(r_geo_max, cfg.m_dyn_quantile)
+        r_norm = r_geo_max / (q + 1e-6)
         m_dyn_map = torch.sigmoid(cfg.m_dyn_k * (r_norm - cfg.m_dyn_tau))
-        if c_final is not None:
-            c_map = _upsample_weight(c_final, size)
-            if c_map is None:
-                raise RuntimeError("Failed to upsample c_final.")
-            m_dyn_map = m_dyn_map * torch.clamp(c_map, 0.0, 1.0)
+        if support is not None:
+            support_map = _upsample_weight(support, size)
+            if support_map is None:
+                raise RuntimeError("Failed to upsample support.")
+            m_dyn_map = m_dyn_map * torch.clamp(support_map, 0.0, 1.0)
         m_dyn_map = torch.clamp(m_dyn_map, 0.0, 1.0)
 
     w_dyn = torch.clamp(1.0 - m_dyn_map + cfg.eta_dyn, cfg.eta_dyn, 1.0)
@@ -227,7 +236,6 @@ def _normalize_err_u(err_u: Optional[Tensor], u_scale: Optional[Tensor]) -> Opti
 
 def _resolve_anchor_frame_weight(
     *,
-    c_final: Tensor,
     e_m_risk_norm: Optional[Tensor],
     p_metric_safe: Optional[Tensor],
     cfg: SSMLossConfig,
@@ -244,7 +252,10 @@ def _resolve_anchor_frame_weight(
         if p_safe is None:
             raise RuntimeError("Failed to upsample p_metric_safe.")
         return torch.clamp(p_safe, min=float(cfg.anchor_w_min), max=1.0)
-    return c_final.detach()
+    raise ValueError(
+        "L_anchor_frame requires one calibrated metric confidence signal: "
+        "e_m_risk_norm (default) or p_metric_safe (optional)."
+    )
 
 
 def _resolve_transition_weight(
@@ -339,6 +350,110 @@ def _prepare_intrinsics_batch(K: Tensor, batch_size: int) -> Tensor:
     if K.shape[0] != batch_size:
         raise ValueError(f"K batch mismatch: expected {batch_size}, got {K.shape[0]}.")
     return K
+
+
+def _warp_invdepth_pull_train(
+    rho_src: Tensor,
+    depth_ref: Tensor,
+    T_t_to_src: Tensor,
+    K: Tensor,
+    *,
+    min_depth: float,
+) -> Tuple[Tensor, Tensor]:
+    if rho_src.ndim != 3 or depth_ref.ndim != 3:
+        raise ValueError(
+            "warp_invdepth_pull_train expects rho_src/depth_ref shaped (N,H,W), "
+            f"got {tuple(rho_src.shape)} and {tuple(depth_ref.shape)}."
+        )
+    if rho_src.shape != depth_ref.shape:
+        raise ValueError(
+            "rho_src and depth_ref must match shape in warp_invdepth_pull_train, "
+            f"got {tuple(rho_src.shape)} vs {tuple(depth_ref.shape)}."
+        )
+    if T_t_to_src.ndim != 3 or T_t_to_src.shape[1:] != (4, 4):
+        raise ValueError(f"T_t_to_src must be shaped (N,4,4), got {tuple(T_t_to_src.shape)}.")
+    if K.ndim != 3 or K.shape[1:] != (3, 3):
+        raise ValueError(f"K must be shaped (N,3,3), got {tuple(K.shape)}.")
+    n, height, width = depth_ref.shape
+    if n == 0:
+        return rho_src, rho_src.new_zeros(rho_src.shape)
+    if T_t_to_src.shape[0] != n or K.shape[0] != n:
+        raise ValueError(
+            "Batch mismatch in warp_invdepth_pull_train: "
+            f"rho_src={n}, T={T_t_to_src.shape[0]}, K={K.shape[0]}."
+        )
+
+    device = depth_ref.device
+    dtype = depth_ref.dtype
+    u = torch.arange(width, device=device, dtype=dtype)
+    v = torch.arange(height, device=device, dtype=dtype)
+    grid_u, grid_v = torch.meshgrid(u, v, indexing="xy")
+    grid_u = grid_u.unsqueeze(0).expand(n, -1, -1)
+    grid_v = grid_v.unsqueeze(0).expand(n, -1, -1)
+
+    fx = K[:, 0, 0].view(n, 1, 1)
+    fy = K[:, 1, 1].view(n, 1, 1)
+    cx = K[:, 0, 2].view(n, 1, 1)
+    cy = K[:, 1, 2].view(n, 1, 1)
+
+    valid_depth = torch.isfinite(depth_ref) & (depth_ref > float(min_depth))
+    depth = torch.where(valid_depth, depth_ref, torch.zeros_like(depth_ref))
+    x_t = (grid_u - cx) / (fx + 1e-8) * depth
+    y_t = (grid_v - cy) / (fy + 1e-8) * depth
+    z_t = depth
+
+    R = T_t_to_src[:, :3, :3]
+    t = T_t_to_src[:, :3, 3].view(n, 3, 1, 1)
+    x_src = (
+        R[:, 0, 0].view(n, 1, 1) * x_t
+        + R[:, 0, 1].view(n, 1, 1) * y_t
+        + R[:, 0, 2].view(n, 1, 1) * z_t
+        + t[:, 0]
+    )
+    y_src = (
+        R[:, 1, 0].view(n, 1, 1) * x_t
+        + R[:, 1, 1].view(n, 1, 1) * y_t
+        + R[:, 1, 2].view(n, 1, 1) * z_t
+        + t[:, 1]
+    )
+    z_src = (
+        R[:, 2, 0].view(n, 1, 1) * x_t
+        + R[:, 2, 1].view(n, 1, 1) * y_t
+        + R[:, 2, 2].view(n, 1, 1) * z_t
+        + t[:, 2]
+    )
+
+    valid_z = torch.isfinite(z_src) & (z_src > float(min_depth))
+    u_src = fx * (x_src / (z_src + 1e-8)) + cx
+    v_src = fy * (y_src / (z_src + 1e-8)) + cy
+    valid_proj = (
+        valid_depth
+        & valid_z
+        & torch.isfinite(u_src)
+        & torch.isfinite(v_src)
+        & (u_src >= 0.0)
+        & (u_src <= float(width - 1))
+        & (v_src >= 0.0)
+        & (v_src <= float(height - 1))
+    )
+
+    denom_x = max(width - 1, 1)
+    denom_y = max(height - 1, 1)
+    grid_x = 2.0 * u_src / float(denom_x) - 1.0
+    grid_y = 2.0 * v_src / float(denom_y) - 1.0
+    grid = torch.stack([grid_x, grid_y], dim=-1)
+    grid = torch.where(valid_proj.unsqueeze(-1), grid, grid.new_full(grid.shape, 2.0))
+
+    rho_src_4d = rho_src.unsqueeze(1)
+    sampled = F.grid_sample(
+        rho_src_4d,
+        grid,
+        mode="bilinear",
+        padding_mode="zeros",
+        align_corners=True,
+    ).squeeze(1)
+    valid = valid_proj.to(dtype=sampled.dtype)
+    return sampled, valid
 
 
 def _warp_neighbors_to_target(
@@ -448,22 +563,85 @@ def loss_temp(
     poses: Optional[Tensor],
     K: Optional[Tensor],
     m_covis_prev: Optional[Tensor],
+    m_covis_next: Optional[Tensor],
     m_prev: Optional[Tensor],
     m_next: Optional[Tensor],
     m_gt: Optional[Tensor],
     cfg: SSMLossConfig,
     transition_valid: Optional[Tensor] = None,
 ) -> Tensor:
-    del depth_gt, poses, K
+    del m_prev, m_next
     if rho_final.shape[1] < 2:
         return rho_final.new_tensor(0.0)
-    if m_prev is None or m_next is None:
-        raise ValueError("loss_temp requires M_prev and M_next in canonical training mode.")
+    if poses is None or K is None:
+        raise ValueError("loss_temp requires poses and K for pull-warp supervision.")
+    if poses.dim() != 4 or poses.shape[2:] != (4, 4):
+        raise ValueError(f"poses must be shaped (B,T,4,4), got {tuple(poses.shape)}.")
+    if poses.shape[:2] != rho_final.shape[:2]:
+        raise ValueError(
+            "poses batch/time must match rho_final in loss_temp; "
+            f"got poses={tuple(poses.shape[:2])} vs rho_final={tuple(rho_final.shape[:2])}."
+        )
+    if depth_gt.shape != rho_final.shape:
+        raise ValueError(
+            "depth_gt must match rho_final shape in loss_temp; "
+            f"got depth_gt={tuple(depth_gt.shape)} vs rho_final={tuple(rho_final.shape)}."
+        )
 
-    rho_prev_warp, valid_prev = _sample_prev_map(rho_final[:, :-1], m_prev)
-    rho_next_warp, valid_next = _sample_next_map(rho_final[:, 1:], m_next)
-    rho_gt_prev_warp, valid_prev_gt = _sample_prev_map(rho_gt[:, :-1], m_prev)
-    rho_gt_next_warp, valid_next_gt = _sample_next_map(rho_gt[:, 1:], m_next)
+    bsz, time, height, width = rho_final.shape
+    K_batch = _prepare_intrinsics_batch(K, bsz).to(device=rho_final.device, dtype=rho_final.dtype)
+    pair_count = (time - 1) * bsz
+    K_pairs = K_batch.unsqueeze(1).expand(-1, time - 1, -1, -1).reshape(pair_count, 3, 3)
+
+    rho_prev_src = rho_final[:, :-1].reshape(pair_count, height, width)
+    rho_next_src = rho_final[:, 1:].reshape(pair_count, height, width)
+    rho_gt_prev_src = rho_gt[:, :-1].reshape(pair_count, height, width)
+    rho_gt_next_src = rho_gt[:, 1:].reshape(pair_count, height, width)
+    depth_ref_prev = depth_gt[:, 1:].reshape(pair_count, height, width)
+    depth_ref_next = depth_gt[:, :-1].reshape(pair_count, height, width)
+
+    poses_prev = poses[:, :-1].reshape(pair_count, 4, 4)
+    poses_curr = poses[:, 1:].reshape(pair_count, 4, 4)
+    T_curr_to_prev = relative_transform(poses_curr, poses_prev)
+    T_curr_to_next = relative_transform(poses_prev, poses_curr)
+
+    rho_prev_warp, valid_prev = _warp_invdepth_pull_train(
+        rho_prev_src,
+        depth_ref_prev,
+        T_curr_to_prev,
+        K_pairs,
+        min_depth=float(cfg.min_depth),
+    )
+    rho_next_warp, valid_next = _warp_invdepth_pull_train(
+        rho_next_src,
+        depth_ref_next,
+        T_curr_to_next,
+        K_pairs,
+        min_depth=float(cfg.min_depth),
+    )
+    rho_gt_prev_warp, valid_prev_gt = _warp_invdepth_pull_train(
+        rho_gt_prev_src,
+        depth_ref_prev,
+        T_curr_to_prev,
+        K_pairs,
+        min_depth=float(cfg.min_depth),
+    )
+    rho_gt_next_warp, valid_next_gt = _warp_invdepth_pull_train(
+        rho_gt_next_src,
+        depth_ref_next,
+        T_curr_to_next,
+        K_pairs,
+        min_depth=float(cfg.min_depth),
+    )
+
+    rho_prev_warp = rho_prev_warp.reshape(bsz, time - 1, height, width)
+    rho_next_warp = rho_next_warp.reshape(bsz, time - 1, height, width)
+    rho_gt_prev_warp = rho_gt_prev_warp.reshape(bsz, time - 1, height, width)
+    rho_gt_next_warp = rho_gt_next_warp.reshape(bsz, time - 1, height, width)
+    valid_prev = valid_prev.reshape(bsz, time - 1, height, width)
+    valid_next = valid_next.reshape(bsz, time - 1, height, width)
+    valid_prev_gt = valid_prev_gt.reshape(bsz, time - 1, height, width)
+    valid_next_gt = valid_next_gt.reshape(bsz, time - 1, height, width)
 
     diff_prev = (rho_final[:, 1:] - rho_prev_warp) - (rho_gt[:, 1:] - rho_gt_prev_warp)
     diff_next = (rho_final[:, :-1] - rho_next_warp) - (rho_gt[:, :-1] - rho_gt_next_warp)
@@ -481,6 +659,8 @@ def loss_temp(
         w_prev = w_prev * m_gt[:, 1:]
 
     w_next = valid_next * valid_next_gt
+    if m_covis_next is not None:
+        w_next = w_next * m_covis_next[:, :-1]
     if m_gt is not None:
         w_next = w_next * m_gt[:, :-1]
 
@@ -602,8 +782,9 @@ def loss_edge_static(
     poses: Optional[Tensor],
     K: Optional[Tensor],
     b_covis: Optional[Tensor],
-    r_warp_raw_low: Optional[Tensor],
-    c_final: Optional[Tensor],
+    r_temporal: Optional[Tensor],
+    r_temporal_max: Optional[Tensor],
+    support: Optional[Tensor],
     cfg: SSMLossConfig,
     m_dyn: Optional[Tensor] = None,
     transition_valid: Optional[Tensor] = None,
@@ -615,12 +796,13 @@ def loss_edge_static(
     g_rho = _grad_mag(rho_final)
     m_edge = (g_y > cfg.edge_tau).float()
     spatial_size = (int(g_rho.shape[-2]), int(g_rho.shape[-1]))
-    if r_warp_raw_low is None:
-        raise ValueError("loss_edge_static requires r_warp_raw_low.")
+    if r_temporal is None or r_temporal_max is None:
+        raise ValueError("loss_edge_static requires r_temporal and r_temporal_max.")
     w_geo, w_dyn, _ = _resolve_dynamic_terms(
-        r_warp_raw_low=r_warp_raw_low,
+        r_temporal=r_temporal,
+        r_temporal_max=r_temporal_max,
+        support=support,
         size=spatial_size,
-        c_final=c_final,
         cfg=cfg,
         m_dyn=m_dyn,
     )
@@ -657,8 +839,9 @@ def loss_flicker_mc(
     poses: Optional[Tensor],
     K: Optional[Tensor],
     f_flicker: Optional[Tensor],
-    r_warp_raw_low: Optional[Tensor],
-    c_final: Optional[Tensor],
+    r_temporal: Optional[Tensor],
+    r_temporal_max: Optional[Tensor],
+    support: Optional[Tensor],
     b_covis: Optional[Tensor],
     err_u: Optional[Tensor],
     u_scale: Optional[Tensor],
@@ -670,22 +853,13 @@ def loss_flicker_mc(
     if rho_final.shape[1] < 2:
         return rho_final.new_tensor(0.0)
     spatial_size = (int(rho_final.shape[-2]), int(rho_final.shape[-1]))
-    if r_warp_raw_low is None:
-        raise ValueError("loss_flicker_mc requires r_warp_raw_low.")
-    r_warp_map = _strip_channel(r_warp_raw_low, name="r_warp_raw_low")
-    if r_warp_map is None:
-        raise ValueError("r_warp_raw_low is required for bidirectional flicker weighting.")
-    if r_warp_map.shape[-2:] != spatial_size:
-        r_warp_map = _upsample_weight(r_warp_map, spatial_size)
-        if r_warp_map is None:
-            raise RuntimeError("Failed to upsample r_warp_raw_low for bidirectional flicker.")
-    r_warp_bi = r_warp_map.clone()
-    r_warp_bi[:, :-1] = torch.minimum(r_warp_map[:, :-1], r_warp_map[:, 1:])
-    r_warp_for_weight: Tensor = r_warp_bi
+    if r_temporal is None or r_temporal_max is None:
+        raise ValueError("loss_flicker_mc requires r_temporal and r_temporal_max.")
     w_geo, w_dyn, _ = _resolve_dynamic_terms(
-        r_warp_raw_low=r_warp_for_weight,
+        r_temporal=r_temporal,
+        r_temporal_max=r_temporal_max,
+        support=support,
         size=spatial_size,
-        c_final=c_final,
         cfg=cfg,
         m_dyn=m_dyn,
     )
@@ -733,8 +907,9 @@ def loss_dyn_spatial(
     rgb: Tensor,
     *,
     m_dyn: Optional[Tensor],
-    r_warp_raw_low: Optional[Tensor],
-    c_final: Optional[Tensor],
+    r_temporal: Optional[Tensor],
+    r_temporal_max: Optional[Tensor],
+    support: Optional[Tensor],
     cfg: SSMLossConfig,
     transition_valid: Optional[Tensor] = None,
 ) -> Tensor:
@@ -744,12 +919,13 @@ def loss_dyn_spatial(
         delta = delta_rho_up
     spatial_size = (int(delta.shape[-2]), int(delta.shape[-1]))
     if m_dyn is None:
-        if r_warp_raw_low is None:
-            raise ValueError("L_dyn_spatial requires m_dyn or r_warp_raw_low.")
+        if r_temporal is None or r_temporal_max is None:
+            raise ValueError("L_dyn_spatial requires m_dyn or temporal disagreement channels.")
         _, _, m_dyn_map = _resolve_dynamic_terms(
-            r_warp_raw_low=r_warp_raw_low,
+            r_temporal=r_temporal,
+            r_temporal_max=r_temporal_max,
+            support=support,
             size=spatial_size,
-            c_final=c_final,
             cfg=cfg,
             m_dyn=None,
         )
@@ -781,6 +957,7 @@ def compute_supervised_losses(
     support: Optional[Tensor] = None,
     m_gt: Optional[Tensor] = None,
     m_covis_prev: Optional[Tensor] = None,
+    m_covis_next: Optional[Tensor] = None,
     m_prev: Optional[Tensor] = None,
     b_covis: Optional[Tensor] = None,
     e_m_risk_norm: Optional[Tensor] = None,
@@ -788,7 +965,8 @@ def compute_supervised_losses(
     err_u: Optional[Tensor] = None,
     u_scale: Optional[Tensor] = None,
     f_flicker: Optional[Tensor] = None,
-    r_warp_raw_low: Optional[Tensor] = None,
+    r_temporal: Optional[Tensor] = None,
+    r_temporal_max: Optional[Tensor] = None,
     poses: Optional[Tensor] = None,
     K: Optional[Tensor] = None,
     rho_anchor_target: Optional[Tensor] = None,
@@ -803,8 +981,8 @@ def compute_supervised_losses(
         losses["identity"] = rho_final.new_tensor(0.0)
     losses["gt"] = loss_gt(rho_final, rho_gt, m_gt, cfg)
     if cfg.lambda_temp > 0:
-        if m_prev is None or m_next is None:
-            raise ValueError("L_temp requires M_prev and M_next in canonical training mode.")
+        if poses is None or K is None:
+            raise ValueError("L_temp requires poses and K.")
         losses["temp"] = loss_temp(
             rho_final,
             rho_gt,
@@ -812,6 +990,7 @@ def compute_supervised_losses(
             poses,
             K,
             m_covis_prev,
+            m_covis_next,
             m_prev,
             m_next,
             m_gt,
@@ -825,8 +1004,8 @@ def compute_supervised_losses(
             raise ValueError(
                 "L_flicker_mc requires M_prev and M_next in canonical training mode."
             )
-        if r_warp_raw_low is None:
-            raise ValueError("L_flicker_mc requires r_warp_raw_low.")
+        if r_temporal is None or r_temporal_max is None:
+            raise ValueError("L_flicker_mc requires r_temporal and r_temporal_max.")
         if err_u is None:
             raise ValueError("L_flicker_mc requires err_u.")
         if u_scale is None:
@@ -840,8 +1019,9 @@ def compute_supervised_losses(
             poses,
             K,
             f_flicker,
-            r_warp_raw_low,
-            c_final,
+            r_temporal,
+            r_temporal_max,
+            support,
             b_covis,
             err_u,
             u_scale,
@@ -854,7 +1034,6 @@ def compute_supervised_losses(
     if cfg.lambda_anchor > 0:
         spatial_size = (int(rho_final.shape[-2]), int(rho_final.shape[-1]))
         frame_weight = _resolve_anchor_frame_weight(
-            c_final=c_final,
             e_m_risk_norm=e_m_risk_norm,
             p_metric_safe=p_metric_safe,
             cfg=cfg,
@@ -868,7 +1047,9 @@ def compute_supervised_losses(
         )
 
         if rho_anchor_target is not None and cfg.lambda_mv > 0:
-            support_w = support if support is not None else c_final
+            if support is None:
+                raise ValueError("L_anchor_mv requires support.")
+            support_w = support
             losses["anchor_mv"] = loss_anchor_mv(
                 rho_final,
                 rho_anchor_target,
@@ -903,8 +1084,8 @@ def compute_supervised_losses(
             raise ValueError(
                 "L_edge_static requires M_prev and M_next in canonical training mode."
             )
-        if r_warp_raw_low is None:
-            raise ValueError("L_edge_static requires r_warp_raw_low.")
+        if r_temporal is None or r_temporal_max is None:
+            raise ValueError("L_edge_static requires r_temporal and r_temporal_max.")
         losses["edge_static"] = loss_edge_static(
             rho_final,
             rgb,
@@ -913,8 +1094,9 @@ def compute_supervised_losses(
             poses,
             K,
             b_covis,
-            r_warp_raw_low,
-            c_final,
+            r_temporal,
+            r_temporal_max,
+            support,
             cfg,
             m_dyn=m_dyn,
             transition_valid=transition_valid,
@@ -926,8 +1108,9 @@ def compute_supervised_losses(
             delta_rho_up,
             rgb,
             m_dyn=m_dyn,
-            r_warp_raw_low=r_warp_raw_low,
-            c_final=c_final,
+            r_temporal=r_temporal,
+            r_temporal_max=r_temporal_max,
+            support=support,
             cfg=cfg,
             transition_valid=transition_valid,
         )

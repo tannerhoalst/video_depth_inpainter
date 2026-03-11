@@ -128,8 +128,6 @@ def test_dataset_rejects_non_precomputed_mode(tmp_path: Path) -> None:
         compute_r_warp=True,
         compute_f_flicker=False,
         use_precomputed_ssm=False,
-        allow_r_warp_hat_fallback=True,
-        require_pose_rel_on_fallback=True,
     )
     with pytest.raises(ValueError, match="use_precomputed_ssm=True"):
         _ = SSMClipDataset(seq, cfg)
@@ -161,8 +159,6 @@ def test_fallback_accepts_pose_rel_when_present(tmp_path: Path) -> None:
         compute_r_warp=True,
         compute_f_flicker=False,
         use_precomputed_ssm=True,
-        allow_r_warp_hat_fallback=False,
-        require_pose_rel_on_fallback=True,
         use_pose_rel=True,
     )
     sample = SSMClipDataset(seq, cfg)[0]

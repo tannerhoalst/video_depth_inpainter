@@ -7,7 +7,6 @@ from pathlib import Path
 from typing import Any, Iterable, Mapping
 
 POSE_MANIFEST_SCHEMA_VERSION = "pose_ssm_manifest/v1"
-_CONFIDENCE_MANIFEST_SCHEMA_VERSION = "confidence_manifest/v1"
 
 
 def build_pose_manifest_payload(
@@ -28,8 +27,6 @@ def build_pose_manifest_payload(
 
 def load_pose_manifest_sequences(
     path: Path,
-    *,
-    allow_confidence_fallback: bool = True,
 ) -> list[dict[str, Any]]:
     payload = json.loads(path.read_text())
     if not isinstance(payload, dict):
@@ -39,14 +36,10 @@ def load_pose_manifest_sequences(
         raise ValueError("Pose manifest is missing required 'meta' object.")
     schema_version = meta.get("schema_version")
     if schema_version != POSE_MANIFEST_SCHEMA_VERSION:
-        fallback_ok = allow_confidence_fallback and (
-            schema_version == _CONFIDENCE_MANIFEST_SCHEMA_VERSION
+        raise ValueError(
+            "Unsupported pose manifest schema_version: "
+            f"{schema_version!r}. Expected {POSE_MANIFEST_SCHEMA_VERSION!r}."
         )
-        if not fallback_ok:
-            raise ValueError(
-                "Unsupported pose manifest schema_version: "
-                f"{schema_version!r}. Expected {POSE_MANIFEST_SCHEMA_VERSION!r}."
-            )
     sequences = payload.get("sequences")
     if not isinstance(sequences, list):
         raise ValueError("Pose manifest field 'sequences' must be a list.")

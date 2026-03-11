@@ -22,16 +22,29 @@ import torch
 from confidence.config_io import load_config
 from confidence.network.confidence_net import ConfidenceNet, ConfidenceNetConfig
 from confidence.utils.conf_calibration import apply_calibration
-from confidence.utils.conf_features import build_confidence_feature_stack, grad_mag
-from confidence.utils.runtime_gating import compute_c_covis_sharp_bidirectional
+from confidence.utils.conf_features import (
+    build_confidence_feature_stack,
+    grad_mag,
+    local_contrast_normalize,
+)
+from confidence.utils.runtime_gating import (
+    clamp_logvar_to_sigma,
+    compute_c_covis_sharp_bidirectional,
+    compute_p_safe,
+    compute_risk_quantile,
+    compute_support,
+    compute_temporal_disagreement,
+)
 from confidence.utils.u_scale import resolve_u_scale_value
 from pose_ssm.checkpoint_io import load_pose_checkpoint, resolve_pose_model_config
-from pose_ssm.model import MambaRGBDPose
-from refiner_ssm.precompute_inputs import forward_warp_rho
+from pose_ssm.geometry import pose_vec_to_matrix_torch
+from pose_ssm.model import MambaRGBDPose, pose_weight_from_output
+from refiner_ssm.geometry import forward_warp
 from refiner_ssm.streaming_common import (
     resolve_interval_frames,
     resolve_per_frame_scale,
 )
+from scipy.stats import t as scipy_student_t
 from torch.utils import dlpack as torch_dlpack
 
 from refiner_ssm import SSMInputs, SSMRefiner, SSMRefinerConfig
@@ -63,29 +76,6 @@ class FrameData:
     depth: torch.Tensor  # HxW float
     invdepth: torch.Tensor  # HxW float
     g_invdepth: torch.Tensor  # HxW float
-
-
-def _axis_angle_to_matrix(axis_angle: np.ndarray) -> np.ndarray:
-    theta = float(np.linalg.norm(axis_angle))
-    if theta < 1e-8:
-        return np.eye(3, dtype=np.float32)
-    axis = axis_angle / theta
-    x, y, z = axis.astype(np.float32)
-    K = np.array(
-        [[0.0, -z, y], [z, 0.0, -x], [-y, x, 0.0]],
-        dtype=np.float32,
-    )
-    eye3 = np.eye(3, dtype=np.float32)
-    return eye3 + np.sin(theta) * K + (1.0 - np.cos(theta)) * (K @ K)
-
-
-def _pose_vec_to_matrix(pose_vec: np.ndarray) -> np.ndarray:
-    if pose_vec.shape != (6,):
-        raise ValueError(f"Expected pose vector shape (6,), got {pose_vec.shape}.")
-    T = np.eye(4, dtype=np.float32)
-    T[:3, :3] = _axis_angle_to_matrix(pose_vec[3:])
-    T[:3, 3] = pose_vec[:3]
-    return T
 
 
 def _default_intrinsics(height: int, width: int, focal_px: Optional[float] = None) -> np.ndarray:
@@ -182,7 +172,6 @@ def parse_args() -> argparse.Namespace:
         default=5,
         help="Local normalization kernel size for ConfidenceNet features.",
     )
-    parser.add_argument("--covis-sharp-beta", type=float, default=0.5)
     parser.add_argument(
         "--rho-diff-scale",
         type=float,
@@ -236,6 +225,19 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--occlusion-tol", type=float, default=0.01)
     parser.add_argument("--min-depth", type=float, default=1e-4)
+    parser.add_argument("--delta-u-tol", type=float, default=1.5)
+    parser.add_argument("--eps-u", type=float, default=1e-2)
+    parser.add_argument("--v-u-min", type=float, default=2.0 * math.log(0.05))
+    parser.add_argument("--v-u-max", type=float, default=2.0 * math.log(2.0))
+    parser.add_argument("--student-nu", type=float, default=3.0)
+    parser.add_argument("--q-u", type=float, default=0.90)
+    parser.add_argument("--mu-u-logrisk-train", type=float, default=0.0)
+    parser.add_argument("--sigma-u-logrisk-train", type=float, default=1.0)
+    parser.add_argument("--z-u-risk-max", type=float, default=5.0)
+    parser.add_argument("--r-max", type=float, default=1.0)
+    parser.add_argument("--m-dyn-tau", type=float, default=1.0)
+    parser.add_argument("--m-dyn-k", type=float, default=8.0)
+    parser.add_argument("--m-dyn-quantile", type=float, default=0.95)
     parser.add_argument(
         "--pose-focal-px",
         type=float,
@@ -387,19 +389,7 @@ def _load_confidence_model(
     else:
         cfg = ConfidenceNetConfig()
     model = ConfidenceNet(cfg).to(device)
-    state = dict(ckpt["model"])
-    if "head_covis.weight" in state and "head_covis_prev.weight" not in state:
-        state["head_covis_prev.weight"] = state["head_covis.weight"]
-        state["head_covis_next.weight"] = state["head_covis.weight"]
-    if "head_covis.bias" in state and "head_covis_prev.bias" not in state:
-        state["head_covis_prev.bias"] = state["head_covis.bias"]
-        state["head_covis_next.bias"] = state["head_covis.bias"]
-    load_result = model.load_state_dict(state, strict=False)
-    if load_result.unexpected_keys:
-        raise RuntimeError(
-            "Confidence checkpoint/model mismatch: "
-            f"unexpected={load_result.unexpected_keys[:8]}"
-        )
+    model.load_state_dict(ckpt["model"], strict=True)
     model.eval()
     return model, cfg
 
@@ -426,13 +416,7 @@ def _load_ssm_model(device: torch.device, ckpt_path: Path) -> tuple[SSMRefiner, 
     else:
         cfg = SSMRefinerConfig()
     model = SSMRefiner(cfg).to(device)
-    load_result = model.load_state_dict(ckpt["model"], strict=False)
-    if load_result.missing_keys or load_result.unexpected_keys:
-        raise RuntimeError(
-            "SSM checkpoint/model mismatch: "
-            f"missing={load_result.missing_keys[:8]}, "
-            f"unexpected={load_result.unexpected_keys[:8]}"
-        )
+    model.load_state_dict(ckpt["model"], strict=True)
     model.eval()
     return model, cfg
 
@@ -482,27 +466,137 @@ def _make_frame_data(model, frame_rgb: torch.Tensor) -> FrameData:
     )
 
 
+def _luma_2d(rgb: torch.Tensor) -> torch.Tensor:
+    return 0.299 * rgb[0] + 0.587 * rgb[1] + 0.114 * rgb[2]
+
+
+def _rho_to_depth(rho: torch.Tensor) -> torch.Tensor:
+    return torch.where(rho > 0.0, 1.0 / torch.clamp(rho, min=1e-8), torch.zeros_like(rho))
+
+
+def _compute_mc_direction(
+    *,
+    rho_src: torch.Tensor,
+    rho_tgt: torch.Tensor,
+    y_src_lcn: torch.Tensor,
+    y_tgt_lcn: torch.Tensor,
+    T_src_to_tgt: torch.Tensor,
+    K: torch.Tensor,
+    occlusion_tol: float,
+    min_depth: float,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    rho_src_4d = rho_src.unsqueeze(0).unsqueeze(0)
+    rho_tgt_2d = rho_tgt
+    depth_src_4d = _rho_to_depth(rho_src).unsqueeze(0).unsqueeze(0)
+
+    rho_warp_4d, valid_depth_4d = forward_warp(
+        rho_src_4d,
+        depth_src_4d,
+        T_src_to_tgt,
+        K,
+        occlusion_tol=float(occlusion_tol),
+        min_depth=float(min_depth),
+    )
+    rho_warp_2d = rho_warp_4d[0, 0]
+    valid_depth_2d = valid_depth_4d[0, 0] > 0.5
+    rho_resid_raw = torch.where(
+        valid_depth_2d,
+        (rho_tgt_2d - rho_warp_2d).abs(),
+        torch.zeros_like(rho_tgt_2d),
+    )
+    rho_resid_filled = torch.where(valid_depth_2d, rho_resid_raw, torch.ones_like(rho_resid_raw))
+
+    y_src_4d = y_src_lcn.unsqueeze(0).unsqueeze(0)
+    y_warp_4d, valid_img_4d = forward_warp(
+        y_src_4d,
+        depth_src_4d,
+        T_src_to_tgt,
+        K,
+        occlusion_tol=float(occlusion_tol),
+        min_depth=float(min_depth),
+    )
+    y_warp_2d = y_warp_4d[0, 0]
+    valid_img_2d = valid_img_4d[0, 0] > 0.5
+    valid_mc = (valid_depth_2d & valid_img_2d).to(dtype=torch.float32)
+    y_resid_raw = (y_tgt_lcn - y_warp_2d).abs()
+    y_resid_filled = torch.ones_like(y_resid_raw)
+    y_resid_filled[valid_mc > 0.5] = y_resid_raw[valid_mc > 0.5]
+    y_resid_filled = torch.clamp(y_resid_filled, 0.0, 1.0)
+
+    return rho_resid_filled, y_resid_filled, valid_mc, rho_resid_raw
+
+
 def _confidence_features(
     prev: FrameData,
     curr: FrameData,
     nxt: FrameData,
+    T_prev_to_curr: torch.Tensor,
+    T_next_to_curr: torch.Tensor,
+    K: torch.Tensor,
     rho_scale: float,
     local_norm_ksize: int,
-) -> torch.Tensor:
-    feats = build_confidence_feature_stack(
-        inv_prev=prev.invdepth,
-        inv_t=curr.invdepth,
-        inv_next=nxt.invdepth,
-        g_inv_prev=prev.g_invdepth,
-        g_inv_t=curr.g_invdepth,
-        g_inv_next=nxt.g_invdepth,
-        rgb_prev=prev.rgb_float,
-        rgb_t=curr.rgb_float,
-        rgb_next=nxt.rgb_float,
-        rho_scale=rho_scale,
-        local_norm_ksize=local_norm_ksize,
+    occlusion_tol: float,
+    min_depth: float,
+) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+    y_prev = local_contrast_normalize(_luma_2d(prev.rgb_float), ksize=int(local_norm_ksize))
+    y_curr = local_contrast_normalize(_luma_2d(curr.rgb_float), ksize=int(local_norm_ksize))
+    y_next = local_contrast_normalize(_luma_2d(nxt.rgb_float), ksize=int(local_norm_ksize))
+
+    rho_prev_filled, y_prev_filled, valid_prev_mc, rho_prev_raw = _compute_mc_direction(
+        rho_src=prev.invdepth,
+        rho_tgt=curr.invdepth,
+        y_src_lcn=y_prev,
+        y_tgt_lcn=y_curr,
+        T_src_to_tgt=T_prev_to_curr,
+        K=K,
+        occlusion_tol=occlusion_tol,
+        min_depth=min_depth,
     )
-    return feats.unsqueeze(0)
+    rho_next_filled, y_next_filled, valid_next_mc, rho_next_raw = _compute_mc_direction(
+        rho_src=nxt.invdepth,
+        rho_tgt=curr.invdepth,
+        y_src_lcn=y_next,
+        y_tgt_lcn=y_curr,
+        T_src_to_tgt=T_next_to_curr,
+        K=K,
+        occlusion_tol=occlusion_tol,
+        min_depth=min_depth,
+    )
+
+    feats = build_confidence_feature_stack(
+        inv_t=curr.invdepth,
+        g_inv_t=curr.g_invdepth,
+        rgb_t=curr.rgb_float,
+        rho_resid_prev_filled=rho_prev_filled,
+        rho_resid_next_filled=rho_next_filled,
+        y_resid_prev_filled=y_prev_filled,
+        y_resid_next_filled=y_next_filled,
+        valid_prev_mc=valid_prev_mc,
+        valid_next_mc=valid_next_mc,
+        rho_scale=rho_scale,
+    )
+    aux = {
+        "rho_resid_prev_raw": rho_prev_raw,
+        "rho_resid_next_raw": rho_next_raw,
+        "valid_prev_mc": valid_prev_mc,
+        "valid_next_mc": valid_next_mc,
+    }
+    return feats.unsqueeze(0), aux
+
+
+def _compute_m_dyn(
+    *,
+    r_temporal_max: torch.Tensor,
+    support: torch.Tensor,
+    tau: float,
+    k: float,
+    quantile: float,
+) -> torch.Tensor:
+    q = float(np.clip(quantile, 0.5, 0.999))
+    qv = torch.quantile(r_temporal_max.reshape(-1), q).clamp_min(1e-6)
+    r_norm = r_temporal_max / qv
+    m_dyn = torch.sigmoid(float(k) * (r_norm - float(tau)))
+    return torch.clamp(m_dyn * support, 0.0, 1.0)
 
 
 def _infer_confidence(
@@ -523,9 +617,18 @@ def _infer_ssm(
     conf_covis_sharp: torch.Tensor,
     b_covis: Optional[torch.Tensor],
     err_u: torch.Tensor,
+    z_u_risk: torch.Tensor,
+    support: torch.Tensor,
+    r_temporal: torch.Tensor,
+    r_temporal_max: torch.Tensor,
+    valid_prev: torch.Tensor,
+    valid_next: torch.Tensor,
+    m_dyn: torch.Tensor,
     f_flicker: torch.Tensor,
     r_warp_feat: torch.Tensor,
     r_warp_raw: Optional[torch.Tensor],
+    pose_rel: Optional[torch.Tensor],
+    w_pose: Optional[torch.Tensor],
     rgb: torch.Tensor,
     state,
     u_scale: Optional[torch.Tensor],
@@ -535,10 +638,19 @@ def _infer_ssm(
         conf_depth=conf_depth,
         conf_covis_sharp=conf_covis_sharp,
         err_u=err_u,
+        z_u_risk=z_u_risk,
+        support=support,
+        r_temporal=r_temporal,
+        r_temporal_max=r_temporal_max,
+        valid_prev=valid_prev,
+        valid_next=valid_next,
+        m_dyn=m_dyn,
         f_flicker=f_flicker,
         b_covis=b_covis,
         r_warp_feat=r_warp_feat,
         r_warp_raw=r_warp_raw,
+        pose_rel=pose_rel,
+        w_pose=w_pose,
         rgb=rgb,
         u_scale=u_scale,
     )
@@ -648,7 +760,7 @@ def main() -> None:
         )
         depth_model = depth_model.to(device).eval()
 
-        conf_model, conf_cfg = _load_confidence_model(device, args.conf_ckpt)
+        conf_model, _conf_cfg = _load_confidence_model(device, args.conf_ckpt)
         pose_model = _load_pose_model(device, args.pose_ckpt)
 
         ssm_model, ssm_cfg = _load_ssm_model(device, args.ssm_ckpt)
@@ -656,11 +768,18 @@ def main() -> None:
             max(1, int(math.ceil(out_height / float(ssm_cfg.low_res_factor)))),
             max(1, int(math.ceil(out_width / float(ssm_cfg.low_res_factor)))),
         )
-        pose_K = _default_intrinsics(
+        pose_K_np = _default_intrinsics(
             out_height,
             out_width,
             focal_px=(float(args.pose_focal_px) if float(args.pose_focal_px) > 0 else None),
         )
+        pose_K = torch.from_numpy(pose_K_np).to(device=device, dtype=torch.float32).unsqueeze(0)
+        t_quantile_u = float(scipy_student_t.ppf(float(args.q_u), df=float(args.student_nu)))
+        if not np.isfinite(t_quantile_u):
+            raise ValueError(
+                "Failed to compute finite Student-t quantile from "
+                f"q_u={args.q_u}, nu={args.student_nu}."
+            )
 
         calib_path = (
             args.conf_calibration if args.conf_calibration and str(args.conf_calibration) else None
@@ -744,107 +863,171 @@ def main() -> None:
 
         state = None
         u_scale = torch.tensor(u_scale_value, device=device) if u_scale_value is not None else None
-        prev_rho = None
-        prev_covis_sharp = None
         processed = 0
 
         def process_frame(prev: FrameData, curr: FrameData, nxt: FrameData, idx: int) -> None:
-            nonlocal state, prev_rho, prev_covis_sharp, processed
-            feats = _confidence_features(
-                prev,
-                curr,
-                nxt,
-                rho_scale=args.rho_scale,
-                local_norm_ksize=args.local_norm_ksize,
-            )
-            conf = _infer_confidence(
-                conf_model,
-                feats,
-                calib,
-            )
+            nonlocal state, processed
 
-            c_depth = conf["c_depth"]
-            c_covis_prev = conf.get("c_covis_prev", conf["c_covis"])
-            c_covis_next = conf.get("c_covis_next", conf["c_covis"])
-            b_covis = conf.get("b_covis")
-            if b_covis is None:
-                raise ValueError("b_covis is required to compute c_covis_sharp.")
-            _, _, c_covis_sharp = compute_c_covis_sharp_bidirectional(
-                c_covis_prev,
-                c_covis_next,
-                b_covis,
-                beta=args.covis_sharp_beta,
-            )
-            e_u = conf["e_u"]
-            pose_out = pose_model(
-                prev.rgb_float.unsqueeze(0),
-                prev.invdepth.unsqueeze(0).unsqueeze(0),
-                curr.rgb_float.unsqueeze(0),
-                curr.invdepth.unsqueeze(0).unsqueeze(0),
-            )
-            pose_rel = pose_out.pose_rel
+            with torch.inference_mode():
+                pose_prev_out = pose_model(
+                    prev.rgb_float.unsqueeze(0),
+                    prev.invdepth.unsqueeze(0).unsqueeze(0),
+                    curr.rgb_float.unsqueeze(0),
+                    curr.invdepth.unsqueeze(0).unsqueeze(0),
+                )
+                pose_next_out = pose_model(
+                    nxt.rgb_float.unsqueeze(0),
+                    nxt.invdepth.unsqueeze(0).unsqueeze(0),
+                    curr.rgb_float.unsqueeze(0),
+                    curr.invdepth.unsqueeze(0).unsqueeze(0),
+                )
+                T_prev_to_curr = pose_vec_to_matrix_torch(pose_prev_out.pose_rel.float())
+                T_next_to_curr = pose_vec_to_matrix_torch(pose_next_out.pose_rel.float())
 
-            rho = curr.invdepth
-            if prev_rho is None:
-                flicker = torch.zeros_like(c_covis_sharp[:, 0])
-                r_warp_raw = torch.zeros_like(c_covis_sharp[:, 0])
-                r_warp_feat = torch.zeros_like(c_covis_sharp[:, 0])
-            else:
-                diff = (rho - prev_rho).abs()
-                diff = diff.unsqueeze(0)
-                flicker = torch.clamp(diff / rho_diff_scale, 0.0, 1.0)
-                flicker = flicker * c_covis_sharp[:, 0]
-                pose_vec = pose_rel[0].detach().float().cpu().numpy().astype(np.float32)
-                T_prev_to_curr = _pose_vec_to_matrix(pose_vec)
-                rho_prev_np = prev_rho.detach().cpu().numpy().astype(np.float32)
-                rho_curr_np = rho.detach().cpu().numpy().astype(np.float32)
-                depth_prev = np.zeros_like(rho_prev_np, dtype=np.float32)
-                valid = rho_prev_np > 1e-8
-                depth_prev[valid] = 1.0 / (rho_prev_np[valid] + 1e-8)
-                rho_prev_warp, warp_mask = forward_warp_rho(
-                    rho_prev=rho_prev_np,
-                    depth_prev=depth_prev,
+                feats, aux = _confidence_features(
+                    prev,
+                    curr,
+                    nxt,
                     T_prev_to_curr=T_prev_to_curr,
+                    T_next_to_curr=T_next_to_curr,
                     K=pose_K,
+                    rho_scale=float(args.rho_scale),
+                    local_norm_ksize=int(args.local_norm_ksize),
                     occlusion_tol=float(args.occlusion_tol),
                     min_depth=float(args.min_depth),
                 )
-                r_warp_np = np.abs(rho_curr_np - rho_prev_warp).astype(np.float32)
-                r_warp_np = np.where(warp_mask > 0, r_warp_np, 0.0).astype(np.float32)
-                r_warp_raw = (
-                    torch.from_numpy(r_warp_np)
-                    .to(device=device, dtype=rho.dtype)
-                    .unsqueeze(0)
+                conf = _infer_confidence(
+                    conf_model,
+                    feats,
+                    calib,
                 )
-                if prev_covis_sharp is None:
-                    r_warp_feat = torch.zeros_like(r_warp_raw)
-                else:
-                    r_warp_feat = r_warp_raw * prev_covis_sharp
 
-            rho_pro = rho.unsqueeze(0).unsqueeze(0)
-            conf_depth = c_depth[:, 0].unsqueeze(1)
-            conf_covis_sharp = c_covis_sharp[:, 0].unsqueeze(1)
-            b_covis_frame = b_covis[:, 0].unsqueeze(1) if b_covis is not None else None
-            err_u = e_u[:, 0].unsqueeze(1)
-            f_flicker = flicker.unsqueeze(1)
-            r_warp_feat_frame = r_warp_feat.unsqueeze(1)
-            r_warp_raw_frame = r_warp_raw.unsqueeze(1)
-            rgb = curr.rgb_float.unsqueeze(0).unsqueeze(0)
+                _, _, c_covis_sharp_bi = compute_c_covis_sharp_bidirectional(
+                    conf["c_covis_sharp_prev"],
+                    conf["c_covis_sharp_next"],
+                )
+                b_covis = conf["b_covis"]
+                eu_mu = conf["eu_mu"][:, 0]
+                eu_logvar = conf["eu_logvar"][:, 0]
+                sigma_u = clamp_logvar_to_sigma(
+                    eu_logvar,
+                    v_min=float(args.v_u_min),
+                    v_max=float(args.v_u_max),
+                )
+                p_safe = compute_p_safe(
+                    eu_mu,
+                    sigma_u,
+                    delta_u_tol=float(args.delta_u_tol),
+                    eps_u=float(args.eps_u),
+                    nu=float(args.student_nu),
+                )
 
-            rho_refined, state = _infer_ssm(
-                ssm_model,
-                rho_pro=rho_pro,
-                conf_depth=conf_depth,
-                conf_covis_sharp=conf_covis_sharp,
-                b_covis=b_covis_frame,
-                err_u=err_u,
-                f_flicker=f_flicker,
-                r_warp_feat=r_warp_feat_frame,
-                r_warp_raw=r_warp_raw_frame,
-                rgb=rgb,
-                state=state,
-                u_scale=u_scale,
-            )
+                valid_prev = aux["valid_prev_mc"]
+                valid_next = aux["valid_next_mc"]
+                r_prev_raw = aux["rho_resid_prev_raw"]
+                r_next_raw = aux["rho_resid_next_raw"]
+                r_temporal, r_temporal_max, valid_temporal = compute_temporal_disagreement(
+                    r_prev_raw,
+                    r_next_raw,
+                    valid_prev,
+                    valid_next,
+                    r_max=float(args.r_max),
+                )
+                p_safe = torch.where(valid_temporal > 0.5, p_safe, torch.zeros_like(p_safe))
+
+                w_pose_scalar = float(
+                    pose_weight_from_output(pose_prev_out, pose_model.cfg)[0].item()
+                )
+                w_pose_map = torch.full_like(p_safe, w_pose_scalar)
+                c_covis_bi_2d = c_covis_sharp_bi[0, 0]
+                support = compute_support(valid_temporal, c_covis_bi_2d, p_safe, w_pose_map)
+
+                e_u_risk = compute_risk_quantile(
+                    eu_mu,
+                    sigma_u,
+                    t_quantile=t_quantile_u,
+                    eps=float(args.eps_u),
+                )
+                z_u_risk = (
+                    torch.log(e_u_risk + float(args.eps_u)) - float(args.mu_u_logrisk_train)
+                ) / max(float(args.sigma_u_logrisk_train), 1e-6)
+                z_u_risk = torch.where(
+                    valid_temporal > 0.5,
+                    z_u_risk,
+                    torch.full_like(z_u_risk, float(args.z_u_risk_max)),
+                )
+
+                valid_prev_b = valid_prev > 0.5
+                valid_next_b = valid_next > 0.5
+                rho_prev_abs = r_prev_raw.abs()
+                rho_next_abs = r_next_raw.abs()
+                both = valid_prev_b & valid_next_b
+                rho_resid_bi = torch.where(
+                    both,
+                    0.5 * (rho_prev_abs + rho_next_abs),
+                    torch.where(
+                        valid_prev_b,
+                        rho_prev_abs,
+                        torch.where(valid_next_b, rho_next_abs, torch.zeros_like(rho_prev_abs)),
+                    ),
+                )
+                flicker = c_covis_bi_2d * torch.clamp(
+                    rho_resid_bi / max(float(rho_diff_scale), 1e-6),
+                    0.0,
+                    1.0,
+                )
+
+                m_dyn = _compute_m_dyn(
+                    r_temporal_max=r_temporal_max,
+                    support=support,
+                    tau=float(args.m_dyn_tau),
+                    k=float(args.m_dyn_k),
+                    quantile=float(args.m_dyn_quantile),
+                )
+
+                rho = curr.invdepth
+                rho_pro = rho.unsqueeze(0).unsqueeze(0)
+                conf_depth = p_safe.unsqueeze(0).unsqueeze(0)
+                conf_covis_sharp = c_covis_sharp_bi[:, 0].unsqueeze(1)
+                b_covis_frame = b_covis[:, 0].unsqueeze(1)
+                err_u = e_u_risk.unsqueeze(0).unsqueeze(0)
+                z_u_risk_frame = z_u_risk.unsqueeze(0).unsqueeze(0)
+                support_frame = support.unsqueeze(0).unsqueeze(0)
+                r_temporal_frame = r_temporal.unsqueeze(0).unsqueeze(0)
+                r_temporal_max_frame = r_temporal_max.unsqueeze(0).unsqueeze(0)
+                valid_prev_frame = valid_prev.unsqueeze(0).unsqueeze(0)
+                valid_next_frame = valid_next.unsqueeze(0).unsqueeze(0)
+                m_dyn_frame = m_dyn.unsqueeze(0).unsqueeze(0)
+                f_flicker = flicker.unsqueeze(0).unsqueeze(0)
+                r_warp_feat_frame = r_temporal.unsqueeze(0).unsqueeze(0)
+                r_warp_raw_frame = r_temporal_max.unsqueeze(0).unsqueeze(0)
+                pose_rel_frame = pose_prev_out.pose_rel.unsqueeze(1)
+                w_pose_frame = w_pose_map.unsqueeze(0).unsqueeze(0)
+                rgb = curr.rgb_float.unsqueeze(0).unsqueeze(0)
+
+                rho_refined, state = _infer_ssm(
+                    ssm_model,
+                    rho_pro=rho_pro,
+                    conf_depth=conf_depth,
+                    conf_covis_sharp=conf_covis_sharp,
+                    b_covis=b_covis_frame,
+                    err_u=err_u,
+                    z_u_risk=z_u_risk_frame,
+                    support=support_frame,
+                    r_temporal=r_temporal_frame,
+                    r_temporal_max=r_temporal_max_frame,
+                    valid_prev=valid_prev_frame,
+                    valid_next=valid_next_frame,
+                    m_dyn=m_dyn_frame,
+                    f_flicker=f_flicker,
+                    r_warp_feat=r_warp_feat_frame,
+                    r_warp_raw=r_warp_raw_frame,
+                    pose_rel=pose_rel_frame,
+                    w_pose=w_pose_frame,
+                    rgb=rgb,
+                    state=state,
+                    u_scale=u_scale,
+                )
 
             rho_frame = rho_refined[:, 0]
             depth = torch.zeros_like(rho_frame)
@@ -874,8 +1057,6 @@ def main() -> None:
                 if packet:
                     outfile.write(packet)
 
-            prev_rho = rho
-            prev_covis_sharp = c_covis_sharp[:, 0]
             processed += 1
             if state_reset_interval > 0 and processed % state_reset_interval == 0:
                 state = ssm_model.init_ssm_state(
@@ -884,8 +1065,6 @@ def main() -> None:
                     device=device,
                     dtype=rho.dtype,
                 )
-                prev_rho = None
-                prev_covis_sharp = None
             elif state_decay_interval > 0 and processed % state_decay_interval == 0:
                 _apply_state_decay(state, 1.0 - args.state_decay)
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import math
+from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
@@ -11,12 +12,16 @@ from typing import Optional
 import numpy as np
 import torch
 from pose_ssm.checkpoint_io import load_pose_checkpoint, resolve_pose_model_config
-from pose_ssm.geometry import matrix_to_pose_vec_np, pose_vec_to_matrix_np
+from pose_ssm.geometry import (
+    backward_warp_invdepth_with_transform,
+    compute_bidirectional_temporal_disagreement,
+    matrix_to_pose_vec_np,
+    pose_vec_to_matrix_np,
+)
 from pose_ssm.model import MambaRGBDPose, PoseSSMOutput, pose_weight_from_output
 from refiner_ssm.pose_scale_alignment import (
     PoseScaleAlignmentConfig,
     align_pose_translation_scale_np,
-    forward_warp_rho_np,
 )
 from tqdm import tqdm
 
@@ -103,13 +108,39 @@ def _load_pose_model(ckpt_path: Path, device: torch.device) -> MambaRGBDPose:
     return model
 
 
-def _predict_pair(model: MambaRGBDPose, src: FrameData, tgt: FrameData) -> PoseSSMOutput:
-    return model(
-        src.rgb.unsqueeze(0),
-        src.invdepth_t.unsqueeze(0).unsqueeze(0),
-        tgt.rgb.unsqueeze(0),
-        tgt.invdepth_t.unsqueeze(0).unsqueeze(0),
+def _resolve_amp_dtype(precision: str, *, device: torch.device) -> Optional[torch.dtype]:
+    if precision == "fp32":
+        return None
+    if precision == "bf16":
+        return torch.bfloat16
+    if precision == "fp16":
+        return torch.float16
+    if precision != "auto":
+        raise ValueError(f"Unsupported precision: {precision}")
+    if device.type != "cuda":
+        return None
+    return torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
+
+
+def _predict_pair(
+    model: MambaRGBDPose,
+    src: FrameData,
+    tgt: FrameData,
+    *,
+    amp_dtype: Optional[torch.dtype],
+) -> PoseSSMOutput:
+    autocast_ctx = (
+        torch.autocast(device_type="cuda", dtype=amp_dtype)
+        if amp_dtype is not None
+        else nullcontext()
     )
+    with autocast_ctx:
+        return model(
+            src.rgb.unsqueeze(0),
+            src.invdepth_t.unsqueeze(0).unsqueeze(0),
+            tgt.rgb.unsqueeze(0),
+            tgt.invdepth_t.unsqueeze(0).unsqueeze(0),
+        )
 
 
 def _pose_scale_cfg(args: argparse.Namespace) -> PoseScaleAlignmentConfig:
@@ -157,26 +188,30 @@ def _align_transform(
 
 def _warp_residual_and_valid(
     *,
-    rho_src: np.ndarray,
-    rho_tgt: np.ndarray,
+    rho_src_t: torch.Tensor,
+    rho_tgt_t: torch.Tensor,
     T_src_to_tgt: np.ndarray,
-    K: np.ndarray,
+    K_t: torch.Tensor,
     args: argparse.Namespace,
 ) -> tuple[np.ndarray, np.ndarray]:
-    depth_src = np.where(rho_src > 0.0, 1.0 / np.clip(rho_src, 1e-8, None), 0.0).astype(np.float32)
-    rho_warp, valid_u8, _ = forward_warp_rho_np(
-        rho_src,
-        depth_src,
-        T_src_to_tgt,
-        K,
+    device = rho_src_t.device
+    rho_src = rho_src_t.unsqueeze(0).unsqueeze(0)
+    rho_tgt = rho_tgt_t.unsqueeze(0).unsqueeze(0)
+    T_t = torch.from_numpy(T_src_to_tgt).to(device=device, dtype=torch.float32).unsqueeze(0)
+    rho_warp, valid = backward_warp_invdepth_with_transform(
+        rho_src=rho_src,
+        rho_tgt=rho_tgt,
+        T_src_to_tgt=T_t,
+        K=K_t,
         occlusion_tol=float(args.occlusion_tol),
         min_depth=float(args.min_depth),
-        return_flow=False,
     )
-    valid = valid_u8.astype(np.float32)
-    residual = np.abs(rho_tgt - rho_warp).astype(np.float32)
-    residual = np.where(valid > 0.5, residual, 0.0).astype(np.float32)
-    return residual, valid
+    residual = (rho_tgt - rho_warp).abs()
+    residual = torch.where(valid > 0, residual, torch.zeros_like(residual))
+    return (
+        residual[0, 0].detach().float().cpu().numpy().astype(np.float32),
+        valid[0, 0].detach().float().cpu().numpy().astype(np.float32),
+    )
 
 
 def _combine_temporal(
@@ -187,24 +222,22 @@ def _combine_temporal(
     *,
     r_max: float,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    r_prev_clip = np.clip(r_prev, 0.0, float(r_max)).astype(np.float32, copy=False)
-    r_next_clip = np.clip(r_next, 0.0, float(r_max)).astype(np.float32, copy=False)
-    valid_prev_b = valid_prev > 0.5
-    valid_next_b = valid_next > 0.5
-    valid_temporal = np.logical_or(valid_prev_b, valid_next_b).astype(np.float32)
-    both = np.logical_and(valid_prev_b, valid_next_b)
-    only_prev = np.logical_and(valid_prev_b, ~valid_next_b)
-    only_next = np.logical_and(valid_next_b, ~valid_prev_b)
-
-    r_min = np.zeros_like(r_prev_clip, dtype=np.float32)
-    r_max_out = np.zeros_like(r_prev_clip, dtype=np.float32)
-    r_min = np.where(both, np.minimum(r_prev_clip, r_next_clip), r_min)
-    r_max_out = np.where(both, np.maximum(r_prev_clip, r_next_clip), r_max_out)
-    r_min = np.where(only_prev, r_prev_clip, r_min)
-    r_max_out = np.where(only_prev, r_prev_clip, r_max_out)
-    r_min = np.where(only_next, r_next_clip, r_min)
-    r_max_out = np.where(only_next, r_next_clip, r_max_out)
-    return r_min, r_max_out, valid_temporal
+    r_prev_t = torch.from_numpy(r_prev)
+    r_next_t = torch.from_numpy(r_next)
+    valid_prev_t = torch.from_numpy(valid_prev)
+    valid_next_t = torch.from_numpy(valid_next)
+    r_min_t, r_max_t, valid_temporal_t = compute_bidirectional_temporal_disagreement(
+        r_prev=r_prev_t,
+        r_next=r_next_t,
+        valid_prev=valid_prev_t,
+        valid_next=valid_next_t,
+        r_max=float(r_max),
+    )
+    return (
+        r_min_t.detach().cpu().numpy().astype(np.float32),
+        r_max_t.detach().cpu().numpy().astype(np.float32),
+        valid_temporal_t.detach().cpu().numpy().astype(np.float32),
+    )
 
 
 def _save_artifacts(
@@ -261,6 +294,7 @@ def _process_sequence(
     model: MambaRGBDPose,
     seq,
     device: torch.device,
+    amp_dtype: Optional[torch.dtype],
     max_frames: int,
     out_subdir: str,
     args: argparse.Namespace,
@@ -277,6 +311,7 @@ def _process_sequence(
         return
 
     K = seq.intrinsics.astype(np.float32, copy=True)
+    K_t = torch.from_numpy(K).to(device=device, dtype=torch.float32).unsqueeze(0)
     scale_cfg = _pose_scale_cfg(args)
     out_dir = (seq.confidence_dir or (seq.rgb_dir.parent / "confidence")) / out_subdir
 
@@ -286,7 +321,9 @@ def _process_sequence(
 
     pair_prev: Optional[PoseSSMOutput] = None
     pair_next: Optional[PoseSSMOutput] = (
-        _predict_pair(model, curr_frame, next_frame) if next_frame is not None else None
+        _predict_pair(model, curr_frame, next_frame, amp_dtype=amp_dtype)
+        if next_frame is not None
+        else None
     )
 
     for idx in tqdm(range(n_frames), desc=f"Pose precompute {seq.name}", leave=False):
@@ -313,10 +350,10 @@ def _process_sequence(
             )
             pose_rel = matrix_to_pose_vec_np(T_prev)
             r_prev, valid_prev = _warp_residual_and_valid(
-                rho_src=prev_frame.invdepth_np,
-                rho_tgt=curr_frame.invdepth_np,
+                rho_src_t=prev_frame.invdepth_t,
+                rho_tgt_t=curr_frame.invdepth_t,
                 T_src_to_tgt=T_prev,
-                K=K,
+                K_t=K_t,
                 args=args,
             )
             pose_mu = np.array(
@@ -347,10 +384,10 @@ def _process_sequence(
                 scale_cfg=scale_cfg,
             )
             r_next, valid_next = _warp_residual_and_valid(
-                rho_src=next_frame.invdepth_np,
-                rho_tgt=curr_frame.invdepth_np,
+                rho_src_t=next_frame.invdepth_t,
+                rho_tgt_t=curr_frame.invdepth_t,
                 T_src_to_tgt=T_next_to_curr,
-                K=K,
+                K_t=K_t,
                 args=args,
             )
 
@@ -385,14 +422,16 @@ def _process_sequence(
         next_frame = _load_frame(seq, rgb_paths, idx + 2, device) if (idx + 2) < n_frames else None
         pair_prev = pair_next
         pair_next = (
-            _predict_pair(model, curr_frame, next_frame) if next_frame is not None else None
+            _predict_pair(model, curr_frame, next_frame, amp_dtype=amp_dtype)
+            if next_frame is not None
+            else None
         )
 
 
 def main() -> None:
     args = parse_args()
     device = _resolve_cuda_device(args.device)
-    _ = args.precision
+    amp_dtype = _resolve_amp_dtype(str(args.precision), device=device)
 
     sequences = load_pose_manifest(args.manifest)
     if not sequences:
@@ -404,6 +443,7 @@ def main() -> None:
             model=model,
             seq=seq,
             device=device,
+            amp_dtype=amp_dtype,
             max_frames=int(args.max_frames),
             out_subdir=str(args.out_subdir),
             args=args,

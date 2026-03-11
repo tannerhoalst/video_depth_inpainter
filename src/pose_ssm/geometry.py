@@ -6,7 +6,6 @@ from typing import Tuple
 import numpy as np
 import torch
 from confidence.utils.runtime_gating import compute_temporal_disagreement
-from refiner_ssm.geometry import compute_r_warp, forward_warp
 from torch import Tensor
 
 
@@ -113,6 +112,135 @@ def pose_vec_to_matrix_torch(pose_vec: Tensor) -> Tensor:
     return T
 
 
+def _ensure_4d(x: Tensor, *, name: str) -> Tensor:
+    if x.dim() == 4:
+        return x
+    if x.dim() == 3:
+        return x.unsqueeze(1)
+    raise ValueError(f"{name} must be shaped (B,1,H,W) or (B,H,W); got {tuple(x.shape)}.")
+
+
+def backward_warp_invdepth_with_transform(
+    *,
+    rho_src: Tensor,
+    rho_tgt: Tensor,
+    T_src_to_tgt: Tensor,
+    K: Tensor,
+    min_depth: float = 1e-4,
+    occlusion_tol: float = 0.01,
+    detach_target_depth: bool = True,
+) -> Tuple[Tensor, Tensor]:
+    rho_src = _ensure_4d(rho_src, name="rho_src")
+    rho_tgt = _ensure_4d(rho_tgt, name="rho_tgt")
+    if rho_src.shape != rho_tgt.shape:
+        raise ValueError(
+            f"rho_src/rho_tgt shape mismatch: {tuple(rho_src.shape)} vs {tuple(rho_tgt.shape)}."
+        )
+    if T_src_to_tgt.dim() == 2:
+        T_src_to_tgt = T_src_to_tgt.unsqueeze(0)
+    if T_src_to_tgt.dim() != 3 or T_src_to_tgt.shape[1:] != (4, 4):
+        raise ValueError(
+            f"T_src_to_tgt must be shaped (B,4,4), got {tuple(T_src_to_tgt.shape)}."
+        )
+    if K.dim() == 2:
+        K = K.unsqueeze(0)
+    if K.dim() != 3 or K.shape[1:] != (3, 3):
+        raise ValueError(f"K must be shaped (B,3,3), got {tuple(K.shape)}.")
+
+    bsz, _, height, width = rho_tgt.shape
+    if K.shape[0] == 1 and bsz > 1:
+        K = K.expand(bsz, -1, -1)
+    if T_src_to_tgt.shape[0] == 1 and bsz > 1:
+        T_src_to_tgt = T_src_to_tgt.expand(bsz, -1, -1)
+    if K.shape[0] != bsz:
+        raise ValueError(f"K batch mismatch: expected {bsz}, got {K.shape[0]}.")
+    if T_src_to_tgt.shape[0] != bsz:
+        raise ValueError(
+            "T_src_to_tgt batch mismatch: "
+            f"expected {bsz}, got {T_src_to_tgt.shape[0]}."
+        )
+
+    dtype = rho_tgt.dtype
+    device = rho_tgt.device
+    K = K.to(device=device, dtype=dtype)
+    rho_src = rho_src.to(device=device, dtype=dtype)
+    rho_tgt = rho_tgt.to(device=device, dtype=dtype)
+    T_src_to_tgt = T_src_to_tgt.to(device=device, dtype=dtype)
+
+    depth_tgt = torch.where(
+        rho_tgt > 0,
+        1.0 / torch.clamp(rho_tgt, min=1e-8),
+        torch.zeros_like(rho_tgt),
+    )
+    if detach_target_depth:
+        depth_tgt = depth_tgt.detach()
+
+    ys = torch.arange(height, device=device, dtype=dtype)
+    xs = torch.arange(width, device=device, dtype=dtype)
+    grid_y, grid_x = torch.meshgrid(ys, xs, indexing="ij")
+    pix = torch.stack([grid_x, grid_y, torch.ones_like(grid_x)], dim=0).reshape(1, 3, -1)
+    pix = pix.expand(bsz, -1, -1)
+
+    K_inv = torch.linalg.inv(K)
+    xyz_tgt = (K_inv @ pix) * depth_tgt.reshape(bsz, 1, -1)
+
+    T_tgt_to_src = torch.linalg.inv(T_src_to_tgt)
+    R = T_tgt_to_src[:, :3, :3]
+    t = T_tgt_to_src[:, :3, 3:4]
+    xyz_src = R @ xyz_tgt + t
+
+    z_src = xyz_src[:, 2:3]
+    z_safe = torch.clamp(z_src, min=1e-8)
+    x_src = xyz_src[:, 0:1] / z_safe
+    y_src = xyz_src[:, 1:2] / z_safe
+
+    fx = K[:, 0:1, 0:1]
+    fy = K[:, 1:2, 1:2]
+    cx = K[:, 0:1, 2:3]
+    cy = K[:, 1:2, 2:3]
+    u_src = fx * x_src + cx
+    v_src = fy * y_src + cy
+
+    denom_x = max(width - 1, 1)
+    denom_y = max(height - 1, 1)
+    grid = torch.stack(
+        [
+            (2.0 * u_src / float(denom_x) - 1.0).reshape(bsz, height, width),
+            (2.0 * v_src / float(denom_y) - 1.0).reshape(bsz, height, width),
+        ],
+        dim=-1,
+    )
+
+    rho_src_warp = torch.nn.functional.grid_sample(
+        rho_src,
+        grid,
+        mode="bilinear",
+        padding_mode="zeros",
+        align_corners=True,
+    )
+
+    valid = (
+        torch.isfinite(depth_tgt)
+        & (depth_tgt > float(min_depth))
+        & torch.isfinite(z_src.reshape(bsz, 1, height, width))
+        & (z_src.reshape(bsz, 1, height, width) > float(min_depth))
+        & torch.isfinite(grid[..., 0].unsqueeze(1))
+        & torch.isfinite(grid[..., 1].unsqueeze(1))
+        & (grid[..., 0].unsqueeze(1) >= -1.0)
+        & (grid[..., 0].unsqueeze(1) <= 1.0)
+        & (grid[..., 1].unsqueeze(1) >= -1.0)
+        & (grid[..., 1].unsqueeze(1) <= 1.0)
+    )
+    if occlusion_tol > 0.0:
+        rho_src_from_tgt = torch.where(
+            z_src.reshape(bsz, 1, height, width) > float(min_depth),
+            1.0 / torch.clamp(z_src.reshape(bsz, 1, height, width), min=1e-8),
+            torch.zeros_like(z_src.reshape(bsz, 1, height, width)),
+        )
+        valid = valid & (rho_src_warp - rho_src_from_tgt).abs().le(float(occlusion_tol))
+    return rho_src_warp, valid.to(dtype=rho_tgt.dtype)
+
+
 def compute_r_warp_hat(
     rho_prev: Tensor,
     rho_curr: Tensor,
@@ -123,14 +251,17 @@ def compute_r_warp_hat(
     min_depth: float = 1e-4,
 ) -> Tuple[Tensor, Tensor]:
     T_prev_to_curr = pose_vec_to_matrix_torch(pose_rel)
-    r_warp_hat = compute_r_warp(
-        rho_prev,
-        rho_curr,
-        T_prev_to_curr,
-        K,
+    rho_prev_warp, valid = backward_warp_invdepth_with_transform(
+        rho_src=rho_prev,
+        rho_tgt=rho_curr,
+        T_src_to_tgt=T_prev_to_curr,
+        K=K,
         occlusion_tol=occlusion_tol,
         min_depth=min_depth,
     )
+    rho_curr_4d = _ensure_4d(rho_curr, name="rho_curr")
+    r_warp_hat = (rho_curr_4d - rho_prev_warp).abs()
+    r_warp_hat = torch.where(valid > 0, r_warp_hat, torch.zeros_like(r_warp_hat))
     if r_warp_hat.dim() == 4 and r_warp_hat.shape[1] == 1:
         return r_warp_hat[:, 0], T_prev_to_curr
     if r_warp_hat.dim() == 3:
@@ -147,23 +278,18 @@ def compute_r_warp_hat_with_valid(
     occlusion_tol: float = 0.01,
     min_depth: float = 1e-4,
 ) -> Tuple[Tensor, Tensor, Tensor]:
-    rho_prev = rho_prev if rho_prev.dim() == 4 else rho_prev.unsqueeze(1)
-    rho_curr = rho_curr if rho_curr.dim() == 4 else rho_curr.unsqueeze(1)
+    rho_prev_4d = _ensure_4d(rho_prev, name="rho_prev")
+    rho_curr_4d = _ensure_4d(rho_curr, name="rho_curr")
     T_prev_to_curr = pose_vec_to_matrix_torch(pose_rel)
-    depth_prev = torch.where(
-        rho_prev > 0,
-        1.0 / torch.clamp(rho_prev, min=1e-8),
-        torch.zeros_like(rho_prev),
-    )
-    rho_prev_warp, valid = forward_warp(
-        rho_prev,
-        depth_prev,
-        T_prev_to_curr,
-        K,
+    rho_prev_warp, valid = backward_warp_invdepth_with_transform(
+        rho_src=rho_prev_4d,
+        rho_tgt=rho_curr_4d,
+        T_src_to_tgt=T_prev_to_curr,
+        K=K,
         occlusion_tol=occlusion_tol,
         min_depth=min_depth,
     )
-    r_warp_hat = (rho_curr - rho_prev_warp).abs()
+    r_warp_hat = (rho_curr_4d - rho_prev_warp).abs()
     r_warp_hat = torch.where(valid > 0, r_warp_hat, torch.zeros_like(r_warp_hat))
     return r_warp_hat[:, 0], valid[:, 0], T_prev_to_curr
 
@@ -193,6 +319,7 @@ __all__ = [
     "matrix_to_pose_vec_np",
     "axis_angle_to_matrix_torch",
     "pose_vec_to_matrix_torch",
+    "backward_warp_invdepth_with_transform",
     "compute_r_warp_hat",
     "compute_r_warp_hat_with_valid",
     "compute_bidirectional_temporal_disagreement",

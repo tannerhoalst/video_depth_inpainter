@@ -4,7 +4,6 @@ import numpy as np
 import pytest
 import torch
 from PIL import Image
-from torch.nn import functional as F
 
 from refiner_ssm import (
     SSMClipDataset,
@@ -83,14 +82,6 @@ def _write_canonical_sequence(root: Path, *, n_frames: int = 2, subdir: str = "l
             np.full((8, 8), 0.1, dtype=np.float32),
         )
         np.save(
-            root / "refiner_ssm" / f"mono_r_warp_raw_{idx:06d}.npy",
-            np.full((8, 8), 0.2 + 0.1 * idx, dtype=np.float32),
-        )
-        np.save(
-            root / "refiner_ssm" / f"mono_r_warp_{idx:06d}.npy",
-            np.full((8, 8), 0.15 + 0.05 * idx, dtype=np.float32),
-        )
-        np.save(
             root / "refiner_ssm" / f"mono_m_dyn_{idx:06d}.npy",
             np.full((8, 8), 0.3, dtype=np.float32),
         )
@@ -132,55 +123,30 @@ def test_missing_canonical_confidence_channel_raises(tmp_path: Path) -> None:
 
 def test_missing_required_precomputed_ssm_artifact_raises(tmp_path: Path) -> None:
     _write_canonical_sequence(tmp_path, n_frames=1)
-    (tmp_path / "refiner_ssm" / "mono_r_warp_raw_000000.npy").unlink()
+    (tmp_path / "refiner_ssm" / "mono_f_flicker_000000.npy").unlink()
     cfg = SSMClipDatasetConfig(
         clip_len=1, stride=1, random_start=False, include_depth_gt=False, include_masks=False
     )
-    with pytest.raises(FileNotFoundError, match="r_warp and r_warp_raw coverage"):
+    with pytest.raises(FileNotFoundError, match="f_flicker coverage"):
         _ = SSMClipDataset(_seq(tmp_path), cfg)[0]
 
 
-def test_r_warp_feat_low_uses_prev_covis_min_pool(tmp_path: Path) -> None:
+def test_temporal_disagreement_zeroes_out_invalid_regions(tmp_path: Path) -> None:
     _write_canonical_sequence(tmp_path, n_frames=3)
-    # Build distinct covisibility so boundary behavior is checkable.
-    covis0 = np.full((8, 8), 0.4, dtype=np.float32)
-    covis1 = np.full((8, 8), 0.6, dtype=np.float32)
-    covis2 = np.full((8, 8), 0.8, dtype=np.float32)
-    np.save(tmp_path / "confidence" / "labels" / "mono_c_covis_sharp_bi_000000.npy", covis0)
-    np.save(tmp_path / "confidence" / "labels" / "mono_c_covis_sharp_bi_000001.npy", covis1)
-    np.save(tmp_path / "confidence" / "labels" / "mono_c_covis_sharp_bi_000002.npy", covis2)
-
-    raw0 = np.full((8, 8), 0.2, dtype=np.float32)
-    raw1 = np.full((8, 8), 0.4, dtype=np.float32)
-    raw2 = np.full((8, 8), 0.6, dtype=np.float32)
-    np.save(tmp_path / "refiner_ssm" / "mono_r_warp_raw_000000.npy", raw0)
-    np.save(tmp_path / "refiner_ssm" / "mono_r_warp_raw_000001.npy", raw1)
-    np.save(tmp_path / "refiner_ssm" / "mono_r_warp_raw_000002.npy", raw2)
-
-    # Precomputed full-res feature map should match raw * previous-frame covis.
-    np.save(tmp_path / "refiner_ssm" / "mono_r_warp_000000.npy", np.zeros((8, 8), dtype=np.float32))
-    np.save(tmp_path / "refiner_ssm" / "mono_r_warp_000001.npy", raw1 * covis0)
-    np.save(tmp_path / "refiner_ssm" / "mono_r_warp_000002.npy", raw2 * covis1)
-
+    zeros = np.zeros((8, 8), dtype=np.float32)
+    np.save(tmp_path / "confidence" / "labels" / "mono_warp_valid_prev_000001.npy", zeros)
+    np.save(tmp_path / "confidence" / "labels" / "mono_warp_valid_next_000001.npy", zeros)
     cfg = SSMClipDatasetConfig(
         clip_len=3,
         stride=1,
         random_start=False,
         include_depth_gt=False,
         include_masks=False,
-        r_warp_lowres_factor=4,
     )
     sample = SSMClipDataset(_seq(tmp_path), cfg)[0]
-
-    r_warp_raw_low = sample["r_warp_raw_low"]
-    c = sample["conf_covis_sharp"]
-    c_low = -F.adaptive_max_pool2d(-c.unsqueeze(1), output_size=r_warp_raw_low.shape[-2:]).squeeze(
-        1
-    )
-    c_prev_low = torch.zeros_like(c_low)
-    c_prev_low[1:] = c_low[:-1]
-    expected_low = r_warp_raw_low * c_prev_low
-    torch.testing.assert_close(sample["r_warp_feat_low"], expected_low, rtol=0.0, atol=1e-6)
+    assert float(sample["r_temporal"][1].abs().max().item()) == 0.0
+    assert float(sample["r_temporal_max"][1].abs().max().item()) == 0.0
+    assert float(sample["support"][1].abs().max().item()) == 0.0
 
 
 def test_streaming_dataset_requires_full_canonical_artifacts(tmp_path: Path) -> None:
@@ -207,3 +173,38 @@ def test_u_scale_must_be_positive(tmp_path: Path) -> None:
     )
     with pytest.raises(ValueError, match="u_scale must be finite and > 0"):
         _ = SSMClipDataset(_seq(tmp_path), cfg)
+
+
+def test_pose_noise_perturbs_returned_pose_sequence(tmp_path: Path) -> None:
+    _write_canonical_sequence(tmp_path, n_frames=3)
+    np.save(
+        tmp_path / "K.npy",
+        np.array([[4.0, 0.0, 3.5], [0.0, 4.0, 3.5], [0.0, 0.0, 1.0]], dtype=np.float32),
+    )
+    poses = np.repeat(np.eye(4, dtype=np.float32)[None, ...], 3, axis=0)
+    np.save(tmp_path / "poses.npy", poses)
+
+    seq = SSMSequence(
+        name="seq0",
+        rgb_dir=tmp_path / "image",
+        depthpro_dir=tmp_path / "depthpro",
+        confidence_dir=tmp_path / "confidence",
+        ssm_dir=tmp_path / "refiner_ssm",
+        K_path=tmp_path / "K.npy",
+        poses_path=tmp_path / "poses.npy",
+        prefix="mono",
+    )
+    cfg = SSMClipDatasetConfig(
+        clip_len=3,
+        stride=1,
+        random_start=False,
+        include_depth_gt=False,
+        include_masks=False,
+        pose_noise_enable=True,
+        pose_noise_rot_deg=1.0,
+        pose_noise_trans=0.01,
+        pose_noise_seed=7,
+    )
+    sample = SSMClipDataset(seq, cfg)[0]
+    assert "poses" in sample
+    assert not torch.allclose(sample["poses"], torch.from_numpy(poses))

@@ -494,10 +494,8 @@ def _make_streaming_cfg(
         r_warp_downsample=args.r_warp_downsample,
         r_warp_pool_percentile=args.r_warp_percentile,
         r_warp_multiscale_pool=args.r_warp_multiscale_pool,
-        allow_r_warp_hat_fallback=False,
         use_pose_rel=bool(getattr(args, "pose_conditioning_enabled", False))
         or bool(getattr(args, "stage2b_enable", False)),
-        require_pose_rel_on_fallback=bool(getattr(args, "stage2b_enable", False)),
         pose_scale_align=bool(getattr(args, "pose_scale_align", True)),
         pose_scale_align_on_external=bool(getattr(args, "pose_scale_align_on_external", False)),
         pose_scale_conf_depth_min=float(getattr(args, "pose_scale_conf_depth_min", 0.7)),
@@ -560,7 +558,7 @@ def _probe_peak_memory(
     )
     with autocast_ctx:
         inputs = build_inputs_from_batch(batch)
-        out, _ = model.forward_streaming(inputs, None)
+        out, _ = model.forward_offline_window(inputs, None)
         rho_final = out.rho_final
         delta_rho_up = out.delta_rho_up
         losses = loss_fn(rho_final=rho_final, delta_rho_up=delta_rho_up, batch=batch)
@@ -973,7 +971,7 @@ def _evaluate_temporal_stability_mc(
                     chunk = _slice_batch_time(batch, chunk_start, chunk_end)
                     chunk_start_idx = start_idx + chunk_start
                     inputs = build_inputs_from_batch(chunk)
-                    out, state = model.forward_streaming(
+                    out, state = model.forward_offline_window(
                         inputs,
                         cast(Optional[Sequence[Any]], state),
                     )
@@ -1389,6 +1387,27 @@ def _build_transition_valid_mask(
     return mask
 
 
+def _build_center_valid_mask(
+    rho_pro: torch.Tensor,
+    *,
+    trim: int,
+) -> torch.Tensor:
+    rho_bt = _as_bt_hw(rho_pro, name="rho_pro")
+    if rho_bt is None:
+        raise ValueError("rho_pro is required for center-valid masking.")
+    bsz, time, height, width = rho_bt.shape
+    mask = torch.ones((bsz, time, height, width), dtype=rho_bt.dtype, device=rho_bt.device)
+    trim = max(0, int(trim))
+    if trim <= 0 or time <= 1:
+        return mask
+    if 2 * trim >= time:
+        trim = max(0, (time - 1) // 2)
+    if trim > 0:
+        mask[:, :trim] = 0.0
+        mask[:, time - trim :] = 0.0
+    return mask
+
+
 def _pair_from_prev_curr(prev: torch.Tensor, curr: torch.Tensor) -> torch.Tensor:
     return torch.stack([prev, curr], dim=1)
 
@@ -1498,6 +1517,19 @@ def _refresh_stage2b_temporal_features(
         )
     batch["r_warp_raw"] = r_warp_raw
     batch["r_warp_feat"] = r_warp_raw * covis_prev
+    batch["r_temporal"] = r_warp_raw
+    batch["r_temporal_max"] = r_warp_raw
+    valid_prev = torch.zeros_like(r_warp_raw)
+    valid_next = torch.zeros_like(r_warp_raw)
+    if r_warp_raw.shape[1] > 1:
+        valid_prev[:, 1:] = 1.0
+        valid_next[:, :-1] = 1.0
+    batch["valid_prev"] = valid_prev
+    batch["valid_next"] = valid_next
+    support = _as_bt_hw(batch.get("support"), name="support")
+    if support is not None:
+        valid_temporal = torch.clamp(valid_prev + valid_next, 0.0, 1.0)
+        batch["support"] = torch.clamp(support * valid_temporal, 0.0, 1.0)
     conf_depth = _as_bt_hw(batch.get("conf_depth"), name="conf_depth")
     conf_covis_sharp = resolve_conf_covis_sharp_for_gating(batch)
     if conf_depth is not None:
@@ -1679,6 +1711,7 @@ def _apply_boundary_temporal_losses(
         poses = batch.get("poses")
         K = batch.get("K")
         m_covis_prev = _as_bt_hw(batch.get("m_covis_prev"), name="m_covis_prev")
+        m_covis_next = _as_bt_hw(batch.get("m_covis_next"), name="m_covis_next")
         m_prev = batch.get("M_prev")
         m_next = batch.get("M_next")
         if depth_gt is None or poses is None or K is None:
@@ -1702,6 +1735,9 @@ def _apply_boundary_temporal_losses(
             m_covis_prev=(
                 _pair_with_dummy_prev(m_covis_prev[:, 0]) if m_covis_prev is not None else None
             ),
+            m_covis_next=(
+                _pair_with_dummy_prev(m_covis_next[:, 0]) if m_covis_next is not None else None
+            ),
             m_prev=m_prev_pair,
             m_next=m_next_pair,
             m_gt=m_gt_pair,
@@ -1714,11 +1750,15 @@ def _apply_boundary_temporal_losses(
     if loss_cfg.lambda_flicker > 0:
         m_prev = batch.get("M_prev")
         m_next = batch.get("M_next")
-        r_warp_raw_low = _as_bt_hw(batch.get("r_warp_raw_low"), name="r_warp_raw_low")
+        r_temporal = _as_bt_hw(batch.get("r_temporal"), name="r_temporal")
+        r_temporal_max = _as_bt_hw(batch.get("r_temporal_max"), name="r_temporal_max")
+        support = _as_bt_hw(batch.get("support"), name="support")
         poses = batch.get("poses")
         K = batch.get("K")
-        if m_prev is None or m_next is None or r_warp_raw_low is None:
-            raise ValueError("Boundary L_flicker_mc requires M_prev, M_next, and r_warp_raw_low.")
+        if m_prev is None or m_next is None or r_temporal is None or r_temporal_max is None:
+            raise ValueError(
+                "Boundary L_flicker_mc requires M_prev, M_next, r_temporal, and r_temporal_max."
+            )
         if m_prev.dim() != 5 or m_prev.shape[2] != 3:
             raise ValueError(f"M_prev must be shaped (B,T,3,H,W), got {tuple(m_prev.shape)}.")
         if m_next.dim() != 5 or m_next.shape[2] != 3:
@@ -1745,8 +1785,9 @@ def _apply_boundary_temporal_losses(
             poses=poses_pair,
             K=K_pair,
             f_flicker=_pair_with_dummy_prev(f_flicker[:, 0]) if f_flicker is not None else None,
-            r_warp_raw_low=_pair_with_dummy_prev(r_warp_raw_low[:, 0]),
-            c_final=None,
+            r_temporal=_pair_with_dummy_prev(r_temporal[:, 0]),
+            r_temporal_max=_pair_with_dummy_prev(r_temporal_max[:, 0]),
+            support=_pair_with_dummy_prev(support[:, 0]) if support is not None else None,
             b_covis=_pair_with_dummy_prev(b_covis[:, 0]) if b_covis is not None else None,
             err_u=_pair_with_dummy_prev(err_u[:, 0]) if err_u is not None else None,
             u_scale=batch.get("u_scale"),
@@ -1762,13 +1803,22 @@ def _apply_boundary_temporal_losses(
             raise ValueError("Boundary L_edge_static requires prior rgb context.")
         m_prev = batch.get("M_prev")
         m_next = batch.get("M_next")
-        r_warp_raw_low = _as_bt_hw(batch.get("r_warp_raw_low"), name="r_warp_raw_low")
+        r_temporal = _as_bt_hw(batch.get("r_temporal"), name="r_temporal")
+        r_temporal_max = _as_bt_hw(batch.get("r_temporal_max"), name="r_temporal_max")
+        support = _as_bt_hw(batch.get("support"), name="support")
         rgb = batch.get("rgb")
         poses = batch.get("poses")
         K = batch.get("K")
-        if m_prev is None or m_next is None or r_warp_raw_low is None or rgb is None:
+        if (
+            m_prev is None
+            or m_next is None
+            or r_temporal is None
+            or r_temporal_max is None
+            or rgb is None
+        ):
             raise ValueError(
-                "Boundary L_edge_static requires M_prev, M_next, r_warp_raw_low, and rgb."
+                "Boundary L_edge_static requires M_prev, M_next, r_temporal, "
+                "r_temporal_max, and rgb."
             )
         if m_prev.dim() != 5 or m_prev.shape[2] != 3:
             raise ValueError(f"M_prev must be shaped (B,T,3,H,W), got {tuple(m_prev.shape)}.")
@@ -1793,8 +1843,9 @@ def _apply_boundary_temporal_losses(
             poses=poses_pair,
             K=K_pair,
             b_covis=_pair_with_dummy_prev(b_covis[:, 0]) if b_covis is not None else None,
-            r_warp_raw_low=_pair_with_dummy_prev(r_warp_raw_low[:, 0]),
-            c_final=None,
+            r_temporal=_pair_with_dummy_prev(r_temporal[:, 0]),
+            r_temporal_max=_pair_with_dummy_prev(r_temporal_max[:, 0]),
+            support=_pair_with_dummy_prev(support[:, 0]) if support is not None else None,
             cfg=loss_cfg,
             m_dyn=_pair_with_dummy_prev(m_dyn[:, 0]) if m_dyn is not None else None,
         )
@@ -1844,7 +1895,7 @@ def _forward_streaming_train_chunks(
         chunk = _slice_batch_time(batch, start, end)
         with autocast_ctx:
             inputs = build_inputs_from_batch(chunk)
-            out, state = model.forward_streaming(
+            out, state = model.forward_offline_window(
                 inputs,
                 cast(Optional[Sequence[Any]], state),
             )
@@ -2047,6 +2098,7 @@ def main() -> None:
             rho_anchor_target=batch.get("rho_pro_median"),
             m_gt=batch.get("m_gt"),
             m_covis_prev=batch.get("m_covis_prev"),
+            m_covis_next=batch.get("m_covis_next"),
             m_prev=batch.get("M_prev"),
             m_next=batch.get("M_next"),
             b_covis=b_covis,
@@ -2055,7 +2107,8 @@ def main() -> None:
             err_u=batch.get("err_u"),
             u_scale=batch.get("u_scale"),
             f_flicker=batch.get("f_flicker"),
-            r_warp_raw_low=batch.get("r_warp_raw_low"),
+            r_temporal=batch.get("r_temporal"),
+            r_temporal_max=batch.get("r_temporal_max"),
             poses=batch.get("poses"),
             K=batch.get("K"),
             transition_valid=transition_valid,
@@ -2114,6 +2167,7 @@ def main() -> None:
             low_res_factor=model_cfg.low_res_factor,
         )
         datasets.append(SSMStreamingDataset(seq, cfg))
+    window_overlap = int(datasets[0].streaming_cfg.window_overlap)
 
     u_scales = {float(ds.u_scale) for ds in datasets}
     if len(u_scales) != 1:
@@ -2160,11 +2214,6 @@ def main() -> None:
         print(f"Found in-progress marker without a checkpoint; removing {in_progress_path}.")
         in_progress_path.unlink(missing_ok=True)
 
-    train_runtime_cfg = SSMRuntimeConfig(
-        scene_cut_rho_threshold=float(args.scene_cut_rho_threshold),
-        scene_cut_luma_threshold=float(args.scene_cut_luma_threshold),
-    )
-
     def train_window_ssm_state(
         batch: Dict[str, torch.Tensor],
         state,
@@ -2174,53 +2223,26 @@ def main() -> None:
         model.train()
         optimizer.zero_grad(set_to_none=True)
         state = _maybe_state_dropout(state, args.state_dropout_prob)
-        allow_prev_ctx_boundary = state is not None
         batch = _move_batch_to_device(batch, device)
         batch, stage2b_branch = _apply_stage2b_batch_mix(
             batch,
             args=args,
             pose_model=stage2b_pose_model,
         )
-        time = int(batch["rho_pro"].shape[1])
-        start_idx = int(batch["index_start"].view(-1)[0].item())
-        chunk_len = int(args.chunk_len) if args.chunk_len and args.chunk_len > 0 else time
-        scene_cut_boundaries = _scene_cut_boundaries_for_batch(
-            batch,
-            start_idx=start_idx,
-            rho_threshold=float(train_runtime_cfg.scene_cut_rho_threshold),
-            luma_threshold=float(train_runtime_cfg.scene_cut_luma_threshold),
-        )
-        chunk_plan = _build_streaming_chunk_plan(
-            start_idx=start_idx,
-            time=time,
-            chunk_len=chunk_len,
-            runtime_cfg=train_runtime_cfg,
-            state_decay_interval=int(args.state_decay_interval),
-            state_reset_interval=int(args.state_reset_interval),
-            scene_cut_boundaries=scene_cut_boundaries,
-        )
-        invalid_transition_indices = _invalid_transition_indices_for_plan(chunk_plan, time=time)
-        transition_valid = _build_transition_valid_mask(
-            batch["rho_pro"],
-            invalid_transition_indices=invalid_transition_indices,
-        )
-        rho_chunks, delta_chunks, state = _forward_streaming_train_chunks(
-            model=model,
-            batch=batch,
-            state=state,
-            start_idx=start_idx,
-            chunk_len=chunk_len,
-            runtime_cfg=train_runtime_cfg,
-            state_decay=float(args.state_decay),
-            state_decay_interval=int(args.state_decay_interval),
-            state_reset_interval=int(args.state_reset_interval),
-            detach_state_between_chunks=bool(args.detach_state_between_chunks),
-            autocast_ctx=autocast_ctx,
-            chunk_plan=chunk_plan,
-        )
+        center_trim = max(0, window_overlap // 2)
+        center_valid = _build_center_valid_mask(batch["rho_pro"], trim=center_trim)
+        if "m_gt" in batch and isinstance(batch["m_gt"], torch.Tensor):
+            batch["m_gt"] = batch["m_gt"] * center_valid
+        transition_valid = center_valid
 
-        rho_final = torch.cat(rho_chunks, dim=1)
-        delta_rho_up = torch.cat(delta_chunks, dim=1)
+        with autocast_ctx:
+            inputs = build_inputs_from_batch(batch)
+            out, state = model.forward_offline_window(
+                inputs,
+                cast(Optional[Sequence[Any]], state),
+            )
+            rho_final = out.rho_final
+            delta_rho_up = out.delta_rho_up
         rho_gt = _depth_to_rho(batch["depth_gt"])
         with autocast_ctx:
             losses = compute_losses_with_cfg(
@@ -2228,10 +2250,10 @@ def main() -> None:
                 delta_rho_up=delta_rho_up,
                 batch=batch,
                 loss_cfg=loss_cfg,
-                prev_ctx=prev_ctx,
+                prev_ctx=None,
                 rho_gt=rho_gt,
                 transition_valid=transition_valid,
-                allow_prev_ctx_boundary=allow_prev_ctx_boundary,
+                allow_prev_ctx_boundary=False,
             )
             total = losses["total"]
         if scaler is not None and use_amp and amp_dtype == torch.float16:
@@ -2244,15 +2266,8 @@ def main() -> None:
             scaler.update()
         else:
             optimizer.step()
-        next_ctx = _build_temporal_boundary_context(
-            rho_final=rho_final,
-            rho_gt=rho_gt,
-            batch=batch,
-        )
-        if _plan_ends_with_state_reset(chunk_plan, time=time):
-            next_ctx = None
         state = _detach_state(state)
-        return {k: v.detach() for k, v in losses.items()}, state, next_ctx, stage2b_branch
+        return {k: v.detach() for k, v in losses.items()}, state, None, stage2b_branch
 
     def train_window(
         batch: Dict[str, torch.Tensor],

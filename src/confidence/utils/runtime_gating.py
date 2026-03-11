@@ -81,11 +81,29 @@ def compute_temporal_disagreement(
     *,
     r_max: float,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    r_prev_clip = torch.clamp(r_prev_raw, min=0.0, max=float(r_max))
-    r_next_clip = torch.clamp(r_next_raw, min=0.0, max=float(r_max))
-    valid_temporal = ((valid_prev > 0.5) | (valid_next > 0.5)).to(dtype=r_prev_raw.dtype)
-    r_temporal = masked_min(r_prev_clip, r_next_clip, valid_prev, valid_next, fill=0.0)
-    r_temporal_max = masked_max(r_prev_clip, r_next_clip, valid_prev, valid_next, fill=0.0)
+    r_prev_clean = torch.nan_to_num(r_prev_raw, nan=float(r_max), posinf=float(r_max), neginf=0.0)
+    r_next_clean = torch.nan_to_num(r_next_raw, nan=float(r_max), posinf=float(r_max), neginf=0.0)
+    r_prev_clip = torch.clamp(r_prev_clean, min=0.0, max=float(r_max))
+    r_next_clip = torch.clamp(r_next_clean, min=0.0, max=float(r_max))
+    valid_prev_clean = torch.nan_to_num(valid_prev, nan=0.0, posinf=1.0, neginf=0.0)
+    valid_next_clean = torch.nan_to_num(valid_next, nan=0.0, posinf=1.0, neginf=0.0)
+    valid_temporal = ((valid_prev_clean > 0.5) | (valid_next_clean > 0.5)).to(
+        dtype=r_prev_raw.dtype
+    )
+    r_temporal = masked_min(
+        r_prev_clip,
+        r_next_clip,
+        valid_prev_clean,
+        valid_next_clean,
+        fill=0.0,
+    )
+    r_temporal_max = masked_max(
+        r_prev_clip,
+        r_next_clip,
+        valid_prev_clean,
+        valid_next_clean,
+        fill=0.0,
+    )
     return r_temporal, r_temporal_max, valid_temporal
 
 
