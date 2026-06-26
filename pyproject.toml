@@ -5,7 +5,7 @@ authors = [
 ]
 version = "0.1"
 description = "Inference/Network/Model code for Apple Depth Pro monocular video depth estimation."
-readme = "docs/pipeline_commands.md"
+readme = "docs/commands/pipeline_commands.md"
 dependencies = [
     # Core PyTorch/Vision/ML Stack
     "torch>=2.10.0.dev",
@@ -22,7 +22,7 @@ dependencies = [
     "tqdm>=4.67.3",
     "pytest>=9.0.2",
     "transformers @ git+https://github.com/huggingface/transformers",
-    "xformers @ git+https://github.com/facebookresearch/xformers.git@main",
+    "xformers",
 
     # Video/Hardware utils
     "pycuda>=2026.1",
@@ -56,18 +56,18 @@ Repository = "https://github.com/tannerhoalst/depth"
 [build-system]
 requires = [
     "scikit-build-core>=0.11.0",
-    "cmake>=4.2.1",
-    "ninja",
     "torch>=2.1.0",
     "packaging",
 ]
 build-backend = "scikit_build_core.build"
 
 [tool.scikit-build]
-cmake.minimum-version = "3.24"
-cmake.targets = ["forward_warp_cuda"]
+cmake.version = ">=3.24"
+build.targets = ["forward_warp_cuda"]
 cmake.args = [
     "-DCMAKE_BUILD_TYPE=Release",
+    "-DCMAKE_CUDA_COMPILER=/usr/local/cuda-13.3/bin/nvcc",
+    "-DCMAKE_CUDA_ARCHITECTURES=native",
 ]
 wheel.packages = [
     "src/depth_pro",
@@ -83,6 +83,8 @@ include = ["src"]
 exclude = [
     "**/node_modules",
     "**/__pycache__",
+    "**/.*",
+    ".venv",
 ]
 pythonVersion = "3.12"
 

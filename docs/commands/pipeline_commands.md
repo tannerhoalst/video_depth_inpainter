@@ -1,23 +1,3 @@
-Setup and installation:
-```shell
-# Create and activate the venv.
-python3 -m venv .venv
-source .venv/bin/activate
-
-# Install core deps (CUDA nightly).
-pip install scikit-build-core cmake ninja packaging
-pip install --pre torch torchvision --index-url https://download.pytorch.org/whl/nightly/cu130 -U
-pip install --no-build-isolation -U --pre --extra-index-url https://download.pytorch.org/whl/nightly/cu130 -e .
-
-# When reinstalling a specific package:
-pip install --force-reinstall --no-deps "video-mamba @ git+https://github.com/tannerhoalst/VideoMamba@main"
-# Example two:
-python -m pip install --no-build-isolation -e ".[dev]"
-
-# Fetch pretrained models.
-source scripts/get_pretrained_models.sh
-```
-
 ConfidenceNet pipeline commands (full dataset)
 
 Download + prepare dataset:
