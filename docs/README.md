@@ -36,7 +36,6 @@ direction, mask semantic, or unit.
 | --- | --- | --- | --- |
 | Depth Pro inference | Exists | Audit required | `src/depth_pro`, `scripts/confidence` |
 | Dataset geometry and labels | Exists | Implemented | `scripts/confidence` |
-| Legacy PoseSSM | Removed | Replaced by explicit geometry | — |
 | Temporal geometry engine | Exists | Implemented and unit-tested | `src/geometry_engine` |
 | ConfidenceNet | Exists | Directional contract implemented | `src/confidence`, `scripts/confidence` |
 | Refiner SSM | Exists | 15-channel contract implemented | `src/refiner_ssm`, `scripts/refiner_ssm` |
