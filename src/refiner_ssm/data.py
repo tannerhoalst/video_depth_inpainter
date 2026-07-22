@@ -74,7 +74,7 @@ class SSMClipDatasetConfig:
     m_dyn_k: float = 8.0
     m_dyn_quantile: float = 0.95
     use_pose_rel: bool = False
-    pose_scale_align: bool = True
+    pose_scale_align: bool = False
     pose_scale_align_on_external: bool = False
     pose_scale_conf_depth_min: float = 0.7
     pose_scale_covis_min: float = 0.7
@@ -123,7 +123,7 @@ class SSMStreamingDatasetConfig:
     m_dyn_k: float = 8.0
     m_dyn_quantile: float = 0.95
     use_pose_rel: bool = False
-    pose_scale_align: bool = True
+    pose_scale_align: bool = False
     pose_scale_align_on_external: bool = False
     pose_scale_conf_depth_min: float = 0.7
     pose_scale_covis_min: float = 0.7
@@ -276,6 +276,14 @@ class SSMClipDataset(Dataset):
         poses_override = self._resolve_poses_for_ids(ids)
 
         rho_pro = []
+        metric_risk = []
+        reprojection_risk_prev = []
+        reprojection_risk_next = []
+        support_prev = []
+        support_next = []
+        rigid_residual_prev = []
+        rigid_residual_next = []
+        flow_confidence = []
         conf_depth = []
         conf_covis_sharp = []
         b_covis = []
@@ -337,6 +345,57 @@ class SSMClipDataset(Dataset):
             pose_rel.append(pose_rel_i)
             w_pose.append(w_pose_i)
 
+            def canonical_map(name: str, fallback: torch.Tensor) -> torch.Tensor:
+                value = self._load_conf_array(name, frame_idx, required=False)
+                return _to_tensor(value).float() if value is not None else fallback.clone()
+
+            metric_risk.append(
+                e_m_risk_norm_i
+                if e_m_risk_norm_i is not None
+                else torch.clamp(1.0 - conf_depth_i, 0.0, 1.0)
+            )
+            reprojection_risk_prev.append(
+                canonical_map(
+                    "z_u_risk_prev",
+                    z_u_risk_i if z_u_risk_i is not None else err_u_i,
+                )
+            )
+            reprojection_risk_next.append(
+                canonical_map(
+                    "z_u_risk_next",
+                    z_u_risk_i if z_u_risk_i is not None else err_u_i,
+                )
+            )
+            support_fallback = (
+                support_i
+                if support_i is not None
+                else torch.maximum(valid_prev_i, valid_next_i)
+            )
+            support_prev.append(canonical_map("support_prev", support_fallback))
+            support_next.append(canonical_map("support_next", support_fallback))
+            rigid_residual_prev.append(
+                canonical_map(
+                    "rigid_residual_prev",
+                    r_temporal_i if r_temporal_i is not None else torch.zeros_like(err_u_i),
+                )
+            )
+            rigid_residual_next.append(
+                canonical_map(
+                    "rigid_residual_next",
+                    (
+                        r_temporal_max_i
+                        if r_temporal_max_i is not None
+                        else torch.zeros_like(err_u_i)
+                    ),
+                )
+            )
+            flow_confidence.append(
+                canonical_map(
+                    "flow_confidence",
+                    torch.maximum(valid_prev_i, valid_next_i),
+                )
+            )
+
             if self.cfg.include_rgb:
                 rgb.append(self._load_rgb(frame_idx))
 
@@ -355,7 +414,12 @@ class SSMClipDataset(Dataset):
                 m_prev.append(m_prev_map)
                 m_next.append(m_next_map)
 
-            m_dyn.append(self._load_ssm("m_dyn", frame_idx))
+            dynamic = self._load_conf_array("dynamic_probability", frame_idx, required=False)
+            m_dyn.append(
+                _to_tensor(dynamic).float()
+                if dynamic is not None
+                else self._load_ssm("m_dyn", frame_idx)
+            )
             f_flicker.append(self._load_ssm("f_flicker", frame_idx))
             rho_pro_median.append(self._load_ssm("rho_pro_median", frame_idx))
 
@@ -404,6 +468,17 @@ class SSMClipDataset(Dataset):
 
         sample: Dict[str, torch.Tensor] = {
             "rho_pro": rho_pro_t,
+            "metric_risk": torch.stack(metric_risk, dim=0),
+            "reprojection_risk_prev": torch.stack(reprojection_risk_prev, dim=0),
+            "reprojection_risk_next": torch.stack(reprojection_risk_next, dim=0),
+            "support_prev": torch.stack(support_prev, dim=0),
+            "support_next": torch.stack(support_next, dim=0),
+            "rigid_residual_prev": torch.stack(rigid_residual_prev, dim=0),
+            "rigid_residual_next": torch.stack(rigid_residual_next, dim=0),
+            "rigid_valid_prev": valid_prev_t,
+            "rigid_valid_next": valid_next_t,
+            "flow_confidence": torch.stack(flow_confidence, dim=0),
+            "dynamic_probability": m_dyn_t,
             "conf_depth": conf_depth_t,
             "conf_covis_sharp": conf_covis_sharp_t,
             "b_covis": b_covis_t,
@@ -618,7 +693,9 @@ class SSMClipDataset(Dataset):
         Optional[torch.Tensor],
     ]:
         if self._is_pred_conf_subdir:
-            c_depth = self._load_conf_array("p_safe", idx, required=True)
+            c_depth = self._load_conf_array_candidates(
+                idx, ("p_metric_safe", "p_safe"), required=True
+            )
             c_covis_prev = None
             c_covis_next = None
             c_covis_bi = self._load_conf_array("c_covis_sharp_bi", idx, required=True)
@@ -628,11 +705,19 @@ class SSMClipDataset(Dataset):
             b_covis = self._load_conf_array("b_covis", idx, required=True)
             e_u = self._load_quantile_conf_array("e_u_risk", idx)
             if e_u is None:
-                pattern = self.conf_dir / f"{self.cfg.confidence_prefix}_e_u_risk_q*_{idx:06d}.npy"
-                raise FileNotFoundError(
-                    "Missing confidence map required by strict pred schema: "
-                    f"{pattern}"
-                )
+                e_u_prev = self._load_conf_array("e_u_med_prev", idx, required=False)
+                e_u_next = self._load_conf_array("e_u_med_next", idx, required=False)
+                if e_u_prev is not None and e_u_next is not None:
+                    e_u = np.maximum(e_u_prev, e_u_next).astype(np.float32, copy=False)
+                else:
+                    pattern = (
+                        self.conf_dir
+                        / f"{self.cfg.confidence_prefix}_e_u_risk*_q*_{idx:06d}.npy"
+                    )
+                    raise FileNotFoundError(
+                        "Missing directional confidence risk maps required by pred schema: "
+                        f"{pattern}"
+                    )
         else:
             c_depth = self._load_conf_array_candidates(idx, ("c_depth", "p_safe"), required=True)
             c_covis_prev = self._load_conf_array_candidates(
@@ -671,12 +756,43 @@ class SSMClipDataset(Dataset):
                 )
         e_m_risk_norm = self._load_conf_array("e_m_risk_norm", idx, required=False)
         p_metric_safe = self._load_conf_array("p_metric_safe", idx, required=False)
-        z_u_risk = self._load_conf_array("z_u_risk", idx, required=True)
-        support = self._load_conf_array("support", idx, required=True)
-        r_temporal = self._load_conf_array("r_temporal", idx, required=True)
-        r_temporal_max = self._load_conf_array("r_temporal_max", idx, required=True)
-        valid_prev = self._load_conf_array("warp_valid_prev", idx, required=True)
-        valid_next = self._load_conf_array("warp_valid_next", idx, required=True)
+        z_u_risk = self._load_conf_array(
+            "z_u_risk", idx, required=not self._is_pred_conf_subdir
+        )
+        z_u_prev = self._load_conf_array("z_u_risk_prev", idx, required=False)
+        z_u_next = self._load_conf_array("z_u_risk_next", idx, required=False)
+        if z_u_risk is None and z_u_prev is not None and z_u_next is not None:
+            z_u_risk = np.maximum(z_u_prev, z_u_next).astype(np.float32, copy=False)
+        support = self._load_conf_array(
+            "support", idx, required=not self._is_pred_conf_subdir
+        )
+        support_prev = self._load_conf_array("support_prev", idx, required=False)
+        support_next = self._load_conf_array("support_next", idx, required=False)
+        if support is None and support_prev is not None and support_next is not None:
+            support = np.maximum(support_prev, support_next).astype(np.float32, copy=False)
+        residual_prev = self._load_conf_array("rigid_residual_prev", idx, required=False)
+        residual_next = self._load_conf_array("rigid_residual_next", idx, required=False)
+        r_temporal = self._load_conf_array(
+            "r_temporal", idx, required=not self._is_pred_conf_subdir
+        )
+        r_temporal_max = self._load_conf_array(
+            "r_temporal_max", idx, required=not self._is_pred_conf_subdir
+        )
+        if residual_prev is not None and residual_next is not None:
+            if r_temporal is None:
+                r_temporal = np.minimum(residual_prev, residual_next).astype(
+                    np.float32, copy=False
+                )
+            if r_temporal_max is None:
+                r_temporal_max = np.maximum(residual_prev, residual_next).astype(
+                    np.float32, copy=False
+                )
+        valid_prev = self._load_conf_array_candidates(
+            idx, ("rigid_valid_prev", "warp_valid_prev"), required=True
+        )
+        valid_next = self._load_conf_array_candidates(
+            idx, ("rigid_valid_next", "warp_valid_next"), required=True
+        )
         r_warp_hat = None
         if not self._is_pred_conf_subdir:
             r_warp_hat = self._load_conf_array("r_warp_hat", idx, required=False)

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import math
 from pathlib import Path
 from typing import List
@@ -10,7 +11,6 @@ from typing import List
 import numpy as np
 import torch
 from refiner_ssm.geometry import forward_warp
-from refiner_ssm.pose_scale_alignment import pose_vec_to_matrix_np
 from tqdm import tqdm
 
 
@@ -37,22 +37,18 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--min-depth", type=float, default=1e-4)
     p.add_argument(
         "--pose-source",
-        choices=["gt", "gt_perturbed", "mambapose", "mixed"],
-        default="gt",
+        choices=["geometry", "gt", "gt_perturbed", "mixed"],
+        default="geometry",
         help=(
             "Pose source for MC residual generation. "
-            "'mixed' samples from gt, gt_perturbed, and mambapose using --pose-mix-probs."
+            "'mixed' samples from explicit geometry, GT, and perturbed GT using "
+            "--pose-mix-probs."
         ),
-    )
-    p.add_argument(
-        "--pose-rel-subdir",
-        default="confidence/pred",
-        help="Relative path under each sequence root that stores <prefix>_pose_rel_*.npy.",
     )
     p.add_argument(
         "--pose-mix-probs",
         default="0.4,0.3,0.3",
-        help="Comma-separated probabilities for mixed mode: gt,gt_perturbed,mambapose.",
+        help="Comma-separated probabilities for mixed mode: geometry,gt,gt_perturbed.",
     )
     p.add_argument(
         "--pose-noise-rot-deg",
@@ -67,6 +63,7 @@ def parse_args() -> argparse.Namespace:
         help="Stddev (meters) for random translation in gt_perturbed mode.",
     )
     p.add_argument("--pose-seed", type=int, default=0, help="RNG seed for pose source sampling.")
+    p.add_argument("--geometry-artifact-id", default="geometry-v2")
     p.add_argument(
         "--precision",
         choices=["float32", "bfloat16", "float16"],
@@ -145,7 +142,7 @@ def _parse_pose_mix_probs(raw: str) -> tuple[float, float, float]:
     if len(parts) != 3:
         raise ValueError(
             "pose-mix-probs must contain exactly 3 comma-separated values: "
-            "gt,gt_perturbed,mambapose."
+            "geometry,gt,gt_perturbed."
         )
     vals = np.asarray([float(p) for p in parts], dtype=np.float64)
     if not np.isfinite(vals).all() or np.any(vals < 0.0):
@@ -193,14 +190,30 @@ def _perturb_transform(
     return (noise @ T_gt).astype(np.float32)
 
 
-def _load_pose_rel_matrix(pose_rel_dir: Path, prefix: str, idx: int) -> np.ndarray:
-    path = pose_rel_dir / f"{prefix}_pose_rel_{idx:06d}.npy"
+def _load_geometry_transform(
+    seq_dir: Path,
+    src_idx: int,
+    dst_idx: int,
+    artifact_id: str,
+) -> np.ndarray | None:
+    low, high = sorted((src_idx, dst_idx))
+    path = (
+        seq_dir
+        / "geometry"
+        / "pairs"
+        / f"{low:06d}_{high:06d}_{artifact_id}.npz"
+    )
     if not path.exists():
-        raise FileNotFoundError(f"Missing pose_rel artifact: {path}")
-    vec = np.load(path).astype(np.float32).reshape(-1)
-    if vec.shape[0] != 6:
-        raise ValueError(f"pose_rel must contain 6 values at {path}, got shape {vec.shape}.")
-    return pose_vec_to_matrix_np(vec).astype(np.float32)
+        raise FileNotFoundError(
+            f"Missing immutable geometry pair {path}."
+        )
+    metadata_path = path.with_suffix(".json")
+    metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+    if not bool(metadata.get("transform_valid", False)):
+        return None
+    with np.load(path, allow_pickle=False) as archive:
+        transform = archive["transform_target_from_source"].astype(np.float32)
+    return transform if src_idx == low else np.linalg.inv(transform).astype(np.float32)
 
 
 def _compute_directional_residual(
@@ -226,6 +239,7 @@ def _compute_directional_residual(
         K,
         occlusion_tol=float(occlusion_tol),
         min_depth=float(min_depth),
+        transform_inverse_depth=True,
     )
     valid_b = (valid[:, 0] > 0.5) & torch.isfinite(rho_t[:, 0])
     resid = torch.full_like(rho_t[:, 0], float(invalid_fill))
@@ -246,12 +260,12 @@ def precompute_mc_features_for_sequence(
     dtype: torch.dtype,
     occlusion_tol: float,
     min_depth: float,
-    pose_source: str = "gt",
-    pose_rel_subdir: str = "confidence/pred",
+    pose_source: str = "geometry",
     pose_mix_probs: tuple[float, float, float] = (0.4, 0.3, 0.3),
     pose_noise_rot_deg: float = 0.5,
     pose_noise_trans: float = 0.01,
     pose_seed: int = 0,
+    geometry_artifact_id: str = "geometry-v2",
 ) -> None:
     rgb_paths = list_rgb(seq_dir / "image")
     depthpro_dir = seq_dir / "depthpro"
@@ -259,20 +273,17 @@ def precompute_mc_features_for_sequence(
     mc_dir.mkdir(parents=True, exist_ok=True)
 
     K_np = _load_intrinsics(seq_dir / "K.npy")
-    poses_np = _load_poses(seq_dir / "poses.npy")
-    if poses_np.shape[0] < len(rgb_paths):
-        raise ValueError(f"Poses count {poses_np.shape[0]} < frame count {len(rgb_paths)}.")
     pose_source_mode = str(pose_source).lower()
-    if pose_source_mode not in {"gt", "gt_perturbed", "mambapose", "mixed"}:
+    if pose_source_mode not in {"geometry", "gt", "gt_perturbed", "mixed"}:
         raise ValueError(f"Unsupported pose_source={pose_source!r}.")
-    pose_rel_dir = seq_dir / str(pose_rel_subdir)
-    if pose_source_mode in {"mambapose", "mixed"} and not pose_rel_dir.exists():
-        raise FileNotFoundError(
-            f"pose_source={pose_source_mode} requires pose_rel artifacts in {pose_rel_dir}."
-        )
-    probs_gt, probs_pert, probs_pose = pose_mix_probs
-    source_names = np.array(["gt", "gt_perturbed", "mambapose"], dtype=object)
-    probs = np.asarray([probs_gt, probs_pert, probs_pose], dtype=np.float64)
+    poses_np = None
+    if pose_source_mode != "geometry":
+        poses_np = _load_poses(seq_dir / "poses.npy")
+        if poses_np.shape[0] < len(rgb_paths):
+            raise ValueError(f"Poses count {poses_np.shape[0]} < frame count {len(rgb_paths)}.")
+    probs_geometry, probs_gt, probs_pert = pose_mix_probs
+    source_names = np.array(["geometry", "gt", "gt_perturbed"], dtype=object)
+    probs = np.asarray([probs_geometry, probs_gt, probs_pert], dtype=np.float64)
     seq_seed = (int(pose_seed) + sum(seq_dir.as_posix().encode("utf-8"))) % (2**32)
     rng = np.random.default_rng(seq_seed)
 
@@ -282,8 +293,14 @@ def precompute_mc_features_for_sequence(
         choice = rng.choice(source_names, p=probs)
         return str(choice)
 
-    def _direction_transform(src_idx: int, dst_idx: int) -> np.ndarray:
+    def _direction_transform(src_idx: int, dst_idx: int) -> np.ndarray | None:
         src = _sample_source()
+        if src == "geometry":
+            return _load_geometry_transform(
+                seq_dir, src_idx, dst_idx, geometry_artifact_id
+            )
+        if poses_np is None:
+            raise RuntimeError("GT pose source selected without poses.")
         T_gt = _compute_rel(poses_np[src_idx], poses_np[dst_idx])
         if src == "gt":
             return T_gt
@@ -294,20 +311,7 @@ def precompute_mc_features_for_sequence(
                 rot_deg_std=float(pose_noise_rot_deg),
                 trans_std=float(pose_noise_trans),
             )
-        if src != "mambapose":
-            raise RuntimeError(f"Unexpected pose source {src!r}.")
-        if src_idx + 1 == dst_idx:
-            # pose_rel at dst_idx is expected to encode (dst_idx-1) -> dst_idx.
-            return _load_pose_rel_matrix(pose_rel_dir, prefix, dst_idx)
-        if dst_idx + 1 == src_idx:
-            # pose_rel at src_idx encodes dst_idx -> src_idx, invert for src_idx -> dst_idx.
-            return np.linalg.inv(_load_pose_rel_matrix(pose_rel_dir, prefix, src_idx)).astype(
-                np.float32
-            )
-        raise ValueError(
-            "mambapose source only supports adjacent frame pairs, got "
-            f"src={src_idx}, dst={dst_idx}."
-        )
+        raise RuntimeError(f"Unexpected pose source {src!r}.")
 
     K = torch.from_numpy(K_np).to(device=device, dtype=dtype).unsqueeze(0)
     frame_iter = tqdm(
@@ -330,37 +334,41 @@ def precompute_mc_features_for_sequence(
             rho_prev_np = _load_invdepth(depthpro_dir, prefix, idx - 1)
             rho_prev = torch.from_numpy(rho_prev_np).to(device=device, dtype=dtype)
             rho_prev = rho_prev.unsqueeze(0).unsqueeze(0)
-            T_prev_to_t = torch.from_numpy(_direction_transform(idx - 1, idx)).to(
-                device=device,
-                dtype=dtype,
-            ).unsqueeze(0)
-            rho_resid_prev, mc_valid_prev = _compute_directional_residual(
-                rho_prev,
-                rho_t,
-                T_prev_to_t,
-                K,
-                invalid_fill=float(invalid_fill),
-                occlusion_tol=float(occlusion_tol),
-                min_depth=float(min_depth),
-            )
+            transform_prev = _direction_transform(idx - 1, idx)
+            if transform_prev is not None:
+                T_prev_to_t = torch.from_numpy(transform_prev).to(
+                    device=device,
+                    dtype=dtype,
+                ).unsqueeze(0)
+                rho_resid_prev, mc_valid_prev = _compute_directional_residual(
+                    rho_prev,
+                    rho_t,
+                    T_prev_to_t,
+                    K,
+                    invalid_fill=float(invalid_fill),
+                    occlusion_tol=float(occlusion_tol),
+                    min_depth=float(min_depth),
+                )
 
         if idx + 1 < len(rgb_paths):
             rho_next_np = _load_invdepth(depthpro_dir, prefix, idx + 1)
             rho_next = torch.from_numpy(rho_next_np).to(device=device, dtype=dtype)
             rho_next = rho_next.unsqueeze(0).unsqueeze(0)
-            T_next_to_t = torch.from_numpy(_direction_transform(idx + 1, idx)).to(
-                device=device,
-                dtype=dtype,
-            ).unsqueeze(0)
-            rho_resid_next, mc_valid_next = _compute_directional_residual(
-                rho_next,
-                rho_t,
-                T_next_to_t,
-                K,
-                invalid_fill=float(invalid_fill),
-                occlusion_tol=float(occlusion_tol),
-                min_depth=float(min_depth),
-            )
+            transform_next = _direction_transform(idx + 1, idx)
+            if transform_next is not None:
+                T_next_to_t = torch.from_numpy(transform_next).to(
+                    device=device,
+                    dtype=dtype,
+                ).unsqueeze(0)
+                rho_resid_next, mc_valid_next = _compute_directional_residual(
+                    rho_next,
+                    rho_t,
+                    T_next_to_t,
+                    K,
+                    invalid_fill=float(invalid_fill),
+                    occlusion_tol=float(occlusion_tol),
+                    min_depth=float(min_depth),
+                )
 
         np.save(mc_dir / f"{prefix}_rho_resid_prev_filled_{idx:06d}.npy", rho_resid_prev)
         np.save(mc_dir / f"{prefix}_rho_resid_next_filled_{idx:06d}.npy", rho_resid_next)
@@ -404,8 +412,9 @@ def main() -> None:
                     seq_dir / "image",
                     seq_dir / "depthpro" / "invdepth",
                     seq_dir / "K.npy",
-                    seq_dir / "poses.npy",
                 ]
+                if str(args.pose_source) != "geometry":
+                    required.append(seq_dir / "poses.npy")
                 missing = [str(p) for p in required if not p.exists()]
                 if missing:
                     raise FileNotFoundError(f"Missing required artifacts: {', '.join(missing)}")
@@ -418,11 +427,11 @@ def main() -> None:
                     occlusion_tol=float(args.occlusion_tol),
                     min_depth=float(args.min_depth),
                     pose_source=str(args.pose_source),
-                    pose_rel_subdir=str(args.pose_rel_subdir),
                     pose_mix_probs=_parse_pose_mix_probs(str(args.pose_mix_probs)),
                     pose_noise_rot_deg=float(args.pose_noise_rot_deg),
                     pose_noise_trans=float(args.pose_noise_trans),
                     pose_seed=int(args.pose_seed),
+                    geometry_artifact_id=str(args.geometry_artifact_id),
                 )
                 total_sequences += 1
             except Exception as exc:  # noqa: BLE001

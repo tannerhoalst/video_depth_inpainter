@@ -9,7 +9,7 @@ import torch
 from PIL import Image
 from torch.nn import functional as F
 from torch.utils.data import Dataset
-from warping.warp import ForwardWarp
+from warping.stereo_renderer import StereoRenderer, StereoRendererConfig
 
 
 @dataclass
@@ -334,9 +334,6 @@ def build_warped_inputs(
         src_c_depth = src_c_depth.to(device)
         src_eu = src_eu.to(device)
         tgt_depth_pro = tgt_depth_pro.to(device)
-    if not src_rgb.is_cuda:
-        raise ValueError("build_warped_inputs requires CUDA tensors (forward warp is CUDA-only).")
-
     baseline = batch["baseline_m"].to(device=device or src_depth.device, dtype=src_depth.dtype)
     focal = batch["focal_length_px"].to(device=device or src_depth.device, dtype=src_depth.dtype)
     direction = batch["direction"].to(device=device or src_depth.device)
@@ -345,50 +342,61 @@ def build_warped_inputs(
         u_scale = u_scale.to(device=device or src_depth.device, dtype=src_depth.dtype)
 
     bsz, time, height, width = src_depth.shape
-    src_depth_flat = src_depth.reshape(bsz * time, height, width)
-    src_rgb_flat = src_rgb.reshape(bsz * time, 3, height, width)
-    src_c_depth_flat = src_c_depth.reshape(bsz * time, height, width)
-    src_eu_flat = src_eu.reshape(bsz * time, height, width)
-
-    flow = _compute_flow(src_depth, baseline, focal, direction)
-    flow_flat = flow.reshape(bsz * time, height, width, 2)
-
-    warp_rgb = ForwardWarp(use_confidence=True, use_depth=True)
-    warp_feat = ForwardWarp(use_confidence=False, use_depth=True)
-
-    warp_rgb_flat, occ_conf_flat = warp_rgb(
-        src_rgb_flat,
-        flow_flat,
-        confidence=None,
-        depth=src_depth_flat,
+    flat_batch = bsz * time
+    src_depth_flat = src_depth.reshape(flat_batch, height, width)
+    features = torch.cat(
+        (
+            src_rgb,
+            src_depth.unsqueeze(2),
+            src_c_depth.unsqueeze(2),
+            src_eu.unsqueeze(2),
+        ),
+        dim=2,
+    ).reshape(flat_batch, 6, height, width)
+    focal_bt = focal.reshape(bsz, -1)[:, :1].expand(-1, time).reshape(-1)
+    intrinsics = torch.zeros(
+        (flat_batch, 3, 3), device=src_depth.device, dtype=src_depth.dtype
     )
-    warp_depth_flat, _ = warp_feat(
-        src_depth_flat.unsqueeze(1),
-        flow_flat,
-        confidence=None,
-        depth=src_depth_flat,
+    intrinsics[:, 0, 0] = focal_bt
+    intrinsics[:, 1, 1] = focal_bt
+    intrinsics[:, 0, 2] = (width - 1) / 2
+    intrinsics[:, 1, 2] = (height - 1) / 2
+    intrinsics[:, 2, 2] = 1
+    transform = torch.eye(
+        4, device=src_depth.device, dtype=src_depth.dtype
+    ).unsqueeze(0).repeat(flat_batch, 1, 1)
+    baseline_bt = baseline.reshape(bsz, -1)[:, :1].expand(-1, time).reshape(-1)
+    direction_bt = direction.reshape(bsz, -1)[:, :1].expand(-1, time).reshape(-1)
+    transform[:, 0, 3] = torch.where(
+        direction_bt == 0, -baseline_bt, baseline_bt
     )
-    warp_c_depth_flat, _ = warp_feat(
-        src_c_depth_flat.unsqueeze(1),
-        flow_flat,
-        confidence=None,
-        depth=src_depth_flat,
+    renderer = StereoRenderer(
+        StereoRendererConfig(
+            min_depth_m=cfg.depth_min,
+            max_depth_m=cfg.depth_max,
+            edge_dilation_px=0,
+        )
+    ).to(src_depth.device)
+    rendered = renderer(
+        features,
+        src_depth_flat,
+        intrinsics,
+        intrinsics,
+        transform,
+        src_c_depth.reshape(flat_batch, height, width),
     )
-    warp_eu_flat, _ = warp_feat(
-        src_eu_flat.unsqueeze(1),
-        flow_flat,
-        confidence=None,
-        depth=src_depth_flat,
+    warped_features = rendered.right_warped.reshape(
+        bsz, time, 6, height, width
     )
-
-    warp_rgb = warp_rgb_flat.view(bsz, time, 3, height, width)
-    warp_depth = warp_depth_flat.view(bsz, time, height, width)
-    warp_c_depth = warp_c_depth_flat.view(bsz, time, height, width)
-    warp_eu = warp_eu_flat.view(bsz, time, height, width)
-    occ_conf = occ_conf_flat.view(bsz, time, height, width)
+    warp_rgb = warped_features[:, :, :3]
+    warp_depth = rendered.target_depth.reshape(bsz, time, height, width)
+    warp_c_depth = warped_features[:, :, 4]
+    warp_eu = warped_features[:, :, 5]
+    occ_conf = rendered.confidence.reshape(bsz, time, height, width)
 
     eu_norm = _normalize_eu(warp_eu, cfg, u_scale)
-    mask_missing = occ_conf <= cfg.missing_conf_threshold
+    mask_missing = rendered.disocclusion.reshape(bsz, time, height, width)
+    mask_missing |= occ_conf <= cfg.missing_conf_threshold
     mask_geo = (eu_norm > cfg.reproj_error_tau) | mask_missing
     mask_dilated = _dilate_mask(mask_geo, cfg.dilate_px)
     rng = rng or np.random.default_rng()

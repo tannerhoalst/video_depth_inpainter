@@ -42,7 +42,7 @@ class PrecomputeSSMInputsConfig:
     m_dyn_tau: float = 1.0
     m_dyn_k: float = 8.0
     m_dyn_quantile: float = 0.95
-    pose_scale_align: bool = True
+    pose_scale_align: bool = False
     pose_scale_align_on_external: bool = False
     pose_scale_conf_depth_min: float = 0.7
     pose_scale_covis_min: float = 0.7

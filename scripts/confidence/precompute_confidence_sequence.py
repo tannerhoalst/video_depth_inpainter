@@ -252,6 +252,7 @@ def precompute_sequence(
             dtype=torch.float32,
             occlusion_tol=cfg.occlusion_tol,
             min_depth=cfg.min_depth,
+            pose_source="gt",
         )
 
         if not mcovis_dir.exists():

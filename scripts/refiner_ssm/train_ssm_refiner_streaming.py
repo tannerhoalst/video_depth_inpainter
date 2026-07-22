@@ -13,9 +13,6 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple, cast
 
 import numpy as np
 import torch
-from pose_ssm.checkpoint_io import load_pose_checkpoint, resolve_pose_model_config
-from pose_ssm.geometry import compute_r_warp_hat
-from pose_ssm.model import MambaRGBDPose
 from refiner_ssm.checkpoint_io import safe_load_checkpoint
 from refiner_ssm.confidence_contract import validate_c_final_floor
 from refiner_ssm.config_io import load_config
@@ -87,7 +84,7 @@ _DEFAULTS = {
     "r_warp_downsample": "bilinear",
     "r_warp_percentile": 0.9,
     "r_warp_multiscale_pool": "max_pool",
-    "pose_scale_align": True,
+    "pose_scale_align": False,
     "pose_scale_align_on_external": False,
     "pose_scale_conf_depth_min": 0.7,
     "pose_scale_covis_min": 0.7,
@@ -120,7 +117,6 @@ _DEFAULTS = {
     "bidirectional_merge_residual": _MODEL_DEFAULTS.bidirectional_merge_residual,
     "stage2b_enable": False,
     "stage2b_teacher_prob": 0.5,
-    "stage2b_pose_ckpt": None,
     "seed": 0,
     "lambda_identity": _LOSS_DEFAULTS.lambda_identity,
     "lambda_gt": _LOSS_DEFAULTS.lambda_gt,
@@ -186,8 +182,6 @@ def parse_args() -> argparse.Namespace:
         cfg["save_dir"] = Path(cfg["save_dir"])
     if cfg.get("resume_checkpoint") is not None:
         cfg["resume_checkpoint"] = Path(cfg["resume_checkpoint"])
-    if cfg.get("stage2b_pose_ckpt") is not None:
-        cfg["stage2b_pose_ckpt"] = Path(cfg["stage2b_pose_ckpt"])
     return argparse.Namespace(**cfg)
 
 
@@ -398,67 +392,6 @@ def _maybe_state_dropout(state, prob: float):
     return state
 
 
-def _load_stage2b_pose_model(
-    ckpt_path: Path,
-    *,
-    device: torch.device,
-) -> MambaRGBDPose:
-    ckpt = load_pose_checkpoint(ckpt_path, require_optimizer=False)
-    pose_cfg = resolve_pose_model_config(ckpt)
-    pose_model = MambaRGBDPose(pose_cfg).to(device)
-    pose_model.load_state_dict(ckpt["model"], strict=True)
-    pose_model.eval()
-    for param in pose_model.parameters():
-        param.requires_grad_(False)
-    return pose_model
-
-
-def _infer_stage2b_pose_branch(
-    *,
-    pose_model: MambaRGBDPose,
-    batch: Dict[str, torch.Tensor],
-) -> tuple[torch.Tensor, torch.Tensor]:
-    rgb = batch.get("rgb")
-    rho_pro = batch.get("rho_pro")
-    K = batch.get("K")
-    if rgb is None or rho_pro is None or K is None:
-        raise ValueError("Stage2b online pose branch requires rgb, rho_pro, and K in each batch.")
-    if rgb.dim() != 5 or rgb.shape[2] != 3:
-        raise ValueError(f"rgb must be shaped (B,T,3,H,W), got {tuple(rgb.shape)}.")
-    if rho_pro.dim() == 5 and rho_pro.shape[2] == 1:
-        rho_pro = rho_pro[:, :, 0]
-    if rho_pro.dim() != 4:
-        raise ValueError(f"rho_pro must be shaped (B,T,H,W), got {tuple(rho_pro.shape)}.")
-    if K.dim() == 2:
-        K = K.unsqueeze(0).expand(rgb.shape[0], -1, -1)
-    if K.dim() != 3 or K.shape[1:] != (3, 3):
-        raise ValueError(f"K must be shaped (B,3,3), got {tuple(K.shape)}.")
-
-    bsz, time = rgb.shape[:2]
-    pose_rel = rho_pro.new_zeros((bsz, time, 6))
-    r_warp_hat = rho_pro.new_zeros((bsz, time, rho_pro.shape[-2], rho_pro.shape[-1]))
-    if time <= 1:
-        return pose_rel, r_warp_hat
-    with torch.inference_mode():
-        for t in range(1, time):
-            pose_step_out = pose_model(
-                rgb[:, t - 1],
-                rho_pro[:, t - 1].unsqueeze(1),
-                rgb[:, t],
-                rho_pro[:, t].unsqueeze(1),
-            )
-            pose_step = pose_step_out.pose_rel
-            r_step, _ = compute_r_warp_hat(
-                rho_prev=rho_pro[:, t - 1].unsqueeze(1),
-                rho_curr=rho_pro[:, t].unsqueeze(1),
-                pose_rel=pose_step,
-                K=K,
-            )
-            pose_rel[:, t] = pose_step
-            r_warp_hat[:, t] = r_step
-    return pose_rel, r_warp_hat
-
-
 def _make_streaming_cfg(
     args: argparse.Namespace,
     *,
@@ -496,7 +429,7 @@ def _make_streaming_cfg(
         r_warp_multiscale_pool=args.r_warp_multiscale_pool,
         use_pose_rel=bool(getattr(args, "pose_conditioning_enabled", False))
         or bool(getattr(args, "stage2b_enable", False)),
-        pose_scale_align=bool(getattr(args, "pose_scale_align", True)),
+        pose_scale_align=bool(getattr(args, "pose_scale_align", False)),
         pose_scale_align_on_external=bool(getattr(args, "pose_scale_align_on_external", False)),
         pose_scale_conf_depth_min=float(getattr(args, "pose_scale_conf_depth_min", 0.7)),
         pose_scale_covis_min=float(getattr(args, "pose_scale_covis_min", 0.7)),
@@ -1572,7 +1505,6 @@ def _apply_stage2b_batch_mix(
     batch: Dict[str, torch.Tensor],
     *,
     args: argparse.Namespace,
-    pose_model: Optional[MambaRGBDPose] = None,
 ) -> tuple[Dict[str, torch.Tensor], str]:
     if not bool(args.stage2b_enable):
         return batch, "teacher"
@@ -1586,20 +1518,11 @@ def _apply_stage2b_batch_mix(
             batch["pose_rel"] = _pose_rel_from_poses(poses)
         return batch, "teacher"
 
-    if pose_model is not None:
-        pose_rel_pred, r_warp_hat_pred = _infer_stage2b_pose_branch(
-            pose_model=pose_model,
-            batch=batch,
+    r_warp_hat = batch.get("rigid_residual_prev", batch.get("r_warp_hat"))
+    if r_warp_hat is None:
+        raise ValueError(
+            "stage2b fallback requires geometry-engine rigid_residual_prev artifacts."
         )
-        batch["pose_rel"] = pose_rel_pred
-        r_warp_hat = r_warp_hat_pred
-    else:
-        r_warp_hat = batch.get("r_warp_hat")
-        if r_warp_hat is None:
-            raise ValueError(
-                "stage2b fallback branch requires r_warp_hat artifacts in confidence/pred, "
-                "or stage2b_pose_ckpt for online pose generation."
-            )
     if r_warp_hat.dim() == 5 and r_warp_hat.shape[2] == 1:
         r_warp_hat = r_warp_hat[:, :, 0]
     if r_warp_hat.dim() != 4:
@@ -1985,9 +1908,6 @@ def main() -> None:
         bidirectional_merge_residual=bool(args.bidirectional_merge_residual),
     )
     model = SSMRefiner(model_cfg).to(device)
-    stage2b_pose_model: Optional[MambaRGBDPose] = None
-    if bool(args.stage2b_enable) and args.stage2b_pose_ckpt is not None:
-        stage2b_pose_model = _load_stage2b_pose_model(args.stage2b_pose_ckpt, device=device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr)
     base_loss_cfg = SSMLossConfig(
         lambda_identity=args.lambda_identity,
@@ -2227,7 +2147,6 @@ def main() -> None:
         batch, stage2b_branch = _apply_stage2b_batch_mix(
             batch,
             args=args,
-            pose_model=stage2b_pose_model,
         )
         center_trim = max(0, window_overlap // 2)
         center_valid = _build_center_valid_mask(batch["rho_pro"], trim=center_trim)

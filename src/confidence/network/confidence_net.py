@@ -2,7 +2,8 @@
 
 Shared encoder-decoder trunk with heads:
 - m_mu / m_logvar: metric log-error distribution parameters
-- eu_mu / eu_logvar: reprojection log-error distribution parameters
+- eu_mu_prev / eu_logvar_prev: previous-direction reprojection distribution
+- eu_mu_next / eu_logvar_next: next-direction reprojection distribution
 - c_covis_sharp_prev / c_covis_sharp_next: directional covisibility probabilities
 - b_covis: occlusion-boundary probability
 """
@@ -159,8 +160,10 @@ class ConfidenceNet(nn.Module):
         self.head_boundary = nn.Conv2d(config.covis_boundary_channels, 1, kernel_size=1)
 
         # Reprojection uncertainty heads.
-        self.head_eu_mu = nn.Conv2d(head_in, 1, kernel_size=1)
-        self.head_eu_logvar = nn.Conv2d(head_in, 1, kernel_size=1)
+        self.head_eu_mu_prev = nn.Conv2d(head_in, 1, kernel_size=1)
+        self.head_eu_logvar_prev = nn.Conv2d(head_in, 1, kernel_size=1)
+        self.head_eu_mu_next = nn.Conv2d(head_in, 1, kernel_size=1)
+        self.head_eu_logvar_next = nn.Conv2d(head_in, 1, kernel_size=1)
 
         self._init_weights()
 
@@ -176,10 +179,13 @@ class ConfidenceNet(nn.Module):
         # Confidence v-heads should start from a stable prior variance:
         # v = log(sigma^2), sigma ~= 0.25 in log-error space.
         logvar_init = 2.0 * math.log(0.25)
-        nn.init.zeros_(self.head_eu_logvar.weight)
+        nn.init.zeros_(self.head_eu_logvar_prev.weight)
+        nn.init.zeros_(self.head_eu_logvar_next.weight)
         nn.init.zeros_(self.head_m_logvar.weight)
-        if self.head_eu_logvar.bias is not None:
-            nn.init.constant_(self.head_eu_logvar.bias, logvar_init)
+        if self.head_eu_logvar_prev.bias is not None:
+            nn.init.constant_(self.head_eu_logvar_prev.bias, logvar_init)
+        if self.head_eu_logvar_next.bias is not None:
+            nn.init.constant_(self.head_eu_logvar_next.bias, logvar_init)
         if self.head_m_logvar.bias is not None:
             nn.init.constant_(self.head_m_logvar.bias, logvar_init)
 
@@ -204,8 +210,10 @@ class ConfidenceNet(nn.Module):
         # Heads at full resolution.
         m_mu = self.head_m_mu(x)
         m_logvar = self.head_m_logvar(x)
-        eu_mu = self.head_eu_mu(x)
-        eu_logvar = self.head_eu_logvar(x)
+        eu_mu_prev = self.head_eu_mu_prev(x)
+        eu_logvar_prev = self.head_eu_logvar_prev(x)
+        eu_mu_next = self.head_eu_mu_next(x)
+        eu_logvar_next = self.head_eu_logvar_next(x)
 
         boundary_feat = self.boundary_feat(x)
         b_covis = torch.sigmoid(self.head_boundary(boundary_feat))
@@ -217,8 +225,10 @@ class ConfidenceNet(nn.Module):
         return {
             "m_mu": m_mu,
             "m_logvar": m_logvar,
-            "eu_mu": eu_mu,
-            "eu_logvar": eu_logvar,
+            "eu_mu_prev": eu_mu_prev,
+            "eu_logvar_prev": eu_logvar_prev,
+            "eu_mu_next": eu_mu_next,
+            "eu_logvar_next": eu_logvar_next,
             "c_covis_sharp_prev": c_covis_sharp_prev,
             "c_covis_sharp_next": c_covis_sharp_next,
             "c_covis_sharp_bi": c_covis_sharp_bi,

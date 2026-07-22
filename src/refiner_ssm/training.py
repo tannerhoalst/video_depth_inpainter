@@ -48,6 +48,18 @@ def build_inputs_from_batch(batch: Dict[str, Tensor]) -> SSMInputs:
         require_prob_map("conf_covis_sharp", covis)
     return SSMInputs(
         rho_pro=batch["rho_pro"],
+        metric_risk=batch.get("metric_risk"),
+        reprojection_risk_prev=batch.get("reprojection_risk_prev"),
+        reprojection_risk_next=batch.get("reprojection_risk_next"),
+        support_prev=batch.get("support_prev"),
+        support_next=batch.get("support_next"),
+        rigid_residual_prev=batch.get("rigid_residual_prev"),
+        rigid_residual_next=batch.get("rigid_residual_next"),
+        rigid_valid_prev=batch.get("rigid_valid_prev"),
+        rigid_valid_next=batch.get("rigid_valid_next"),
+        flow_confidence=batch.get("flow_confidence"),
+        dynamic_probability=batch.get("dynamic_probability"),
+        inverse_depth_grad=batch.get("inverse_depth_grad"),
         f_flicker=batch["f_flicker"],
         conf_depth=conf_depth,
         conf_covis_sharp=conf_covis_sharp,

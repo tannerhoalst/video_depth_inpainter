@@ -174,6 +174,7 @@ def _compute_temporal_warp(
             K,
             occlusion_tol=occlusion_tol,
             min_depth=min_depth,
+            transform_inverse_depth=True,
         )
         warped[:, t : t + 1] = warp
     return warped

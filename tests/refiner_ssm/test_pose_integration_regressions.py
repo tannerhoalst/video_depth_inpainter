@@ -101,7 +101,6 @@ def test_stage2b_fallback_branch_uses_r_warp_hat_and_pose_rel() -> None:
     out, branch = train_mod._apply_stage2b_batch_mix(  # noqa: SLF001
         batch,
         args=args,
-        pose_model=None,
     )
     assert branch == "fallback"
     torch.testing.assert_close(out["r_warp_raw"], r_warp_hat)
@@ -125,7 +124,6 @@ def test_stage2b_teacher_branch_builds_pose_rel_from_poses() -> None:
     out, branch = train_mod._apply_stage2b_batch_mix(  # noqa: SLF001
         batch,
         args=args,
-        pose_model=None,
     )
     assert branch == "teacher"
     assert "pose_rel" in out
@@ -176,7 +174,6 @@ def test_stage2b_fallback_refreshes_lowres_temporal_maps() -> None:
     out, branch = train_mod._apply_stage2b_batch_mix(  # noqa: SLF001
         batch,
         args=args,
-        pose_model=None,
     )
     assert branch == "fallback"
 

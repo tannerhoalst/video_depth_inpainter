@@ -3,6 +3,8 @@
 from importlib import import_module
 from typing import TYPE_CHECKING, Any
 
+from .stereo_renderer import StereoRenderer, StereoRendererConfig, StereoRenderOutput
+
 if TYPE_CHECKING:
     from .warp import ForwardWarp, StereoWarp
 
@@ -11,6 +13,9 @@ __author__ = "VR Project Team"
 
 __all__ = [
     "ForwardWarp",
+    "StereoRenderOutput",
+    "StereoRenderer",
+    "StereoRendererConfig",
     "StereoWarp",
 ]
 

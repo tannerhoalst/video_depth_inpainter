@@ -1,6 +1,0 @@
-manifest: manifests/pose_ssm/tartanairv2_pose_ssm_val.json
-ckpt: checkpoints/pose_ssm/pose_ssm_epoch019.pt
-batch_size: 16
-num_workers: 4
-device: cuda
-out: reports/pose_ssm/eval_pose_ssm.json

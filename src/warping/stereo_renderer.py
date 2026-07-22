@@ -1,0 +1,297 @@
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+import torch
+from torch import Tensor, nn
+from torch.nn import functional as F
+
+
+@dataclass(frozen=True)
+class StereoRendererConfig:
+    min_depth_m: float = 0.05
+    max_depth_m: float = 500.0
+    z_tolerance_m: float = 0.01
+    relative_z_tolerance: float = 0.002
+    minimum_splat_weight: float = 1e-4
+    coverage_threshold: float = 1e-3
+    edge_threshold: float = 0.03
+    edge_dilation_px: int = 1
+    convergence_offset_px: float = 0.0
+    max_disparity_px: float | None = None
+
+    def __post_init__(self) -> None:
+        if not 0 < self.min_depth_m < self.max_depth_m:
+            raise ValueError("Expected 0 < min_depth_m < max_depth_m.")
+        if self.z_tolerance_m < 0 or self.relative_z_tolerance < 0:
+            raise ValueError("Z-buffer tolerances must be non-negative.")
+        if self.max_disparity_px is not None and self.max_disparity_px <= 0:
+            raise ValueError("max_disparity_px must be positive when provided.")
+
+
+@dataclass(frozen=True)
+class StereoRenderOutput:
+    right_warped: Tensor
+    target_depth: Tensor
+    coverage: Tensor
+    disocclusion: Tensor
+    collision: Tensor
+    edge_uncertainty: Tensor
+    confidence: Tensor
+    provenance: Tensor
+    source_valid: Tensor
+
+    @property
+    def inpaint_mask(self) -> Tensor:
+        return self.disocclusion | self.collision | self.edge_uncertainty
+
+
+def _as_batched(matrix: Tensor, batch: int, shape: tuple[int, int], name: str) -> Tensor:
+    if matrix.ndim == 2:
+        matrix = matrix.unsqueeze(0)
+    if matrix.shape == (1, *shape) and batch > 1:
+        matrix = matrix.expand(batch, -1, -1)
+    if matrix.shape != (batch, *shape):
+        raise ValueError(f"{name} must have shape [B,{shape[0]},{shape[1]}].")
+    return matrix
+
+
+class StereoRenderer(nn.Module):
+    """General calibrated left-to-right renderer with CUDA-friendly subpixel splatting."""
+
+    def __init__(self, config: StereoRendererConfig | None = None) -> None:
+        super().__init__()
+        self.config = config or StereoRendererConfig()
+
+    def forward(
+        self,
+        left: Tensor,
+        depth_left: Tensor,
+        intrinsics_left: Tensor,
+        intrinsics_right: Tensor,
+        transform_right_from_left: Tensor,
+        confidence_left: Tensor | None = None,
+    ) -> StereoRenderOutput:
+        if left.ndim != 4:
+            raise ValueError("left must have shape [B,C,H,W].")
+        batch, channels, height, width = left.shape
+        if depth_left.ndim == 4 and depth_left.shape[1] == 1:
+            depth_left = depth_left[:, 0]
+        if depth_left.shape != (batch, height, width):
+            raise ValueError("depth_left must have shape [B,H,W].")
+        intrinsics_left = _as_batched(
+            intrinsics_left, batch, (3, 3), "intrinsics_left"
+        ).to(device=left.device, dtype=left.dtype)
+        intrinsics_right = _as_batched(
+            intrinsics_right, batch, (3, 3), "intrinsics_right"
+        ).to(device=left.device, dtype=left.dtype)
+        transform = _as_batched(
+            transform_right_from_left, batch, (4, 4), "transform_right_from_left"
+        ).to(device=left.device, dtype=left.dtype)
+        depth = depth_left.to(device=left.device, dtype=left.dtype)
+        if confidence_left is None:
+            confidence = torch.ones_like(depth)
+        else:
+            if confidence_left.ndim == 4 and confidence_left.shape[1] == 1:
+                confidence_left = confidence_left[:, 0]
+            if confidence_left.shape != depth.shape:
+                raise ValueError("confidence_left must have shape [B,H,W].")
+            confidence = confidence_left.to(device=left.device, dtype=left.dtype)
+            if torch.any((confidence < 0) | (confidence > 1)):
+                raise ValueError("confidence_left must lie in [0,1].")
+
+        y, x = torch.meshgrid(
+            torch.arange(height, device=left.device, dtype=left.dtype),
+            torch.arange(width, device=left.device, dtype=left.dtype),
+            indexing="ij",
+        )
+        pixels = torch.stack((x, y, torch.ones_like(x)), dim=0).reshape(1, 3, -1)
+        pixels = pixels.expand(batch, -1, -1)
+        points_left = (torch.linalg.inv(intrinsics_left) @ pixels) * depth.reshape(
+            batch, 1, -1
+        )
+        points_right = (
+            transform[:, :3, :3] @ points_left + transform[:, :3, 3:4]
+        )
+        z = points_right[:, 2]
+        projected = intrinsics_right @ points_right
+        u = projected[:, 0] / z.clamp_min(1e-8)
+        v = projected[:, 1] / z.clamp_min(1e-8)
+        source_u = pixels[:, 0]
+        if self.config.max_disparity_px is not None:
+            disparity = torch.clamp(
+                u - source_u,
+                -float(self.config.max_disparity_px),
+                float(self.config.max_disparity_px),
+            )
+            u = source_u + disparity
+        u = u + float(self.config.convergence_offset_px)
+
+        source_valid = (
+            torch.isfinite(depth.reshape(batch, -1))
+            & (depth.reshape(batch, -1) >= self.config.min_depth_m)
+            & (depth.reshape(batch, -1) <= self.config.max_depth_m)
+            & torch.isfinite(u)
+            & torch.isfinite(v)
+            & torch.isfinite(z)
+            & (z > self.config.min_depth_m)
+        )
+        return self._splat(
+            left,
+            depth,
+            confidence,
+            u,
+            v,
+            z,
+            source_valid,
+            channels,
+            height,
+            width,
+        )
+
+    def _splat(
+        self,
+        left: Tensor,
+        depth: Tensor,
+        confidence: Tensor,
+        u: Tensor,
+        v: Tensor,
+        z: Tensor,
+        source_valid: Tensor,
+        channels: int,
+        height: int,
+        width: int,
+    ) -> StereoRenderOutput:
+        batch, source_count = u.shape
+        u0 = torch.floor(u)
+        v0 = torch.floor(v)
+        neighbors_u = torch.stack((u0, u0 + 1, u0, u0 + 1), dim=-1)
+        neighbors_v = torch.stack((v0, v0, v0 + 1, v0 + 1), dim=-1)
+        du = u.unsqueeze(-1) - u0.unsqueeze(-1)
+        dv = v.unsqueeze(-1) - v0.unsqueeze(-1)
+        weights = torch.stack(
+            ((1 - du[..., 0]) * (1 - dv[..., 0]), du[..., 0] * (1 - dv[..., 0]),
+             (1 - du[..., 0]) * dv[..., 0], du[..., 0] * dv[..., 0]),
+            dim=-1,
+        )
+        in_bounds = (
+            (neighbors_u >= 0)
+            & (neighbors_u < width)
+            & (neighbors_v >= 0)
+            & (neighbors_v < height)
+        )
+        valid = (
+            source_valid.unsqueeze(-1)
+            & in_bounds
+            & (weights >= self.config.minimum_splat_weight)
+        )
+        target = (neighbors_v.long() * width + neighbors_u.long()).clamp(
+            0, height * width - 1
+        )
+        offsets = (
+            torch.arange(batch, device=left.device).reshape(batch, 1, 1)
+            * (height * width)
+        )
+        target_global = (target + offsets).reshape(-1)
+        valid_flat = valid.reshape(-1)
+        target_global = torch.where(valid_flat, target_global, torch.zeros_like(target_global))
+        z_candidates = z.unsqueeze(-1).expand(-1, -1, 4).reshape(-1)
+        inf = torch.full_like(z_candidates, float("inf"))
+        z_candidates = torch.where(valid_flat, z_candidates, inf)
+        output_count = batch * height * width
+        min_z = torch.full(
+            (output_count,), float("inf"), device=left.device, dtype=left.dtype
+        ).scatter_reduce_(0, target_global, z_candidates, reduce="amin", include_self=True)
+        max_z = torch.full(
+            (output_count,), -float("inf"), device=left.device, dtype=left.dtype
+        ).scatter_reduce_(0, target_global, torch.where(valid_flat, z_candidates, -inf),
+                          reduce="amax", include_self=True)
+        visible_tolerance = self.config.z_tolerance_m + self.config.relative_z_tolerance * min_z[
+            target_global
+        ].clamp_min(0)
+        visible = valid_flat & (
+            z_candidates <= min_z[target_global] + visible_tolerance
+        )
+        splat_weight = weights.reshape(-1) * visible.to(left.dtype)
+
+        denominator = torch.zeros(
+            output_count, device=left.device, dtype=left.dtype
+        ).scatter_add_(0, target_global, splat_weight)
+        source_values = left.permute(0, 2, 3, 1).reshape(batch, source_count, channels)
+        source_values = source_values.unsqueeze(2).expand(-1, -1, 4, -1).reshape(-1, channels)
+        numerator = torch.zeros(
+            output_count, channels, device=left.device, dtype=left.dtype
+        )
+        numerator.scatter_add_(
+            0,
+            target_global[:, None].expand(-1, channels),
+            source_values * splat_weight[:, None],
+        )
+        right = (numerator / denominator.clamp_min(1e-8)[:, None]).reshape(
+            batch, height, width, channels
+        ).permute(0, 3, 1, 2)
+        coverage = denominator.reshape(batch, height, width) >= self.config.coverage_threshold
+
+        confidence_values = confidence.reshape(batch, source_count).unsqueeze(-1).expand(-1, -1, 4)
+        confidence_sum = torch.zeros_like(denominator).scatter_add_(
+            0, target_global, confidence_values.reshape(-1) * splat_weight
+        )
+        confidence_out = (confidence_sum / denominator.clamp_min(1e-8)).reshape(
+            batch, height, width
+        )
+        target_depth = torch.where(torch.isfinite(min_z), min_z, torch.zeros_like(min_z)).reshape(
+            batch, height, width
+        )
+        collision = (
+            torch.isfinite(min_z)
+            & torch.isfinite(max_z)
+            & (max_z - min_z > self.config.z_tolerance_m)
+        ).reshape(batch, height, width)
+
+        edge_source = self._depth_edges(depth)
+        edge_values = edge_source.reshape(batch, source_count).unsqueeze(-1).expand(-1, -1, 4)
+        edge_sum = torch.zeros_like(denominator).scatter_add_(
+            0, target_global, edge_values.reshape(-1) * splat_weight
+        )
+        edge_target = (edge_sum / denominator.clamp_min(1e-8)).reshape(batch, height, width)
+        edge_uncertainty = edge_target >= self.config.edge_threshold
+        if self.config.edge_dilation_px > 0:
+            kernel = 2 * self.config.edge_dilation_px + 1
+            edge_uncertainty = F.max_pool2d(
+                edge_uncertainty[:, None].to(left.dtype), kernel, stride=1,
+                padding=self.config.edge_dilation_px,
+            )[:, 0] > 0
+
+        source_index = torch.arange(source_count, device=left.device).reshape(1, -1, 1)
+        source_index = source_index.expand(batch, -1, 4).reshape(-1)
+        sentinel = torch.full_like(source_index, source_count)
+        winner_candidate = torch.where(visible, source_index, sentinel)
+        provenance = torch.full(
+            (output_count,), source_count, device=left.device, dtype=torch.long
+        ).scatter_reduce_(
+            0, target_global, winner_candidate, reduce="amin", include_self=True
+        )
+        provenance = torch.where(provenance < source_count, provenance, -1).reshape(
+            batch, height, width
+        )
+        return StereoRenderOutput(
+            right_warped=right,
+            target_depth=target_depth,
+            coverage=coverage,
+            disocclusion=~coverage,
+            collision=collision,
+            edge_uncertainty=edge_uncertainty,
+            confidence=torch.where(coverage, confidence_out, torch.zeros_like(confidence_out)),
+            provenance=provenance,
+            source_valid=source_valid.reshape(batch, height, width),
+        )
+
+    @staticmethod
+    def _depth_edges(depth: Tensor) -> Tensor:
+        inverse = torch.where(depth > 0, depth.reciprocal(), torch.zeros_like(depth))
+        dx = F.pad((inverse[:, :, 1:] - inverse[:, :, :-1]).abs(), (0, 1, 0, 0))
+        dy = F.pad((inverse[:, 1:, :] - inverse[:, :-1, :]).abs(), (0, 0, 0, 1))
+        return torch.maximum(dx, dy)
+
+
+__all__ = ["StereoRenderOutput", "StereoRenderer", "StereoRendererConfig"]

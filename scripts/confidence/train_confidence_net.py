@@ -169,23 +169,33 @@ def forward_loss(
     out = model(batch["features"])
 
     m_gt = batch["m_gt"].float()
-    m_eu = batch["labels_m_eu"].float()
+    m_eu_prev = batch["labels_m_eu_prev"].float()
+    m_eu_next = batch["labels_m_eu_next"].float()
     m_valid_prev = batch["labels_valid_prev"].float()
     m_valid_next = batch["labels_valid_next"].float()
     m_base = m_gt
     m_metric = m_gt
-    m_eu_invalid = m_base * (1.0 - m_eu)
+    m_eu_invalid_prev = m_base * (1.0 - m_eu_prev)
+    m_eu_invalid_next = m_base * (1.0 - m_eu_next)
 
     w_tex = batch.get("labels_w_tex")
     if w_tex is None:
         w_tex = torch.ones_like(m_gt)
-    w_eu = m_base * m_eu * (float(args.tex_weight_a) + float(args.tex_weight_b) * w_tex)
+    texture_weight = float(args.tex_weight_a) + float(args.tex_weight_b) * w_tex
+    w_eu_prev = m_base * m_eu_prev * texture_weight
+    w_eu_next = m_base * m_eu_next * texture_weight
 
     y_m = batch["labels_y_m"]
-    y_u = batch["labels_y_u"]
+    y_u_prev = batch["labels_y_u_prev"]
+    y_u_next = batch["labels_y_u_next"]
 
     v_m = torch.clamp(out["m_logvar"], min=float(args.v_m_min), max=float(args.v_m_max))
-    v_u = torch.clamp(out["eu_logvar"], min=float(args.v_u_min), max=float(args.v_u_max))
+    v_u_prev = torch.clamp(
+        out["eu_logvar_prev"], min=float(args.v_u_min), max=float(args.v_u_max)
+    )
+    v_u_next = torch.clamp(
+        out["eu_logvar_next"], min=float(args.v_u_min), max=float(args.v_u_max)
+    )
 
     loss_metric_nll = _student_t_nll(
         mu=out["m_mu"],
@@ -194,21 +204,39 @@ def forward_loss(
         weight=m_metric,
         nu=float(args.student_t_nu),
     )
-    loss_eu_nll = _student_t_nll(
-        mu=out["eu_mu"],
-        target=y_u,
-        logvar=v_u,
-        weight=w_eu,
-        nu=float(args.student_t_nu),
+    loss_eu_nll = 0.5 * (
+        _student_t_nll(
+            mu=out["eu_mu_prev"],
+            target=y_u_prev,
+            logvar=v_u_prev,
+            weight=w_eu_prev,
+            nu=float(args.student_t_nu),
+        )
+        + _student_t_nll(
+            mu=out["eu_mu_next"],
+            target=y_u_next,
+            logvar=v_u_next,
+            weight=w_eu_next,
+            nu=float(args.student_t_nu),
+        )
     )
 
     loss_sigma_m = _masked_sum(torch.exp(_ensure_4d(v_m)), _ensure_4d(m_metric))
-    loss_sigma_u = _masked_sum(torch.exp(_ensure_4d(v_u)), _ensure_4d(m_base * m_eu))
+    loss_sigma_u = 0.5 * (
+        _masked_sum(torch.exp(_ensure_4d(v_u_prev)), _ensure_4d(m_base * m_eu_prev))
+        + _masked_sum(torch.exp(_ensure_4d(v_u_next)), _ensure_4d(m_base * m_eu_next))
+    )
 
     mu_default = math.log(float(args.e_u_cap) + float(args.eps_u))
-    loss_eu_invalid = _masked_sum(
-        (_ensure_4d(out["eu_mu"]) - mu_default).abs(),
-        _ensure_4d(m_eu_invalid),
+    loss_eu_invalid = 0.5 * (
+        _masked_sum(
+            (_ensure_4d(out["eu_mu_prev"]) - mu_default).abs(),
+            _ensure_4d(m_eu_invalid_prev),
+        )
+        + _masked_sum(
+            (_ensure_4d(out["eu_mu_next"]) - mu_default).abs(),
+            _ensure_4d(m_eu_invalid_next),
+        )
     )
 
     d_covis = batch["labels_covis_dist"].float()
@@ -272,22 +300,25 @@ def forward_loss(
             loss_ct_bnd = masked_l1(out["b_covis"], prev_bnd_warp, tc_mask)
         if float(args.lambda_conf_temp_eu) > 0.0:
             prev_mu_u_warp, _ = _warp_prev_prediction(
-                out_prev["eu_mu"],
+                out_prev["eu_mu_next"],
                 batch["tc_prev_u"],
                 batch["tc_prev_v"],
                 batch["tc_prev_valid"],
             )
-            loss_ct_eu = masked_l1(out["eu_mu"], prev_mu_u_warp, tc_mask)
+            loss_ct_eu = masked_l1(out["eu_mu_next"], prev_mu_u_warp, tc_mask)
 
     guide_g = batch["features"][:, 5:6]
     loss_smooth = (
-        _edge_aware_smoothness(out["eu_mu"], guide_g, alpha=float(args.alpha_smooth))
+        0.5 * _edge_aware_smoothness(out["eu_mu_prev"], guide_g, alpha=float(args.alpha_smooth))
+        + 0.5
+        * _edge_aware_smoothness(out["eu_mu_next"], guide_g, alpha=float(args.alpha_smooth))
         + 0.5 * _edge_aware_smoothness(out["m_mu"], guide_g, alpha=float(args.alpha_smooth))
         + 0.5
         * _edge_aware_smoothness(out["c_covis_sharp_prev"], guide_g, alpha=float(args.alpha_smooth))
         + 0.5
         * _edge_aware_smoothness(out["c_covis_sharp_next"], guide_g, alpha=float(args.alpha_smooth))
-        + 0.1 * _edge_aware_smoothness(v_u, guide_g, alpha=float(args.alpha_smooth))
+        + 0.05 * _edge_aware_smoothness(v_u_prev, guide_g, alpha=float(args.alpha_smooth))
+        + 0.05 * _edge_aware_smoothness(v_u_next, guide_g, alpha=float(args.alpha_smooth))
         + 0.1 * _edge_aware_smoothness(v_m, guide_g, alpha=float(args.alpha_smooth))
     )
 
@@ -306,7 +337,10 @@ def forward_loss(
     )
 
     with torch.no_grad():
-        gn_mu = _spatial_grad_norm(out["eu_mu"].detach())
+        gn_mu = 0.5 * (
+            _spatial_grad_norm(out["eu_mu_prev"].detach())
+            + _spatial_grad_norm(out["eu_mu_next"].detach())
+        )
         gn_m = _spatial_grad_norm(out["m_mu"].detach())
 
     return {

@@ -155,14 +155,30 @@ def compute_p_safe(
     return torch.clamp(_student_t_cdf(z, nu=nu), 0.0, 1.0)
 
 
-def compute_support(
-    valid_temporal: torch.Tensor,
-    c_covis_sharp_bi: torch.Tensor,
+def compute_directional_support(
+    rigid_valid: torch.Tensor,
+    c_covis_directional: torch.Tensor,
     p_safe: torch.Tensor,
-    w_pose: torch.Tensor,
+    geometry_reliability: torch.Tensor,
+    static_probability: torch.Tensor,
 ) -> torch.Tensor:
-    support = valid_temporal * c_covis_sharp_bi * p_safe * w_pose
+    support = (
+        rigid_valid
+        * c_covis_directional
+        * p_safe
+        * geometry_reliability
+        * static_probability
+    )
     return torch.clamp(support, 0.0, 1.0)
+
+
+def compute_bidirectional_support(
+    support_prev: torch.Tensor,
+    support_next: torch.Tensor,
+) -> torch.Tensor:
+    if support_prev.shape != support_next.shape:
+        raise ValueError("Directional supports must have matching shapes.")
+    return torch.maximum(support_prev, support_next)
 
 
 def compute_risk_median(mu: torch.Tensor, eps: float) -> torch.Tensor:
@@ -187,7 +203,8 @@ __all__ = [
     "compute_p_safe",
     "compute_risk_median",
     "compute_risk_quantile",
-    "compute_support",
+    "compute_bidirectional_support",
+    "compute_directional_support",
     "compute_temporal_disagreement",
     "masked_max",
     "masked_min",

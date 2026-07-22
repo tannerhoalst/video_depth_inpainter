@@ -9,7 +9,7 @@ class SSMRefinerConfig:
     """Configuration for the VideoMamba-based SSM refiner."""
 
     # Canonical refiner interface from docs/refiner_ssm.md Section 4.1.
-    in_channels: int = 11
+    in_channels: int = 15
     low_res_factor: int = 4
     spatial_channels: int = 64
     spatial_layers: int = 2
@@ -32,6 +32,7 @@ class SSMRefinerConfig:
     rho_log_std: float = 1.0
     rho_log_eps: float = 1e-6
     z_u_risk_clip: float = 8.0
+    metric_risk_clip: float = 8.0
     f_flicker_clip: float = 1.0
     masked_pool_eps: float = 1e-6
     c_final_floor: float = 0.0

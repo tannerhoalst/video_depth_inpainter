@@ -9,19 +9,31 @@ from .data import (
 )
 from .loss_provider import DepthProLossConfig, DepthProLossProvider
 from .losses import MaskedLPIPS, masked_l1_loss
+from .pipeline import (
+    InpaintConditioning,
+    InpaintMaskConfig,
+    StereoVideoOutput,
+    StereoVideoPipeline,
+    VideoInpainter,
+)
 from .svd import SVDInpaintConfig, SVDInpaintWrapper
 
 __all__ = [
     "DepthProLossConfig",
     "DepthProLossProvider",
     "MaskedLPIPS",
+    "InpaintConditioning",
+    "InpaintMaskConfig",
     "RealStereoClipDataset",
     "RealStereoDatasetConfig",
     "SVDInpaintConfig",
     "SVDInpaintWrapper",
     "StereoSequence",
+    "StereoVideoOutput",
+    "StereoVideoPipeline",
     "VideoMambaAdapterConfig",
     "VideoMambaEncoder",
+    "VideoInpainter",
     "WarpConfig",
     "build_context_tensor",
     "build_warped_inputs",

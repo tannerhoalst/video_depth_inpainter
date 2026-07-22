@@ -31,10 +31,6 @@ covis_sharp_beta: 0.2
 prefer_precomputed_covis_sharp: false
 # stride/low_res_factor: default 4 to match confidence low-res pack
 low_res_factor: 4
-pose_conditioning_enabled: false
-pose_conditioning_dim: 6
-pose_conditioning_hidden: 64
-pose_conditioning_gain: 0.1
 # Keep floor off by default to preserve confidence dynamic range.
 c_final_floor: 0.0
 c_final_floor_max_clamp_fraction: 0.5
@@ -64,4 +60,3 @@ gamma: 0.5
 w_max: 2.0
 stage2b_enable: false
 stage2b_teacher_prob: 0.5
-stage2b_pose_ckpt: null

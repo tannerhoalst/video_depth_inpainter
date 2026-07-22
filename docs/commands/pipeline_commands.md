@@ -1,345 +1,237 @@
-ConfidenceNet pipeline commands (full dataset)
+# Pipeline commands
 
-Download + prepare dataset:
-```shell
+Run every command from the repository root after activating `.venv`. Configuration files contain
+machine-specific dataset and checkpoint paths; inspect them before launching a job.
+
+The implemented workflow reaches refined monocular depth through explicit temporal geometry,
+directional ConfidenceNet predictions, and the fifteen-channel Refiner contract. The calibrated
+stereo renderer and renderer-to-inpainter Python integration are implemented; final video decode,
+encode, and release-check orchestration remains to be added.
+
+## 1. Environment
+
+```bash
 source .venv/bin/activate
+```
 
-# Edit configs/data_prep/tartanairv2_download.yaml for paths/env lists.
-# TartanAir v2, longer sequences.
+Installation and extension rebuild instructions are in
+[installation_commands.md](installation_commands.md).
+
+## 2. Prepare TartanAir v2
+
+Review these files first:
+
+- `configs/data_prep/tartanairv2_download.yaml`
+- `configs/data_prep/tartanairv2_prepare.yaml`
+- `configs/data_prep/tartanairv2_splits.yaml`
+
+```bash
 python scripts/data_prep_tartanairv2/download.py \
   --config configs/data_prep/tartanairv2_download.yaml
 
-# Edit configs/data_prep/tartanairv2_prepare.yaml for roots/filters.
 python scripts/data_prep_tartanairv2/prepare_tartanairv2.py \
   --config configs/data_prep/tartanairv2_prepare.yaml
-  
-# Note: TartanAir v2 poses are converted from NED (x forward, y right, z down)
-# to CV (x right, y down, z forward) during prepare. 
-```
 
-Build dataset splits (shared for ConfidenceNet + SSM):
-```shell
-source .venv/bin/activate
-
-# Edit configs/data_prep/tartanairv2_splits.yaml for root/counts.
-# Shared splits used by ConfidenceNet + SSM.
 python scripts/data_prep_tartanairv2/build_splits.py \
   --config configs/data_prep/tartanairv2_splits.yaml
 ```
 
-Precompute DepthPro outputs (prepared dataset mode, required for u_scale):
-```shell
-source .venv/bin/activate
+Before continuing, verify the prepared depth convention, intrinsics, and pose convention against
+`geometry.md`. Dataset preparation is not considered valid merely because files were produced.
 
-# Edit configs/confidence/precompute_depthpro.yaml for roots/gpu.
+## 3. Precompute Depth Pro and teacher labels
+
+Run Depth Pro on the prepared corpus:
+
+```bash
 python scripts/confidence/precompute_dataset_depthpro.py \
   --config configs/confidence/precompute_depthpro.yaml
 ```
 
+Compute the global reprojection-error scale from the training split:
 
-Compute global u_scale (once, from training split):
-```shell
-source .venv/bin/activate
-
-# Edit configs/confidence/precompute_u_scale.yaml for roots/splits/out path (writes u_scale.json).
+```bash
 python scripts/confidence/compute_u_scale.py \
   --config configs/confidence/precompute_u_scale.yaml
 ```
 
-Optional tiny sweep (2x2) to pick delta_u_tol + lambda_eu:
-```shell
-source .venv/bin/activate
+Generate ground-truth correspondence, visibility, and confidence labels. These are teacher-only;
+runtime motion-compensated features must come from the temporal geometry engine.
 
-# Run without constraints first to see the Pareto front:
-python scripts/confidence/run_confidence_sweep.py 
-```
-
-Precompute geometry + confidence labels (pass A bootstrap; uses fixed u_scale; requires DepthPro outputs):
-```shell
-source .venv/bin/activate
-
-# Edit configs/confidence/precompute_geometry.yaml for roots, label strictness, and u_scale_path.
-# Keep eu_clip_global: false for this first pass so label generation does not depend on manifests.
-# Set u_scale_path to the u_scale.json from the compute_u_scale step (no manual copy).
-# DepthPro uses fixed intrinsics (f=320, cx=cy=320 at 640x640) and emits g_invdepth.
-# Geometry writes geometry/maps (M_prev) and geometry/masks (m_covis_prev).
-# Labels include covis_boundary + covis_dist + r_warp_teacher.
-# eu_clip_pct clamps E_u label outliers per sequence (see config).
+```bash
 python scripts/confidence/precompute_confidence_geometry_labels_corpus.py \
   --config configs/confidence/precompute_geometry.yaml
 ```
 
-Build manifest (TartanAir v2):
-```shell
-source .venv/bin/activate
+Build split manifests:
 
-# Edit configs/confidence/manifest.yaml to point at your prepared roots and split JSONs.
+```bash
 python scripts/confidence/build_confidence_manifest.py \
   --config configs/confidence/manifest.yaml
 ```
 
-Optional: rerun labels with global E_u clipping (pass B):
-```shell
-source .venv/bin/activate
+Check label health before training:
 
-# After manifests exist, you can enable eu_clip_global: true and set eu_clip_manifest
-# (usually manifests/confidence/tartanairv2_train.json), then rerun label precompute.
-python scripts/confidence/precompute_confidence_geometry_labels_corpus.py \
-  --config configs/confidence/precompute_geometry.yaml
-```
-
-Label health check (no checkpoint required):
-```shell
-source .venv/bin/activate
-
-# Reads labels directly and reports c_depth + e_u stats.
+```bash
 python scripts/confidence/label_health_check.py \
   --manifest manifests/confidence/tartanairv2_train.json \
   --out reports/confidence/label_health.json \
   --plot-dir reports/confidence/label_plots
 ```
 
-Train (TartanAir v2, full dataset):
-```shell
-source .venv/bin/activate
+## 4. Precompute temporal geometry
 
-# Edit reports/confidence_sweep/best/train.json to tune loss terms (lambda_boundary, w_pos, lambda_bnd, sigma_bnd).
-# Keep lambda_proxy enabled (r_warp_proxy supervision from labels/*_r_warp_teacher_XXXXXX.npy).
-python scripts/confidence/train_confidence_net.py \
-  --config reports/confidence_sweep/best/train.json
+```bash
+python scripts/geometry_engine/precompute_geometry.py \
+  --manifest manifests/refiner_ssm/tartanair_ssm_train.json \
+  --config configs/geometry_engine/precompute.yaml \
+  --fps 10
+
+python scripts/geometry_engine/calibrate_reliability.py \
+  --input reports/geometry/reliability_calibration.jsonl \
+  --output reports/geometry/reliability_calibrator.json
 ```
 
-  - total: weighted sum of the losses used for backprop.
-  - d: depth confidence loss (c_depth vs target). For your config it’s BCE.
-  - c: covisibility loss (c_covis vs target), weighted BCE with boundary emphasis.
-  - b: occlusion boundary loss (b_covis vs target), BCE.
-  - eu: reprojection error regression loss on log(E_u + eps), Huber.
-  - sm: edge‑aware smoothness regularizer on c_depth and c_covis.
-  - pr: prior regularizer pulling c_depth toward p0_depth (annealed over prior_anneal_epochs).
-  - gn: diagnostic only — mean spatial gradient magnitude of c_depth (not part of total).
+Reliability calibration uses only the calibration split. Geometry precompute must be rerun with the
+locked calibrator to produce immutable train, validation, and test artifacts. A successful run must
+write explicit records for rejected pairs and pass the geometry tests before ConfidenceNet or
+Refiner training.
 
-    - d (depth BCE / Huber / L1)
-      - Theoretical range: [0, ∞)
-      - Typical scale: ~0.1–1.5 for BCE on probabilistic targets
-      - Objective: push c_depth to match target c*_depth (confidence about depth accuracy).
-  - c (covis weighted BCE)
-      - Theoretical range: [0, ∞)
-      - Typical scale: ~0.1–1.5, but can be higher due to weighting near boundaries/occlusions.
-      - Objective: c_covis should match covisibility target (valid temporal warp).
-  - b (boundary BCE)
-      - Theoretical range: [0, ∞)
-      - Typical scale: ~0.05–0.8 (often lower because boundary pixels are sparse).
-      - Objective: predict occlusion boundary map b_covis.
-  - eu (Huber on log reprojection error)
-      - Theoretical range: [0, ∞)
-      - Typical scale: ~0.5–3.0 in log‑space (can be larger early).
-      - Objective: predict log(E_u + eps) where E_u is reprojection error in pixels.
-  - sm (edge‑aware smoothness)
-      - Theoretical range: [0, ∞)
-      - Typical scale: small, ~0.001–0.1 (depends on image gradients).
-      - Objective: keep confidence maps spatially smooth except at image edges.
-  - pr (prior L1)
-      - Theoretical range: [0, 1] if c_depth ∈ [0,1]
-      - Typical scale: ~0.1–0.6 early, decays as confidence matches prior.
-      - Objective: nudge c_depth toward p0_depth (0.5 by default), annealed.
-  - gn (grad norm diagnostic)
-      - Theoretical range: [0, ~1.5] if c_depth ∈ [0,1]
-      - Typical scale: ~0.0005–0.05 in your log
-      - Objective: not optimized, just a metric.
+## 5. Train and calibrate ConfidenceNet
 
-Calibrate (temperature scaling + e_u scale/bias):
-```shell
-source .venv/bin/activate
+```bash
+python scripts/confidence/train_confidence_net.py \
+  --config configs/confidence/train.yaml
 
-# Keep eu_log_eps identical across train/calibrate/eval.
-# depth_calibration and covis_calibration are configured in configs/confidence/calibrate.yaml.
-# eu_log_min/max clamp log(E_u + eps) to avoid overflow in exp().
-# Writes calibrations/confidence.json by default (used in eval + SSM prediction precompute below).
 python scripts/confidence/calibrate_confidence_net.py \
   --config configs/confidence/calibrate.yaml
-```
 
-Evaluate (metrics):
-```shell
-source .venv/bin/activate
-
-# Edit configs/confidence/eval.yaml to switch manifests, thresholds, and outputs.
-# Guardrails (min_warp_fraction, min_cdepth_median) fail fast if confidence mass collapses.
-# label_hist_bins adds c_depth p50/p95; label_eu_percentiles uses reservoir samples for E_u percentiles.
-# Boundary metrics (precision/recall/F1) are included in the report.
 python scripts/confidence/eval_confidence_net.py \
   --config configs/confidence/eval.yaml
 ```
 
-ConfidenceNet pipeline scripts used:
-- scripts/data_prep_tartanairv2/download.py
-- scripts/data_prep_tartanairv2/prepare_tartanairv2.py
-- scripts/confidence/compute_u_scale.py
-- scripts/confidence/precompute_confidence_geometry_labels_corpus.py
-- scripts/confidence/precompute_dataset_depthpro.py
-- scripts/confidence/precompute_dataset_geometry.py
-- scripts/confidence/precompute_dataset_confidence_labels.py
-- scripts/data_prep_tartanairv2/build_splits.py
-- scripts/confidence/build_confidence_manifest.py
-- scripts/confidence/train_confidence_net.py
-- scripts/confidence/calibrate_confidence_net.py
-- scripts/confidence/eval_confidence_net.py
+Calibration must precede downstream prediction precompute. Do not fit calibration on the test
+manifest.
 
+## 6. Precompute calibrated ConfidenceNet predictions
 
-PoseSSM pipeline commands:
-
-Build PoseSSM manifests (strict schema + pose fields):
-```shell
-source .venv/bin/activate
-
-python scripts/pose_ssm/build_pose_ssm_manifest.py \
-  --config configs/pose_ssm/build_manifest.yaml
-```
-
-Train PoseSSM:
-```shell
-source .venv/bin/activate
-
-python scripts/pose_ssm/train_pose_ssm.py \
-  --config configs/pose_ssm/train.yaml
-```
-
-Precompute PoseSSM artifacts (`pose_rel`, `r_warp_hat`) for split manifests:
-```shell
-source .venv/bin/activate
-
-# Use split precompute so train/val/test all get pose_rel + r_warp_hat.
-python scripts/pose_ssm/precompute_pose_ssm_predictions_splits.py \
-  --config configs/pose_ssm/precompute_splits.yaml
-```
-
-Evaluate PoseSSM:
-```shell
-source .venv/bin/activate
-
-python scripts/pose_ssm/eval_pose_ssm.py \
-  --config configs/pose_ssm/eval.yaml
-```
-
-Long-run trajectory jitter benchmark:
-```shell
-source .venv/bin/activate
-
-python scripts/pose_ssm/benchmark_pose_jitter.py \
-  --manifest manifests/pose_ssm/tartanairv2_pose_ssm_val.json \
-  --ckpt checkpoints/pose_ssm/pose_ssm_epoch019.pt \
-  --out reports/pose_ssm/pose_jitter.json
-```
-
-PoseSSM pipeline scripts used:
-- scripts/pose_ssm/build_pose_ssm_manifest.py
-- scripts/pose_ssm/train_pose_ssm.py
-- scripts/pose_ssm/precompute_pose_ssm_predictions.py
-- scripts/pose_ssm/precompute_pose_ssm_predictions_splits.py
-- scripts/pose_ssm/eval_pose_ssm.py
-- scripts/pose_ssm/benchmark_pose_jitter.py
-
-
-SSM refiner pipeline commands:
-
-Prereqs:
-```shell
-# Train + calibrate ConfidenceNet, then precompute predictions for the same sequences SSM will use.
-# This writes confidence/pred, which SSM consumes when confidence_subdir=pred.
-# Use a single calibration artifact path across the pipeline (default: calibrations/confidence.json).
-# Ensure geometry/maps contains M_prev (and geometry/masks contains m_covis_prev).
-# Ensure confidence/meta/{prefix}_u_scale.npy matches the global u_scale.
-```
-
-Precompute ConfidenceNet predictions (SSM inputs):
-```shell
-source .venv/bin/activate
-
-# Writes confidence/pred for train/val/test confidence manifests
-# (includes c_depth/c_covis/b_covis/c_covis_sharp/e_u).
-# Edit configs/confidence/precompute_confidence_predictions_splits.yaml for ckpt/calibration/gpu/manifests.
+```bash
 python scripts/confidence/precompute_confidence_predictions_splits.py \
   --config configs/confidence/precompute_confidence_predictions_splits.yaml
 ```
 
-Precompute PoseSSM predictions (required when using r_warp_hat fallback and/or pose conditioning):
-```shell
-source .venv/bin/activate
+The output used by the Refiner must reference the locked ConfidenceNet calibration, training-split
+normalization statistics, and exact frozen geometry-engine artifact version.
 
-# Use split precompute so train/val/test all have complete pose artifacts.
-python scripts/pose_ssm/precompute_pose_ssm_predictions_splits.py \
-  --config configs/pose_ssm/precompute_splits.yaml
-```
+## 7. Train the Refiner SSM
 
-Build SSM manifests (TartanAir v2 only):
-```shell
-source .venv/bin/activate
+Build joint manifests and validate required upstream artifacts:
 
-# TartanAir v2 only (no Hypersim branches).
-# Reuse the prepared TartanAir v2 data from the ConfidenceNet section.
-# Use the same splits you generated for ConfidenceNet.
-# This step validates that confidence/pred is already present
-# (c_depth/c_covis/b_covis/c_covis_sharp/e_u).
-# Edit configs/refiner_ssm/build_joint_manifest.yaml for roots/splits/out path.
+```bash
 python scripts/refiner_ssm/build_joint_ssm_manifest.py \
   --config configs/refiner_ssm/build_joint_manifest.yaml
 ```
 
-Precompute SSM inputs (corpus-level, required for streaming training):
-```shell
-source .venv/bin/activate
+Precompute temporal Refiner inputs:
 
-# Writes to <seq>/refiner_ssm/ (r_warp_raw, r_warp, f_flicker); consumed by streaming SSM training (use_precomputed_ssm=true).
-# Training policy: geometry-backed only (K.npy + poses.npy required for r_warp_raw).
-# Optional inference tooling can still enable proxy fallback separately.
-# Edit configs/refiner_ssm/precompute.yaml for root and precompute flags.
-# confidence_subdir should be "pred" to consume ConfidenceNet predictions.
+```bash
 python scripts/refiner_ssm/precompute_ssm_corpus.py \
   --config configs/refiner_ssm/precompute.yaml
 ```
 
-Train (TartanAir v2, multi-sequence):
-```shell
-source .venv/bin/activate
+Train and evaluate:
 
-# stride/low_res_factor defaults to 4.
-# Streaming training requires precomputed SSM temporal inputs (r_warp_raw/f_flicker coverage in <seq>/refiner_ssm).
-# Keep use_precomputed_ssm: true in configs/refiner_ssm/train.yaml.
-# Curriculum safety is hard-phased in trainer code:
-# - epoch 0-4: GT + anchor only
-# - epoch 5-9: + flicker + temp
-# - epoch 10+: + smooth + drift + edge_static + dyn_spatial
-# For the default geometry-backed training path, keep pose_conditioning_enabled=false and stage2b_enable=false.
-# If you enable either one, make sure pose_rel artifacts are precomputed for every split.
-# Stage 2b knobs:
-# - stage2b_enable
-# - stage2b_teacher_prob
-# - stage2b_pose_ckpt (optional online predicted branch source)
-# Pose conditioning knobs:
-# - pose_conditioning_enabled
-# - pose_conditioning_dim
-# - pose_conditioning_hidden
-# - pose_conditioning_gain
-# Best-checkpoint selection includes an MAE guardrail:
-# checkpoint_max_mae_regression limits allowed refined MAE drift vs DepthPro on val.
-# Edit configs/refiner_ssm/train.yaml if you change manifest paths or training hyperparameters.
+```bash
 python scripts/refiner_ssm/train_ssm_refiner_streaming.py \
   --config configs/refiner_ssm/train.yaml
-```
 
-Evaluate (manifest-driven):
-```shell
-source .venv/bin/activate
-
-# Edit configs/refiner_ssm/eval.yaml to switch between val/test manifests or checkpoints.
-# If you skipped SSM precompute, set use_precomputed_ssm: false in configs/refiner_ssm/eval.yaml.
 python scripts/refiner_ssm/eval_ssm_refiner.py \
   --config configs/refiner_ssm/eval.yaml
 ```
 
-SSM refiner pipeline scripts used:
-- scripts/refiner_ssm/build_joint_ssm_manifest.py
-- scripts/confidence/precompute_confidence_predictions_splits.py
-- scripts/refiner_ssm/precompute_ssm_corpus.py
-- scripts/refiner_ssm/train_ssm_refiner_streaming.py
-- scripts/refiner_ssm/eval_ssm_refiner.py
+Run the state/determinism check after changes to temporal execution:
+
+```bash
+python scripts/refiner_ssm/check_ssm_streaming_determinism.py \
+  --help
+```
+
+Select the concrete arguments appropriate to the checkpoint and comparison mode. The canonical
+state semantics are defined in `refiner_ssm.md`; a script passing does not override that contract.
+
+## 8. In-the-wild depth visualization
+
+Per-frame Depth Pro visualization:
+
+```bash
+python scripts/visualization/video_depth_infer.py \
+  --config configs/visualization/video_depth_infer.yaml \
+  --video /path/to/input.mp4 \
+  --out-dir /path/to/output
+```
+
+The obsolete all-in-one PoseSSM visualization wrapper was removed. Use checkpoint, calibration,
+normalization, and geometry artifacts from one compatible model release when adding the final
+video orchestration command.
+
+## 9. Stereo rendering
+
+`warping.StereoRenderer` is the canonical implementation. It accepts general calibrated
+intrinsics and (T_{R\leftarrow L}), and emits the warped right eye, target depth, coverage,
+disocclusion, collision, edge uncertainty, confidence, and source provenance. The legacy command
+below remains useful for quick rectified previews but does not expose the complete artifact set.
+
+Left to virtual right:
+
+```bash
+python -m warping.warp_video \
+  --left-video /path/to/left.mp4 \
+  --depth-npz /path/to/depth.npz \
+  --output-dir /path/to/warp-output \
+  --baseline 0.065 \
+  --device cuda
+```
+
+The depth file must contain positive optical-axis depth in metres. Use
+`inpainter.StereoVideoPipeline` for renderer-to-video-inpainter integration. It composites
+generated content only under the renderer-derived mask and preserves all known warped pixels
+exactly.
+
+## 10. Experimental inpainter
+
+These scripts correspond to the current experimental implementation, not the production target in
+`inpainter.md`. In particular, use only a genuinely compatible masked-video architecture; ordinary
+SVD is not a drop-in inpainting model.
+
+Precompute a real stereo dataset:
+
+```bash
+python scripts/data_prep_inpainter/preprocess_real_data.py \
+  --manifest /path/to/stereo-manifest.json \
+  --run-ssm \
+  --ssm-checkpoint /path/to/refiner.pt
+```
+
+Train the experimental model:
+
+```bash
+python scripts/inpainter/train_real.py \
+  --manifest /path/to/stereo-manifest.json \
+  --svd-model /path/to/compatible-inpainting-model \
+  --phase 1 \
+  --amp \
+  --save-dir checkpoints/inpainter
+```
+
+Do not promote an experimental checkpoint until all gates in `evaluation.md` pass.
+
+## 11. Repository checks
+
+Documentation-only changes do not alter Python behavior, but the standard repository checks are:
+
+```bash
+ruff check .
+pytest
+```
+
+Run targeted geometry, state, and model tests before expensive corpus precompute or training.

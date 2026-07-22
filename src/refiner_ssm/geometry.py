@@ -54,6 +54,7 @@ def forward_warp(
     output_size: Optional[Tuple[int, int]] = None,
     occlusion_tol: float = 0.01,
     min_depth: float = 1e-4,
+    transform_inverse_depth: bool = False,
 ) -> Tuple[Tensor, Tensor]:
     """Forward-warp a value map using depth + pose with a z-buffer.
 
@@ -74,10 +75,14 @@ def forward_warp(
     bsz, _, height, width = depth_prev.shape
     out_h, out_w = output_size or (height, width)
 
+    K_source = K
+    K_target = K
     if (out_h, out_w) != (height, width):
         scale_y = out_h / float(height)
         scale_x = out_w / float(width)
-        K = scale_intrinsics(K, scale_y=scale_y, scale_x=scale_x, align_corners=False)
+        K_target = scale_intrinsics(
+            K, scale_y=scale_y, scale_x=scale_x, align_corners=False
+        )
 
     device = depth_prev.device
     dtype = depth_prev.dtype
@@ -89,7 +94,7 @@ def forward_warp(
     pix = torch.stack([grid_u, grid_v, ones], dim=0)  # 3xHxW
     pix = pix.reshape(3, -1).unsqueeze(0).repeat(bsz, 1, 1)  # Bx3xN
 
-    K_inv = torch.linalg.inv(K)
+    K_inv = torch.linalg.inv(K_source)
     depth_flat = depth_prev.reshape(bsz, 1, -1)
     valid = torch.isfinite(depth_flat) & (depth_flat > min_depth)
     depth_flat = torch.where(valid, depth_flat, torch.zeros_like(depth_flat))
@@ -105,30 +110,45 @@ def forward_warp(
     x = xyz_curr[:, 0:1, :] / z_safe
     y = xyz_curr[:, 1:2, :] / z_safe
 
-    fx = K[:, 0:1, 0:1]
-    fy = K[:, 1:2, 1:2]
-    cx = K[:, 0:1, 2:3]
-    cy = K[:, 1:2, 2:3]
+    fx = K_target[:, 0:1, 0:1]
+    fy = K_target[:, 1:2, 1:2]
+    cx = K_target[:, 0:1, 2:3]
+    cy = K_target[:, 1:2, 2:3]
 
     u_proj = fx * x + cx
     v_proj = fy * y + cy
 
-    in_bounds_float = (
-        (u_proj >= 0.0) & (u_proj <= (out_w - 1)) & (v_proj >= 0.0) & (v_proj <= (out_h - 1))
-    )
     u_int = u_proj.round().long()
     v_int = v_proj.round().long()
     in_bounds_int = (u_int >= 0) & (u_int < out_w) & (v_int >= 0) & (v_int < out_h)
-    valid_proj = valid & valid_z & in_bounds_float & in_bounds_int
+    valid_proj = valid & valid_z & in_bounds_int
 
     idx = (v_int * out_w + u_int).reshape(bsz, -1)
     z_flat = z.reshape(bsz, -1)
     value_flat = value_prev.reshape(bsz, -1)
+    if transform_inverse_depth:
+        value_valid = torch.isfinite(value_flat) & (value_flat > 0)
+        value_depth = torch.where(
+            value_valid,
+            1.0 / torch.clamp(value_flat, min=1e-8),
+            torch.zeros_like(value_flat),
+        )
+        xyz_value_source = (K_inv @ pix) * value_depth.unsqueeze(1)
+        xyz_value_target = R @ xyz_value_source + t
+        value_target_depth = xyz_value_target[:, 2]
+        value_valid &= torch.isfinite(value_target_depth) & (value_target_depth > min_depth)
+        value_flat = torch.where(
+            value_valid,
+            1.0 / torch.clamp(value_target_depth, min=min_depth),
+            torch.zeros_like(value_target_depth),
+        )
+        valid_flat = valid_proj.reshape(bsz, -1) & value_valid
+    else:
+        valid_flat = valid_proj.reshape(bsz, -1)
     scatter_dtype = value_flat.dtype
     if z_flat.dtype != scatter_dtype:
         z_flat = z_flat.to(scatter_dtype)
 
-    valid_flat = valid_proj.reshape(bsz, -1)
     idx = torch.where(valid_flat, idx, torch.zeros_like(idx))
     z_flat = torch.where(valid_flat, z_flat, torch.full_like(z_flat, float("inf")))
     value_flat = torch.where(valid_flat, value_flat, torch.zeros_like(value_flat))
@@ -172,6 +192,7 @@ def compute_r_warp(
         K,
         occlusion_tol=occlusion_tol,
         min_depth=min_depth,
+        transform_inverse_depth=True,
     )
     r_warp = (rho_curr - rho_prev_warp).abs()
     r_warp = torch.where(valid > 0, r_warp, torch.zeros_like(r_warp))

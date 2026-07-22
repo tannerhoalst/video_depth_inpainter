@@ -1,0 +1,50 @@
+flow:
+  backend: torchvision_raft_large
+  weights: DEFAULT
+  device: cuda
+  amp_dtype: bfloat16
+  fb_abs_px: 0.75
+  fb_rel: 0.05
+  fb_confidence_scale_px: 1.5
+  min_confidence: 0.1
+sampling:
+  grid_rows: 12
+  grid_cols: 16
+  max_points: 8192
+  min_points: 48
+  min_depth_m: 0.1
+  max_depth_m: 250.0
+  depth_edge_exclusion_px: 2
+  inverse_depth_quantiles: 4
+  seed: 17
+solver:
+  ransac_reprojection_px: 2.0
+  ransac_confidence: 0.999
+  ransac_iterations: 2000
+  min_inliers: 32
+  min_inlier_ratio: 0.2
+  min_grid_coverage: 0.15
+  max_condition_number: 1.0e10
+  max_translation_m_per_s: 25.0
+  max_rotation_deg_per_s: 720.0
+  robust_scale_px: 1.5
+  refinement_max_evaluations: 100
+  objective_tolerance: 1.0e-8
+motion:
+  static_sigma_px: 1.5
+  static_prior: 0.8
+  refinement_passes: 2
+  probability_floor: 1.0e-4
+reliability:
+  residual_scale_px: 2.0
+  condition_log_scale: 12.0
+  parallax_scale_px: 1.0
+  minimum_pair_reliability: 0.05
+bundle_adjustment:
+  enabled: true
+  window_size: 12
+  overlap: 4
+  robust_scale_px: 2.0
+  max_evaluations: 80
+  min_edge_reliability: 0.05
+deterministic: true

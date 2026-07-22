@@ -1,8 +1,0 @@
-manifest: manifests/pose_ssm/tartanairv2_pose_ssm_train.json
-ckpt: checkpoints/pose_ssm/pose_ssm_epoch019.pt
-out_subdir: pred
-device: cuda
-precision: auto
-max_frames: 0
-occlusion_tol: 0.01
-min_depth: 0.0001

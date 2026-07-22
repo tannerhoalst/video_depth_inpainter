@@ -1,8 +1,0 @@
-out_dir: manifests/pose_ssm
-out_prefix: tartanairv2_pose_ssm
-tartanair_root: /mnt/vrdata/depth_ground_truth/tartanairv2_prepared
-tartanair_pattern: "*"
-prefix: mono
-require_warp_teacher: true
-tartanair_split_json: /mnt/vrdata/depth_ground_truth/tartanairv2_prepared/splits/tartanairv2_splits.json
-tartanair_split_default: train

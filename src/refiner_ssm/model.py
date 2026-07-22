@@ -12,6 +12,7 @@ from torch.utils import checkpoint as ckpt
 
 from .confidence_contract import (
     flatten_bt_hw,
+    require_finite,
     require_non_negative,
     require_prob_map,
 )
@@ -38,7 +39,19 @@ else:
 @dataclass
 class SSMInputs:
     rho_pro: torch.Tensor
-    f_flicker: torch.Tensor
+    metric_risk: Optional[torch.Tensor] = None
+    reprojection_risk_prev: Optional[torch.Tensor] = None
+    reprojection_risk_next: Optional[torch.Tensor] = None
+    support_prev: Optional[torch.Tensor] = None
+    support_next: Optional[torch.Tensor] = None
+    rigid_residual_prev: Optional[torch.Tensor] = None
+    rigid_residual_next: Optional[torch.Tensor] = None
+    rigid_valid_prev: Optional[torch.Tensor] = None
+    rigid_valid_next: Optional[torch.Tensor] = None
+    flow_confidence: Optional[torch.Tensor] = None
+    dynamic_probability: Optional[torch.Tensor] = None
+    inverse_depth_grad: Optional[torch.Tensor] = None
+    f_flicker: Optional[torch.Tensor] = None
     conf_depth: Optional[torch.Tensor] = None
     conf_covis_sharp: Optional[torch.Tensor] = None
     err_u: Optional[torch.Tensor] = None
@@ -73,6 +86,18 @@ class SSMInputs:
 
         return SSMInputs(
             rho_pro=_slice_required(self.rho_pro),
+            metric_risk=_slice_optional(self.metric_risk),
+            reprojection_risk_prev=_slice_optional(self.reprojection_risk_prev),
+            reprojection_risk_next=_slice_optional(self.reprojection_risk_next),
+            support_prev=_slice_optional(self.support_prev),
+            support_next=_slice_optional(self.support_next),
+            rigid_residual_prev=_slice_optional(self.rigid_residual_prev),
+            rigid_residual_next=_slice_optional(self.rigid_residual_next),
+            rigid_valid_prev=_slice_optional(self.rigid_valid_prev),
+            rigid_valid_next=_slice_optional(self.rigid_valid_next),
+            flow_confidence=_slice_optional(self.flow_confidence),
+            dynamic_probability=_slice_optional(self.dynamic_probability),
+            inverse_depth_grad=_slice_optional(self.inverse_depth_grad),
             conf_depth=_slice_optional(self.conf_depth),
             conf_covis_sharp=_slice_optional(self.conf_covis_sharp),
             z_u_risk=_slice_optional(self.z_u_risk),
@@ -85,7 +110,7 @@ class SSMInputs:
             c_final=_slice_optional(self.c_final),
             b_covis=_slice_optional(self.b_covis),
             err_u=_slice_optional(self.err_u),
-            f_flicker=_slice_required(self.f_flicker),
+            f_flicker=_slice_optional(self.f_flicker),
             rgb=_slice_optional(self.rgb),
             luma=_slice_optional(self.luma),
             luma_grad=_slice_optional(self.luma_grad),
@@ -798,11 +823,9 @@ class SSMRefiner(nn.Module):
         b_covis = (
             self._ensure_5d(inputs.b_covis, name="b_covis") if inputs.b_covis is not None else None
         )
-        f_flicker = self._ensure_5d(inputs.f_flicker, name="f_flicker")
         pose_rel_t: Optional[torch.Tensor] = None
         if b_covis is not None:
             require_prob_map("b_covis", b_covis[:, :, 0])
-        require_non_negative("f_flicker", f_flicker[:, :, 0])
 
         bsz, time, _, height, width = rho_pro.shape
         height_low = max(1, math.ceil(height / self.config.low_res_factor))
@@ -827,52 +850,115 @@ class SSMRefiner(nn.Module):
         elif self.config.pose_conditioning_enabled:
             raise ValueError("pose_conditioning_enabled=True requires pose_rel in SSMInputs.")
 
-        z_u_risk_full = self._resolve_z_u_risk(inputs)
-        support_full = self._resolve_support(inputs)
-        r_temporal_full = self._resolve_temporal_channel(
-            channel=inputs.r_temporal,
-            name="r_temporal",
+        metric_risk_full = self._resolve_metric_risk(inputs)
+        reprojection_risk_prev_full = self._resolve_reprojection_risk(
+            inputs.reprojection_risk_prev,
+            inputs.z_u_risk,
+            name="reprojection_risk_prev",
         )
-        r_temporal_max_full = self._resolve_temporal_channel(
-            channel=inputs.r_temporal_max,
-            name="r_temporal_max",
+        reprojection_risk_next_full = self._resolve_reprojection_risk(
+            inputs.reprojection_risk_next,
+            inputs.z_u_risk,
+            name="reprojection_risk_next",
         )
         valid_prev_full = self._resolve_validity_channel(
-            channel=inputs.valid_prev,
-            name="valid_prev",
+            channel=(
+                inputs.rigid_valid_prev
+                if inputs.rigid_valid_prev is not None
+                else inputs.valid_prev
+            ),
+            name="rigid_valid_prev",
         )
         valid_next_full = self._resolve_validity_channel(
-            channel=inputs.valid_next,
-            name="valid_next",
+            channel=(
+                inputs.rigid_valid_next
+                if inputs.rigid_valid_next is not None
+                else inputs.valid_next
+            ),
+            name="rigid_valid_next",
         )
-        valid_temporal_full = torch.clamp(valid_prev_full + valid_next_full, 0.0, 1.0)
-        support_full = support_full * valid_temporal_full
+        support_prev_full = self._resolve_directional_support(
+            inputs.support_prev,
+            inputs.support,
+            valid_prev_full,
+            name="support_prev",
+        )
+        support_next_full = self._resolve_directional_support(
+            inputs.support_next,
+            inputs.support,
+            valid_next_full,
+            name="support_next",
+        )
+        residual_prev_full = self._resolve_temporal_channel(
+            channel=(
+                inputs.rigid_residual_prev
+                if inputs.rigid_residual_prev is not None
+                else inputs.r_temporal
+            ),
+            name=(
+                "rigid_residual_prev"
+                if inputs.rigid_residual_prev is not None
+                else "r_temporal"
+            ),
+        )
+        residual_next_full = self._resolve_temporal_channel(
+            channel=(
+                inputs.rigid_residual_next
+                if inputs.rigid_residual_next is not None
+                else inputs.r_temporal_max
+            ),
+            name="rigid_residual_next",
+        )
 
         rho_low = self._resize_tensor(rho_pro, (height_low, width_low))
         rho_in_low = self._normalize_rho_input(rho_low)
-        z_u_risk_low = self._pool_tensor(z_u_risk_full, (height_low, width_low), mode="avg")
-        support_low = self._pool_tensor(support_full, (height_low, width_low), mode="avg")
+        metric_risk_low = self._pool_tensor(
+            metric_risk_full, (height_low, width_low), mode="avg"
+        )
+        reprojection_risk_prev_low = self._pool_tensor(
+            reprojection_risk_prev_full, (height_low, width_low), mode="avg"
+        )
+        reprojection_risk_next_low = self._pool_tensor(
+            reprojection_risk_next_full, (height_low, width_low), mode="avg"
+        )
+        support_prev_low = self._pool_tensor(
+            support_prev_full, (height_low, width_low), mode="avg"
+        )
+        support_next_low = self._pool_tensor(
+            support_next_full, (height_low, width_low), mode="avg"
+        )
         valid_prev_low = self._pool_tensor(valid_prev_full, (height_low, width_low), mode="max")
         valid_next_low = self._pool_tensor(valid_next_full, (height_low, width_low), mode="max")
-        valid_temporal_low = torch.clamp(valid_prev_low + valid_next_low, 0.0, 1.0)
-        support_low = support_low * valid_temporal_low
-        r_temporal_low = self._downsample_masked(
-            r_temporal_full,
-            valid_temporal_full,
+        support_prev_low = support_prev_low * valid_prev_low
+        support_next_low = support_next_low * valid_next_low
+        residual_prev_low = self._downsample_masked(
+            residual_prev_full,
+            valid_prev_full,
             (height_low, width_low),
         )
-        r_temporal_max_low = self._downsample_masked(
-            r_temporal_max_full,
-            valid_temporal_full,
+        residual_next_low = self._downsample_masked(
+            residual_next_full,
+            valid_next_full,
             (height_low, width_low),
         )
-        f_flicker_low = self._normalize_clip(
-            self._resize_tensor(f_flicker, (height_low, width_low)),
-            self.config.f_flicker_clip,
+        flow_confidence_value = inputs.flow_confidence
+        if flow_confidence_value is None:
+            flow_confidence_value = torch.maximum(valid_prev_full, valid_next_full)
+        flow_confidence_low = self._ensure_5d(
+            flow_confidence_value, name="flow_confidence"
         )
-        if inputs.m_dyn is None:
-            raise ValueError("m_dyn is required by the canonical 11-channel refiner contract.")
-        m_dyn_low = self._ensure_5d(inputs.m_dyn, name="m_dyn")
+        require_prob_map("flow_confidence", flow_confidence_low[:, :, 0])
+        flow_confidence_low = self._pool_tensor(
+            flow_confidence_low, (height_low, width_low), mode="avg"
+        )
+        dynamic_value = (
+            inputs.dynamic_probability
+            if inputs.dynamic_probability is not None
+            else inputs.m_dyn
+        )
+        if dynamic_value is None:
+            raise ValueError("dynamic_probability is required by the canonical 15-channel pack.")
+        m_dyn_low = self._ensure_5d(dynamic_value, name="dynamic_probability")
         require_prob_map("m_dyn", m_dyn_low[:, :, 0])
         if (m_dyn_low.shape[-2], m_dyn_low.shape[-1]) != (height_low, width_low):
             m_dyn_low = self._resize_tensor(m_dyn_low, (height_low, width_low))
@@ -929,18 +1015,33 @@ class SSMRefiner(nn.Module):
             g_y_full = self._ensure_5d(inputs.luma_grad, name="luma_grad")
             g_y_low = self._resize_tensor(g_y_full, (height_low, width_low))
 
+        if inputs.inverse_depth_grad is None:
+            inverse_depth_grad_full = self._grad_mag(rho_pro)
+        else:
+            inverse_depth_grad_full = self._ensure_5d(
+                inputs.inverse_depth_grad, name="inverse_depth_grad"
+            )
+        require_non_negative("inverse_depth_grad", inverse_depth_grad_full[:, :, 0])
+        inverse_depth_grad_low = self._resize_tensor(
+            inverse_depth_grad_full, (height_low, width_low)
+        )
+
         features_cat = [
             rho_in_low,
-            z_u_risk_low,
-            support_low,
-            r_temporal_low,
-            r_temporal_max_low,
+            metric_risk_low,
+            reprojection_risk_prev_low,
+            reprojection_risk_next_low,
+            support_prev_low,
+            support_next_low,
+            residual_prev_low,
+            residual_next_low,
             valid_prev_low,
             valid_next_low,
+            flow_confidence_low,
             m_dyn_low,
             luma_low,
             g_y_low,
-            f_flicker_low,
+            inverse_depth_grad_low,
         ]
         x_low = torch.cat(features_cat, dim=2)
         if x_low.shape[2] != int(self.config.in_channels):
@@ -969,10 +1070,31 @@ class SSMRefiner(nn.Module):
         std = max(float(self.config.rho_log_std), 1e-6)
         return (rho_log - mean) / std
 
-    def _resolve_z_u_risk(self, inputs: SSMInputs) -> torch.Tensor:
-        if inputs.z_u_risk is None:
-            raise ValueError("z_u_risk is required by the canonical 11-channel refiner contract.")
-        z = self._ensure_5d(inputs.z_u_risk, name="z_u_risk")
+    def _resolve_metric_risk(self, inputs: SSMInputs) -> torch.Tensor:
+        if inputs.metric_risk is not None:
+            value = inputs.metric_risk
+        else:
+            value = torch.zeros_like(self._ensure_5d(inputs.rho_pro, name="rho_pro"))
+        risk = self._ensure_5d(value, name="metric_risk")
+        require_finite("metric_risk", risk)
+        return torch.clamp(
+            risk,
+            min=-float(self.config.metric_risk_clip),
+            max=float(self.config.metric_risk_clip),
+        )
+
+    def _resolve_reprojection_risk(
+        self,
+        value: Optional[torch.Tensor],
+        legacy: Optional[torch.Tensor],
+        *,
+        name: str,
+    ) -> torch.Tensor:
+        source = value if value is not None else legacy
+        if source is None:
+            raise ValueError(f"{name} is required by the canonical 15-channel pack.")
+        z = self._ensure_5d(source, name=name)
+        require_finite(name, z)
         z = torch.clamp(
             z,
             min=-float(self.config.z_u_risk_clip),
@@ -980,12 +1102,20 @@ class SSMRefiner(nn.Module):
         )
         return z
 
-    def _resolve_support(self, inputs: SSMInputs) -> torch.Tensor:
-        if inputs.support is None:
-            raise ValueError("support is required by the canonical 11-channel refiner contract.")
-        support = self._ensure_5d(inputs.support, name="support")
-        require_prob_map("support", support[:, :, 0])
-        return support
+    def _resolve_directional_support(
+        self,
+        value: Optional[torch.Tensor],
+        legacy: Optional[torch.Tensor],
+        validity: torch.Tensor,
+        *,
+        name: str,
+    ) -> torch.Tensor:
+        source = value if value is not None else legacy
+        if source is None:
+            raise ValueError(f"{name} is required by the canonical 15-channel pack.")
+        support = self._ensure_5d(source, name=name)
+        require_prob_map(name, support[:, :, 0])
+        return support * validity
 
     def _resolve_temporal_channel(
         self,
@@ -994,7 +1124,7 @@ class SSMRefiner(nn.Module):
         name: str,
     ) -> torch.Tensor:
         if channel is None:
-            raise ValueError(f"{name} is required by the canonical 11-channel refiner contract.")
+            raise ValueError(f"{name} is required by the canonical 15-channel refiner contract.")
         channel_5d = self._ensure_5d(channel, name=name)
         require_non_negative(name, channel_5d[:, :, 0])
         return channel_5d
@@ -1006,7 +1136,7 @@ class SSMRefiner(nn.Module):
         name: str,
     ) -> torch.Tensor:
         if channel is None:
-            raise ValueError(f"{name} is required by the 11-channel refiner input contract.")
+            raise ValueError(f"{name} is required by the 15-channel refiner input contract.")
         valid = self._ensure_5d(channel, name=name)
         require_prob_map(name, valid[:, :, 0])
         return (valid > 0.5).to(dtype=valid.dtype)

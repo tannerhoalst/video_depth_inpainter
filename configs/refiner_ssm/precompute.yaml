@@ -12,16 +12,5 @@ save_r_warp_raw: true
 m_dyn_tau: 1.0
 m_dyn_k: 8.0
 m_dyn_quantile: 0.95
-pose_scale_align: true
-pose_scale_align_on_external: false
-pose_scale_conf_depth_min: 0.7
-pose_scale_covis_min: 0.7
-pose_scale_static_quantile: 0.5
-pose_scale_min_static_pixels: 128
-pose_scale_min: 0.25
-pose_scale_max: 4.0
-pose_scale_search_radius_log: 0.7
-pose_scale_num_candidates: 9
-save_pose_scale: true
 occlusion_tol: 0.01
 min_depth: 0.0001

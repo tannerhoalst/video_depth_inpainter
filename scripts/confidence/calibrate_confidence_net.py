@@ -312,21 +312,28 @@ def main() -> None:
     model.load_state_dict(ckpt["model"], strict=True)
     model.eval()
 
-    reservoir = Reservoir(capacity=int(args.max_pixels), seed=int(args.seed))
+    reservoir_prev = Reservoir(capacity=int(args.max_pixels), seed=int(args.seed))
+    reservoir_next = Reservoir(capacity=int(args.max_pixels), seed=int(args.seed) + 1)
+    reservoir_metric = Reservoir(capacity=int(args.max_pixels), seed=int(args.seed) + 2)
+    reservoir_aux = Reservoir(capacity=int(args.max_pixels), seed=int(args.seed) + 3)
 
     for step, batch in enumerate(tqdm(loader, desc="Calib", dynamic_ncols=True), start=1):
         batch = {k: (v.to(device) if isinstance(v, torch.Tensor) else v) for k, v in batch.items()}
         with torch.inference_mode(), torch.autocast(device_type="cuda", dtype=amp_dtype):
             out = model(batch["features"])
 
-        eu_mu = out["eu_mu"].squeeze(1)
-        eu_logvar = out["eu_logvar"].squeeze(1)
+        eu_mu_prev = out["eu_mu_prev"].squeeze(1)
+        eu_logvar_prev = out["eu_logvar_prev"].squeeze(1)
+        eu_mu_next = out["eu_mu_next"].squeeze(1)
+        eu_logvar_next = out["eu_logvar_next"].squeeze(1)
         m_mu = out["m_mu"].squeeze(1)
         m_logvar = out["m_logvar"].squeeze(1)
 
-        y_u = batch["labels_y_u"]
+        y_u_prev = batch["labels_y_u_prev"]
+        y_u_next = batch["labels_y_u_next"]
         y_m = batch["labels_y_m"]
-        m_eu = batch["labels_m_eu"] > 0.5
+        m_eu_prev = batch["labels_m_eu_prev"] > 0.5
+        m_eu_next = batch["labels_m_eu_next"] > 0.5
         m_gt = batch["m_gt"] > 0.5
 
         c_prev = out["c_covis_sharp_prev"].squeeze(1)
@@ -342,14 +349,29 @@ def main() -> None:
                 return np.empty(0, dtype=np.float32)
             return x[mask].detach().float().cpu().numpy().astype(np.float32, copy=False)
 
-        reservoir.update(
+        reservoir_prev.update(
             {
-                "eu_mu": _select(eu_mu, m_eu),
-                "eu_logvar": _select(eu_logvar, m_eu),
-                "y_u": _select(y_u, m_eu),
+                "eu_mu": _select(eu_mu_prev, m_eu_prev),
+                "eu_logvar": _select(eu_logvar_prev, m_eu_prev),
+                "y_u": _select(y_u_prev, m_eu_prev),
+            }
+        )
+        reservoir_next.update(
+            {
+                "eu_mu": _select(eu_mu_next, m_eu_next),
+                "eu_logvar": _select(eu_logvar_next, m_eu_next),
+                "y_u": _select(y_u_next, m_eu_next),
+            }
+        )
+        reservoir_metric.update(
+            {
                 "m_mu": _select(m_mu, m_gt),
                 "m_logvar": _select(m_logvar, m_gt),
                 "y_m": _select(y_m, m_gt),
+            }
+        )
+        reservoir_aux.update(
+            {
                 "c_prev": _select(c_prev, m_gt),
                 "c_prev_t": _select(c_prev_t, m_gt),
                 "c_next": _select(c_next, m_gt),
@@ -360,44 +382,59 @@ def main() -> None:
         )
 
         if step % max(1, int(args.log_interval)) == 0:
-            print(f"[calib] step={step} seen_pixels={reservoir.seen}")
+            print(
+                f"[calib] step={step} "
+                f"seen_prev={reservoir_prev.seen} seen_next={reservoir_next.seen}"
+            )
 
-    eu_a, eu_b, eu_c = _fit_affine_student_t(
-        mu=reservoir.values("eu_mu"),
-        logvar=reservoir.values("eu_logvar"),
-        target=reservoir.values("y_u"),
+    eu_prev = _fit_affine_student_t(
+        mu=reservoir_prev.values("eu_mu"),
+        logvar=reservoir_prev.values("eu_logvar"),
+        target=reservoir_prev.values("y_u"),
+        nu=float(args.student_t_nu),
+        max_iter=int(args.lbfgs_max_iter),
+        device=device,
+    )
+    eu_next = _fit_affine_student_t(
+        mu=reservoir_next.values("eu_mu"),
+        logvar=reservoir_next.values("eu_logvar"),
+        target=reservoir_next.values("y_u"),
         nu=float(args.student_t_nu),
         max_iter=int(args.lbfgs_max_iter),
         device=device,
     )
     m_a, m_b, m_c = _fit_affine_student_t(
-        mu=reservoir.values("m_mu"),
-        logvar=reservoir.values("m_logvar"),
-        target=reservoir.values("y_m"),
+        mu=reservoir_metric.values("m_mu"),
+        logvar=reservoir_metric.values("m_logvar"),
+        target=reservoir_metric.values("y_m"),
         nu=float(args.student_t_nu),
         max_iter=int(args.lbfgs_max_iter),
         device=device,
     )
 
     calib: Dict[str, Any] = {
-        "eu_affine": {"a": eu_a, "b": eu_b, "c": eu_c},
+        "eu_affine_prev": {"a": eu_prev[0], "b": eu_prev[1], "c": eu_prev[2]},
+        "eu_affine_next": {"a": eu_next[0], "b": eu_next[1], "c": eu_next[2]},
         "m_affine": {"a": m_a, "b": m_b, "c": m_c},
         "temperature": {},
         "isotonic": {},
         "meta": {
-            "schema": "confidence_calibration/v2",
+            "schema": "confidence_calibration/v3",
             "student_t_nu": float(args.student_t_nu),
-            "samples_seen": int(reservoir.seen),
-            "samples_kept": int(min(reservoir.seen, max(0, int(args.max_pixels))))
+            "samples_seen": int(reservoir_prev.seen + reservoir_next.seen),
+            "samples_kept": int(
+                min(reservoir_prev.seen, max(0, int(args.max_pixels)))
+                + min(reservoir_next.seen, max(0, int(args.max_pixels)))
+            )
             if int(args.max_pixels) > 0
-            else int(reservoir.seen),
+            else int(reservoir_prev.seen + reservoir_next.seen),
         },
     }
 
-    c_prev = reservoir.values("c_prev")
-    c_prev_t = reservoir.values("c_prev_t")
-    c_next = reservoir.values("c_next")
-    c_next_t = reservoir.values("c_next_t")
+    c_prev = reservoir_aux.values("c_prev")
+    c_prev_t = reservoir_aux.values("c_prev_t")
+    c_next = reservoir_aux.values("c_next")
+    c_next_t = reservoir_aux.values("c_next_t")
 
     if c_prev.size > 0 and c_next.size > 0:
         if args.covis_calibration == "temperature":
@@ -426,8 +463,8 @@ def main() -> None:
             calib["isotonic"]["c_covis_sharp_next"] = {"x": x_next.tolist(), "y": y_next.tolist()}
 
     if args.boundary_calibration != "none":
-        b_covis = reservoir.values("b_covis")
-        b_covis_t = reservoir.values("b_covis_t")
+        b_covis = reservoir_aux.values("b_covis")
+        b_covis_t = reservoir_aux.values("b_covis_t")
         if b_covis.size > 0:
             if args.boundary_calibration == "temperature":
                 t_b = fit_temperature(

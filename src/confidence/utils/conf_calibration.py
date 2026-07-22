@@ -149,9 +149,18 @@ def apply_calibration(
         return out
     calib_map = dict(calib)
 
-    eu_affine = calib_map.get("eu_affine")
-    if isinstance(eu_affine, dict) and "eu_mu" in out and "eu_logvar" in out:
-        _apply_gaussian_affine(out, mu_key="eu_mu", logvar_key="eu_logvar", params=eu_affine)
+    for direction in ("prev", "next"):
+        key = f"eu_affine_{direction}"
+        params = calib_map.get(key)
+        mu_key = f"eu_mu_{direction}"
+        logvar_key = f"eu_logvar_{direction}"
+        if isinstance(params, dict) and mu_key in out and logvar_key in out:
+            _apply_gaussian_affine(
+                out,
+                mu_key=mu_key,
+                logvar_key=logvar_key,
+                params=params,
+            )
 
     m_affine = calib_map.get("m_affine")
     if isinstance(m_affine, dict) and "m_mu" in out and "m_logvar" in out:

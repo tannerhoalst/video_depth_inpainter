@@ -19,9 +19,9 @@ from confidence.utils.conf_calibration import apply_calibration
 from confidence.utils.conf_metrics import ause, brier_score, ece_soft
 from confidence.utils.runtime_gating import (
     clamp_logvar_to_sigma,
+    compute_directional_support,
     compute_p_safe,
     compute_risk_quantile,
-    compute_support,
 )
 from scipy.stats import t as scipy_student_t
 from torch.utils.data import DataLoader
@@ -306,16 +306,21 @@ def main() -> None:
             out = model(batch["features"])
         out = apply_calibration(out, calib)
 
-        eu_mu = out["eu_mu"].squeeze(1)
-        eu_logvar = out["eu_logvar"].squeeze(1)
+        eu_mu_prev = out["eu_mu_prev"].squeeze(1)
+        eu_logvar_prev = out["eu_logvar_prev"].squeeze(1)
+        eu_mu_next = out["eu_mu_next"].squeeze(1)
+        eu_logvar_next = out["eu_logvar_next"].squeeze(1)
         m_mu = out["m_mu"].squeeze(1)
         m_logvar = out["m_logvar"].squeeze(1)
         covis_prev = out["c_covis_sharp_prev"].squeeze(1)
         covis_next = out["c_covis_sharp_next"].squeeze(1)
-        covis_bi = torch.maximum(covis_prev, covis_next)
-
-        sigma_u = clamp_logvar_to_sigma(
-            eu_logvar,
+        sigma_u_prev = clamp_logvar_to_sigma(
+            eu_logvar_prev,
+            v_min=float(args.v_u_min),
+            v_max=float(args.v_u_max),
+        )
+        sigma_u_next = clamp_logvar_to_sigma(
+            eu_logvar_next,
             v_min=float(args.v_u_min),
             v_max=float(args.v_u_max),
         )
@@ -325,9 +330,16 @@ def main() -> None:
             v_max=float(args.v_m_max),
         )
 
-        p_safe = compute_p_safe(
-            eu_mu,
-            sigma_u,
+        p_safe_prev = compute_p_safe(
+            eu_mu_prev,
+            sigma_u_prev,
+            delta_u_tol=float(args.delta_u_tol),
+            eps_u=float(args.eps_u),
+            nu=float(args.student_t_nu),
+        )
+        p_safe_next = compute_p_safe(
+            eu_mu_next,
+            sigma_u_next,
             delta_u_tol=float(args.delta_u_tol),
             eps_u=float(args.eps_u),
             nu=float(args.student_t_nu),
@@ -341,19 +353,32 @@ def main() -> None:
         )
         _ = p_metric_safe
 
-        valid_temporal = batch["labels_valid_temporal"] > 0.5
-        p_safe = torch.where(valid_temporal, p_safe, torch.zeros_like(p_safe))
-
-        support = compute_support(
-            valid_temporal.to(dtype=p_safe.dtype),
-            covis_bi,
-            p_safe,
-            torch.ones_like(p_safe),
+        valid_prev = batch["labels_valid_prev"] > 0.5
+        valid_next = batch["labels_valid_next"] > 0.5
+        support_prev = compute_directional_support(
+            valid_prev.to(dtype=p_safe_prev.dtype),
+            covis_prev,
+            p_safe_prev,
+            batch["geometry_reliability_prev"],
+            batch["static_probability_prev"],
+        )
+        support_next = compute_directional_support(
+            valid_next.to(dtype=p_safe_next.dtype),
+            covis_next,
+            p_safe_next,
+            batch["geometry_reliability_next"],
+            batch["static_probability_next"],
         )
 
-        e_u_risk = compute_risk_quantile(
-            eu_mu,
-            sigma_u,
+        e_u_risk_prev = compute_risk_quantile(
+            eu_mu_prev,
+            sigma_u_prev,
+            t_quantile=t_quantile_u,
+            eps=float(args.eps_u),
+        )
+        e_u_risk_next = compute_risk_quantile(
+            eu_mu_next,
+            sigma_u_next,
             t_quantile=t_quantile_u,
             eps=float(args.eps_u),
         )
@@ -364,21 +389,39 @@ def main() -> None:
             eps=float(args.eps_m),
         )
 
-        labels_e_u = batch["labels_e_u"]
-        labels_y_u = batch["labels_y_u"]
+        labels_e_u_prev = batch["labels_e_u_prev"]
+        labels_e_u_next = batch["labels_e_u_next"]
+        labels_y_u_prev = batch["labels_y_u_prev"]
+        labels_y_u_next = batch["labels_y_u_next"]
         labels_y_m = batch["labels_y_m"]
-        labels_m_eu = batch["labels_m_eu"] > 0.5
+        labels_m_eu_prev = batch["labels_m_eu_prev"] > 0.5
+        labels_m_eu_next = batch["labels_m_eu_next"] > 0.5
         m_gt = batch["m_gt"] > 0.5
 
-        p_safe_target = (labels_e_u < float(args.delta_u_tol)).to(dtype=p_safe.dtype)
+        p_safe_target_prev = (labels_e_u_prev < float(args.delta_u_tol)).to(
+            dtype=p_safe_prev.dtype
+        )
+        p_safe_target_next = (labels_e_u_next < float(args.delta_u_tol)).to(
+            dtype=p_safe_next.dtype
+        )
 
         def _select(x: torch.Tensor, mask: torch.Tensor) -> np.ndarray:
             if not torch.any(mask):
                 return np.empty(0, dtype=np.float32)
             return x[mask].detach().float().cpu().numpy().astype(np.float32, copy=False)
 
-        p_safe_pred.append(_select(p_safe, labels_m_eu))
-        p_safe_tgt.append(_select(p_safe_target, labels_m_eu))
+        p_safe_pred.extend(
+            (
+                _select(p_safe_prev, labels_m_eu_prev),
+                _select(p_safe_next, labels_m_eu_next),
+            )
+        )
+        p_safe_tgt.extend(
+            (
+                _select(p_safe_target_prev, labels_m_eu_prev),
+                _select(p_safe_target_next, labels_m_eu_next),
+            )
+        )
         covis_prev_pred.append(_select(covis_prev, m_gt))
         covis_prev_tgt.append(_select(batch["labels_c_covis_prev"], m_gt))
         covis_next_pred.append(_select(covis_next, m_gt))
@@ -386,34 +429,56 @@ def main() -> None:
 
         ause_reservoir.update(
             {
-                "e_u": _select(labels_e_u, labels_m_eu),
-                "unc": _select(e_u_risk, labels_m_eu),
-                "mask": np.ones_like(_select(labels_e_u, labels_m_eu), dtype=np.float32),
+                "e_u": np.concatenate(
+                    (
+                        _select(labels_e_u_prev, labels_m_eu_prev),
+                        _select(labels_e_u_next, labels_m_eu_next),
+                    )
+                ),
+                "unc": np.concatenate(
+                    (
+                        _select(e_u_risk_prev, labels_m_eu_prev),
+                        _select(e_u_risk_next, labels_m_eu_next),
+                    )
+                ),
+                "mask": np.ones(
+                    int(labels_m_eu_prev.sum() + labels_m_eu_next.sum()),
+                    dtype=np.float32,
+                ),
             }
         )
 
         # Student-t NLL diagnostics.
         nu = float(args.student_t_nu)
-        eu_logvar_c = torch.clamp(eu_logvar, min=float(args.v_u_min), max=float(args.v_u_max))
+        eu_logvar_prev_c = torch.clamp(
+            eu_logvar_prev, min=float(args.v_u_min), max=float(args.v_u_max)
+        )
+        eu_logvar_next_c = torch.clamp(
+            eu_logvar_next, min=float(args.v_u_min), max=float(args.v_u_max)
+        )
         m_logvar_c = torch.clamp(m_logvar, min=float(args.v_m_min), max=float(args.v_m_max))
-        eu_resid_sq = (labels_y_u - eu_mu).square()
+        eu_resid_prev_sq = (labels_y_u_prev - eu_mu_prev).square()
+        eu_resid_next_sq = (labels_y_u_next - eu_mu_next).square()
         m_resid_sq = (labels_y_m - m_mu).square()
-        eu_nll = 0.5 * eu_logvar_c + 0.5 * (nu + 1.0) * torch.log1p(
-            eu_resid_sq / (nu * torch.exp(eu_logvar_c) + 1e-8)
+        eu_nll_prev = 0.5 * eu_logvar_prev_c + 0.5 * (nu + 1.0) * torch.log1p(
+            eu_resid_prev_sq / (nu * torch.exp(eu_logvar_prev_c) + 1e-8)
+        )
+        eu_nll_next = 0.5 * eu_logvar_next_c + 0.5 * (nu + 1.0) * torch.log1p(
+            eu_resid_next_sq / (nu * torch.exp(eu_logvar_next_c) + 1e-8)
         )
         m_nll = 0.5 * m_logvar_c + 0.5 * (nu + 1.0) * torch.log1p(
             m_resid_sq / (nu * torch.exp(m_logvar_c) + 1e-8)
         )
 
-        eu_mask = labels_m_eu
         m_mask = m_gt
-        eu_nll_sum += float(eu_nll[eu_mask].sum().item())
-        eu_nll_count += int(eu_mask.sum().item())
+        eu_nll_sum += float(eu_nll_prev[labels_m_eu_prev].sum().item())
+        eu_nll_sum += float(eu_nll_next[labels_m_eu_next].sum().item())
+        eu_nll_count += int(labels_m_eu_prev.sum() + labels_m_eu_next.sum())
         m_nll_sum += float(m_nll[m_mask].sum().item())
         m_nll_count += int(m_mask.sum().item())
 
-        support_sum += float(support.sum().item())
-        support_count += int(support.numel())
+        support_sum += float(support_prev.sum().item() + support_next.sum().item())
+        support_count += int(support_prev.numel() + support_next.numel())
 
         if step % max(1, int(args.log_interval)) == 0:
             print(f"[eval] step={step}")

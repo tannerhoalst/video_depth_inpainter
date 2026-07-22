@@ -71,6 +71,12 @@ class ConfidenceDataset(Dataset):
         "valid_prev",
         "valid_next",
         "valid_temporal",
+        "e_u_prev",
+        "e_u_next",
+        "y_u_prev",
+        "y_u_next",
+        "m_eu_prev",
+        "m_eu_next",
     )
 
     def __init__(self, cfg: ConfidenceDatasetConfig) -> None:
@@ -163,9 +169,27 @@ class ConfidenceDataset(Dataset):
             "labels_e_rel": labels["e_rel"],
             "labels_y_m": labels["y_m"],
             "labels_m_eu": labels["m_eu"],
+            "labels_e_u_prev": labels["e_u_prev"],
+            "labels_e_u_next": labels["e_u_next"],
+            "labels_y_u_prev": labels["y_u_prev"],
+            "labels_y_u_next": labels["y_u_next"],
+            "labels_m_eu_prev": labels["m_eu_prev"],
+            "labels_m_eu_next": labels["m_eu_next"],
             "labels_valid_prev": labels["valid_prev"],
             "labels_valid_next": labels["valid_next"],
             "labels_valid_temporal": labels["valid_temporal"],
+            "geometry_reliability_prev": self._load_optional_mc_map(
+                "geometry_reliability_prev", t, fallback=valid_prev_mc
+            ),
+            "geometry_reliability_next": self._load_optional_mc_map(
+                "geometry_reliability_next", t, fallback=valid_next_mc
+            ),
+            "static_probability_prev": self._load_optional_mc_map(
+                "static_probability_prev", t, fallback=valid_prev_mc
+            ),
+            "static_probability_next": self._load_optional_mc_map(
+                "static_probability_next", t, fallback=valid_next_mc
+            ),
             "m_gt": m_gt,
             "index": torch.tensor(t, dtype=torch.int32),
         }
@@ -264,11 +288,29 @@ class ConfidenceDataset(Dataset):
 
     def _load_labels(self, idx: int) -> Dict[str, torch.Tensor]:
         out: Dict[str, torch.Tensor] = {}
+        directional = {
+            "e_u_prev",
+            "e_u_next",
+            "y_u_prev",
+            "y_u_next",
+            "m_eu_prev",
+            "m_eu_next",
+        }
         for name in self._REQUIRED_LABELS:
             path = self.cfg.labels_dir / f"{self.cfg.prefix}_{name}_{idx:06d}.npy"
             if not path.exists():
+                if name in directional:
+                    continue
                 raise FileNotFoundError(f"Missing required confidence label: {path}")
             out[name] = _to_tensor(np.load(path).astype(np.float32))
+        # Transitional read compatibility for corpora generated before directional supervision.
+        # New precompute jobs always write the six directional artifacts above.
+        out.setdefault("e_u_prev", out["e_u"])
+        out.setdefault("e_u_next", out["e_u"])
+        out.setdefault("y_u_prev", out["y_u"])
+        out.setdefault("y_u_next", out["y_u"])
+        out.setdefault("m_eu_prev", out["valid_prev"])
+        out.setdefault("m_eu_next", out["valid_next"])
         return out
 
     def _load_mask(self, root: Optional[Path], idx: int, name: str) -> torch.Tensor:
@@ -285,6 +327,20 @@ class ConfidenceDataset(Dataset):
         path = self.cfg.mc_dir / f"{self.cfg.prefix}_{name}_{idx:06d}.npy"
         if not path.exists():
             raise FileNotFoundError(f"Missing MC artifact {path}")
+        return _to_tensor(np.load(path).astype(np.float32))
+
+    def _load_optional_mc_map(
+        self,
+        name: str,
+        idx: int,
+        *,
+        fallback: torch.Tensor,
+    ) -> torch.Tensor:
+        if self.cfg.mc_dir is None:
+            return fallback.clone()
+        path = self.cfg.mc_dir / f"{self.cfg.prefix}_{name}_{idx:06d}.npy"
+        if not path.exists():
+            return fallback.clone()
         return _to_tensor(np.load(path).astype(np.float32))
 
     def _resolve_motion_map_dirs(self) -> Tuple[Path, Path]:

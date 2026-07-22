@@ -1,27 +1,42 @@
-Setup and installation:
-```shell
-# Ensure proper nvidia drivers are installed
-sudo apt-get install -y cuda-drivers
-sudo apt-get -y install cuda-toolkit-13-2
+# Installation
 
-# Create and activate the venv.
-python3 -m venv .venv
+Run commands from the repository root.
+
+```bash
+python3.12 -m venv .venv
 source .venv/bin/activate
-
-# Fetch pretrained models (installs in /checkpoints)
-source scripts/get_pretrained_models.sh
-
-# Pre-install the build system and PyTorch binaries.
-pip install scikit-build-core --pre torch torchvision --extra-index-url https://download.pytorch.org/whl/nightly/cu130 -U
-
-# Compile and install the local package in editable mode.
-pip install --no-build-isolation -U --pre --extra-index-url https://download.pytorch.org/whl/nightly/cu130 -e ".[dev]"
+python -m pip install --upgrade pip
+python -m pip install -e '.[dev]'
+bash scripts/get_pretrained_models.sh
 ```
 
-```shell
-# To delete venv for reinstall
-rm -rf .venv/
+Mamba 2.3.2 currently requires TileLang 0.1.8. This repository pins
+`apache-tvm-ffi==0.1.11`; TVM-FFI 0.1.12 is incompatible with that TileLang release and prevents
+pytest collection during class registration. Do not relax the pin without rerunning import and
+collection tests.
 
-# When reinstalling video mamba / other specific packages
-pip install --force-reinstall --no-deps "video-mamba @ git+https://github.com/tannerhoalst/VideoMamba@main"
+The project builds a CUDA extension for forward warping. The CUDA toolkit configured in
+`pyproject.toml` must be compatible with the installed PyTorch build and NVIDIA driver.
+
+After changing PyTorch, CUDA, or compiler versions, rebuild the editable installation so the
+extension is not loaded against an incompatible PyTorch ABI:
+
+```bash
+source .venv/bin/activate
+python -m pip install --no-build-isolation --force-reinstall -e '.[dev]'
+```
+
+Verify imports before starting a long precompute:
+
+```bash
+source .venv/bin/activate
+python -c 'import torch; print(torch.__version__, torch.version.cuda, torch.cuda.is_available())'
+python -c 'from warping.warp import ForwardWarp; print(ForwardWarp)'
+```
+
+For exact environment diagnosis, also record:
+
+```bash
+nvidia-smi
+python -m pip freeze
 ```

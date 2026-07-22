@@ -27,7 +27,7 @@ _DEFAULTS = {
     "m_dyn_tau": 1.0,
     "m_dyn_k": 8.0,
     "m_dyn_quantile": 0.95,
-    "pose_scale_align": True,
+    "pose_scale_align": False,
     "pose_scale_align_on_external": False,
     "pose_scale_conf_depth_min": 0.7,
     "pose_scale_covis_min": 0.7,

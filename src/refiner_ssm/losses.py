@@ -493,6 +493,7 @@ def _warp_neighbors_to_target(
             K,
             occlusion_tol=occlusion_tol,
             min_depth=min_depth,
+            transform_inverse_depth=True,
         )
         rho_prev_to_t[:, t] = warp_prev[:, 0]
         valid_prev_to_t[:, t] = mask_prev[:, 0]
@@ -512,6 +513,7 @@ def _warp_neighbors_to_target(
             K,
             occlusion_tol=occlusion_tol,
             min_depth=min_depth,
+            transform_inverse_depth=True,
         )
         rho_next_to_t[:, t] = warp_next[:, 0]
         valid_next_to_t[:, t] = mask_next[:, 0]

@@ -18,15 +18,13 @@ from confidence.utils.conf_calibration import apply_calibration
 from confidence.utils.conf_features import build_confidence_feature_stack, local_contrast_normalize
 from confidence.utils.runtime_gating import (
     clamp_logvar_to_sigma,
+    compute_bidirectional_support,
+    compute_directional_support,
     compute_p_safe,
     compute_risk_median,
     compute_risk_quantile,
-    compute_support,
-    compute_temporal_disagreement,
 )
 from PIL import Image
-from pose_ssm.checkpoint_io import load_pose_checkpoint, resolve_pose_model_config
-from pose_ssm.model import MambaRGBDPose, pose_weight_from_output
 from scipy.stats import t as scipy_student_t
 from tqdm import tqdm
 
@@ -245,7 +243,6 @@ def _process_sequence(
     spec: SequenceSpec,
     *,
     model: ConfidenceNet,
-    pose_model: Optional[MambaRGBDPose],
     calib: Dict[str, object],
     device: torch.device,
     autocast_dtype: Optional[torch.dtype],
@@ -319,32 +316,21 @@ def _process_sequence(
             rho_resid_scale=float(args.rho_resid_scale),
         ).unsqueeze(0)
 
-        w_pose = torch.ones_like(valid_prev, device=device) * float(args.w_pose_default)
-        pose_rel = None
-        pose_mu = None
-        pose_logvar = None
-        if pose_model is not None:
-            with torch.inference_mode(), autocast_ctx:
-                pose_out = pose_model(
-                    prev_frame.rgb.unsqueeze(0),
-                    prev_frame.invdepth.unsqueeze(0).unsqueeze(0),
-                    curr_frame.rgb.unsqueeze(0),
-                    curr_frame.invdepth.unsqueeze(0).unsqueeze(0),
-                )
-            pose_rel = pose_out.pose_rel
-            pose_mu = pose_out.pose_mu
-            pose_logvar = pose_out.pose_logvar
-            w_pose = torch.full_like(
-                w_pose,
-                float(pose_weight_from_output(pose_out, pose_model.cfg)[0].item()),
-            )
+        geometry_reliability_prev = _load_mc(spec, idx, "geometry_reliability_prev").to(device)
+        geometry_reliability_next = _load_mc(spec, idx, "geometry_reliability_next").to(device)
+        static_probability_prev = _load_mc(spec, idx, "static_probability_prev").to(device)
+        static_probability_next = _load_mc(spec, idx, "static_probability_next").to(device)
+        flow_confidence = _load_mc(spec, idx, "flow_confidence").to(device)
+        dynamic_probability = _load_mc(spec, idx, "dynamic_probability").to(device)
 
         with torch.inference_mode(), autocast_ctx:
             out = model(feats)
         out = apply_calibration(out, calib)
 
-        eu_mu = out["eu_mu"][0, 0]
-        eu_logvar = out["eu_logvar"][0, 0]
+        eu_mu_prev = out["eu_mu_prev"][0, 0]
+        eu_logvar_prev = out["eu_logvar_prev"][0, 0]
+        eu_mu_next = out["eu_mu_next"][0, 0]
+        eu_logvar_next = out["eu_logvar_next"][0, 0]
         m_mu = out["m_mu"][0, 0]
         m_logvar = out["m_logvar"][0, 0]
         c_covis_prev = out["c_covis_sharp_prev"][0, 0]
@@ -352,8 +338,13 @@ def _process_sequence(
         c_covis_bi = out["c_covis_sharp_bi"][0, 0]
         b_covis = out["b_covis"][0, 0]
 
-        sigma_u = clamp_logvar_to_sigma(
-            eu_logvar,
+        sigma_u_prev = clamp_logvar_to_sigma(
+            eu_logvar_prev,
+            v_min=float(args.v_u_min),
+            v_max=float(args.v_u_max),
+        )
+        sigma_u_next = clamp_logvar_to_sigma(
+            eu_logvar_next,
             v_min=float(args.v_u_min),
             v_max=float(args.v_u_max),
         )
@@ -362,10 +353,17 @@ def _process_sequence(
             v_min=float(args.v_m_min),
             v_max=float(args.v_m_max),
         )
-        e_u_med = compute_risk_median(eu_mu, eps=float(args.eps_u))
-        e_u_risk = compute_risk_quantile(
-            eu_mu,
-            sigma_u,
+        e_u_med_prev = compute_risk_median(eu_mu_prev, eps=float(args.eps_u))
+        e_u_med_next = compute_risk_median(eu_mu_next, eps=float(args.eps_u))
+        e_u_risk_prev = compute_risk_quantile(
+            eu_mu_prev,
+            sigma_u_prev,
+            t_quantile=t_quantile_u,
+            eps=float(args.eps_u),
+        )
+        e_u_risk_next = compute_risk_quantile(
+            eu_mu_next,
+            sigma_u_next,
             t_quantile=t_quantile_u,
             eps=float(args.eps_u),
         )
@@ -376,9 +374,16 @@ def _process_sequence(
             t_quantile=t_quantile_m,
             eps=float(args.eps_m),
         )
-        p_safe = compute_p_safe(
-            eu_mu,
-            sigma_u,
+        p_safe_prev = compute_p_safe(
+            eu_mu_prev,
+            sigma_u_prev,
+            delta_u_tol=float(args.delta_u_tol),
+            eps_u=float(args.eps_u),
+            nu=float(args.student_nu),
+        )
+        p_safe_next = compute_p_safe(
+            eu_mu_next,
+            sigma_u_next,
             delta_u_tol=float(args.delta_u_tol),
             eps_u=float(args.eps_u),
             nu=float(args.student_nu),
@@ -391,39 +396,67 @@ def _process_sequence(
             nu=float(args.student_nu),
         )
 
-        r_temporal, r_temporal_max, valid_temporal = compute_temporal_disagreement(
-            rho_resid_prev,
-            rho_resid_next,
+        support_prev = compute_directional_support(
             valid_prev,
-            valid_next,
-            r_max=float(args.r_max),
+            c_covis_prev,
+            p_safe_prev,
+            geometry_reliability_prev,
+            static_probability_prev,
         )
-        p_safe = torch.where(valid_temporal > 0.5, p_safe, torch.zeros_like(p_safe))
-        support = compute_support(valid_temporal, c_covis_bi, p_safe, w_pose)
+        support_next = compute_directional_support(
+            valid_next,
+            c_covis_next,
+            p_safe_next,
+            geometry_reliability_next,
+            static_probability_next,
+        )
+        support = compute_bidirectional_support(support_prev, support_next)
 
-        z_u_risk = (
-            torch.log(e_u_risk + float(args.eps_u))
+        z_u_risk_prev = (
+            torch.log(e_u_risk_prev + float(args.eps_u))
             - float(args.mu_u_logrisk_train)
         ) / max(float(args.sigma_u_logrisk_train), 1e-6)
-        z_u_risk = torch.clamp(
-            z_u_risk,
+        z_u_risk_next = (
+            torch.log(e_u_risk_next + float(args.eps_u))
+            - float(args.mu_u_logrisk_train)
+        ) / max(float(args.sigma_u_logrisk_train), 1e-6)
+        z_u_risk_prev = torch.clamp(
+            z_u_risk_prev,
             min=-float(args.z_u_risk_max),
             max=float(args.z_u_risk_max),
         )
-        z_u_risk = torch.where(
-            valid_temporal > 0.5,
-            z_u_risk,
-            torch.full_like(z_u_risk, float(args.z_u_risk_max)),
+        z_u_risk_next = torch.clamp(
+            z_u_risk_next,
+            min=-float(args.z_u_risk_max),
+            max=float(args.z_u_risk_max),
+        )
+        z_u_risk_prev = torch.where(
+            valid_prev > 0.5,
+            z_u_risk_prev,
+            torch.full_like(z_u_risk_prev, float(args.z_u_risk_max)),
+        )
+        z_u_risk_next = torch.where(
+            valid_next > 0.5,
+            z_u_risk_next,
+            torch.full_like(z_u_risk_next, float(args.z_u_risk_max)),
         )
         e_m_risk_norm = torch.clamp(e_m_risk / max(spec.m_scale, 1e-6), 0.0, 1.0)
 
         outputs: Dict[str, torch.Tensor] = {
-            "eu_mu": eu_mu,
-            "eu_logvar": eu_logvar,
-            "e_u_med": e_u_med,
-            f"e_u_risk_q{int(round(float(args.q_u) * 100)):02d}": e_u_risk,
-            "z_u_risk": z_u_risk,
-            "p_safe": p_safe,
+            "eu_mu_prev": eu_mu_prev,
+            "eu_logvar_prev": eu_logvar_prev,
+            "eu_mu_next": eu_mu_next,
+            "eu_logvar_next": eu_logvar_next,
+            "e_u_med_prev": e_u_med_prev,
+            "e_u_med_next": e_u_med_next,
+            f"e_u_risk_prev_q{int(round(float(args.q_u) * 100)):02d}": e_u_risk_prev,
+            f"e_u_risk_next_q{int(round(float(args.q_u) * 100)):02d}": e_u_risk_next,
+            "z_u_risk_prev": z_u_risk_prev,
+            "z_u_risk_next": z_u_risk_next,
+            "p_safe_prev": p_safe_prev,
+            "p_safe_next": p_safe_next,
+            "support_prev": support_prev,
+            "support_next": support_next,
             "support": support,
             "m_mu": m_mu,
             "m_logvar": m_logvar,
@@ -435,19 +468,17 @@ def _process_sequence(
             "c_covis_sharp_prev": c_covis_prev,
             "c_covis_sharp_next": c_covis_next,
             "c_covis_sharp_bi": c_covis_bi,
-            "r_temporal": r_temporal,
-            "r_temporal_max": r_temporal_max,
-            "warp_valid_prev": valid_prev,
-            "warp_valid_next": valid_next,
-            "warp_valid_temporal": valid_temporal,
-            "w_pose": w_pose,
+            "rigid_residual_prev": rho_resid_prev,
+            "rigid_residual_next": rho_resid_next,
+            "rigid_valid_prev": valid_prev,
+            "rigid_valid_next": valid_next,
+            "geometry_reliability_prev": geometry_reliability_prev,
+            "geometry_reliability_next": geometry_reliability_next,
+            "static_probability_prev": static_probability_prev,
+            "static_probability_next": static_probability_next,
+            "flow_confidence": flow_confidence,
+            "dynamic_probability": dynamic_probability,
         }
-        if pose_rel is not None:
-            outputs["pose_rel"] = pose_rel[0]
-        if pose_mu is not None:
-            outputs["pose_mu"] = pose_mu[0]
-        if pose_logvar is not None:
-            outputs["pose_logvar"] = pose_logvar[0]
         _save_outputs(out_dir, spec.prefix, idx, outputs)
 
         prev_frame = curr_frame
@@ -505,7 +536,6 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--rho-resid-scale", type=float, default=1.0)
     p.add_argument("--local-norm-ksize", type=int, default=5)
     p.add_argument("--max-frames", type=int, default=0)
-    p.add_argument("--pose-ckpt", type=Path)
     p.add_argument("--delta-u-tol", type=float, default=1.5)
     p.add_argument("--delta-rel-tol", type=float, default=0.1)
     p.add_argument("--eps-u", type=float, default=1e-2)
@@ -520,8 +550,6 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--mu-u-logrisk-train", type=float, default=0.0)
     p.add_argument("--sigma-u-logrisk-train", type=float, default=1.0)
     p.add_argument("--z-u-risk-max", type=float, default=5.0)
-    p.add_argument("--r-max", type=float, default=1.0)
-    p.add_argument("--w-pose-default", type=float, default=1.0)
     return p.parse_args()
 
 
@@ -564,14 +592,6 @@ def main() -> None:
     model.load_state_dict(ckpt["model"], strict=True)
     model.eval()
 
-    pose_model: Optional[MambaRGBDPose] = None
-    if args.pose_ckpt is not None:
-        pose_ckpt = load_pose_checkpoint(args.pose_ckpt, require_optimizer=False)
-        pose_cfg = resolve_pose_model_config(pose_ckpt)
-        pose_model = MambaRGBDPose(pose_cfg).to(device)
-        pose_model.load_state_dict(pose_ckpt["model"], strict=True)
-        pose_model.eval()
-
     calib = _load_calibration(Path(args.calibration) if str(args.calibration).strip() else None)
     sequences = _iter_sequences(args)
 
@@ -588,7 +608,6 @@ def main() -> None:
         _process_sequence(
             spec,
             model=model,
-            pose_model=pose_model,
             calib=calib,
             device=device,
             autocast_dtype=autocast_dtype,

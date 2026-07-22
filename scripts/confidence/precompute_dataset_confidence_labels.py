@@ -427,6 +427,12 @@ def precompute_labels_for_sequence(
         ).astype(np.float32)
         y_u = np.where(valid_temporal, _safe_log_error(e_u, eps_u), 0.0).astype(np.float32)
         m_eu = valid_temporal.astype(np.float32)
+        y_u_prev = np.where(valid_prev, _safe_log_error(e_prev_clip, eps_u), 0.0).astype(
+            np.float32
+        )
+        y_u_next = np.where(valid_next, _safe_log_error(e_next_clip, eps_u), 0.0).astype(
+            np.float32
+        )
 
         valid_depth = (
             np.isfinite(depth_pro)
@@ -475,6 +481,12 @@ def precompute_labels_for_sequence(
         np.save(labels_dir / f"{prefix}_e_u_{idx:06d}.npy", e_u.astype(np.float32))
         np.save(labels_dir / f"{prefix}_y_u_{idx:06d}.npy", y_u.astype(np.float32))
         np.save(labels_dir / f"{prefix}_m_eu_{idx:06d}.npy", m_eu.astype(np.float32))
+        np.save(labels_dir / f"{prefix}_e_u_prev_{idx:06d}.npy", e_prev_clip.astype(np.float32))
+        np.save(labels_dir / f"{prefix}_e_u_next_{idx:06d}.npy", e_next_clip.astype(np.float32))
+        np.save(labels_dir / f"{prefix}_y_u_prev_{idx:06d}.npy", y_u_prev)
+        np.save(labels_dir / f"{prefix}_y_u_next_{idx:06d}.npy", y_u_next)
+        np.save(labels_dir / f"{prefix}_m_eu_prev_{idx:06d}.npy", valid_prev.astype(np.float32))
+        np.save(labels_dir / f"{prefix}_m_eu_next_{idx:06d}.npy", valid_next.astype(np.float32))
         np.save(labels_dir / f"{prefix}_e_rel_{idx:06d}.npy", e_rel.astype(np.float32))
         np.save(labels_dir / f"{prefix}_y_m_{idx:06d}.npy", y_m.astype(np.float32))
         np.save(labels_dir / f"{prefix}_valid_prev_{idx:06d}.npy", valid_prev.astype(np.float32))
