@@ -1,11 +1,11 @@
 [project]
-name = "video_depth_pro"
+name = "video_depth_impainter"
 authors = [
   {name = "Tanner Hoalst", email = "tanner.hoalst@gmail.com"}
 ]
 version = "0.1"
 description = "CUDA-optimized monocular-video depth refinement and 2D-to-stereo conversion."
-readme = "docs/commands/pipeline_commands.md"
+readme = "docs/README.md"
 requires-python = ">=3.12,<3.13"
 dependencies = [
     # Core PyTorch/Vision/ML Stack
@@ -69,6 +69,7 @@ depth-pro-run = "depth_pro.cli:run_main"
 [project.urls]
 Repository = "https://github.com/tannerhoalst/depth"
 Depth-Pro = "https://github.com/apple/ml-depth-pro"
+M2SVID = "https://github.com/google-research/m2svid"
 
 [build-system]
 requires = [
