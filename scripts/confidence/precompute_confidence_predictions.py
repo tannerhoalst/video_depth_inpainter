@@ -28,6 +28,8 @@ from PIL import Image
 from scipy.stats import t as scipy_student_t
 from tqdm import tqdm
 
+from geometry_engine import GeometryFrameAccessor
+
 
 @dataclass(frozen=True)
 class SequenceSpec:
@@ -41,6 +43,8 @@ class SequenceSpec:
     prefix: str
     m_scale: float
     u_scale: float
+    geometry_pairs_dir: Path | None = None
+    geometry_artifact_id: str = "geometry-v2"
 
 
 @dataclass
@@ -129,6 +133,14 @@ def _parse_manifest(path: Path) -> List[SequenceSpec]:
                 prefix=prefix,
                 m_scale=m_scale,
                 u_scale=u_scale,
+                geometry_pairs_dir=(
+                    Path(str(entry["geometry_pairs_dir"]).strip())
+                    if str(entry.get("geometry_pairs_dir", "")).strip()
+                    else None
+                ),
+                geometry_artifact_id=str(
+                    entry.get("geometry_artifact_id", "geometry-v2")
+                ).strip(),
             )
         )
     return specs
@@ -272,6 +284,15 @@ def _process_sequence(
         if n_frames > 1
         else curr_frame
     )
+    geometry = (
+        GeometryFrameAccessor(
+            spec.geometry_pairs_dir,
+            spec.geometry_artifact_id,
+            tuple(curr_frame.invdepth.shape),
+        )
+        if spec.geometry_pairs_dir is not None
+        else None
+    )
 
     autocast_ctx = (
         torch.autocast(device_type=device.type, dtype=autocast_dtype)
@@ -279,8 +300,15 @@ def _process_sequence(
         else contextlib.nullcontext()
     )
     for idx in tqdm(range(n_frames), desc=f"Predict {spec.name}", leave=False):
-        m_prev = _load_motion_map(spec.mprev_dir, spec.prefix, idx, "M_prev").to(device)
-        m_next = _load_motion_map(spec.mnext_dir, spec.prefix, idx, "M_next").to(device)
+        if geometry is None:
+            previous_evidence = next_evidence = None
+            m_prev = _load_motion_map(spec.mprev_dir, spec.prefix, idx, "M_prev").to(device)
+            m_next = _load_motion_map(spec.mnext_dir, spec.prefix, idx, "M_next").to(device)
+        else:
+            previous_evidence = geometry.previous(idx)
+            next_evidence = geometry.next(idx)
+            m_prev = torch.from_numpy(previous_evidence.motion_map).to(device)
+            m_next = torch.from_numpy(next_evidence.motion_map).to(device)
 
         rho_resid_prev = _load_mc(spec, idx, "rho_resid_prev_filled").to(device)
         rho_resid_next = _load_mc(spec, idx, "rho_resid_next_filled").to(device)
@@ -316,12 +344,42 @@ def _process_sequence(
             rho_resid_scale=float(args.rho_resid_scale),
         ).unsqueeze(0)
 
-        geometry_reliability_prev = _load_mc(spec, idx, "geometry_reliability_prev").to(device)
-        geometry_reliability_next = _load_mc(spec, idx, "geometry_reliability_next").to(device)
-        static_probability_prev = _load_mc(spec, idx, "static_probability_prev").to(device)
-        static_probability_next = _load_mc(spec, idx, "static_probability_next").to(device)
-        flow_confidence = _load_mc(spec, idx, "flow_confidence").to(device)
-        dynamic_probability = _load_mc(spec, idx, "dynamic_probability").to(device)
+        if previous_evidence is None or next_evidence is None:
+            geometry_reliability_prev = _load_mc(
+                spec, idx, "geometry_reliability_prev"
+            ).to(device)
+            geometry_reliability_next = _load_mc(
+                spec, idx, "geometry_reliability_next"
+            ).to(device)
+            static_probability_prev = _load_mc(
+                spec, idx, "static_probability_prev"
+            ).to(device)
+            static_probability_next = _load_mc(
+                spec, idx, "static_probability_next"
+            ).to(device)
+            flow_confidence = _load_mc(spec, idx, "flow_confidence").to(device)
+            dynamic_probability = _load_mc(spec, idx, "dynamic_probability").to(device)
+        else:
+            geometry_reliability_prev = torch.from_numpy(
+                previous_evidence.geometry_reliability
+            ).to(device)
+            geometry_reliability_next = torch.from_numpy(
+                next_evidence.geometry_reliability
+            ).to(device)
+            static_probability_prev = torch.from_numpy(
+                previous_evidence.static_probability
+            ).to(device)
+            static_probability_next = torch.from_numpy(
+                next_evidence.static_probability
+            ).to(device)
+            flow_confidence = torch.minimum(
+                torch.from_numpy(previous_evidence.flow_confidence),
+                torch.from_numpy(next_evidence.flow_confidence),
+            ).to(device)
+            dynamic_probability = torch.maximum(
+                torch.from_numpy(previous_evidence.dynamic_probability),
+                torch.from_numpy(next_evidence.dynamic_probability),
+            ).to(device)
 
         with torch.inference_mode(), autocast_ctx:
             out = model(feats)
@@ -513,6 +571,8 @@ def _iter_sequences(args: argparse.Namespace) -> List[SequenceSpec]:
             prefix=prefix,
             m_scale=m_scale,
             u_scale=u_scale,
+            geometry_pairs_dir=seq_dir / "geometry" / "pairs",
+            geometry_artifact_id=args.geometry_artifact_id,
         )
     ]
 
@@ -522,6 +582,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--seq-dir", type=Path)
     p.add_argument("--manifest", type=Path)
     p.add_argument("--prefix", default="mono")
+    p.add_argument("--geometry-artifact-id", default="geometry-v2")
     p.add_argument("--out-dir", type=Path)
     p.add_argument("--out-subdir", default="pred")
     p.add_argument("--ckpt", type=Path, required=True)

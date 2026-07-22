@@ -9,6 +9,7 @@ from .data import (
 )
 from .loss_provider import DepthProLossConfig, DepthProLossProvider
 from .losses import MaskedLPIPS, masked_l1_loss
+from .m2svid import M2SVideoConfig, M2SVideoInpainter
 from .pipeline import (
     InpaintConditioning,
     InpaintMaskConfig,
@@ -22,6 +23,8 @@ __all__ = [
     "DepthProLossConfig",
     "DepthProLossProvider",
     "MaskedLPIPS",
+    "M2SVideoConfig",
+    "M2SVideoInpainter",
     "InpaintConditioning",
     "InpaintMaskConfig",
     "RealStereoClipDataset",

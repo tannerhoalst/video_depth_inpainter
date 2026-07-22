@@ -4,8 +4,10 @@ The stereo video inpainter completes and refines the virtual right eye after geo
 It is allowed to synthesize content only because a monocular source cannot reveal surfaces hidden
 behind foreground objects.
 
-The current `src/inpainter` implementation is experimental. This document defines the production
-target; it does not claim that the target has already been reached.
+The current `src/inpainter` implementation includes a production adapter for the released M2SVid
+mask-aware one-step model plus the renderer/compositing contract. This document defines both that
+baseline and the quality gates required before release; passing an inference smoke test is not a
+substitute for calibrated stereo evaluation.
 
 ## 1. Problem
 
@@ -107,6 +109,18 @@ the first benchmark because it addresses this exact task.
 The published SVD 1.1 checkpoint is image-to-video, not a native masked-video-inpainting model.
 Production code must not silently fall back from a requested inpainting pipeline to ordinary SVD.
 If the required architecture or weights are unavailable, fail clearly.
+
+The concrete implementation is `inpainter.M2SVideoInpainter`. It uses the official M2SVid and
+OpenCLIP checkpoints, pads short clips to the released 25-frame contract, processes longer shots
+with deterministic overlap, and overlap-tiles large frames. `StereoVideoPipeline` restores the
+renderer-supported region after generation, making known-pixel preservation an exact invariant
+rather than a learned preference. Windows never cross a detected shot boundary.
+
+The inference code is a curated, package-internal snapshot under
+`src/inpainter/_vendor/m2svid_runtime`; it is not an editable external checkout. Only modules needed
+by the released inference graph are retained, together with the upstream licenses, pinned commit,
+and local compatibility-patch record in `PROVENANCE.md`. Checkpoints remain separate generated
+assets under ignored `checkpoints/` paths.
 
 A Mamba adapter is optional. It is justified only if ablation shows better long-range consistency,
 latency, or memory than the baseline temporal layers. Its output may condition the denoiser through
@@ -270,4 +284,3 @@ thin structures, and shot boundaries.
 - native resolution versus tiled generation or video super-resolution.
 
 Complexity is retained only when it wins the relevant held-out gate.
-

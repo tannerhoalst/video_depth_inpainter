@@ -1,42 +1,142 @@
-# Installation
+# Reproducible installation
 
-Run commands from the repository root.
+Run all commands from the repository root. The validated target is Linux x86-64, Python 3.12,
+CUDA Toolkit 13.2, PyTorch 2.13.0+cu130, and an NVIDIA Blackwell GPU (SM120). The NVIDIA driver may
+be newer than the toolkit, but `${CUDA_HOME}/bin/nvcc` must report CUDA 13.2 for extension builds.
+
+## 1. System prerequisites
+
+Install Python 3.12 development headers, a C/C++ toolchain, Git, CMake, FFmpeg, and the CUDA 13.2
+toolkit. Verify them before creating the environment:
+
+```bash
+python3.12 --version
+git --version
+cmake --version
+ffmpeg -version
+/usr/local/cuda-13.2/bin/nvcc --version
+nvidia-smi
+```
+
+`CMakeLists.txt` targets SM120, so CUDA 13.2 is required for the RTX 5090 build used by this
+project. Do not compile the local extensions with a different toolkit and then reuse them with this
+environment.
+
+## 2. Create the environment
 
 ```bash
 python3.12 -m venv .venv
 source .venv/bin/activate
-python -m pip install --upgrade pip
-python -m pip install -e '.[dev]'
+
+python -m pip install \
+  --constraint constraints/py312-cu130.lock \
+  'ninja==1.13.0' \
+  'packaging==26.0' \
+  'pip==24.0' \
+  'scikit-build-core==1.0.3' \
+  'setuptools==78.1.0' \
+  'wheel==0.45.1'
+```
+
+Install the exact CUDA 13.0 PyTorch wheels from the official PyTorch index first. This prevents an
+isolated extension build from resolving a CPU or different-CUDA Torch wheel:
+
+```bash
+python -m pip install \
+  --constraint constraints/py312-cu130.lock \
+  'torch==2.13.0' \
+  'torchvision==0.28.0' \
+  'xformers==0.0.35' \
+  --index-url https://download.pytorch.org/whl/cu130
+```
+
+Build the project and CUDA-backed Mamba dependencies against that already-installed Torch ABI:
+
+```bash
+export CUDA_HOME=/usr/local/cuda-13.2
+export CUDACXX=/usr/local/cuda-13.2/bin/nvcc
+export TORCH_CUDA_ARCH_LIST=12.0
+export MAX_JOBS=16
+
+python -m pip install \
+  --constraint constraints/py312-cu130.lock \
+  --no-build-isolation \
+  --no-binary causal-conv1d,mamba-ssm \
+  --extra-index-url https://download.pytorch.org/whl/cu130 \
+  -e '.[dev,inpainter]'
+```
+
+All direct Python dependencies are exact-pinned in `pyproject.toml`; the complete transitive
+resolution is frozen in `constraints/py312-cu130.lock`. Both Git dependencies are pinned to
+immutable commit hashes. `mamba-ssm==2.3.2.post1`,
+`causal-conv1d==1.6.2.post1`, TileLang 0.1.8, and `apache-tvm-ffi==0.1.9` are a tested unit;
+TVM-FFI 0.1.10 and newer cause duplicate TileLang registrations during pytest collection.
+
+The M2SVid inference source and both upstream licenses are packaged inside `src/inpainter`; a
+separate clone or submodule is neither required nor supported.
+
+The `--no-build-isolation` and `--no-binary` flags are intentional. Removing them can install a
+prebuilt extension for another Torch/CUDA ABI or create a temporary build environment with a
+different Torch version.
+
+## 3. Download model assets
+
+```bash
 bash scripts/get_pretrained_models.sh
 ```
 
-Mamba 2.3.2 currently requires TileLang 0.1.8. This repository pins
-`apache-tvm-ffi==0.1.11`; TVM-FFI 0.1.12 is incompatible with that TileLang release and prevents
-pytest collection during class registration. Do not relax the pin without rerunning import and
-collection tests.
+The script downloads Depth Pro, M2SVid, and OpenCLIP weights into ignored `checkpoints/` paths and
+verifies their SHA-256 digests. Existing verified files are reused. Model weights are not packaged
+in the wheel or committed to Git.
 
-The project builds a CUDA extension for forward warping. The CUDA toolkit configured in
-`pyproject.toml` must be compatible with the installed PyTorch build and NVIDIA driver.
-
-After changing PyTorch, CUDA, or compiler versions, rebuild the editable installation so the
-extension is not loaded against an incompatible PyTorch ABI:
+## 4. Verify the installation
 
 ```bash
-source .venv/bin/activate
-python -m pip install --no-build-isolation --force-reinstall -e '.[dev]'
+python -m pip check
+
+python -c '
+import torch
+import torchvision
+import causal_conv1d
+import mamba_ssm
+import tilelang
+import tvm_ffi
+from inpainter import M2SVideoInpainter
+from warping.warp import ForwardWarp
+print("torch", torch.__version__, "cuda", torch.version.cuda)
+print("torchvision", torchvision.__version__)
+print("gpu", torch.cuda.get_device_name(0))
+print("ForwardWarp", ForwardWarp)
+print("M2SVid runtime", M2SVideoInpainter)
+assert torch.cuda.is_available()
+assert torch.cuda.get_device_capability(0) == (12, 0)
+'
+
+ruff check .
+pytest -q
+
+pytest -q \
+  tests/refiner_ssm/test_streaming_equivalence.py \
+  tests/refiner_ssm/test_pipeline_bugfix_regressions.py::test_model_forward_ignores_c_final_for_soft_anchoring
 ```
 
-Verify imports before starting a long precompute:
+The last command must execute on the GPU rather than report CUDA skips. The ordinary full-suite
+command may skip those two tests in a sandbox that hides the NVIDIA device.
+
+## 5. Rebuild after a toolchain change
+
+Do not reuse compiled `.so` files after changing Python, Torch, CUDA, or the compiler. With the
+environment activated and the CUDA variables above exported:
 
 ```bash
-source .venv/bin/activate
-python -c 'import torch; print(torch.__version__, torch.version.cuda, torch.cuda.is_available())'
-python -c 'from warping.warp import ForwardWarp; print(ForwardWarp)'
+python -m pip install \
+  --constraint constraints/py312-cu130.lock \
+  --no-build-isolation \
+  --no-binary causal-conv1d,mamba-ssm \
+  --force-reinstall \
+  --extra-index-url https://download.pytorch.org/whl/cu130 \
+  -e '.[dev,inpainter]'
 ```
 
-For exact environment diagnosis, also record:
-
-```bash
-nvidia-smi
-python -m pip freeze
-```
+Then repeat the verification section. Archive `python -m pip freeze` and `nvidia-smi` with each
+release benchmark report to prove that the environment matches the checked-in lock.

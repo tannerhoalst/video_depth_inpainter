@@ -3,10 +3,10 @@
 Run every command from the repository root after activating `.venv`. Configuration files contain
 machine-specific dataset and checkpoint paths; inspect them before launching a job.
 
-The implemented workflow reaches refined monocular depth through explicit temporal geometry,
-directional ConfidenceNet predictions, and the fifteen-channel Refiner contract. The calibrated
-stereo renderer and renderer-to-inpainter Python integration are implemented; final video decode,
-encode, and release-check orchestration remains to be added.
+The implemented workflow reaches final side-by-side stereo through explicit temporal geometry,
+directional ConfidenceNet predictions, the fifteen-channel Refiner contract, the production
+stereo renderer, and the released mask-aware M2SVid model. New model contracts require newly
+trained checkpoints; the final command deliberately refuses legacy assets.
 
 ## 1. Environment
 
@@ -81,21 +81,50 @@ python scripts/confidence/label_health_check.py \
 
 ## 4. Precompute temporal geometry
 
+First generate a held-out calibration corpus and evaluate it against metric poses:
+
 ```bash
 python scripts/geometry_engine/precompute_geometry.py \
-  --manifest manifests/refiner_ssm/tartanair_ssm_train.json \
+  --manifest manifests/confidence/tartanairv2_val.json \
   --config configs/geometry_engine/precompute.yaml \
-  --fps 10
+  --fps 10 \
+  --artifact-id geometry-v2-calibration \
+  --resume
+
+python scripts/geometry_engine/evaluate_geometry.py \
+  --manifest manifests/confidence/tartanairv2_val.json \
+  --artifact-id geometry-v2-calibration \
+  --output artifacts/geometry_calibration/evaluation.json \
+  --calibration-jsonl artifacts/geometry_calibration/rows.jsonl
 
 python scripts/geometry_engine/calibrate_reliability.py \
-  --input reports/geometry/reliability_calibration.jsonl \
-  --output reports/geometry/reliability_calibrator.json
+  --input artifacts/geometry_calibration/rows.jsonl \
+  --output artifacts/geometry_calibration/calibration.json \
+  --minimum-samples 1000 \
+  --target-precision 0.95 \
+  --base-config configs/geometry_engine/precompute.yaml \
+  --config-output configs/geometry_engine/precompute.production.yaml
 ```
 
-Reliability calibration uses only the calibration split. Geometry precompute must be rerun with the
-locked calibrator to produce immutable train, validation, and test artifacts. A successful run must
-write explicit records for rejected pairs and pass the geometry tests before ConfidenceNet or
-Refiner training.
+Reliability calibration uses only the calibration split. Require `"locked": true` in the resulting
+JSON. Then rerun geometry with `precompute.production.yaml` and the immutable
+`geometry-v2-production` artifact ID on every downstream split. Pair artifacts are the canonical
+storage; directional per-frame tensors are derived on demand. A successful run writes explicit
+records for rejected and shot-boundary pairs before ConfidenceNet or Refiner training.
+
+For the complete, restartable geometry-to-model workflow, use:
+
+```bash
+python scripts/run_production_training.py
+```
+
+It validates the locked calibration, processes train/validation/test geometry with bounded
+128-frame chunks, regenerates labels and the declared runtime/teacher geometry mixture, rebuilds
+manifests, trains and calibrates ConfidenceNet, precomputes directional predictions and Refiner
+inputs, then trains and evaluates the Refiner. Successful stages and exact commands are recorded in
+`artifacts/production_release/training_state.json`; logs are written beside it. `--start-at`,
+`--stop-after`, and `--dry-run` support controlled operation. A completed stage is skipped only
+when its recorded command exactly matches the current command.
 
 ## 5. Train and calibrate ConfidenceNet
 
@@ -197,11 +226,27 @@ The depth file must contain positive optical-axis depth in metres. Use
 generated content only under the renderer-derived mask and preserves all known warped pixels
 exactly.
 
-## 10. Experimental inpainter
+## 10. Production M2SVid inpainter
 
-These scripts correspond to the current experimental implementation, not the production target in
-`inpainter.md`. In particular, use only a genuinely compatible masked-video architecture; ordinary
-SVD is not a drop-in inpainting model.
+Required runtime assets are declared in `configs/pipeline/production.yaml`. Validate the actual
+renderer-to-model path on a prepared real sequence:
+
+```bash
+python scripts/inpainter/evaluate_m2svid.py \
+  --sequence /path/to/prepared-sequence \
+  --output artifacts/inpainter_smoke_real/evaluation.json \
+  --frames 25 \
+  --resolution 512
+```
+
+This test requires CUDA and checks finite output, exact known-pixel preservation, temporal change,
+and gradients at the real overlap-tile edges. Promotion still requires calibrated real-stereo
+metrics from `evaluation.md`.
+
+## 11. Optional inpainter fine-tuning
+
+Use these scripts only when the released M2SVid baseline misses a locked quality gate. Ordinary SVD
+is not a drop-in inpainting model.
 
 Precompute a real stereo dataset:
 
@@ -225,7 +270,25 @@ python scripts/inpainter/train_real.py \
 
 Do not promote an experimental checkpoint until all gates in `evaluation.md` pass.
 
-## 11. Repository checks
+## 12. End-to-end conversion
+
+After the production geometry configuration and both new checkpoints have passed their gates:
+
+```bash
+python scripts/run_stereo_pipeline.py \
+  --input /path/to/input.mp4 \
+  --output /path/to/output-sbs.mkv \
+  --work-dir /path/to/resumable-work \
+  --config configs/pipeline/production.yaml \
+  --resume
+```
+
+The command decodes video, preserves shot boundaries through every temporal stage, runs Depth Pro,
+geometry, ConfidenceNet, Refiner, rendering, and M2SVid, applies the configured disparity comfort
+limit, encodes side-by-side stereo, copies audio, and remuxes source metadata. Use `--skip-inpaint`
+only for a geometry-only diagnostic and `--max-frames` only for smoke tests.
+
+## 13. Repository checks
 
 Documentation-only changes do not alter Python behavior, but the standard repository checks are:
 

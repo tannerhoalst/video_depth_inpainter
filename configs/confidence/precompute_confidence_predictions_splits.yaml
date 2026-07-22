@@ -1,8 +1,8 @@
 manifest_template: manifests/confidence/tartanairv2_{split}.json
 splits: train,val,test
 out_subdir: pred
-ckpt: checkpoints/confidence/confnet_epoch019.pt
-calibration: calibrations/confidence.json
+ckpt: checkpoints/confidence_directional_v2/confnet_epoch019.pt
+calibration: calibrations/confidence_directional_v2.json
 device: cuda
 precision: auto
 rho_scale: 2.0

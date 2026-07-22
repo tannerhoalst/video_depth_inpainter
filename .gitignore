@@ -1,5 +1,9 @@
 .venv
 .vscode
+/.pytest_cache/
+/.ruff_cache/
+/artifacts/
+/ckpts/
 
 **/__pycache__/
 **/*.pyc

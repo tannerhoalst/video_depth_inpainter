@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.24)
 
-# CUDA 13.3 misparses a dependent type in PyTorch 2.10 headers; 13.2 builds cleanly.
+# CUDA 13.2 is the validated toolkit for the PyTorch 2.13/Blackwell build.
 # Keep this a cache setting so callers can select a different compatible toolkit.
 if(EXISTS "/usr/local/cuda-13.2/bin/nvcc")
     set(_VIDEO_DEPTH_DEFAULT_CUDA_ROOT "/usr/local/cuda-13.2")
@@ -97,7 +97,7 @@ set(_FORWARD_WARP_CUDA_ARCHITECTURES "${CMAKE_CUDA_ARCHITECTURES}")
 unset(CMAKE_CUDA_ARCHITECTURES)
 unset(CMAKE_CUDA_ARCHITECTURES CACHE)
 
-# PyTorch 2.10 wheels enable Kineto in TorchConfig but do not ship its optional
+# PyTorch wheels enable Kineto in TorchConfig but do not ship its optional
 # static library. Use a removable sentinel to avoid the package's spurious warning.
 set(kineto_LIBRARY "_VIDEO_DEPTH_OPTIONAL_KINETO" CACHE STRING "Optional Kineto library")
 find_package(Torch REQUIRED CONFIG)

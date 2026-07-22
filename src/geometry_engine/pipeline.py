@@ -772,10 +772,26 @@ class TemporalGeometryEngine:
         if frame_count == 0:
             raise ValueError("Cannot estimate geometry for an empty shot.")
         estimates: list[_PairEstimation] = []
+        directional_pairs = [
+            pair
+            for source in range(frame_count - 1)
+            for pair in (
+                (rgb_frames[source], rgb_frames[source + 1]),
+                (rgb_frames[source + 1], rgb_frames[source]),
+            )
+        ]
+        estimate_batch = getattr(self.provider, "estimate_batch", None)
+        flows = (
+            estimate_batch(directional_pairs)
+            if estimate_batch is not None
+            else [self.provider.estimate(source, target) for source, target in directional_pairs]
+        )
+        if len(flows) != 2 * (frame_count - 1):
+            raise RuntimeError("Correspondence provider returned an invalid batch length.")
         for source in range(frame_count - 1):
             target = source + 1
-            forward = self.provider.estimate(rgb_frames[source], rgb_frames[target])
-            backward = self.provider.estimate(rgb_frames[target], rgb_frames[source])
+            forward = flows[2 * source]
+            backward = flows[2 * source + 1]
             estimates.append(
                 self.pair_estimator._estimate_internal(
                     source_index=source,

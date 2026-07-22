@@ -19,6 +19,7 @@ class FlowConfig:
     fb_rel: float = 0.05
     fb_confidence_scale_px: float = 1.5
     min_confidence: float = 0.1
+    batch_size: int = 4
 
     def __post_init__(self) -> None:
         _require_positive("fb_abs_px", self.fb_abs_px)
@@ -27,6 +28,8 @@ class FlowConfig:
             raise ValueError("fb_rel must be non-negative.")
         if not 0 <= self.min_confidence <= 1:
             raise ValueError("min_confidence must lie in [0, 1].")
+        if self.batch_size < 1:
+            raise ValueError("batch_size must be positive.")
 
 
 @dataclass(frozen=True)
@@ -141,6 +144,28 @@ class BundleAdjustmentConfig:
 
 
 @dataclass(frozen=True)
+class ShotDetectionConfig:
+    """Conservative discontinuity detection for independent geometry shots."""
+
+    histogram_bins: int = 32
+    histogram_distance_threshold: float = 0.55
+    focal_relative_jump: float = 0.08
+    timestamp_gap_factor: float = 2.5
+    min_shot_frames: int = 2
+
+    def __post_init__(self) -> None:
+        if self.histogram_bins < 8:
+            raise ValueError("histogram_bins must be at least eight.")
+        if not 0 < self.histogram_distance_threshold <= 1:
+            raise ValueError("histogram_distance_threshold must lie in (0, 1].")
+        _require_positive("focal_relative_jump", self.focal_relative_jump)
+        if self.timestamp_gap_factor <= 1:
+            raise ValueError("timestamp_gap_factor must be greater than one.")
+        if self.min_shot_frames < 1:
+            raise ValueError("min_shot_frames must be positive.")
+
+
+@dataclass(frozen=True)
 class GeometryEngineConfig:
     flow: FlowConfig = field(default_factory=FlowConfig)
     sampling: SamplingConfig = field(default_factory=SamplingConfig)
@@ -148,6 +173,7 @@ class GeometryEngineConfig:
     motion: MotionConfig = field(default_factory=MotionConfig)
     reliability: ReliabilityConfig = field(default_factory=ReliabilityConfig)
     bundle_adjustment: BundleAdjustmentConfig = field(default_factory=BundleAdjustmentConfig)
+    shot_detection: ShotDetectionConfig = field(default_factory=ShotDetectionConfig)
     deterministic: bool = True
 
     @classmethod
@@ -159,6 +185,7 @@ class GeometryEngineConfig:
             "motion",
             "reliability",
             "bundle_adjustment",
+            "shot_detection",
             "deterministic",
         }
         unknown = set(value) - known
@@ -173,5 +200,6 @@ class GeometryEngineConfig:
             bundle_adjustment=BundleAdjustmentConfig(
                 **dict(value.get("bundle_adjustment", {}))
             ),
+            shot_detection=ShotDetectionConfig(**dict(value.get("shot_detection", {}))),
             deterministic=bool(value.get("deterministic", True)),
         )

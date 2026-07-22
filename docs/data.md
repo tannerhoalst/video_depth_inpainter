@@ -14,6 +14,19 @@ come from `geometry.md`; module-specific tensor semantics come from the correspo
 - Arrays containing a numeric fill also contain an explicit validity mask.
 - Paths are not semantics. Consumers validate metadata instead of inferring units from filenames.
 
+### Repository storage policy
+
+The repository-root `artifacts/` directory is the default local workspace for generated smoke-test
+reports, calibration rows, stage ledgers, and resumable production outputs. It is intentionally
+Git-ignored: these files are derived, frequently large, machine-specific, and may be regenerated
+from tracked code, configuration, manifests, and immutable model/data identifiers. Do not import
+Python source or required static runtime assets from `artifacts/`.
+
+Keep an artifact while it is an input to a downstream stage, the only checkpoint for a resumable
+job, or evidence for a release decision. Delete disposable smoke outputs after their findings have
+been recorded. Publish release-critical artifacts to versioned external storage with checksums;
+Git should contain their schema, producing configuration, and immutable identity, not their payload.
+
 ## 2. Prepared temporal-depth sequence
 
 A prepared sequence contains the logical fields below. Physical filenames may evolve, but manifest

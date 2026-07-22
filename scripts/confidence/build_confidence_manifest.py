@@ -35,6 +35,7 @@ def parse_args() -> argparse.Namespace:
         "--out-prefix", type=str, default="tartanairv2", help="Output manifest name prefix."
     )
     p.add_argument("--include-incomplete", action="store_true")
+    p.add_argument("--geometry-artifact-id", default="geometry-v2")
 
     p.add_argument("--tartanair-root", type=Path, help="Prepared TartanAir v2 sequences root.")
     p.add_argument(
@@ -62,6 +63,7 @@ def parse_args() -> argparse.Namespace:
 def _sequence_entry(
     seq_dir: Path,
     include_incomplete: bool,
+    geometry_artifact_id: str = "geometry-v2",
 ) -> Optional[Dict[str, Any]]:
     rgb_dir = seq_dir / "image"
     if not rgb_dir.exists():
@@ -89,8 +91,6 @@ def _sequence_entry(
         if not mgt_dir.exists():
             return None
         if not labels_dir.exists():
-            return None
-        if not maps_dir.exists():
             return None
         if not mc_dir.exists():
             return None
@@ -121,11 +121,28 @@ def _sequence_entry(
             (mc_dir, "mono_rho_resid_next_filled_*.npy"),
             (mc_dir, "mono_mc_valid_prev_*.npy"),
             (mc_dir, "mono_mc_valid_next_*.npy"),
-            (maps_dir, "mono_M_prev_*.npy"),
-            (maps_dir, "mono_M_next_*.npy"),
         ]
         for base_dir, pattern in required_patterns:
             if not any(base_dir.glob(pattern)):
+                return None
+        for required in (
+            mc_dir / "mono_mc_source_prev.npy",
+            mc_dir / "mono_mc_source_next.npy",
+            mc_dir / "mono_mc_source_schema.json",
+        ):
+            if not required.exists():
+                return None
+        frame_count = sum(
+            1
+            for path in rgb_dir.iterdir()
+            if path.suffix.lower() in {".png", ".jpg", ".jpeg"}
+        )
+        pair_root = seq_dir / "geometry" / "pairs"
+        for index in range(max(0, frame_count - 1)):
+            stem = f"{index:06d}_{index + 1:06d}_{geometry_artifact_id}"
+            if not (pair_root / f"{stem}.npz").exists():
+                return None
+            if not (pair_root / f"{stem}.json").exists():
                 return None
 
     entry = {
@@ -138,8 +155,13 @@ def _sequence_entry(
         "confidence_dir": str(confidence_dir),
         "labels_dir": str(labels_dir),
         "mc_dir": str(mc_dir),
+        "mc_source_prev": str(mc_dir / "mono_mc_source_prev.npy"),
+        "mc_source_next": str(mc_dir / "mono_mc_source_next.npy"),
+        "mc_source_schema": str(mc_dir / "mono_mc_source_schema.json"),
         "mprev_dir": str(maps_dir),
         "mnext_dir": str(maps_dir),
+        "geometry_pairs_dir": str(seq_dir / "geometry" / "pairs"),
+        "geometry_artifact_id": geometry_artifact_id,
         "intrinsics_npy": str(intr),
         "poses_npy": str(poses),
         "u_scale": str(u_scale),
@@ -268,7 +290,11 @@ def main() -> None:
 
     sequences: List[Dict[str, Any]] = []
     for d in seq_dirs:
-        ent = _sequence_entry(d, bool(args.include_incomplete))
+        ent = _sequence_entry(
+            d,
+            bool(args.include_incomplete),
+            str(args.geometry_artifact_id),
+        )
         if ent is not None:
             sequences.append(ent)
     if not sequences:

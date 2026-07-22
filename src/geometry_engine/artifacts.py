@@ -202,6 +202,11 @@ class GeometryArtifactStore:
             "pair_reliability": pair.pair_reliability,
             "diagnostics": _json_safe(asdict(pair.diagnostics)),
             "metadata": _json_safe(dict(pair.metadata)),
+            "storage_encoding": "compact-f16-v1",
+        }
+        arrays = {
+            key: self._compact_array(key, value)
+            for key, value in arrays.items()
         }
         try:
             self._write_npz_atomic(arrays_path, arrays)
@@ -211,6 +216,18 @@ class GeometryArtifactStore:
             metadata_path.unlink(missing_ok=True)
             raise
         return arrays_path, metadata_path
+
+    @staticmethod
+    def _compact_array(name: str, value: np.ndarray) -> np.ndarray:
+        array = np.asarray(value)
+        if name == "transform_target_from_source":
+            return array.astype(np.float64, copy=False)
+        if name.endswith("_valid") or name.endswith("_rigid_inlier"):
+            return array.astype(bool, copy=False)
+        if np.issubdtype(array.dtype, np.floating):
+            limit = np.finfo(np.float16).max
+            return np.clip(array, -limit, limit).astype(np.float16)
+        return array
 
     def read_pair(self, arrays_path: str | Path, metadata_path: str | Path) -> PairGeometry:
         with np.load(arrays_path, allow_pickle=False) as archive:

@@ -12,6 +12,8 @@ from PIL import Image
 from torch.nn import functional as F
 from torch.utils.data import Dataset
 
+from geometry_engine import GeometryFrameAccessor
+
 from .confidence_contract import require_finite, require_non_negative, require_prob_map
 from .geometry import compute_r_warp, relative_transform, scale_intrinsics
 from .io_common import (
@@ -43,6 +45,7 @@ class SSMSequence:
     K_path: Optional[Path] = None
     poses_path: Optional[Path] = None
     prefix: str = "mono"
+    geometry_artifact_id: str = "geometry-v2"
 
 
 @dataclass
@@ -194,6 +197,7 @@ class SSMClipDataset(Dataset):
         self.conf_dir = seq.confidence_dir / cfg.confidence_subdir
         self._is_pred_conf_subdir = str(cfg.confidence_subdir).strip().lower().startswith("pred")
         self.geometry_dir = seq.geometry_dir
+        self._geometry_accessors: dict[Tuple[int, int], GeometryFrameAccessor] = {}
         self.ssm_dir = self._resolve_ssm_dir(seq)
         self.u_scale = self._load_u_scale()
         self._pose_scale_cfg = PoseScaleAlignmentConfig(
@@ -1032,7 +1036,9 @@ class SSMClipDataset(Dataset):
             if arr.ndim != 2 or arr.shape != shape:
                 raise ValueError(f"m_covis_prev shape {arr.shape} does not match expected {shape}")
             return _to_tensor(arr)
-        raise FileNotFoundError(f"Missing m_covis_prev at {path}")
+        if idx > 0:
+            self._require_geometry_pair(idx - 1, idx)
+        return _to_tensor(self._geometry_accessor(shape).previous(idx).valid.astype(np.float32))
 
     def _load_m_covis_next(self, idx: int, shape: Tuple[int, int]) -> torch.Tensor:
         if self.geometry_dir is None:
@@ -1044,16 +1050,20 @@ class SSMClipDataset(Dataset):
             if arr.ndim != 2 or arr.shape != shape:
                 raise ValueError(f"m_covis_next shape {arr.shape} does not match expected {shape}")
             return _to_tensor(arr)
-        raise FileNotFoundError(f"Missing m_covis_next at {path}")
+        if idx + 1 < self.n_frames:
+            self._require_geometry_pair(idx, idx + 1)
+        return _to_tensor(self._geometry_accessor(shape).next(idx).valid.astype(np.float32))
 
     def _load_m_prev(self, idx: int, shape: Tuple[int, int]) -> torch.Tensor:
         if self.geometry_dir is None:
             raise FileNotFoundError("geometry_dir is required for M_prev.")
         maps_dir = self.geometry_dir / "maps"
         path = maps_dir / f"{self.seq.prefix}_M_prev_{idx:06d}.npy"
-        if not path.exists():
-            raise FileNotFoundError(f"Missing M_prev map at {path}")
-        arr = np.load(path).astype(np.float32)
+        arr = (
+            np.load(path).astype(np.float32)
+            if path.exists()
+            else self._geometry_motion_map(idx, shape, previous=True)
+        )
         if arr.ndim != 3 or arr.shape[-1] != 3:
             raise ValueError(f"Expected M_prev shaped (H,W,3) at {path}, got {arr.shape}")
         if arr.shape[:2] != shape:
@@ -1065,14 +1075,50 @@ class SSMClipDataset(Dataset):
             raise FileNotFoundError("geometry_dir is required for M_next.")
         maps_dir = self.geometry_dir / "maps"
         path = maps_dir / f"{self.seq.prefix}_M_next_{idx:06d}.npy"
-        if not path.exists():
-            raise FileNotFoundError(f"Missing M_next map at {path}")
-        arr = np.load(path).astype(np.float32)
+        arr = (
+            np.load(path).astype(np.float32)
+            if path.exists()
+            else self._geometry_motion_map(idx, shape, previous=False)
+        )
         if arr.ndim != 3 or arr.shape[-1] != 3:
             raise ValueError(f"Expected M_next shaped (H,W,3) at {path}, got {arr.shape}")
         if arr.shape[:2] != shape:
             raise ValueError(f"M_next shape {arr.shape[:2]} does not match expected {shape}")
         return _to_tensor(arr)
+
+    def _geometry_motion_map(
+        self, idx: int, shape: Tuple[int, int], *, previous: bool
+    ) -> np.ndarray:
+        if previous:
+            if idx > 0:
+                self._require_geometry_pair(idx - 1, idx)
+            return self._geometry_accessor(shape).previous(idx).motion_map
+        if idx + 1 < self.n_frames:
+            self._require_geometry_pair(idx, idx + 1)
+        return self._geometry_accessor(shape).next(idx).motion_map
+
+    def _require_geometry_pair(self, source: int, target: int) -> None:
+        if self.geometry_dir is None:
+            raise FileNotFoundError("geometry_dir is required for geometry evidence.")
+        stem = f"{source:06d}_{target:06d}_{self.seq.geometry_artifact_id}"
+        arrays = self.geometry_dir / "pairs" / f"{stem}.npz"
+        metadata = self.geometry_dir / "pairs" / f"{stem}.json"
+        if not arrays.exists() or not metadata.exists():
+            raise FileNotFoundError(f"Missing immutable geometry pair {arrays}.")
+
+    def _geometry_accessor(self, shape: Tuple[int, int]) -> GeometryFrameAccessor:
+        if self.geometry_dir is None:
+            raise FileNotFoundError("geometry_dir is required for geometry evidence.")
+        key = (int(shape[0]), int(shape[1]))
+        accessor = self._geometry_accessors.get(key)
+        if accessor is None:
+            accessor = GeometryFrameAccessor(
+                self.geometry_dir / "pairs",
+                self.seq.geometry_artifact_id,
+                key,
+            )
+            self._geometry_accessors[key] = accessor
+        return accessor
 
     def _resolve_ssm_dir(self, seq: SSMSequence) -> Optional[Path]:
         if seq.ssm_dir is None:

@@ -16,6 +16,7 @@ from confidence.utils.conf_features import (
     build_confidence_feature_stack,
     local_contrast_normalize,
 )
+from geometry_engine import GeometryFrameAccessor
 
 
 def _to_tensor(arr: np.ndarray, normalize_uint8: bool = False) -> torch.Tensor:
@@ -43,6 +44,8 @@ class ConfidenceDatasetConfig:
     mc_dir: Optional[Path] = None
     mprev_dir: Optional[Path] = None
     mnext_dir: Optional[Path] = None
+    geometry_pairs_dir: Optional[Path] = None
+    geometry_artifact_id: str = "geometry-v2"
     prefix: str = "mono"
     rho_scale: float = 2.0
     rho_resid_scale: float = 1.0
@@ -89,6 +92,12 @@ class ConfidenceDataset(Dataset):
         if cfg.mc_dir is None:
             raise ValueError("mc_dir is required for upgraded confidence feature contract.")
         self.mprev_dir, self.mnext_dir = self._resolve_motion_map_dirs()
+        self.geometry_accessor: GeometryFrameAccessor | None = None
+        if cfg.geometry_pairs_dir is not None:
+            shape = tuple(int(value) for value in self._load_invdepth(0).shape)
+            self.geometry_accessor = GeometryFrameAccessor(
+                cfg.geometry_pairs_dir, cfg.geometry_artifact_id, shape
+            )
         self.device = cfg.device
 
     def __len__(self) -> int:
@@ -178,16 +187,16 @@ class ConfidenceDataset(Dataset):
             "labels_valid_prev": labels["valid_prev"],
             "labels_valid_next": labels["valid_next"],
             "labels_valid_temporal": labels["valid_temporal"],
-            "geometry_reliability_prev": self._load_optional_mc_map(
+            "geometry_reliability_prev": self._load_geometry_map(
                 "geometry_reliability_prev", t, fallback=valid_prev_mc
             ),
-            "geometry_reliability_next": self._load_optional_mc_map(
+            "geometry_reliability_next": self._load_geometry_map(
                 "geometry_reliability_next", t, fallback=valid_next_mc
             ),
-            "static_probability_prev": self._load_optional_mc_map(
+            "static_probability_prev": self._load_geometry_map(
                 "static_probability_prev", t, fallback=valid_prev_mc
             ),
-            "static_probability_next": self._load_optional_mc_map(
+            "static_probability_next": self._load_geometry_map(
                 "static_probability_next", t, fallback=valid_next_mc
             ),
             "m_gt": m_gt,
@@ -343,7 +352,38 @@ class ConfidenceDataset(Dataset):
             return fallback.clone()
         return _to_tensor(np.load(path).astype(np.float32))
 
-    def _resolve_motion_map_dirs(self) -> Tuple[Path, Path]:
+    def _load_geometry_map(
+        self,
+        name: str,
+        idx: int,
+        *,
+        fallback: torch.Tensor,
+    ) -> torch.Tensor:
+        if self.cfg.mc_dir is not None:
+            path = self.cfg.mc_dir / f"{self.cfg.prefix}_{name}_{idx:06d}.npy"
+            if path.exists():
+                return _to_tensor(np.load(path).astype(np.float32))
+        if self.geometry_accessor is None:
+            return fallback.clone()
+        evidence = (
+            self.geometry_accessor.previous(idx)
+            if name.endswith("_prev")
+            else self.geometry_accessor.next(idx)
+        )
+        value = (
+            evidence.geometry_reliability
+            if name.startswith("geometry_reliability")
+            else evidence.static_probability
+        )
+        return torch.from_numpy(value).float()
+
+    def _resolve_motion_map_dirs(self) -> Tuple[Optional[Path], Optional[Path]]:
+        if self.cfg.geometry_pairs_dir is not None:
+            if not self.cfg.geometry_pairs_dir.exists():
+                raise FileNotFoundError(
+                    f"geometry_pairs_dir not found: {self.cfg.geometry_pairs_dir}"
+                )
+            return self.cfg.mprev_dir, self.cfg.mnext_dir
         if self.cfg.mprev_dir is None or self.cfg.mnext_dir is None:
             raise FileNotFoundError("mprev_dir and mnext_dir are required for online Y residuals.")
         if not self.cfg.mprev_dir.exists():
@@ -386,10 +426,18 @@ class ConfidenceDataset(Dataset):
     def _load_motion_map(self, prev: bool, idx: int, shape: Tuple[int, int]) -> torch.Tensor:
         name = "M_prev" if prev else "M_next"
         root = self.mprev_dir if prev else self.mnext_dir
-        path = root / f"{self.cfg.prefix}_{name}_{idx:06d}.npy"
-        if not path.exists():
+        path = root / f"{self.cfg.prefix}_{name}_{idx:06d}.npy" if root else None
+        if path is not None and path.exists():
+            arr = np.load(path).astype(np.float32)
+        elif self.geometry_accessor is not None:
+            evidence = (
+                self.geometry_accessor.previous(idx)
+                if prev
+                else self.geometry_accessor.next(idx)
+            )
+            arr = evidence.motion_map
+        else:
             raise FileNotFoundError(f"Missing motion map {path}")
-        arr = np.load(path).astype(np.float32)
         if arr.ndim != 3 or arr.shape[-1] != 3:
             raise ValueError(f"{name} map must be HxWx3, got {arr.shape} at {path}")
         if tuple(arr.shape[:2]) != shape:

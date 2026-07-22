@@ -3,17 +3,30 @@
 from __future__ import annotations
 
 import argparse
+import fcntl
 import json
+from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 import numpy as np
 import torch
 import yaml
+from geometry_engine.chunking import iter_geometry_chunks
+from geometry_engine.pose_graph import initialize_trajectory
 from PIL import Image
 
-from geometry_engine import GeometryArtifactStore, GeometryEngineConfig, TemporalGeometryEngine
+from geometry_engine import (
+    DirectionalGeometry,
+    GeometryArtifactStore,
+    GeometryDiagnostics,
+    GeometryEngineConfig,
+    GeometryStatus,
+    PairGeometry,
+    TemporalGeometryEngine,
+    detect_shot_boundaries,
+)
 
 
 def parse_args() -> argparse.Namespace:
@@ -22,7 +35,55 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--config", type=Path, required=True)
     parser.add_argument("--fps", type=float, default=30.0)
     parser.add_argument("--artifact-id", default="geometry-v2")
+    parser.add_argument("--max-sequences", type=int, default=0)
+    parser.add_argument("--max-frames", type=int, default=0)
+    parser.add_argument(
+        "--chunk-frames",
+        type=int,
+        default=128,
+        help="Maximum frames retained by one bundle-adjusted geometry chunk.",
+    )
+    parser.add_argument(
+        "--chunk-context",
+        type=int,
+        default=8,
+        help="Neighboring frames solved around each retained chunk core.",
+    )
+    parser.add_argument("--resume", action="store_true")
+    parser.add_argument(
+        "--export-dense-maps",
+        action="store_true",
+        help="Compatibility export; pair artifacts are the scalable canonical representation.",
+    )
     return parser.parse_args()
+
+
+def _geometry_root(entry: dict[str, Any]) -> Path:
+    return Path(
+        str(
+            entry.get("geometry_dir")
+            or Path(str(entry["rgb_dir"])).parent / "geometry"
+        )
+    )
+
+
+@contextmanager
+def _artifact_lock(entry: dict[str, Any], artifact_id: str) -> Iterator[None]:
+    """Prevent concurrent writers from racing immutable pair artifacts."""
+    root = _geometry_root(entry)
+    root.mkdir(parents=True, exist_ok=True)
+    path = root / f".{artifact_id}.lock"
+    with path.open("a+", encoding="utf-8") as handle:
+        try:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise RuntimeError(
+                f"Geometry artifact {artifact_id!r} is already being written under {root}."
+            ) from exc
+        try:
+            yield
+        finally:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
 
 def _load_mapping(path: Path) -> dict[str, Any]:
@@ -49,6 +110,13 @@ def _load_rgb(path: Path) -> torch.Tensor:
     return torch.from_numpy(array).permute(2, 0, 1).contiguous()
 
 
+def _load_rgb_thumbnail(path: Path) -> np.ndarray:
+    with Image.open(path) as image:
+        image = image.convert("RGB")
+        image.thumbnail((96, 96), Image.Resampling.BILINEAR)
+        return np.asarray(image, dtype=np.uint8)
+
+
 def _load_depth(root: Path, prefix: str, index: int) -> np.ndarray:
     candidates = (
         root / f"{prefix}_depth_{index:06d}.npy",
@@ -70,15 +138,62 @@ def _intrinsics(entry: dict[str, Any], frame_count: int) -> list[np.ndarray]:
     path = Path(str(entry.get("K_path") or Path(str(entry["rgb_dir"])).parent / "K.npy"))
     value = np.load(path).astype(np.float64)
     if value.shape == (3, 3):
-        return [value.copy() for _ in range(frame_count)]
-    if value.shape == (frame_count, 3, 3):
-        return [item for item in value]
-    raise ValueError(f"Intrinsics at {path} must have shape [3,3] or [T,3,3].")
+        matrices = [value.copy() for _ in range(frame_count)]
+    elif value.shape == (frame_count, 3, 3):
+        matrices = [item.copy() for item in value]
+    else:
+        raise ValueError(f"Intrinsics at {path} must have shape [3,3] or [T,3,3].")
+    focal_series_path = entry.get("focal_series_path")
+    if focal_series_path is None:
+        return matrices
+    focals = np.load(Path(str(focal_series_path))).astype(np.float64).reshape(-1)
+    if focals.shape != (frame_count,) or np.any(~np.isfinite(focals)) or np.any(focals <= 0):
+        raise ValueError("focal_series_path must contain T finite positive focal lengths.")
+    for matrix, focal in zip(matrices, focals):
+        ratio = float(focal / matrix[0, 0])
+        matrix[0, 0] = focal
+        matrix[1, 1] *= ratio
+    return matrices
 
 
 def _save_map(root: Path, prefix: str, name: str, index: int, value: np.ndarray) -> None:
     root.mkdir(parents=True, exist_ok=True)
     np.save(root / f"{prefix}_{name}_{index:06d}.npy", value.astype(np.float32))
+
+
+def _shot_boundary_pair(
+    source_index: int,
+    target_index: int,
+    height: int,
+    width: int,
+    *,
+    elapsed_seconds: float,
+) -> PairGeometry:
+    zero = np.zeros((height, width), dtype=np.float32)
+    invalid = np.zeros((height, width), dtype=bool)
+    direction = DirectionalGeometry(
+        observed_flow=np.zeros((height, width, 2), dtype=np.float32),
+        valid=invalid,
+        flow_confidence=zero,
+        flow_fb_error=zero,
+        static_probability=zero,
+        dynamic_probability=zero,
+        rigid_inlier=invalid,
+        rigid_reprojection_error=np.full((height, width), 1e6, dtype=np.float32),
+        pixel_reliability=zero,
+    )
+    return PairGeometry(
+        source_index=source_index,
+        target_index=target_index,
+        transform_target_from_source=np.eye(4, dtype=np.float64),
+        transform_valid=False,
+        status=GeometryStatus.SHOT_BOUNDARY,
+        pair_reliability=0.0,
+        source_to_target=direction,
+        target_to_source=direction,
+        diagnostics=GeometryDiagnostics(message="Detected shot boundary; temporal edge disabled."),
+        metadata={"elapsed_seconds": elapsed_seconds, "shot_boundary": True},
+    )
 
 
 def _export_frame_maps(
@@ -89,50 +204,42 @@ def _export_frame_maps(
     width: int,
     pairs: list,
 ) -> None:
-    names = (
-        "geometry_reliability_prev",
-        "geometry_reliability_next",
-        "static_probability_prev",
-        "static_probability_next",
-        "flow_confidence_prev",
-        "flow_confidence_next",
-        "dynamic_probability_prev",
-        "dynamic_probability_next",
-    )
-    maps = {name: np.zeros((frame_count, height, width), dtype=np.float32) for name in names}
-    for pair in pairs:
-        source = pair.source_index
-        target = pair.target_index
-        forward = pair.source_to_target
-        backward = pair.target_to_source
-        maps["geometry_reliability_next"][source] = forward.pixel_reliability
-        maps["geometry_reliability_prev"][target] = backward.pixel_reliability
-        maps["static_probability_next"][source] = forward.static_probability
-        maps["static_probability_prev"][target] = backward.static_probability
-        maps["flow_confidence_next"][source] = forward.flow_confidence
-        maps["flow_confidence_prev"][target] = backward.flow_confidence
-        maps["dynamic_probability_next"][source] = forward.dynamic_probability
-        maps["dynamic_probability_prev"][target] = backward.dynamic_probability
+    by_source = {pair.source_index: pair for pair in pairs}
+    by_target = {pair.target_index: pair for pair in pairs}
+    zero = np.zeros((height, width), dtype=np.float32)
+    y, x = np.mgrid[:height, :width]
+
+    def values(direction: Any | None) -> tuple[np.ndarray, ...]:
+        if direction is None:
+            motion = np.stack((x, y, zero), axis=-1).astype(np.float32)
+            return zero, zero, zero, zero, motion
+        valid = np.asarray(direction.valid, dtype=np.float32)
+        flow = np.asarray(direction.observed_flow, dtype=np.float32)
+        motion = np.stack((x + flow[..., 0], y + flow[..., 1], valid), axis=-1)
+        return (
+            np.asarray(direction.pixel_reliability, dtype=np.float32),
+            np.asarray(direction.static_probability, dtype=np.float32),
+            np.asarray(direction.flow_confidence, dtype=np.float32),
+            np.asarray(direction.dynamic_probability, dtype=np.float32),
+            motion.astype(np.float32),
+        )
+
     for index in range(frame_count):
-        for name, values in maps.items():
-            _save_map(root, prefix, name, index, values[index])
-        _save_map(
-            root,
-            prefix,
-            "flow_confidence",
-            index,
-            np.maximum(maps["flow_confidence_prev"][index], maps["flow_confidence_next"][index]),
+        previous_pair = by_target.get(index)
+        next_pair = by_source.get(index)
+        previous = values(
+            previous_pair.target_to_source if previous_pair is not None else None
         )
-        _save_map(
-            root,
-            prefix,
-            "dynamic_probability",
-            index,
-            np.maximum(
-                maps["dynamic_probability_prev"][index],
-                maps["dynamic_probability_next"][index],
-            ),
-        )
+        following = values(next_pair.source_to_target if next_pair is not None else None)
+        for suffix, content in (("prev", previous), ("next", following)):
+            reliability, static, flow_confidence, dynamic, motion = content
+            _save_map(root, prefix, f"geometry_reliability_{suffix}", index, reliability)
+            _save_map(root, prefix, f"static_probability_{suffix}", index, static)
+            _save_map(root, prefix, f"flow_confidence_{suffix}", index, flow_confidence)
+            _save_map(root, prefix, f"dynamic_probability_{suffix}", index, dynamic)
+            _save_map(root, prefix, f"M_{suffix}", index, motion)
+        _save_map(root, prefix, "flow_confidence", index, np.maximum(previous[2], following[2]))
+        _save_map(root, prefix, "dynamic_probability", index, np.maximum(previous[3], following[3]))
 
 
 def _process_sequence(
@@ -141,62 +248,178 @@ def _process_sequence(
     *,
     fps: float,
     artifact_id: str,
+    max_frames: int,
+    chunk_frames: int,
+    chunk_context: int,
+    resume: bool,
+    export_dense_maps: bool,
 ) -> None:
     rgb_paths = _rgb_paths(Path(str(entry["rgb_dir"])))
+    if max_frames > 0:
+        rgb_paths = rgb_paths[:max_frames]
     frame_count = len(rgb_paths)
     prefix = str(entry.get("prefix", "mono"))
-    depths = [
-        _load_depth(Path(str(entry["depthpro_dir"])), prefix, index)
-        for index in range(frame_count)
-    ]
+    depth_root = Path(str(entry["depthpro_dir"]))
+    first_depth = _load_depth(depth_root, prefix, 0)
     intrinsics = _intrinsics(entry, frame_count)
     timestamps = [index / fps for index in range(frame_count)]
-    geometry_root = Path(str(entry["geometry_dir"]))
+    geometry_root = _geometry_root(entry)
     geometry_root.mkdir(parents=True, exist_ok=True)
-    if entry.get("mc_dir"):
-        map_root = Path(str(entry["mc_dir"]))
-    elif entry.get("confidence_dir"):
-        map_root = Path(str(entry["confidence_dir"])) / "mc"
-    else:
-        map_root = geometry_root / "maps"
+    map_root = geometry_root / "maps"
     store = GeometryArtifactStore(geometry_root / "pairs")
-    boundaries = sorted(
-        {0, frame_count, *(int(value) for value in entry.get("shot_boundaries", []))}
+    declared_boundaries = entry.get("shot_boundaries")
+    if declared_boundaries is None:
+        boundaries_tuple, boundary_diagnostics = detect_shot_boundaries(
+            [_load_rgb_thumbnail(path) for path in rgb_paths],
+            intrinsics,
+            timestamps,
+            config.shot_detection,
+        )
+        boundaries = list(boundaries_tuple)
+        boundary_source = "detected"
+    else:
+        boundaries = sorted(
+            {0, frame_count, *(int(value) for value in declared_boundaries)}
+        )
+        boundary_diagnostics = ()
+        boundary_source = "manifest"
+    if boundaries[0] != 0 or boundaries[-1] != frame_count:
+        raise ValueError("Shot boundaries must lie in the half-open frame interval [0,T].")
+    if any(value < 0 or value > frame_count for value in boundaries):
+        raise ValueError("Shot boundaries must lie in the half-open frame interval [0,T].")
+    boundary_payload = {
+        "schema": "geometry-shot-boundaries/v1",
+        "source": boundary_source,
+        "boundaries": boundaries,
+        "events": [
+            {
+                "frame_index": item.frame_index,
+                "reason": item.reason,
+                "score": item.score,
+            }
+            for item in boundary_diagnostics
+        ],
+    }
+    (geometry_root / f"shot_boundaries_{artifact_id}.json").write_text(
+        json.dumps(boundary_payload, indent=2) + "\n", encoding="utf-8"
     )
-    pairs = []
+    pairs: list[PairGeometry] = []
     trajectories: list[np.ndarray] = []
-    engine = TemporalGeometryEngine(config)
+    engine: TemporalGeometryEngine | None = None
     for start, stop in zip(boundaries[:-1], boundaries[1:]):
         if stop <= start:
             continue
-        shot = engine.estimate_shot(
-            [_load_rgb(path) for path in rgb_paths[start:stop]],
-            depths[start:stop],
-            intrinsics[start:stop],
-            timestamps[start:stop],
-        )
-        trajectories.append(shot.camera_from_world)
-        for pair in shot.pair_geometry:
-            global_pair = replace(
-                pair,
-                source_index=pair.source_index + start,
-                target_index=pair.target_index + start,
-                metadata={
-                    **pair.metadata,
-                    "shot_start": start,
-                    "shot_stop": stop,
-                    "timestamp_source": timestamps[pair.source_index + start],
-                    "timestamp_target": timestamps[pair.target_index + start],
-                },
+        relative: dict[tuple[int, int], np.ndarray] = {}
+        for chunk in iter_geometry_chunks(
+            start,
+            stop,
+            chunk_frames=chunk_frames,
+            context=chunk_context,
+        ):
+            core_start = chunk.core_start
+            core_stop = chunk.core_stop
+            context_start = chunk.context_start
+            context_stop = chunk.context_stop
+            paths = [
+                (
+                    store.root
+                    / f"{source:06d}_{source + 1:06d}_{artifact_id}.npz",
+                    store.root
+                    / f"{source:06d}_{source + 1:06d}_{artifact_id}.json",
+                )
+                for source in range(core_start, core_stop)
+            ]
+            for arrays_path, metadata_path in paths:
+                if arrays_path.exists() != metadata_path.exists():
+                    raise RuntimeError(
+                        "Incomplete immutable geometry pair; remove or repair the orphaned "
+                        f"artifact before resuming: {arrays_path.with_suffix('')}"
+                    )
+            if resume and all(
+                arrays_path.exists() and metadata_path.exists()
+                for arrays_path, metadata_path in paths
+            ):
+                for source, (arrays_path, metadata_path) in zip(
+                    range(core_start, core_stop), paths
+                ):
+                    if export_dense_maps:
+                        stored = store.read_pair(arrays_path, metadata_path)
+                        pairs.append(stored)
+                        transform_valid = stored.transform_valid
+                        transform = stored.transform_target_from_source
+                    else:
+                        metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+                        with np.load(arrays_path, allow_pickle=False) as archive:
+                            transform = archive["transform_target_from_source"]
+                        transform_valid = bool(metadata["transform_valid"])
+                    if transform_valid:
+                        relative[(source - start, source + 1 - start)] = transform
+                continue
+
+            if engine is None:
+                engine = TemporalGeometryEngine(config)
+            shot = engine.estimate_shot(
+                [_load_rgb(path) for path in rgb_paths[context_start:context_stop]],
+                [
+                    _load_depth(depth_root, prefix, index)
+                    for index in range(context_start, context_stop)
+                ],
+                intrinsics[context_start:context_stop],
+                timestamps[context_start:context_stop],
             )
-            store.write_pair(global_pair, artifact_id=artifact_id)
-            pairs.append(global_pair)
+            for pair in shot.pair_geometry:
+                source = pair.source_index + context_start
+                if not core_start <= source < core_stop:
+                    continue
+                global_pair = replace(
+                    pair,
+                    source_index=source,
+                    target_index=pair.target_index + context_start,
+                    metadata={
+                        **pair.metadata,
+                        "shot_start": start,
+                        "shot_stop": stop,
+                        "chunk_context_start": context_start,
+                        "chunk_context_stop": context_stop,
+                        "timestamp_source": timestamps[source],
+                        "timestamp_target": timestamps[pair.target_index + context_start],
+                    },
+                )
+                stem = (
+                    f"{global_pair.source_index:06d}_{global_pair.target_index:06d}_{artifact_id}"
+                )
+                arrays_path = store.root / f"{stem}.npz"
+                metadata_path = store.root / f"{stem}.json"
+                if not (resume and arrays_path.exists() and metadata_path.exists()):
+                    store.write_pair(global_pair, artifact_id=artifact_id)
+                if global_pair.transform_valid:
+                    relative[(source - start, source + 1 - start)] = (
+                        global_pair.transform_target_from_source
+                    )
+                if export_dense_maps:
+                    pairs.append(global_pair)
+        trajectories.append(initialize_trajectory(stop - start, relative))
+    height, width = first_depth.shape
+    for boundary in boundaries[1:-1]:
+        pair = _shot_boundary_pair(
+            boundary - 1,
+            boundary,
+            height,
+            width,
+            elapsed_seconds=timestamps[boundary] - timestamps[boundary - 1],
+        )
+        stem = f"{pair.source_index:06d}_{pair.target_index:06d}_{artifact_id}"
+        arrays_path = store.root / f"{stem}.npz"
+        metadata_path = store.root / f"{stem}.json"
+        if not (resume and arrays_path.exists() and metadata_path.exists()):
+            store.write_pair(pair, artifact_id=artifact_id)
+        pairs.append(pair)
     np.savez_compressed(
         geometry_root / "shot_trajectories.npz",
         **{f"shot_{index:04d}": value for index, value in enumerate(trajectories)},
     )
-    height, width = depths[0].shape
-    _export_frame_maps(map_root, prefix, frame_count, height, width, pairs)
+    if export_dense_maps:
+        _export_frame_maps(map_root, prefix, frame_count, height, width, pairs)
 
 
 def main() -> None:
@@ -208,10 +431,28 @@ def main() -> None:
     sequences = payload.get("sequences")
     if not isinstance(sequences, list) or not sequences:
         raise ValueError("Manifest must contain a non-empty 'sequences' list.")
-    for entry in sequences:
+    if args.max_sequences < 0 or args.max_frames < 0:
+        raise SystemExit("--max-sequences and --max-frames must be non-negative.")
+    if args.chunk_frames < 2 or args.chunk_context < 0:
+        raise SystemExit("--chunk-frames must be at least 2 and --chunk-context non-negative.")
+    if args.chunk_frames <= 2 * args.chunk_context + 1:
+        raise SystemExit("--chunk-frames must exceed 2 * --chunk-context + 1.")
+    selected = sequences[: args.max_sequences] if args.max_sequences > 0 else sequences
+    for entry in selected:
         if not isinstance(entry, dict):
             raise ValueError("Each manifest sequence must be a mapping.")
-        _process_sequence(entry, config, fps=float(args.fps), artifact_id=args.artifact_id)
+        with _artifact_lock(entry, args.artifact_id):
+            _process_sequence(
+                entry,
+                config,
+                fps=float(args.fps),
+                artifact_id=args.artifact_id,
+                max_frames=int(args.max_frames),
+                chunk_frames=int(args.chunk_frames),
+                chunk_context=int(args.chunk_context),
+                resume=bool(args.resume),
+                export_dense_maps=bool(args.export_dense_maps),
+            )
 
 
 if __name__ == "__main__":

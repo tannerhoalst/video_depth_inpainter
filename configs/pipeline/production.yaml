@@ -1,0 +1,18 @@
+# Immutable production release bundle. Geometry/Confidence/Refiner paths become valid
+# after the production calibration and retraining jobs complete.
+geometry_config: ../geometry_engine/precompute.production.yaml
+geometry_artifact_id: geometry-v2-production
+confidence_checkpoint: ../../checkpoints/confidence_directional_v2/confnet_epoch019.pt
+confidence_calibration: ../../calibrations/confidence_directional_v2.json
+confidence_m_scale: 1.0
+confidence_u_scale: 1.0
+refiner_checkpoint: ../../checkpoints/refiner_ssm_15ch_v2/ssm_refiner_best_temporal_stability_mc.pt
+inpainter_checkpoint: ../../checkpoints/m2svid/m2svid_weights.pt
+open_clip_checkpoint: ../../checkpoints/m2svid/open_clip_pytorch_model.bin
+baseline_m: 0.065
+maximum_disparity_fraction: 0.03
+convergence_offset_px: 0.0
+inpainter_tile_size: 512
+inpainter_tile_overlap: 64
+refiner_window: 128
+refiner_overlap: 32

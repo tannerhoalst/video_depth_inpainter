@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from contextlib import nullcontext
-from typing import Protocol
+from typing import Protocol, Sequence
 
 import torch
 from torch.nn import functional as F
@@ -12,6 +12,10 @@ from .config import FlowConfig
 
 class CorrespondenceProvider(Protocol):
     def estimate(self, source_rgb: torch.Tensor, target_rgb: torch.Tensor) -> FlowResult: ...
+
+    def estimate_batch(
+        self, pairs: Sequence[tuple[torch.Tensor, torch.Tensor]]
+    ) -> list[FlowResult]: ...
 
 
 def _as_image_batch(image: torch.Tensor) -> torch.Tensor:
@@ -62,11 +66,33 @@ class TorchvisionRAFTProvider:
         if config.amp_dtype not in dtype_by_name:
             raise ValueError(f"Unsupported flow amp_dtype: {config.amp_dtype}")
         self._amp_dtype = dtype_by_name[config.amp_dtype]
+        self._batch_size = config.batch_size
 
     @torch.inference_mode()
     def estimate(self, source_rgb: torch.Tensor, target_rgb: torch.Tensor) -> FlowResult:
-        source = _as_image_batch(source_rgb).to(self._device, dtype=torch.float32)
-        target = _as_image_batch(target_rgb).to(self._device, dtype=torch.float32)
+        return self.estimate_batch([(source_rgb, target_rgb)])[0]
+
+    @torch.inference_mode()
+    def estimate_batch(
+        self, pairs: Sequence[tuple[torch.Tensor, torch.Tensor]]
+    ) -> list[FlowResult]:
+        results: list[FlowResult] = []
+        for offset in range(0, len(pairs), self._batch_size):
+            chunk = pairs[offset : offset + self._batch_size]
+            results.extend(self._estimate_chunk(chunk))
+        return results
+
+    def _estimate_chunk(
+        self, pairs: Sequence[tuple[torch.Tensor, torch.Tensor]]
+    ) -> list[FlowResult]:
+        if not pairs:
+            return []
+        source = torch.cat([_as_image_batch(pair[0]) for pair in pairs]).to(
+            self._device, dtype=torch.float32
+        )
+        target = torch.cat([_as_image_batch(pair[1]) for pair in pairs]).to(
+            self._device, dtype=torch.float32
+        )
         if source.shape != target.shape:
             raise ValueError("Source and target RGB frames must have identical shapes.")
         _, _, height, width = source.shape
@@ -81,18 +107,22 @@ class TorchvisionRAFTProvider:
             else nullcontext()
         )
         with autocast:
-            flow = self._model(source, target)[-1][0, :, :height, :width]
-        flow = flow.permute(1, 2, 0).contiguous().float()
-        valid = torch.isfinite(flow).all(dim=-1)
-        flow = torch.where(valid.unsqueeze(-1), flow, torch.zeros_like(flow))
-        confidence = valid.to(dtype=torch.float32)
-        return FlowResult(
-            flow=flow,
-            confidence=confidence,
-            valid=valid,
-            model_name=self._name,
-            metadata={"padding_bottom": pad_h, "padding_right": pad_w},
-        )
+            flows = self._model(source, target)[-1][:, :, :height, :width]
+        outputs: list[FlowResult] = []
+        for flow in flows:
+            flow = flow.permute(1, 2, 0).contiguous().float()
+            valid = torch.isfinite(flow).all(dim=-1)
+            flow = torch.where(valid.unsqueeze(-1), flow, torch.zeros_like(flow))
+            outputs.append(
+                FlowResult(
+                    flow=flow,
+                    confidence=valid.to(dtype=torch.float32),
+                    valid=valid,
+                    model_name=self._name,
+                    metadata={"padding_bottom": pad_h, "padding_right": pad_w},
+                )
+            )
+        return outputs
 
 
 class PrecomputedFlowProvider:
@@ -107,6 +137,11 @@ class PrecomputedFlowProvider:
         if self.result.flow.shape[:2] != (height, width):
             raise ValueError("Precomputed flow resolution does not match input frames.")
         return self.result
+
+    def estimate_batch(
+        self, pairs: Sequence[tuple[torch.Tensor, torch.Tensor]]
+    ) -> list[FlowResult]:
+        return [self.estimate(source, target) for source, target in pairs]
 
 
 def build_correspondence_provider(config: FlowConfig) -> CorrespondenceProvider:

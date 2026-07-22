@@ -41,6 +41,8 @@ _DEFAULTS = {
     "occlusion_tol": 0.01,
     "min_depth": 1e-4,
     "camera_forward_neg_z": False,
+    "motion_source": "auto",
+    "geometry_artifact_id": "geometry-v2",
 }
 
 
@@ -120,6 +122,8 @@ def main() -> None:
         occlusion_tol=args.occlusion_tol,
         min_depth=args.min_depth,
         camera_forward_neg_z=bool(args.camera_forward_neg_z),
+        motion_source=str(args.motion_source),
+        geometry_artifact_id=str(args.geometry_artifact_id),
     )
 
     for seq in tqdm(seq_items, desc="Precompute SSM inputs"):

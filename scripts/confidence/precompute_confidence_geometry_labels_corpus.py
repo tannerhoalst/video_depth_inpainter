@@ -28,6 +28,12 @@ _DEFAULTS = {
     "u_scale": None,
     "u_scale_path": None,
     "m_scale": None,
+    "mc_pose_source": "mixed",
+    "mc_pose_mix_probs": "0.4,0.3,0.3",
+    "mc_pose_noise_rot_deg": 0.5,
+    "mc_pose_noise_trans": 0.01,
+    "mc_pose_seed": 0,
+    "geometry_artifact_id": "geometry-v2-production",
     "occlusion_tol": 0.01,
     "min_depth": 1e-4,
     "eps": 1e-8,
@@ -152,6 +158,14 @@ def main() -> None:
                     dtype=torch.float32,
                     occlusion_tol=float(args.occlusion_tol),
                     min_depth=float(args.min_depth),
+                    pose_source=str(args.mc_pose_source),
+                    pose_mix_probs=mc_precompute._parse_pose_mix_probs(
+                        str(args.mc_pose_mix_probs)
+                    ),
+                    pose_noise_rot_deg=float(args.mc_pose_noise_rot_deg),
+                    pose_noise_trans=float(args.mc_pose_noise_trans),
+                    pose_seed=int(args.mc_pose_seed),
+                    geometry_artifact_id=str(args.geometry_artifact_id),
                 )
 
                 labels_precompute.precompute_labels_for_sequence(

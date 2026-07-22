@@ -14,6 +14,7 @@ from geometry_engine.config import (
     SolverConfig,
 )
 from geometry_engine.flow_consistency import validate_forward_backward_flow
+from geometry_engine.frame_access import GeometryFrameAccessor
 from geometry_engine.motion_segmentation import static_dynamic_probabilities
 from geometry_engine.pipeline import PairGeometryEstimator
 from geometry_engine.reliability import fit_reliability_calibrator
@@ -213,6 +214,45 @@ def test_rejected_geometry_has_zero_reliability_and_round_trips(tmp_path) -> Non
     assert np.array_equal(loaded.source_to_target.valid, pair.source_to_target.valid)
     assert np.array_equal(loaded.target_to_source.valid, pair.target_to_source.valid)
     assert loaded.pair_reliability == 0
+
+
+def test_pair_artifact_provides_directional_frame_evidence_on_demand(tmp_path) -> None:
+    transform = np.eye(4, dtype=np.float64)
+    transform[0, 3] = 0.04
+    depth_source, depth_target, flow_forward, flow_backward, intrinsics = _plane_pair(
+        transform, height=32, width=40
+    )
+    pair = PairGeometryEstimator(_test_config()).estimate_from_flows(
+        source_index=0,
+        target_index=1,
+        source_depth=depth_source,
+        target_depth=depth_target,
+        intrinsics_source=intrinsics,
+        intrinsics_target=intrinsics,
+        forward=_flow_result(flow_forward),
+        backward=_flow_result(flow_backward),
+        elapsed_seconds=1 / 30,
+    )
+    arrays_path, metadata_path = GeometryArtifactStore(tmp_path).write_pair(
+        pair, artifact_id="access"
+    )
+    with np.load(arrays_path, allow_pickle=False) as archive:
+        assert archive["source_to_target_observed_flow"].dtype == np.float16
+        assert archive["source_to_target_valid"].dtype == np.bool_
+
+    accessor = GeometryFrameAccessor(tmp_path, "access", (32, 40))
+    following = accessor.next(0)
+    previous = accessor.previous(1)
+    y, x = np.mgrid[:32, :40]
+    expected_coordinates = np.stack((x, y), axis=-1) + pair.source_to_target.observed_flow
+    assert np.allclose(following.motion_map[..., :2], expected_coordinates, atol=2e-3)
+    assert np.array_equal(following.valid, pair.source_to_target.valid)
+    assert np.array_equal(previous.valid, pair.target_to_source.valid)
+    assert metadata_path.exists()
+
+    missing = accessor.previous(0)
+    assert not missing.valid.any()
+    assert not missing.geometry_reliability.any()
 
 
 def test_reliability_calibrator_ranks_clean_geometry_above_corruption() -> None:

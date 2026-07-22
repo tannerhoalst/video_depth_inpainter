@@ -8,6 +8,8 @@ from typing import Optional, Tuple
 
 import numpy as np
 
+from geometry_engine import GeometryArtifactStore
+
 from .io_common import (
     apply_camera_convention,
     canonical_sequence_ssm_dir,
@@ -56,6 +58,8 @@ class PrecomputeSSMInputsConfig:
     occlusion_tol: float = 0.01
     min_depth: float = 1e-4
     camera_forward_neg_z: bool = False
+    motion_source: str = "auto"
+    geometry_artifact_id: str = "geometry-v2"
 
 
 def list_frames(rgb_dir: Path) -> list[Path]:
@@ -75,6 +79,12 @@ def load_invdepth(depthpro_dir: Path, prefix: str, idx: int) -> np.ndarray:
 
 def load_conf(conf_dir: Path, prefix: str, name: str, idx: int) -> np.ndarray:
     candidates = [conf_dir / f"{prefix}_{name}_{idx:06d}.npy"]
+    if name == "c_depth":
+        candidates = [
+            conf_dir / f"{prefix}_p_metric_safe_{idx:06d}.npy",
+            conf_dir / f"{prefix}_p_safe_{idx:06d}.npy",
+            *candidates,
+        ]
     if name == "c_covis":
         candidates.insert(0, conf_dir / f"{prefix}_c_covis_bi_{idx:06d}.npy")
     if name == "c_covis_sharp":
@@ -135,6 +145,24 @@ def compute_rel(prev_Twc: np.ndarray, curr_Twc: np.ndarray) -> np.ndarray:
     return np.linalg.inv(curr_Twc) @ prev_Twc
 
 
+def load_geometry_transform(
+    seq_dir: Path,
+    source_index: int,
+    target_index: int,
+    artifact_id: str,
+) -> np.ndarray:
+    pair_root = seq_dir / "geometry" / "pairs"
+    stem = f"{source_index:06d}_{target_index:06d}_{artifact_id}"
+    arrays_path = pair_root / f"{stem}.npz"
+    metadata_path = pair_root / f"{stem}.json"
+    if not arrays_path.exists() or not metadata_path.exists():
+        return np.eye(4, dtype=np.float32)
+    pair = GeometryArtifactStore(pair_root).read_pair(arrays_path, metadata_path)
+    if not pair.transform_valid:
+        return np.eye(4, dtype=np.float32)
+    return pair.transform_target_from_source.astype(np.float32)
+
+
 def forward_warp_rho(
     rho_prev: np.ndarray,
     depth_prev: np.ndarray,
@@ -184,6 +212,11 @@ def precompute_sequence(seq_dir: Path, cfg: PrecomputeSSMInputsConfig) -> Path:
         raise FileNotFoundError("compute_r_warp requires intrinsics (K.npy).")
     if poses is not None and cfg.camera_forward_neg_z:
         poses = apply_camera_convention(poses)
+    motion_source = str(cfg.motion_source).lower()
+    if motion_source not in {"auto", "geometry", "poses", "pose_rel"}:
+        raise ValueError(
+            "motion_source must be one of: auto, geometry, poses, pose_rel."
+        )
 
     rho_prev = None
     rho_cache: dict[int, np.ndarray] = {}
@@ -251,7 +284,30 @@ def precompute_sequence(seq_dir: Path, cfg: PrecomputeSSMInputsConfig) -> Path:
             depth_prev = np.zeros_like(rho_prev, dtype=np.float32)
             valid = rho_prev > 0
             depth_prev[valid] = 1.0 / (rho_prev[valid] + 1e-8)
-            if poses is not None:
+            pair_path = (
+                seq_dir
+                / "geometry"
+                / "pairs"
+                / f"{idx - 1:06d}_{idx:06d}_{cfg.geometry_artifact_id}.npz"
+            )
+            use_geometry = motion_source == "geometry" or (
+                motion_source == "auto" and pair_path.exists()
+            )
+            use_poses = motion_source == "poses" or (
+                motion_source == "auto" and not use_geometry and poses is not None
+            )
+            if use_geometry:
+                T_raw = load_geometry_transform(
+                    seq_dir,
+                    idx - 1,
+                    idx,
+                    cfg.geometry_artifact_id,
+                )
+            elif use_poses:
+                if poses is None:
+                    raise FileNotFoundError(
+                        f"motion_source=poses requires {poses_path}."
+                    )
                 T_raw = compute_rel(poses[idx - 1], poses[idx]).astype(np.float32)
             else:
                 pose_rel = load_conf(conf_dir, cfg.prefix, "pose_rel", idx)

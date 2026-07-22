@@ -147,6 +147,7 @@ def sequence_from_entry_eval(entry: Mapping[str, Any]) -> SSMSequence:
         K_path=required_paths["K_path"],
         poses_path=required_paths["poses_path"],
         prefix=str(entry["prefix"]),
+        geometry_artifact_id=str(entry.get("geometry_artifact_id", "geometry-v2")),
     )
 
 
@@ -173,6 +174,7 @@ def sequence_from_entry_train(entry: Mapping[str, Any]) -> SSMSequence:
         K_path=required_paths["K_path"],
         poses_path=required_paths["poses_path"],
         prefix=str(entry["prefix"]),
+        geometry_artifact_id=str(entry.get("geometry_artifact_id", "geometry-v2")),
     )
 
 

@@ -41,16 +41,13 @@ class SVDInpaintWrapper(nn.Module):
     def _load_pipeline(self, cfg: SVDInpaintConfig):
         try:
             from diffusers import StableVideoDiffusionInpaintPipeline
-        except ImportError:
-            StableVideoDiffusionInpaintPipeline = None
-        try:
-            from diffusers import StableVideoDiffusionPipeline
         except ImportError as exc:
             raise ImportError(
-                "diffusers is required for SVD inpainting. Install via `pip install diffusers`."
+                "A native StableVideoDiffusionInpaintPipeline is required. Ordinary SVD is "
+                "not mask-aware and is intentionally not used as a fallback; use the released "
+                "M2SVid backend for production."
             ) from exc
-        pipeline_cls = StableVideoDiffusionInpaintPipeline or StableVideoDiffusionPipeline
-        return pipeline_cls.from_pretrained(
+        return StableVideoDiffusionInpaintPipeline.from_pretrained(
             cfg.model_id,
             torch_dtype=cfg.torch_dtype,
             local_files_only=cfg.local_files_only,

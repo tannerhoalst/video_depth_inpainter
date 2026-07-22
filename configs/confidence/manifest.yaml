@@ -1,5 +1,6 @@
 out_dir: manifests/confidence
 out_prefix: tartanairv2
+geometry_artifact_id: geometry-v2-production
 tartanair_root: /mnt/vrdata/depth_ground_truth/tartanairv2_prepared
 tartanair_split_json: /mnt/vrdata/depth_ground_truth/tartanairv2_prepared/splits/tartanairv2_splits.json
 tartanair_split_default: train

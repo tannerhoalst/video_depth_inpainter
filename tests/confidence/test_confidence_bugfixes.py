@@ -676,11 +676,24 @@ def test_manifest_entry_includes_upgraded_artifact_paths(tmp_path: Path) -> None
         seq / "confidence" / "mc" / "mono_mc_valid_next_000000.npy",
         np.ones((2, 2), dtype=np.float32),
     )
+    np.save(
+        seq / "confidence" / "mc" / "mono_mc_source_prev.npy",
+        np.array([-1], dtype=np.int8),
+    )
+    np.save(
+        seq / "confidence" / "mc" / "mono_mc_source_next.npy",
+        np.array([-1], dtype=np.int8),
+    )
+    (seq / "confidence" / "mc" / "mono_mc_source_schema.json").write_text(
+        '{"schema":"confidence-mc-source/v1"}\n', encoding="utf-8"
+    )
     np.save(seq / "confidence" / "meta" / "mono_u_scale.npy", np.array([1.0], dtype=np.float32))
     np.save(seq / "confidence" / "meta" / "mono_m_scale.npy", np.array([1.0], dtype=np.float32))
 
     entry = module._sequence_entry(seq, include_incomplete=False)
     assert entry is not None
+    assert entry["mc_source_prev"].endswith("mono_mc_source_prev.npy")
+    assert entry["mc_source_next"].endswith("mono_mc_source_next.npy")
     assert entry["confidence_dir"] == str(seq / "confidence")
     assert entry["u_scale"] == str(seq / "confidence" / "meta" / "mono_u_scale.npy")
     assert entry["m_scale"] == str(seq / "confidence" / "meta" / "mono_m_scale.npy")

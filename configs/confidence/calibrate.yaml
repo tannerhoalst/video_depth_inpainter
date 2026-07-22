@@ -1,6 +1,6 @@
-ckpt: checkpoints/confidence/confnet_epoch019.pt
+ckpt: checkpoints/confidence_directional_v2/confnet_epoch019.pt
 manifest: manifests/confidence/tartanairv2_val.json
-out: calibrations/confidence.json
+out: calibrations/confidence_directional_v2.json
 device: cuda
 precision: fp32
 

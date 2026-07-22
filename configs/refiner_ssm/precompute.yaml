@@ -1,6 +1,8 @@
 root: /mnt/vrdata/depth_ground_truth/tartanairv2_prepared
 prefix: mono
 confidence_subdir: pred
+motion_source: geometry
+geometry_artifact_id: geometry-v2-production
 rho_diff_scale: 0.1
 rho_diff_scale_per_second: 1.0
 input_fps: 10.0

@@ -79,16 +79,19 @@ class StereoRenderer(nn.Module):
             depth_left = depth_left[:, 0]
         if depth_left.shape != (batch, height, width):
             raise ValueError("depth_left must have shape [B,H,W].")
+        geometry_dtype = (
+            torch.float32 if left.dtype in {torch.float16, torch.bfloat16} else left.dtype
+        )
         intrinsics_left = _as_batched(
             intrinsics_left, batch, (3, 3), "intrinsics_left"
-        ).to(device=left.device, dtype=left.dtype)
+        ).to(device=left.device, dtype=geometry_dtype)
         intrinsics_right = _as_batched(
             intrinsics_right, batch, (3, 3), "intrinsics_right"
-        ).to(device=left.device, dtype=left.dtype)
+        ).to(device=left.device, dtype=geometry_dtype)
         transform = _as_batched(
             transform_right_from_left, batch, (4, 4), "transform_right_from_left"
-        ).to(device=left.device, dtype=left.dtype)
-        depth = depth_left.to(device=left.device, dtype=left.dtype)
+        ).to(device=left.device, dtype=geometry_dtype)
+        depth = depth_left.to(device=left.device, dtype=geometry_dtype)
         if confidence_left is None:
             confidence = torch.ones_like(depth)
         else:
@@ -96,13 +99,13 @@ class StereoRenderer(nn.Module):
                 confidence_left = confidence_left[:, 0]
             if confidence_left.shape != depth.shape:
                 raise ValueError("confidence_left must have shape [B,H,W].")
-            confidence = confidence_left.to(device=left.device, dtype=left.dtype)
+            confidence = confidence_left.to(device=left.device, dtype=geometry_dtype)
             if torch.any((confidence < 0) | (confidence > 1)):
                 raise ValueError("confidence_left must lie in [0,1].")
 
         y, x = torch.meshgrid(
-            torch.arange(height, device=left.device, dtype=left.dtype),
-            torch.arange(width, device=left.device, dtype=left.dtype),
+            torch.arange(height, device=left.device, dtype=geometry_dtype),
+            torch.arange(width, device=left.device, dtype=geometry_dtype),
             indexing="ij",
         )
         pixels = torch.stack((x, y, torch.ones_like(x)), dim=0).reshape(1, 3, -1)
@@ -200,10 +203,10 @@ class StereoRenderer(nn.Module):
         z_candidates = torch.where(valid_flat, z_candidates, inf)
         output_count = batch * height * width
         min_z = torch.full(
-            (output_count,), float("inf"), device=left.device, dtype=left.dtype
+            (output_count,), float("inf"), device=left.device, dtype=z.dtype
         ).scatter_reduce_(0, target_global, z_candidates, reduce="amin", include_self=True)
         max_z = torch.full(
-            (output_count,), -float("inf"), device=left.device, dtype=left.dtype
+            (output_count,), -float("inf"), device=left.device, dtype=z.dtype
         ).scatter_reduce_(0, target_global, torch.where(valid_flat, z_candidates, -inf),
                           reduce="amax", include_self=True)
         visible_tolerance = self.config.z_tolerance_m + self.config.relative_z_tolerance * min_z[
@@ -212,15 +215,17 @@ class StereoRenderer(nn.Module):
         visible = valid_flat & (
             z_candidates <= min_z[target_global] + visible_tolerance
         )
-        splat_weight = weights.reshape(-1) * visible.to(left.dtype)
+        splat_weight = weights.reshape(-1) * visible.to(weights.dtype)
 
         denominator = torch.zeros(
-            output_count, device=left.device, dtype=left.dtype
+            output_count, device=left.device, dtype=splat_weight.dtype
         ).scatter_add_(0, target_global, splat_weight)
-        source_values = left.permute(0, 2, 3, 1).reshape(batch, source_count, channels)
+        source_values = left.to(weights.dtype).permute(0, 2, 3, 1).reshape(
+            batch, source_count, channels
+        )
         source_values = source_values.unsqueeze(2).expand(-1, -1, 4, -1).reshape(-1, channels)
         numerator = torch.zeros(
-            output_count, channels, device=left.device, dtype=left.dtype
+            output_count, channels, device=left.device, dtype=splat_weight.dtype
         )
         numerator.scatter_add_(
             0,
@@ -258,7 +263,7 @@ class StereoRenderer(nn.Module):
         if self.config.edge_dilation_px > 0:
             kernel = 2 * self.config.edge_dilation_px + 1
             edge_uncertainty = F.max_pool2d(
-                edge_uncertainty[:, None].to(left.dtype), kernel, stride=1,
+                edge_uncertainty[:, None].to(splat_weight.dtype), kernel, stride=1,
                 padding=self.config.edge_dilation_px,
             )[:, 0] > 0
 

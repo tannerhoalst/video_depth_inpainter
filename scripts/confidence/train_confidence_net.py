@@ -553,6 +553,12 @@ def create_multi_dataset_and_sampler(
             mc_dir=Path(s["mc_dir"]),
             mprev_dir=Path(s["mprev_dir"]),
             mnext_dir=Path(s["mnext_dir"]),
+            geometry_pairs_dir=(
+                Path(str(s["geometry_pairs_dir"]))
+                if s.get("geometry_pairs_dir")
+                else None
+            ),
+            geometry_artifact_id=str(s.get("geometry_artifact_id", "geometry-v2")),
             prefix=prefix,
             rho_scale=float(s.get("rho_scale", args.rho_scale)),
             rho_resid_scale=float(s.get("rho_resid_scale", args.rho_resid_scale)),

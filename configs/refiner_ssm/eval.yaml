@@ -1,5 +1,5 @@
 manifest: manifests/refiner_ssm/tartanair_ssm_val.json
-checkpoint: checkpoints/refiner_ssm/ssm_refiner_best_temporal_stability_mc.pt
+checkpoint: checkpoints/refiner_ssm_15ch_v2/ssm_refiner_best_temporal_stability_mc.pt
 use_precomputed_ssm: true
 device: cuda
 streaming: false

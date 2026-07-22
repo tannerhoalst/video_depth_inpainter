@@ -47,14 +47,22 @@ def pair_reliability(
 
 def reliability_features(diagnostics: GeometryDiagnostics) -> np.ndarray:
     """Stable six-dimensional feature vector used by the reliability calibrator."""
+    residual = float(diagnostics.median_residual_px)
+    residual = residual if math.isfinite(residual) else 100.0
+    parallax = float(diagnostics.median_parallax_px)
+    parallax = parallax if math.isfinite(parallax) else 100.0
+    condition = float(diagnostics.condition_number)
+    condition_log = (
+        math.log(max(condition, 1.0)) if math.isfinite(condition) else 50.0
+    )
     return np.array(
         [
-            -min(max(diagnostics.median_residual_px, 0.0), 100.0),
+            -min(max(residual, 0.0), 100.0),
             diagnostics.inlier_ratio,
             diagnostics.grid_coverage,
-            math.log1p(max(diagnostics.median_parallax_px, 0.0)),
+            math.log1p(min(max(parallax, 0.0), 100.0)),
             diagnostics.positive_depth_fraction,
-            -math.log(max(diagnostics.condition_number, 1.0)),
+            -min(condition_log, 50.0),
         ],
         dtype=np.float64,
     )

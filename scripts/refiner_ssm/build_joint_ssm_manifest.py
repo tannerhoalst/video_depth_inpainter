@@ -103,7 +103,9 @@ def _missing_indexed_files(
     return missing_count, preview
 
 
-def _tartanair_entries(root: Path) -> Tuple[List[Dict[str, Any]], Dict[str, List[str]]]:
+def _tartanair_entries(
+    root: Path, geometry_artifact_id: str = "geometry-v2"
+) -> Tuple[List[Dict[str, Any]], Dict[str, List[str]]]:
     seqs: List[Dict[str, Any]] = []
     incomplete: Dict[str, List[str]] = {}
     for seq_dir in sorted(root.iterdir()):
@@ -121,8 +123,7 @@ def _tartanair_entries(root: Path) -> Tuple[List[Dict[str, Any]], Dict[str, List
         u_scale_path = confidence_meta_dir / "mono_u_scale.npy"
         depth_gt_dir = seq_dir / "depth"
         geometry_dir = seq_dir / "geometry"
-        geometry_masks_dir = geometry_dir / "masks"
-        geometry_maps_dir = geometry_dir / "maps"
+        geometry_pairs_dir = geometry_dir / "pairs"
         poses_path = seq_dir / "poses.npy"
 
         missing: List[str] = []
@@ -144,10 +145,6 @@ def _tartanair_entries(root: Path) -> Tuple[List[Dict[str, Any]], Dict[str, List
             missing.append("depth/")
         if not geometry_dir.exists():
             missing.append("geometry/")
-        if not geometry_masks_dir.exists():
-            missing.append("geometry/masks/")
-        if not geometry_maps_dir.exists():
-            missing.append("geometry/maps/")
         if not poses_path.exists():
             missing.append("poses.npy")
         frame_count = _rgb_frame_count(rgb_dir)
@@ -159,23 +156,16 @@ def _tartanair_entries(root: Path) -> Tuple[List[Dict[str, Any]], Dict[str, List
                 ("depthpro/", depthpro_dir, "mono_g_invdepth_{idx:06d}.npy"),
                 ("depthpro/invdepth/", depthpro_dir / "invdepth", "mono_invdepth_{idx:06d}.npy"),
                 ("depthpro/m_gt/", depthpro_m_gt_dir, "mono_m_gt_{idx:06d}.npy"),
-                ("confidence/pred/", confidence_pred_dir, "mono_c_depth_{idx:06d}.npy"),
-                ("confidence/pred/", confidence_pred_dir, "mono_c_covis_bi_{idx:06d}.npy"),
+                ("confidence/pred/", confidence_pred_dir, "mono_p_metric_safe_{idx:06d}.npy"),
                 ("confidence/pred/", confidence_pred_dir, "mono_b_covis_{idx:06d}.npy"),
                 ("confidence/pred/", confidence_pred_dir, "mono_c_covis_sharp_bi_{idx:06d}.npy"),
-                ("confidence/pred/", confidence_pred_dir, "mono_e_u_{idx:06d}.npy"),
-                (
-                    "geometry/masks/",
-                    geometry_masks_dir,
-                    "mono_m_covis_prev_{idx:06d}.npy",
-                ),
-                (
-                    "geometry/masks/",
-                    geometry_masks_dir,
-                    "mono_m_covis_next_{idx:06d}.npy",
-                ),
-                ("geometry/maps/", geometry_maps_dir, "mono_M_prev_{idx:06d}.npy"),
-                ("geometry/maps/", geometry_maps_dir, "mono_M_next_{idx:06d}.npy"),
+                ("confidence/pred/", confidence_pred_dir, "mono_e_u_med_prev_{idx:06d}.npy"),
+                ("confidence/pred/", confidence_pred_dir, "mono_e_u_med_next_{idx:06d}.npy"),
+                ("confidence/pred/", confidence_pred_dir, "mono_support_prev_{idx:06d}.npy"),
+                ("confidence/pred/", confidence_pred_dir, "mono_support_next_{idx:06d}.npy"),
+                ("confidence/pred/", confidence_pred_dir, "mono_rigid_valid_prev_{idx:06d}.npy"),
+                ("confidence/pred/", confidence_pred_dir, "mono_rigid_valid_next_{idx:06d}.npy"),
+                ("confidence/pred/", confidence_pred_dir, "mono_dynamic_probability_{idx:06d}.npy"),
             ]
             for label, base_dir, template in per_frame_specs:
                 missing_count, preview = _missing_indexed_files(
@@ -191,6 +181,13 @@ def _tartanair_entries(root: Path) -> Tuple[List[Dict[str, Any]], Dict[str, List
                     f"{label} missing {missing_count}/{frame_count} indexed files "
                     f"(e.g. {preview_text}{suffix})"
                 )
+            for idx in range(max(0, frame_count - 1)):
+                stem = f"{idx:06d}_{idx + 1:06d}_{geometry_artifact_id}"
+                arrays = geometry_pairs_dir / f"{stem}.npz"
+                metadata = geometry_pairs_dir / f"{stem}.json"
+                if not arrays.exists() or not metadata.exists():
+                    missing.append(f"geometry/pairs/ missing {stem}.npz/.json")
+                    break
         if missing:
             incomplete[str(seq_dir)] = missing
             continue
@@ -207,6 +204,7 @@ def _tartanair_entries(root: Path) -> Tuple[List[Dict[str, Any]], Dict[str, List
                 "K_path": str(intr),
                 "poses_path": str(poses_path),
                 "prefix": "mono",
+                "geometry_artifact_id": geometry_artifact_id,
             }
         )
     return seqs, incomplete
@@ -231,6 +229,7 @@ def parse_args() -> argparse.Namespace:
         "--splits", type=str, default="train,val,test", help="Comma-separated split names."
     )
     p.add_argument("--seed", type=int, default=0, help="Shuffle seed for deterministic ordering.")
+    p.add_argument("--geometry-artifact-id", default="geometry-v2-production")
     _apply_config_defaults(p, defaults)
     return p.parse_args()
 
@@ -265,7 +264,10 @@ def main() -> None:
         raise SystemExit("When using multiple splits, include {split} in --out.")
 
     split_map = _load_splits(args.tartanair_split_json)
-    all_entries, incomplete = _tartanair_entries(args.tartanair_root)
+    all_entries, incomplete = _tartanair_entries(
+        args.tartanair_root,
+        str(getattr(args, "geometry_artifact_id", "geometry-v2-production")),
+    )
     if incomplete:
         details = "\n".join(
             f"- {seq}: missing {', '.join(missing)}"

@@ -22,8 +22,8 @@ scene_cut_rho_threshold: 0.5
 scene_cut_luma_threshold: 0.0
 # Keep gradients continuous across intra-window chunks unless explicitly enabling TBPTT truncation.
 detach_state_between_chunks: false
-save_dir: checkpoints/refiner_ssm
-resume: false
+save_dir: checkpoints/refiner_ssm_15ch_v2
+resume: true
 seed: 0
 confidence_subdir: pred
 confidence_prefix: mono

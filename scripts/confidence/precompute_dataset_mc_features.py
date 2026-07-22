@@ -98,10 +98,8 @@ def _load_intrinsics(path: Path) -> np.ndarray:
     K = np.load(path)
     if isinstance(K, np.lib.npyio.NpzFile):
         K = K[list(K.files)[0]]
-    if K.ndim == 3 and K.shape[0] == 1:
-        K = K[0]
-    if K.shape != (3, 3):
-        raise ValueError(f"Expected 3x3 intrinsics in {path}, got {K.shape}.")
+    if K.shape != (3, 3) and (K.ndim != 3 or K.shape[1:] != (3, 3)):
+        raise ValueError(f"Expected [3,3] or [T,3,3] intrinsics in {path}, got {K.shape}.")
     return K.astype(np.float32)
 
 
@@ -204,9 +202,7 @@ def _load_geometry_transform(
         / f"{low:06d}_{high:06d}_{artifact_id}.npz"
     )
     if not path.exists():
-        raise FileNotFoundError(
-            f"Missing immutable geometry pair {path}."
-        )
+        return None
     metadata_path = path.with_suffix(".json")
     metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
     if not bool(metadata.get("transform_valid", False)):
@@ -283,6 +279,7 @@ def precompute_mc_features_for_sequence(
             raise ValueError(f"Poses count {poses_np.shape[0]} < frame count {len(rgb_paths)}.")
     probs_geometry, probs_gt, probs_pert = pose_mix_probs
     source_names = np.array(["geometry", "gt", "gt_perturbed"], dtype=object)
+    source_codes = {"geometry": 0, "gt": 1, "gt_perturbed": 2}
     probs = np.asarray([probs_geometry, probs_gt, probs_pert], dtype=np.float64)
     seq_seed = (int(pose_seed) + sum(seq_dir.as_posix().encode("utf-8"))) % (2**32)
     rng = np.random.default_rng(seq_seed)
@@ -293,27 +290,36 @@ def precompute_mc_features_for_sequence(
         choice = rng.choice(source_names, p=probs)
         return str(choice)
 
-    def _direction_transform(src_idx: int, dst_idx: int) -> np.ndarray | None:
+    def _direction_transform(
+        src_idx: int, dst_idx: int
+    ) -> tuple[np.ndarray | None, int]:
         src = _sample_source()
         if src == "geometry":
-            return _load_geometry_transform(
-                seq_dir, src_idx, dst_idx, geometry_artifact_id
+            return (
+                _load_geometry_transform(
+                    seq_dir, src_idx, dst_idx, geometry_artifact_id
+                ),
+                source_codes[src],
             )
         if poses_np is None:
             raise RuntimeError("GT pose source selected without poses.")
         T_gt = _compute_rel(poses_np[src_idx], poses_np[dst_idx])
         if src == "gt":
-            return T_gt
+            return T_gt, source_codes[src]
         if src == "gt_perturbed":
-            return _perturb_transform(
-                T_gt,
-                rng=rng,
-                rot_deg_std=float(pose_noise_rot_deg),
-                trans_std=float(pose_noise_trans),
+            return (
+                _perturb_transform(
+                    T_gt,
+                    rng=rng,
+                    rot_deg_std=float(pose_noise_rot_deg),
+                    trans_std=float(pose_noise_trans),
+                ),
+                source_codes[src],
             )
         raise RuntimeError(f"Unexpected pose source {src!r}.")
 
-    K = torch.from_numpy(K_np).to(device=device, dtype=dtype).unsqueeze(0)
+    mc_source_prev = np.full(len(rgb_paths), -1, dtype=np.int8)
+    mc_source_next = np.full(len(rgb_paths), -1, dtype=np.int8)
     frame_iter = tqdm(
         range(len(rgb_paths)),
         desc=f"{seq_dir.name}: mc",
@@ -322,6 +328,8 @@ def precompute_mc_features_for_sequence(
         dynamic_ncols=True,
     )
     for idx in frame_iter:
+        K_frame = K_np[idx] if K_np.ndim == 3 else K_np
+        K = torch.from_numpy(K_frame).to(device=device, dtype=dtype).unsqueeze(0)
         rho_t_np = _load_invdepth(depthpro_dir, prefix, idx)
         rho_t = torch.from_numpy(rho_t_np).to(device=device, dtype=dtype).unsqueeze(0).unsqueeze(0)
 
@@ -334,7 +342,7 @@ def precompute_mc_features_for_sequence(
             rho_prev_np = _load_invdepth(depthpro_dir, prefix, idx - 1)
             rho_prev = torch.from_numpy(rho_prev_np).to(device=device, dtype=dtype)
             rho_prev = rho_prev.unsqueeze(0).unsqueeze(0)
-            transform_prev = _direction_transform(idx - 1, idx)
+            transform_prev, mc_source_prev[idx] = _direction_transform(idx - 1, idx)
             if transform_prev is not None:
                 T_prev_to_t = torch.from_numpy(transform_prev).to(
                     device=device,
@@ -354,7 +362,7 @@ def precompute_mc_features_for_sequence(
             rho_next_np = _load_invdepth(depthpro_dir, prefix, idx + 1)
             rho_next = torch.from_numpy(rho_next_np).to(device=device, dtype=dtype)
             rho_next = rho_next.unsqueeze(0).unsqueeze(0)
-            transform_next = _direction_transform(idx + 1, idx)
+            transform_next, mc_source_next[idx] = _direction_transform(idx + 1, idx)
             if transform_next is not None:
                 T_next_to_t = torch.from_numpy(transform_next).to(
                     device=device,
@@ -374,6 +382,22 @@ def precompute_mc_features_for_sequence(
         np.save(mc_dir / f"{prefix}_rho_resid_next_filled_{idx:06d}.npy", rho_resid_next)
         np.save(mc_dir / f"{prefix}_mc_valid_prev_{idx:06d}.npy", mc_valid_prev)
         np.save(mc_dir / f"{prefix}_mc_valid_next_{idx:06d}.npy", mc_valid_next)
+    np.save(mc_dir / f"{prefix}_mc_source_prev.npy", mc_source_prev)
+    np.save(mc_dir / f"{prefix}_mc_source_next.npy", mc_source_next)
+    (mc_dir / f"{prefix}_mc_source_schema.json").write_text(
+        json.dumps(
+            {
+                "schema": "confidence-mc-source/v1",
+                "codes": {"invalid": -1, **source_codes},
+                "pose_source_mode": pose_source_mode,
+                "geometry_artifact_id": geometry_artifact_id,
+                "pose_seed": int(pose_seed),
+            },
+            indent=2,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
 
 
 def _iter_sequences(root: Path) -> List[Path]:

@@ -7,10 +7,10 @@ dataset calibration, or end-to-end release validation.
 
 ### Environment and tests
 
-- TileLang 0.1.8 is paired with `apache-tvm-ffi==0.1.11`.
+- TileLang is paired with the CUDA-13-compatible `apache-tvm-ffi==0.1.9` runtime.
 - Test-time TileLang caches use a writable repository-local directory.
-- Pytest collection, Ruff, and the CPU test suite are clean. CUDA-only VideoMamba execution is
-  skipped automatically when CUDA is unavailable to the test process.
+- Pytest collection, Ruff, and the CPU test suite are clean. The formerly skipped VideoMamba
+  streaming and forward tests also pass on the target RTX 5090 with the rebuilt CUDA extensions.
 
 ### Explicit temporal geometry
 
@@ -26,7 +26,9 @@ dataset calibration, or end-to-end release validation.
 - sliding-window shot-level motion-only bundle adjustment;
 - regeneration of all transform-dependent maps after bundle adjustment;
 - optional held-out logistic reliability calibration;
-- manifest-driven precompute and directional per-frame exports.
+- manifest-driven precompute, explicit shot-boundary records, and compact directional pair
+  artifacts;
+- on-demand per-frame views, avoiding a second dense-map copy of the corpus.
 
 PoseSSM has been removed. No active source, script, configuration, manifest, package entry, or test
 imports it.
@@ -51,7 +53,7 @@ training input construction, device transfer, and model packing support the dire
 Inverse-depth temporal warps now transform the represented 3D point into the target camera before
 computing target optical-axis inverse depth. Analytic tests cover identity and axial translation.
 
-### Stereo renderer and inpainter boundary
+### Stereo renderer and M2SVid inpainter
 
 `warping.StereoRenderer` implements general (K_L,K_R,T_{R\leftarrow L}) projection,
 depth-aware subpixel splatting, a z-buffer, and the following outputs:
@@ -67,20 +69,47 @@ invokes a pluggable temporal inpainter, and composites generated pixels only und
 mask. Known warped pixels are preserved bit-for-bit. The real-stereo training input builder uses
 the same renderer rather than the legacy CUDA-only rectified warp.
 
+`M2SVideoInpainter` is a production adapter for the released mask-aware M2SVid one-step model. It
+loads the official model and OpenCLIP weights lazily, uses 25-frame shot-local windows, and supports
+deterministic temporal overlap and spatial overlap tiling. The ordinary SVD adapter explicitly
+rejects non-inpainting checkpoints instead of silently substituting an incompatible model.
+The required upstream inference code is a curated, licensed snapshot inside `src/inpainter`; no
+runtime dependency on a `third_party/` checkout remains.
+
+The RTX 5090 real-footage smoke test passes finite-output and exact known-pixel invariants. Its
+machine-readable report is written under `artifacts/inpainter_smoke_real/`; seam and temporal
+metrics remain release-quality baselines to improve on a calibrated stereo validation set.
+
+### End-to-end release command
+
+`scripts/run_stereo_pipeline.py` implements resumable decode, shot detection, Depth Pro,
+geometry, directional ConfidenceNet, 15-channel Refiner, stereo render/inpaint, disparity comfort
+limits, side-by-side encode, audio copy, and source-metadata remux. It validates every release
+asset before processing, so the command cannot accidentally run with legacy checkpoints.
+
 ## Remaining release work
 
 Implementation does not by itself establish model quality. Before a production release:
 
-1. precompute geometry on the locked train/calibration/validation splits;
-2. label and fit the reliability calibrator, then freeze its coefficients in configuration;
-3. retrain and calibrate directional ConfidenceNet checkpoints;
-4. retrain the fifteen-channel Refiner checkpoint and pass the gates in `evaluation.md`;
-5. train or select a genuinely mask-aware temporal diffusion inpainter and pass known-region,
-   seam, temporal, stereo-consistency, and depth-consistency gates;
-6. add the final video decode, shot detection, long-video windowing, stereo packing, audio remux,
-   color metadata, and encode command;
-7. run CUDA performance tests on the target RTX 5090 and lock memory/throughput budgets.
+1. precompute `geometry-v2-production` on the locked train, calibration, validation, and test
+   splits, then regenerate all transform-dependent labels and inputs;
+2. retrain and calibrate the directional ConfidenceNet checkpoint;
+3. retrain the fifteen-channel Refiner checkpoint and pass the gates in `evaluation.md`;
+4. benchmark the released M2SVid backend against calibrated real stereo, then tune or fine-tune it
+   if seam, temporal, stereo-consistency, or depth-consistency gates fail;
+5. run the complete command on representative source videos and lock color, encoder, memory, and
+   throughput budgets.
 
-The existing SVD wrapper is infrastructure, not a claim that an ordinary SVD checkpoint is a
-masked-video inpainter. A release must use compatible weights and demonstrate the quantitative
-gates rather than relying on visual examples alone.
+The held-out geometry calibration is now locked from 1,190 metric-pose pairs: 858 positive and 332
+negative examples. At 95% target precision, the selected reliability threshold achieves 95.04%
+precision and 69.23% recall. Coefficients and the threshold are frozen in
+`configs/geometry_engine/precompute.production.yaml`; the full report remains machine-readable
+under `artifacts/geometry_calibration/`.
+
+`scripts/run_production_training.py` owns the remaining long-running dependency order. Its stage
+ledger prevents a partially completed corpus or checkpoint from being mistaken for a finished
+release and makes multi-day RTX 5090 jobs resumable without weakening artifact immutability.
+
+The checked-in production configuration intentionally names new checkpoint paths. Until those
+artifacts exist and pass evaluation, the end-to-end command fails closed. Implementation
+completeness is not a claim of trained-model release readiness.

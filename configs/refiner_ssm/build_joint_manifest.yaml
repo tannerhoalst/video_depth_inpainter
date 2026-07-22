@@ -6,3 +6,4 @@ splits:
   - val
   - test
 seed: 0
+geometry_artifact_id: geometry-v2-production
