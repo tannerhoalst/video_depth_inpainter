@@ -2,11 +2,11 @@
 
 ## 1. Objective
 
-For a monocular input video \(V=\{I_t\}_{t=0}^{T-1}\), produce a stereoscopic sequence
+For a monocular input video $V=\{I_t\}_{t=0}^{T-1}$, produce a stereoscopic sequence
 
-\[
+$$
 V_{\mathrm{stereo}}=\{(I^L_t,I^R_t)\}_{t=0}^{T-1}
-\]
+$$
 
 where the original video is the left eye and the right eye is a temporally coherent virtual view.
 The system must preserve source identity, produce plausible disocclusions, and satisfy explicit
@@ -72,24 +72,24 @@ pinhole geometry is invalid.
 ## 4. Depth initialization
 
 Depth Pro supplies per-frame metric depth and, when metadata is absent, a focal estimate. Internally
-the pipeline stores positive optical-axis depth \(Z_t\) and inverse depth \(\rho_t=1/Z_t\).
+the pipeline stores positive optical-axis depth $Z_t$ and inverse depth $\rho_t=1/Z_t$.
 
-When a trusted focal length \(f_t\) is known, pass it to Depth Pro. When it is unknown, use the
-model estimate and smooth it within a shot. For Depth Pro canonical inverse depth \(C_t\), metric
+When a trusted focal length $f_t$ is known, pass it to Depth Pro. When it is unknown, use the
+model estimate and smooth it within a shot. For Depth Pro canonical inverse depth $C_t$, metric
 depth obeys
 
-\[
+$$
 Z_t=\frac{f_t}{W C_t}.
-\]
+$$
 
-Therefore changing the adopted focal from \(f_{\mathrm{pred},t}\) to \(f_{\mathrm{adopted},t}\)
+Therefore changing the adopted focal from $f_{\mathrm{pred},t}$ to $f_{\mathrm{adopted},t}$
 requires
 
-\[
+$$
 Z_{\mathrm{adopted},t}
 =Z_{\mathrm{pred},t}
 \frac{f_{\mathrm{adopted},t}}{f_{\mathrm{pred},t}}.
-\]
+$$
 
 Use this relation only for the focal-depth ambiguity represented by Depth Pro. It is not a generic
 method for correcting arbitrary depth errors.
@@ -133,7 +133,7 @@ replacement for motion correspondence.
 ## 6. Stereo rendering
 
 The original frame is treated as the left camera. The default virtual rig is rectified, with the
-right camera translated horizontally by baseline \(B\). Rendering uses the full equations in
+right camera translated horizontally by baseline $B$. Rendering uses the full equations in
 `geometry.md` and returns:
 
 - warped right RGB;
@@ -150,9 +150,9 @@ reduce cracks without allowing background color to bleed across foreground bound
 Stereo strength is controlled by effective disparity, not merely by a nominal interpupillary
 distance. Let raw disparity be
 
-\[
+$$
 d_t(x)=\frac{f_{x,t}B}{Z_t(x)}.
-\]
+$$
 
 The exporter chooses an effective baseline and optional convergence shift so that disparity
 percentiles stay within the configured display and comfort envelope. This permits deterministic

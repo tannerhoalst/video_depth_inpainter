@@ -68,7 +68,7 @@ Ground-truth fields are forbidden in inference manifests.
 - shot boundaries;
 - intrinsics source and whether they vary by frame;
 - distortion and rectification state;
-- source depth convention and any conversion to optical-axis \(Z\);
+- source depth convention and any conversion to optical-axis $Z$;
 - pose convention and conversion to world-from-camera CV coordinates;
 - artifact schema version.
 
@@ -94,7 +94,7 @@ licenses and downloaded source revisions are recorded outside generated model ar
 Each real stereo sequence requires:
 
 - synchronized left/right frame streams;
-- \(K_L,K_R\), distortion, and \(T_{R\leftarrow L}\);
+- $K_L,K_R$, distortion, and $T_{R\leftarrow L}$;
 - rectification transforms and common valid crop;
 - baseline in metres;
 - timestamps, frame rate, eye order, orientation, and color metadata;
@@ -109,7 +109,7 @@ excluded or placed in explicit robustness subsets.
 
 Temporal correspondence for a center-frame pixel stores:
 
-- subpixel neighbor coordinate \((u,v)\);
+- subpixel neighbor coordinate $(u,v)$;
 - binary visibility/validity;
 - optional projected depth and occlusion margin.
 
@@ -124,7 +124,7 @@ Version the following with checkpoints:
 - inverse-depth feature normalization;
 - residual/error normalization;
 - metric and reprojection risk standardization;
-- Student-\(t\) degrees of freedom and variance bounds;
+- Student-$t$ degrees of freedom and variance bounds;
 - distributional calibration parameters;
 - covisibility calibration;
 - runtime error tolerances used to derive safe probabilities.
@@ -162,10 +162,10 @@ The persistent schema from `geometry_engine.md` is keyed by shot and ordered fra
 it contains:
 
 - source and target frame IDs and timestamps;
-- \(K_s,K_t,T_{t\leftarrow s}\), transform direction, and coordinate convention;
+- $K_s,K_t,T_{t\leftarrow s}$, transform direction, and coordinate convention;
 - forward/backward flow, cycle consistency, flow validity, and flow confidence;
 - PnP inlier mask, static probability, dynamic probability, and rigid residual;
-- directional pixel reliability \(w_{g,s\to t}\) and pair reliability;
+- directional pixel reliability $w_{g,s\to t}$ and pair reliability;
 - inlier count and ratio, image coverage, parallax, residual quantiles, condition diagnostics, and
   explicit failure code;
 - raw pairwise transform and shot-level refined transform;

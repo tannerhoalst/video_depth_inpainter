@@ -13,21 +13,21 @@ substitute for calibrated stereo evaluation.
 
 For each shot, the stereo renderer supplies:
 
-- original left video \(I^L\);
-- warped right video \(I^{R,\mathrm{warp}}\);
-- stereo edit mask \(M_{\mathrm{edit}}\);
-- hard disocclusion seed \(M_{\mathrm{seed}}\);
+- original left video $I^L$;
+- warped right video $I^{R,\mathrm{warp}}$;
+- stereo edit mask $M_{\mathrm{edit}}$;
+- hard disocclusion seed $M_{\mathrm{seed}}$;
 - refined depth or disparity;
 - coverage, collision, edge-uncertainty, warp-confidence, and provenance maps.
 
-The inpainter predicts \(I^{R,\mathrm{pred}}\), a temporally coherent right view. The final eye is
+The inpainter predicts $I^{R,\mathrm{pred}}$, a temporally coherent right view. The final eye is
 confidence-aware composition, not an unconstrained regeneration:
 
-\[
+$$
 I^R=(1-\alpha)I^{R,\mathrm{warp}}+\alpha I^{R,\mathrm{pred}},
-\]
+$$
 
-where \(\alpha=1\) in true disocclusions, approaches zero on reliable source-supported pixels, and
+where $\alpha=1$ in true disocclusions, approaches zero on reliable source-supported pixels, and
 changes smoothly across the editable boundary band.
 
 ## 2. Training data
@@ -35,7 +35,7 @@ changes smoothly across the editable boundary band.
 Use real paired stereo video when licensing and calibration permit. Every sequence requires:
 
 - synchronized left and right frames or timestamps;
-- calibrated \(K_L,K_R\), distortion, and \(T_{R\leftarrow L}\);
+- calibrated $K_L,K_R$, distortion, and $T_{R\leftarrow L}$;
 - stereo rectification maps;
 - baseline in metres;
 - eye order and orientation;
@@ -58,12 +58,12 @@ The real target eye is supervised ground truth. Depth estimated on it is a pseud
 
 The canonical masks come from `geometry.md`:
 
-\[
+$$
 M_{\mathrm{seed}}
 =\neg\mathrm{coverage}
 \lor\mathrm{invalid\_depth}
 \lor\mathrm{unresolved\_collision}.
-\]
+$$
 
 The editable region includes a small resolution-scaled boundary band and low-confidence source
 warps. Its dilation radius is expressed relative to training resolution or disparity magnitude,
@@ -92,10 +92,10 @@ encoded. Invalid values use explicit masks.
 
 Depth confidence gates depth-dependent conditioning explicitly. A useful form is
 
-\[
+$$
 F_{\mathrm{geom}}=g\odot\phi(D,\mathrm{disparity},\mathrm{warp}),
 \qquad g\in[0,1],
-\]
+$$
 
 rather than assuming a generic encoder will learn the intended gate from channel ordering.
 
@@ -147,32 +147,32 @@ objective.
 
 ## 7. Losses
 
-Let \(M_h\) be the hard disocclusion mask, \(M_b\) its uncertainty boundary band, and
-\(M_k=1-M_{\mathrm{edit}}\) the reliable known region.
+Let $M_h$ be the hard disocclusion mask, $M_b$ its uncertainty boundary band, and
+$M_k=1-M_{\mathrm{edit}}$ the reliable known region.
 
 ### 7.1 Reconstruction
 
-\[
+$$
 L_{\mathrm{hole}}
 =\frac{\lVert M_h\odot(I^{R,\mathrm{pred}}-I^{R,*})\rVert_1}
 {\lVert M_h\rVert_1+\varepsilon},
-\]
+$$
 
-\[
+$$
 L_{\mathrm{boundary}}
 =\frac{\lVert M_b\odot(I^{R,\mathrm{pred}}-I^{R,*})\rVert_1}
 {\lVert M_b\rVert_1+\varepsilon}.
-\]
+$$
 
 Boundary loss is important because a perfect hole interior with a visible seam is not acceptable.
 
 ### 7.2 Known-region preservation
 
-\[
+$$
 L_{\mathrm{known}}
 =\frac{\lVert M_k\odot(I^{R,\mathrm{pred}}-I^{R,\mathrm{warp}})\rVert_1}
 {\lVert M_k\rVert_1+\varepsilon}.
-\]
+$$
 
 Where real target evidence shows a systematic renderer error, the editable uncertainty band may be
 supervised toward the real target instead. Reliable known pixels remain strongly constrained.
@@ -187,11 +187,11 @@ operation. Include both holes and their seam context.
 
 Use validated target-eye optical flow or correspondence to compare predictions across time:
 
-\[
+$$
 L_{\mathrm{video}}
 =\operatorname{mean}_{m_F}
-\psi(I^{R,\mathrm{pred}}_t-mathcal W_F(I^{R,\mathrm{pred}}_{t-1})).
-\]
+\psi(I^{R,\mathrm{pred}}_t-\mathcal W_F(I^{R,\mathrm{pred}}_{t-1})).
+$$
 
 The validity mask rejects occlusion and inconsistent flow. Camera pose alone cannot align dynamic
 content.
@@ -220,7 +220,7 @@ disabled.
 
 For the single-step formulation, a representative objective is
 
-\[
+$$
 L=
 \lambda_hL_{\mathrm{hole}}
 +\lambda_bL_{\mathrm{boundary}}
@@ -229,7 +229,7 @@ L=
 +\lambda_vL_{\mathrm{video}}
 +\lambda_sL_{\mathrm{stereo}}
 +\lambda_dL_{\mathrm{depth}}.
-\]
+$$
 
 For diffusion fine-tuning, add these carefully weighted terms to the canonical diffusion objective.
 
@@ -250,7 +250,7 @@ tiled generation cannot meet the target resolution.
 2. Enforce disparity safety before generation so conditioning matches final geometry.
 3. Build normalized conditioning without target-eye leakage.
 4. Run overlapping video inference within each shot.
-5. Compose predicted and warped right eyes with confidence-aware \(\alpha\).
+5. Compose predicted and warped right eyes with confidence-aware $\alpha$.
 6. Apply temporal seam and tile blending.
 7. Validate stereo geometry and comfort before encoding.
 

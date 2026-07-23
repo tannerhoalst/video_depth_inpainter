@@ -28,12 +28,12 @@ auditable and permits either module to be evaluated independently.
 
 For center-frame pixel (x), ConfidenceNet predicts:
 
-- ((\mu_m,v_m)): Student-(t) distribution over log metric-depth error;
-- ((\mu_{u,p},v_{u,p})): distribution over log reprojection error toward the previous frame;
-- ((\mu_{u,n},v_{u,n})): distribution over log reprojection error toward the next frame;
-- (c_{\mathrm{covis},p}) and (c_{\mathrm{covis},n}): directional static-surface
+- $(\mu_m,v_m)$: Student-$t$ distribution over log metric-depth error;
+- $(\mu_{u,p},v_{u,p})$: distribution over log reprojection error toward the previous frame;
+- $(\mu_{u,n},v_{u,n})$: distribution over log reprojection error toward the next frame;
+- $c_{\mathrm{covis},p}$ and $c_{\mathrm{covis},n}$: directional static-surface
   covisibility probabilities;
-- (b_{\mathrm{temporal\_occ}}): temporal visibility-boundary probability.
+- $b_{\mathrm{temporal\_occ}}$: temporal visibility-boundary probability.
 
 Previous and next reprojection distributions are separate heads. A bidirectional minimum is not a
 training target because it can hide one systematically bad direction.
@@ -44,14 +44,14 @@ mask.
 
 ## 3. Input context
 
-Offline inference uses the triplet ((t-1,t,t+1)). The canonical inputs are:
+Offline inference uses the triplet $(t-1,t,t+1)$. The canonical inputs are:
 
 - center log inverse depth and inverse-depth gradient;
 - luminance and luminance gradient;
 - directional rigid depth residual and validity;
 - directional normalized appearance residual and validity;
 - bidirectional flow confidence and cycle error;
-- directional geometry reliability (w_{g,d});
+- directional geometry reliability $w_{g,d}$;
 - static and dynamic probabilities from the frozen geometry engine.
 
 Every numeric residual has a separate validity channel. Invalid values use a documented finite
@@ -67,39 +67,39 @@ backprojection, transformation, projection, and z-buffer visibility testing.
 
 ### 4.1 Metric-error target
 
-With Depth Pro estimate (Z_{\mathrm{pro}}) and ground truth (Z^*), define
+With Depth Pro estimate $Z_{\mathrm{pro}}$ and ground truth $Z^*$, define
 
-\[
+$$
 E_m=
 \left|\log(Z_{\mathrm{pro}}+\varepsilon_Z)
 -\log(Z^*+\varepsilon_Z)\right|,
 \qquad
 y_m=\log(E_m+\varepsilon_m).
-\]
+$$
 
-Metric supervision applies wherever (Z^*) is valid and does not require temporal visibility.
+Metric supervision applies wherever $Z^*$ is valid and does not require temporal visibility.
 
 ### 4.2 Directional reprojection-error targets
 
-For neighbor (d\in\{p,n\}), use the same ground-truth transform for both projections:
+For neighbor $d\in\{p,n\}$, use the same ground-truth transform for both projections:
 
-\[
+$$
 p^{\mathrm{pro}}_d
 =\pi_{K_d}\!\left(T_{d\leftarrow t}
 Z_{\mathrm{pro}}K_t^{-1}\tilde p_t\right),
-\]
+$$
 
-\[
+$$
 p^*_d
 =\pi_{K_d}\!\left(T_{d\leftarrow t}
 Z^*K_t^{-1}\tilde p_t\right),
 \qquad
 E_{u,d}=\lVert p^{\mathrm{pro}}_d-p^*_d\rVert_2,
-\]
+$$
 
-\[
+$$
 y_{u,d}=\log(E_{u,d}+\varepsilon_u).
-\]
+$$
 
 A direction is supervised only when its ground-truth correspondence and both projections are
 valid. Errors are clipped to a versioned finite training cap before the logarithm. Directional
@@ -128,73 +128,73 @@ correspondence, but flow alone does not make camera-axis depth equal across fram
 
 ## 6. Distributional heads
 
-For (y\in\{y_m,y_{u,p},y_{u,n}\}), predict location (\mu) and log variance (v):
+For $y\in\{y_m,y_{u,p},y_{u,n}\}$, predict location $\mu$ and log variance $v$:
 
-\[
+$$
 \sigma=\exp\!\left(\tfrac12\operatorname{clamp}(v,v_{\min},v_{\max})\right).
-\]
+$$
 
 Ignoring prediction-independent constants, Student-(t) negative log likelihood is
 
-\[
+$$
 L_{\mathrm{NLL}}
 =\tfrac12v+
 \frac{\nu+1}{2}
 \log\!\left(1+\frac{(y-\mu)^2}{\nu\exp(v)}\right).
-\]
+$$
 
 The median and conservative (q)-quantile in original units are
 
-\[
+$$
 e_{\mathrm{med}}=\max(\exp(\mu)-\varepsilon,0),
-\]
+$$
 
-\[
+$$
 e^{(q)}_{\mathrm{risk}}
 =\max\!\left(\exp(\mu+t_\nu^{-1}(q)\sigma)-\varepsilon,0\right).
-\]
+$$
 
 Variance bounds prevent collapse or unbounded uncertainty. Calibration quality, rather than small
 predicted variance, is the objective.
 
 ## 7. Safe probabilities and temporal support
 
-For runtime tolerances (\delta_u) pixels and (\delta_m) log-depth error:
+For runtime tolerances $\delta_u$ pixels and $\delta_m$ log-depth error:
 
-\[
+$$
 p_{\mathrm{safe},d}
 =F_{t,\nu}\!\left(
 \frac{\log(\delta_u+\varepsilon_u)-\mu_{u,d}}{\sigma_{u,d}}
 \right),
-\]
+$$
 
-\[
+$$
 p_{\mathrm{metric,safe}}
 =F_{t,\nu}\!\left(
 \frac{\log(\delta_m+\varepsilon_m)-\mu_m}{\sigma_m}
 \right).
-\]
+$$
 
 Tolerances are versioned runtime policy, not binary label thresholds. For each direction,
 
-\[
+$$
 s_d=
 v_{\mathrm{rigid},d}
 \,c_{\mathrm{covis},d}
 \,p_{\mathrm{safe},d}
 \,w_{g,d}
 \,p_{\mathrm{static},d}.
-\]
+$$
 
-All factors lie in ([0,1]). The canonical center-frame support is
+All factors lie in $[0,1]$. The canonical center-frame support is
 
-\[
+$$
 \mathrm{support}=\max(s_p,s_n).
-\]
+$$
 
 The maximum means either direction may support the center prediction; it is never substituted for
-(s_d) inside a directional warp or loss. If geometry is invalid or degenerate, the engine forces
-(w_{g,d}=0), making (s_d=0). Unsupported stored risks use a pessimistic finite value and are
+$s_d$ inside a directional warp or loss. If geometry is invalid or degenerate, the engine forces
+$w_{g,d}=0$, making $s_d=0$. Unsupported stored risks use a pessimistic finite value and are
 never interpreted as low error.
 
 Dynamic flow confidence is exported separately. Without scene flow, it must not enter rigid-depth
@@ -206,7 +206,7 @@ Directional covisibility uses class-balanced BCE or focal loss, with additional 
 ground-truth visibility boundaries. The auxiliary boundary head uses a boundary-aware binary loss.
 The complete objective is
 
-\[
+$$
 L_{\mathrm{conf}}
 =\lambda_mL_{m,\mathrm{NLL}}
 +\lambda_u(L_{u,p,\mathrm{NLL}}+L_{u,n,\mathrm{NLL}})
@@ -214,7 +214,7 @@ L_{\mathrm{conf}}
 +\lambda_bL_b
 +\lambda_sL_{\mathrm{smooth}}
 +\lambda_\sigma L_\sigma.
-\]
+$$
 
 Every term uses its own valid-pixel numerator and denominator. An empty mask skips the term and
 increments a logged counter. Smoothness is weak and masked so the network cannot solve the task by

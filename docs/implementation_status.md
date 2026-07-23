@@ -39,9 +39,9 @@ ConfidenceNet now predicts distinct previous- and next-direction reprojection-er
 Training labels, Student-t losses, calibration, evaluation, and prediction precompute preserve that
 directionality. Runtime support is computed independently as
 
-\[
+$$
 s_d=v_d\,c_{\mathrm{covis},d}\,p_{\mathrm{safe},d}\,w_{g,d}\,p_{\mathrm{static},d}.
-\]
+$$
 
 The geometry precompute exports the reliability, static probability, flow confidence, and dynamic
 probability tensors consumed by this equation.

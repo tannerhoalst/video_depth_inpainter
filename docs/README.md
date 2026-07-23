@@ -48,11 +48,11 @@ See `implementation_status.md` before using a module as a production dependency.
 
 ## Product definition
 
-Given decoded frames \(I_t\), the production output is a synchronized pair
-\((I^L_t, I^R_t)\):
+Given decoded frames $I_t$, the production output is a synchronized pair
+$(I^L_t, I^R_t)$:
 
-- \(I^L_t = I_t\), except for deterministic color-management or packing operations.
-- \(I^R_t\) is rendered at a configurable virtual baseline from refined depth and then completed
+- $I^L_t = I_t$, except for deterministic color-management or packing operations.
+- $I^R_t$ is rendered at a configurable virtual baseline from refined depth and then completed
   by the stereo video inpainter.
 - Both eyes have identical resolution, frame rate, timing, color space, and orientation.
 - Vertical disparity is zero after rectification, up to a measured tolerance.
@@ -78,11 +78,11 @@ The initial product does not promise:
 
 ## Normative terminology
 
-- **Depth** \(Z\): positive camera-axis depth in metres, never Euclidean ray length.
-- **Inverse depth** \(\rho=1/Z\): in \(\mathrm{m}^{-1}\).
+- **Depth** $Z$: positive camera-axis depth in metres, never Euclidean ray length.
+- **Inverse depth** $\rho=1/Z$: in $\mathrm{m}^{-1}$.
 - **Validity**: a binary statement that an operation produced a geometrically meaningful sample.
 - **Confidence**: a calibrated probability or risk-derived weight; it is not validity.
-- **Covisibility**: whether a surface point visible at time \(t\) is visible in another temporal
+- **Covisibility**: whether a surface point visible at time $t$ is visible in another temporal
   frame. It is distinct from left/right stereo visibility.
 - **Disocclusion**: a target-view pixel with no visible source-view sample after stereo rendering.
 - **Support**: the canonical temporal trust weight defined in `confidence.md`.

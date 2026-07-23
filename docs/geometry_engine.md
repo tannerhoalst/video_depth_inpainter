@@ -22,14 +22,14 @@ All coordinate frames, depth units, transforms, and warp semantics follow
 
 ## 1. Responsibilities
 
-For every adjacent pair \((s,t)\), the engine produces:
+For every adjacent pair $(s,t)$, the engine produces:
 
-- relative camera transform \(T_{t\leftarrow s}\in SE(3)\) plus explicit validity/status;
+- relative camera transform $T_{t\leftarrow s}\in SE(3)$ plus explicit validity/status;
 - forward and backward dense optical flow;
 - flow validity and confidence;
 - static-background probability and dynamic probability;
 - PnP inlier mask and reprojection residual;
-- geometry reliability \(w_{g,s\to t}\in[0,1]\);
+- geometry reliability $w_{g,s\to t}\in[0,1]$;
 - rigid depth warp, residual, coverage, and visibility;
 - diagnostics sufficient to explain rejection or degradation.
 
@@ -44,9 +44,9 @@ per-frame left-to-right stereo transform.
 
 Required per shot:
 
-- RGB frames \(I_t\) with timestamps;
-- Depth Pro optical-axis depth \(Z_t\) in metres;
-- adopted per-frame intrinsics \(K_t\), after the focal policy in `architecture.md`;
+- RGB frames $I_t$ with timestamps;
+- Depth Pro optical-axis depth $Z_t$ in metres;
+- adopted per-frame intrinsics $K_t$, after the focal policy in `architecture.md`;
 - depth validity;
 - shot boundaries.
 
@@ -87,33 +87,33 @@ in metadata.
 
 ### 3.2 Bidirectional validation
 
-For source pixel \(p\), define
+For source pixel $p$, define
 
-\[
+$$
 p'=p+F_{s\to t}(p),
-\]
+$$
 
-\[
+$$
 e_{\mathrm{fb}}(p)=
 \left\|F_{s\to t}(p)+F_{t\to s}(p')\right\|_2.
-\]
+$$
 
-Backward flow is bilinearly sampled at \(p'\). Correspondence validity requires:
+Backward flow is bilinearly sampled at $p'$. Correspondence validity requires:
 
 - both model-valid flags;
 - finite flow;
-- \(p'\) inside strict target sampling bounds;
+- $p'$ inside strict target sampling bounds;
 - backward sample inside bounds;
 - forward/backward error below
-  \(\tau_{\mathrm{fb,abs}}+\tau_{\mathrm{fb,rel}}\lVert F_{s\to t}\rVert_2\).
+  $\tau_{\mathrm{fb,abs}}+\tau_{\mathrm{fb,rel}}\lVert F_{s\to t}\rVert_2$.
 
 Canonical flow confidence combines model confidence and cycle consistency:
 
-\[
+$$
 c_F(p)=c_{\mathrm{model}}(p)
 \exp\!\left(-e_{\mathrm{fb}}(p)/\tau_{\mathrm{fb}}\right)
 \mathbf 1[\mathrm{valid}_{\mathrm{fb}}].
-\]
+$$
 
 Thresholds scale with resolution and are locked on validation data.
 
@@ -127,13 +127,13 @@ separate `TrackProvider`; adjacent dense flow remains the canonical per-pixel ar
 
 For every valid source pixel:
 
-\[
+$$
 X_s(p)=Z_s(p)K_s^{-1}\tilde p,
 \qquad
 p_t^{\mathrm{obs}}=p+F_{s\to t}(p).
-\]
+$$
 
-This creates metric 3D-to-2D correspondences \((X_s,p_t^{\mathrm{obs}})\). Because \(X_s\) is in
+This creates metric 3D-to-2D correspondences $(X_s,p_t^{\mathrm{obs}})$. Because $X_s$ is in
 metres, PnP translation is metric; there is no free monocular translation-scale variable.
 
 Candidate selection requires:
@@ -159,10 +159,10 @@ confidence but retain a nonzero floor across occupied spatial cells.
 
 The reprojection residual is
 
-\[
+$$
 r_i(R,t)=
 \pi_{K_t}(RX_{s,i}+t)-p^{\mathrm{obs}}_{t,i}.
-\]
+$$
 
 RANSAC thresholds are specified in target-resolution pixels. Reject hypotheses with negative-depth
 violations, insufficient inliers, poor spatial coverage, or physically implausible motion for the
@@ -170,20 +170,20 @@ timestamp interval.
 
 ### 5.2 One transform from both directions
 
-Run PnP candidates from \(s\to t\) using \(Z_s\) and from \(t\to s\) using \(Z_t\). Invert the
-backward candidates into the \(T_{t\leftarrow s}\) convention, reject invalid candidates, and score
+Run PnP candidates from $s\to t$ using $Z_s$ and from $t\to s$ using $Z_t$. Invert the
+backward candidates into the $T_{t\leftarrow s}$ convention, reject invalid candidates, and score
 the remainder on both directional correspondence sets. This yields one physical pair transform,
 not two unrelated directional poses.
 
-Starting from the best joint candidate, refine a single \(T=T_{t\leftarrow s}\) with the symmetric
+Starting from the best joint candidate, refine a single $T=T_{t\leftarrow s}$ with the symmetric
 objective
 
-\[
+$$
 E(T)=
 \sum_{i\in s} \alpha_i\rho(\lVert\pi(K_tTX_{s,i})-p^{\mathrm{obs}}_{t,i}\rVert/\sigma_i)
 +
 \sum_{j\in t} \beta_j\rho(\lVert\pi(K_sT^{-1}X_{t,j})-p^{\mathrm{obs}}_{s,j}\rVert/\sigma_j).
-\]
+$$
 
 Source-depth errors differ by direction, so pixel reliability and validity remain directional even
 though the camera transform is shared. Emit an inverse-consistency diagnostic comparing the two
@@ -191,13 +191,13 @@ independent initializers before joint refinement.
 
 ### 5.3 Robust SE(3) refinement
 
-Refine the accepted joint hypothesis directly on \(SE(3)\). For one directional term:
+Refine the accepted joint hypothesis directly on $SE(3)$. For one directional term:
 
-\[
+$$
 \xi^*=\arg\min_{\xi\in\mathfrak{se}(3)}
 \sum_i c_{F,i}\,w_i
 \rho\!\left(\left\|r_i(\exp(\xi)T)\right\|_2/\sigma_r\right).
-\]
+$$
 
 Use Levenberg-Marquardt or Gauss-Newton with Huber loss for early iterations and Tukey or another
 redescending loss for the final static-background fit. Update robust scale from the median absolute
@@ -210,7 +210,7 @@ At each IRLS iteration:
 3. compute robust residual scale;
 4. update weights from residual and flow confidence;
 5. solve a damped six-dimensional normal equation;
-6. apply an \(SE(3)\) box-plus update;
+6. apply an $SE(3)$ box-plus update;
 7. stop on declared parameter and objective tolerances.
 
 Translation is never independently rescaled after this solve. A post-hoc scale search against depth
@@ -220,18 +220,18 @@ flicker is forbidden because it can prefer artificially small motion.
 
 After convergence, use robust residual normalized by expected flow uncertainty:
 
-\[
+$$
 z_i=\frac{\lVert r_i\rVert_2}
 {\sigma_{F,i}+\sigma_{\mathrm{model}}+\varepsilon},
-\]
+$$
 
-\[
+$$
 q_{\mathrm{static},i}=\exp(-\tfrac12z_i^2).
-\]
+$$
 
 This is an uncalibrated motion-consistency score, not yet a probability. Calibrate it on held-out
-static/dynamic motion labels to obtain \(p_{\mathrm{static}}\), then set
-\(p_{\mathrm{dyn}}=1-p_{\mathrm{static}}\). If such labels are unavailable, retain the name
+static/dynamic motion labels to obtain $p_{\mathrm{static}}$, then set
+$p_{\mathrm{dyn}}=1-p_{\mathrm{static}}$. If such labels are unavailable, retain the name
 `static_score` and do not claim probabilistic calibration. This is motion segmentation, not
 semantic object segmentation. Propagate dynamic regions only with an edge-aware method that does
 not cross depth discontinuities.
@@ -280,31 +280,31 @@ network. It has two distinct levels.
 
 Pair reliability is
 
-\[
+$$
 q_{g,s\to t}=g_{\mathrm{pair}}(\phi_{\mathrm{pair}})\in[0,1],
-\]
+$$
 
-where \(\phi_{\mathrm{pair}}\) contains log residual quantiles, inlier fraction, coverage, parallax,
+where $\phi_{\mathrm{pair}}$ contains log residual quantiles, inlier fraction, coverage, parallax,
 normal-matrix spectrum, cheirality, bidirectional-initializer disagreement, and flow-cycle
-statistics. Rejected pairs have \(q_g=0\) by construction.
+statistics. Rejected pairs have $q_g=0$ by construction.
 
 Pixel reliability is
 
-\[
+$$
 w_{g,s\to t}(x)=
 q_{g,s\to t}\,
 g_{\mathrm{pixel}}(\phi_x)\in[0,1].
-\]
+$$
 
 Local features include cycle error, correspondence validity, reprojection residual, point depth,
 and pose-induced projection uncertainty. Estimate the pose covariance from the final robust normal
 system only when it is well-conditioned. Propagate it through the projection Jacobian:
 
-\[
+$$
 \Sigma_{u,x}=J_{\pi,x}\Sigma_\xi J_{\pi,x}^{\top},
 \qquad
 \sigma_{u,x}=\sqrt{\operatorname{tr}(\Sigma_{u,x})}.
-\]
+$$
 
 An invalid covariance or projection forces local reliability to zero; it is not replaced by a
 large finite confidence. Depth-error risk and static probability remain separate downstream
@@ -316,13 +316,13 @@ These calibrators are small, versioned, auditable, and cannot change the transfo
 
 Pair calibration targets a declared event such as
 
-\[
+$$
 E_{g,\mathrm{pair}}=
 \mathbf 1\!\left[
 \operatorname{median}_{x\in\mathcal S}
 \left\|\pi(\hat T X_x)-\pi(T^*X_x)\right\|_2<\delta_{g,\mathrm{pair}}
 \right].
-\]
+$$
 
 Pixel calibration targets the analogous per-pixel reprojection event. Report Brier score,
 reliability diagrams, and accepted-pair/pixel coverage for both levels. Never infer reliability
@@ -457,7 +457,7 @@ Core geometry math belongs in shared tested utilities rather than scripts.
 ## 14. Required tests
 
 1. identity flow and constant depth recover identity pose;
-2. analytic translation and rotation recover the known \(SE(3)\);
+2. analytic translation and rotation recover the known $SE(3)$;
 3. metric depth produces metric translation;
 4. forward/backward consistency rejects injected correspondence outliers;
 5. RANSAC recovers pose with a declared outlier fraction;
@@ -466,7 +466,7 @@ Core geometry math belongs in shared tested utilities rather than scripts.
 8. spatially concentrated matches reduce reliability;
 9. post-refinement objective does not increase;
 10. pair composition and pose-graph gauge follow the transform contract;
-11. rejected geometry forces \(w_g=0\) and zero temporal support;
+11. rejected geometry forces $w_g=0$ and zero temporal support;
 12. teacher, external, explicit-solver, and foundation backends serialize the same schema;
 13. no geometry stage reads ConfidenceNet predictions in the canonical first pass;
 14. no translation-scale search is performed after metric PnP.
