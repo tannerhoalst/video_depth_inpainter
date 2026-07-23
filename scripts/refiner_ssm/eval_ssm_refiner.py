@@ -536,9 +536,10 @@ def _load_chunk(
         "valid_next": valid_next_t,
         "f_flicker": f_flicker_t,
         "m_dyn": m_dyn_t,
-        "rho_pro_median": rho_pro_median_t,
         "index_start": torch.tensor(start, dtype=torch.int32),
     }
+    if rho_pro_median_t is not None:
+        sample["rho_pro_median"] = rho_pro_median_t
     if e_m_risk_norm_t is not None:
         sample["e_m_risk_norm"] = e_m_risk_norm_t
     if p_metric_safe_t is not None:

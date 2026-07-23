@@ -225,7 +225,7 @@ def test_train_curriculum_applies_hard_phases() -> None:
         temporal_epochs=0,
     )
     assert phase2b_cfg.lambda_gt == pytest.approx(0.5)
-    assert phase2b_cfg.lambda_mv == pytest.approx(0.5)
+    assert phase2b_cfg.lambda_mv == pytest.approx(0.0)
 
     phase3_cfg, phase3_name = _TRAIN_SCRIPT._loss_cfg_for_epoch(  # noqa: SLF001
         base,
@@ -238,7 +238,7 @@ def test_train_curriculum_applies_hard_phases() -> None:
     assert phase3_cfg.lambda_identity == pytest.approx(0.0)
     assert phase3_cfg.lambda_gt == pytest.approx(0.2)
     assert phase3_cfg.lambda_anchor == pytest.approx(1.0)
-    assert phase3_cfg.lambda_mv == pytest.approx(1.0)
+    assert phase3_cfg.lambda_mv == pytest.approx(0.0)
     assert phase3_cfg.lambda_flicker == pytest.approx(1.0)
     assert phase3_cfg.lambda_temp == pytest.approx(1.0)
     assert phase3_cfg.lambda_smooth == pytest.approx(0.1)

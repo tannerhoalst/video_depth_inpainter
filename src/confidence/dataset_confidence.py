@@ -427,15 +427,15 @@ class ConfidenceDataset(Dataset):
         name = "M_prev" if prev else "M_next"
         root = self.mprev_dir if prev else self.mnext_dir
         path = root / f"{self.cfg.prefix}_{name}_{idx:06d}.npy" if root else None
-        if path is not None and path.exists():
-            arr = np.load(path).astype(np.float32)
-        elif self.geometry_accessor is not None:
+        if self.geometry_accessor is not None:
             evidence = (
                 self.geometry_accessor.previous(idx)
                 if prev
                 else self.geometry_accessor.next(idx)
             )
             arr = evidence.motion_map
+        elif path is not None and path.exists():
+            arr = np.load(path).astype(np.float32)
         else:
             raise FileNotFoundError(f"Missing motion map {path}")
         if arr.ndim != 3 or arr.shape[-1] != 3:

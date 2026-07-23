@@ -142,6 +142,31 @@ def test_confidence_dataset_requires_motion_map_dirs(tmp_path: Path) -> None:
         _ = ConfidenceDataset(cfg)
 
 
+def test_confidence_dataset_prefers_canonical_geometry_pairs_over_dense_maps(
+    tmp_path: Path,
+) -> None:
+    cfg = _base_cfg(tmp_path)
+    dataset = ConfidenceDataset(cfg)
+    expected = np.zeros((4, 4, 3), dtype=np.float32)
+    expected[..., 0] = 2.0
+    expected[..., 2] = 1.0
+
+    class _Evidence:
+        motion_map = expected
+
+    class _Geometry:
+        @staticmethod
+        def previous(index: int) -> _Evidence:
+            assert index == 1
+            return _Evidence()
+
+    dataset.geometry_accessor = _Geometry()  # type: ignore[assignment]
+
+    loaded = dataset._load_motion_map(prev=True, idx=1, shape=(4, 4))  # noqa: SLF001
+
+    assert np.array_equal(loaded.numpy(), expected)
+
+
 def test_precompute_predictions_calibration_path_is_strict(tmp_path: Path) -> None:
     with pytest.raises(FileNotFoundError, match="Calibration file not found"):
         _PRECOMPUTE_PRED._load_calibration(tmp_path / "missing_calibration.json")  # noqa: SLF001

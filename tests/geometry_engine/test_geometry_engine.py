@@ -13,10 +13,11 @@ from geometry_engine.config import (
     SamplingConfig,
     SolverConfig,
 )
+from geometry_engine.correspondence import PrecomputedFlowProvider
 from geometry_engine.flow_consistency import validate_forward_backward_flow
 from geometry_engine.frame_access import GeometryFrameAccessor
 from geometry_engine.motion_segmentation import static_dynamic_probabilities
-from geometry_engine.pipeline import PairGeometryEstimator
+from geometry_engine.pipeline import PairGeometryEstimator, TemporalGeometryEngine
 from geometry_engine.reliability import fit_reliability_calibrator
 
 
@@ -62,9 +63,7 @@ def _plane_pair(
         rotated_rays @ plane_normal
     )
     points_target_grid = rays * depth_target[:, None]
-    points_source_from_target = (
-        rotation.T @ (points_target_grid - translation).T
-    ).T
+    points_source_from_target = (rotation.T @ (points_target_grid - translation).T).T
     pixels_source = _project(points_source_from_target, intrinsics)
     flow_backward = pixels_source - pixels[:, :2]
     return (
@@ -131,6 +130,30 @@ def test_flow_cycle_consistency_rejects_injected_outlier() -> None:
     assert validated.valid[2, 2]
 
 
+def test_temporal_engine_reports_subchunk_progress() -> None:
+    height, width = 32, 40
+    flow = np.zeros((height, width, 2), dtype=np.float32)
+    provider = PrecomputedFlowProvider(_flow_result(flow))
+    engine = TemporalGeometryEngine(_test_config(), provider=provider)
+    frame_count = 3
+    events: list[tuple[str, int, int]] = []
+
+    shot = engine.estimate_shot(
+        [torch.zeros((3, height, width), dtype=torch.float32) for _ in range(frame_count)],
+        [np.full((height, width), 4.0, dtype=np.float32) for _ in range(frame_count)],
+        [_intrinsics(height, width) for _ in range(frame_count)],
+        [index / 30 for index in range(frame_count)],
+        progress=lambda phase, completed, total: events.append((phase, completed, total)),
+    )
+
+    assert len(shot.pair_geometry) == frame_count - 1
+    assert ("RAFT flow", 2 * (frame_count - 1), 2 * (frame_count - 1)) in events
+    assert ("pair geometry", frame_count - 1, frame_count - 1) in events
+    assert any(
+        phase == "bundle adjustment" and completed == total for phase, completed, total in events
+    )
+
+
 def test_metric_joint_pnp_recovers_known_transform() -> None:
     rotation_vector = np.array([0.01, -0.018, 0.006], dtype=np.float64)
     theta = np.linalg.norm(rotation_vector)
@@ -140,13 +163,9 @@ def test_metric_joint_pnp_recovers_known_transform() -> None:
         dtype=np.float64,
     )
     transform = np.eye(4, dtype=np.float64)
-    transform[:3, :3] = np.eye(3) + np.sin(theta) * skew + (1 - np.cos(theta)) * (
-        skew @ skew
-    )
+    transform[:3, :3] = np.eye(3) + np.sin(theta) * skew + (1 - np.cos(theta)) * (skew @ skew)
     transform[:3, 3] = np.array([0.045, -0.012, 0.025])
-    depth_source, depth_target, flow_forward, flow_backward, intrinsics = _plane_pair(
-        transform
-    )
+    depth_source, depth_target, flow_forward, flow_backward, intrinsics = _plane_pair(transform)
     pair = PairGeometryEstimator(_test_config()).estimate_from_flows(
         source_index=0,
         target_index=1,
@@ -161,9 +180,7 @@ def test_metric_joint_pnp_recovers_known_transform() -> None:
     assert pair.status is GeometryStatus.ACCEPTED
     assert pair.transform_valid
     assert np.allclose(pair.transform_target_from_source[:3, 3], transform[:3, 3], atol=2e-3)
-    rotation_delta = (
-        pair.transform_target_from_source[:3, :3] @ transform[:3, :3].T
-    )
+    rotation_delta = pair.transform_target_from_source[:3, :3] @ transform[:3, :3].T
     angle = np.arccos(np.clip((np.trace(rotation_delta) - 1) / 2, -1, 1))
     assert angle < 2e-3
     assert pair.diagnostics.median_residual_px < 0.1

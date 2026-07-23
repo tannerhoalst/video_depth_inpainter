@@ -230,7 +230,11 @@ class TemporalMambaCore(nn.Module):
     ) -> None:
         super().__init__()
         if create_block is None:
-            raise ImportError("VideoMamba is required for TemporalMambaCore.") from _IMPORT_ERROR
+            raise ImportError(
+                "VideoMamba could not be imported for TemporalMambaCore. "
+                "Verify that VideoMamba is installed and that mamba-ssm and causal-conv1d "
+                f"were compiled against the active Torch ABI. Original error: {_IMPORT_ERROR}"
+            ) from _IMPORT_ERROR
         if rms_norm and RMSNorm is None:
             raise ImportError("rms_norm=True requires VideoMamba RMSNorm.")
         if fused_add_norm and (layer_norm_fn is None or rms_norm_fn is None or RMSNorm is None):

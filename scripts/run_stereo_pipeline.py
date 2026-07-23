@@ -820,7 +820,7 @@ def main() -> None:
                 str(device),
             ]
         )
-    ssm_sentinel = sequence / "refiner_ssm" / f"mono_rho_pro_median_{len(frames) - 1:06d}.npy"
+    ssm_sentinel = sequence / "refiner_ssm" / f"mono_m_dyn_{len(frames) - 1:06d}.npy"
     if not (args.resume and ssm_sentinel.exists()):
         precompute_sequence(
             sequence,

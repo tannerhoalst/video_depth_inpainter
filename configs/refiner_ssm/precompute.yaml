@@ -10,6 +10,7 @@ compute_r_warp: true
 compute_f_flicker: true
 compute_c_final: false
 compute_m_dyn: true
+compute_rho_pro_median: false
 save_r_warp_raw: true
 m_dyn_tau: 1.0
 m_dyn_k: 8.0

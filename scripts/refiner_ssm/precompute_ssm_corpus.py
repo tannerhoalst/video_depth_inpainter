@@ -21,7 +21,7 @@ _DEFAULTS = {
     "compute_f_flicker": True,
     "compute_c_final": False,
     "compute_m_dyn": True,
-    "compute_rho_pro_median": True,
+    "compute_rho_pro_median": False,
     "rho_median_half_window": 5,
     "save_r_warp_raw": True,
     "m_dyn_tau": 1.0,

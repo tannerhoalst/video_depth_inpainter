@@ -27,7 +27,16 @@ def test_repo_confidence_train_manifest_matches_loader_contract() -> None:
     entries = load_manifest_sequences(manifest_path)
     assert entries
 
-    required_keys = ("confidence_dir", "sigma_rho", "u_scale", "prefix")
+    required_keys = (
+        "rgb_dir",
+        "depthpro_dir",
+        "labels_dir",
+        "mgt_dir",
+        "mc_dir",
+        "mprev_dir",
+        "mnext_dir",
+        "prefix",
+    )
     for idx, entry in enumerate(entries):
         for key in required_keys:
             value = entry.get(key)

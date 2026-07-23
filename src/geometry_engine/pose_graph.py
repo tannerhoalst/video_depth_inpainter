@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Callable
 
 import numpy as np
 from scipy.optimize import least_squares
@@ -39,12 +40,24 @@ class ShotBundleAdjuster:
     def __init__(self, config: BundleAdjustmentConfig) -> None:
         self.config = config
 
-    def optimize(self, initial_poses: np.ndarray, edges: list[BundleAdjustmentEdge]) -> np.ndarray:
+    def optimize(
+        self,
+        initial_poses: np.ndarray,
+        edges: list[BundleAdjustmentEdge],
+        *,
+        progress: Callable[[int, int], None] | None = None,
+    ) -> np.ndarray:
         poses = np.asarray(initial_poses, dtype=np.float64).copy()
         if not self.config.enabled or len(poses) < 2:
+            if progress is not None:
+                progress(1, 1)
             return poses
         step = self.config.window_size - self.config.overlap
-        for start in range(0, len(poses) - 1, step):
+        window_starts = range(0, len(poses) - 1, step)
+        window_total = len(window_starts)
+        if progress is not None:
+            progress(0, window_total)
+        for window_index, start in enumerate(window_starts, start=1):
             stop = min(start + self.config.window_size, len(poses))
             window_edges = [
                 edge
@@ -53,9 +66,10 @@ class ShotBundleAdjuster:
                 and start <= edge.target_index < stop
                 and edge.reliability >= self.config.min_edge_reliability
             ]
-            if not window_edges:
-                continue
-            poses[start:stop] = self._optimize_window(poses[start:stop], window_edges, start)
+            if window_edges:
+                poses[start:stop] = self._optimize_window(poses[start:stop], window_edges, start)
+            if progress is not None:
+                progress(window_index, window_total)
         return poses
 
     def _optimize_window(

@@ -495,9 +495,10 @@ class SSMClipDataset(Dataset):
             "valid_next": valid_next_t,
             "f_flicker": f_flicker_t,
             "m_dyn": m_dyn_t,
-            "rho_pro_median": rho_pro_median_t,
             "index_start": torch.tensor(start, dtype=torch.int32),
         }
+        if rho_pro_median_t is not None:
+            sample["rho_pro_median"] = rho_pro_median_t
         if e_m_risk_norm_t is not None:
             sample["e_m_risk_norm"] = e_m_risk_norm_t
         if p_metric_safe_t is not None:
@@ -1307,13 +1308,15 @@ class SSMClipDataset(Dataset):
         ids: List[int],
         rho_seq: torch.Tensor,
         precomputed: List[Optional[torch.Tensor]],
-    ) -> torch.Tensor:
+    ) -> Optional[torch.Tensor]:
         expected_hw = (int(rho_seq.shape[-2]), int(rho_seq.shape[-1]))
         self._validate_precomputed_shape("rho_pro_median", ids, precomputed, expected_hw)
+        if not any(value is not None for value in precomputed):
+            return None
         stacked = self._stack_optional_maps(ids, precomputed, name="rho_pro_median")
         if stacked is None:
             raise FileNotFoundError(
-                "Canonical refiner pack requires complete precomputed rho_pro_median coverage."
+                "rho_pro_median is optional, but partial per-frame coverage is invalid."
             )
         return stacked
 
@@ -2011,7 +2014,7 @@ class SSMStreamingDataset(SSMClipDataset):
             )
         missing: List[str] = []
         prefix = self.seq.prefix
-        required_names = ("f_flicker", "m_dyn", "rho_pro_median")
+        required_names = ("f_flicker", "m_dyn")
         for idx in range(self.n_frames):
             for name in required_names:
                 artifact_path = self.ssm_dir / f"{prefix}_{name}_{idx:06d}.npy"

@@ -125,10 +125,19 @@ python scripts/run_production_training.py
 ```
 
 It validates the locked calibration, processes train/validation/test geometry with bounded
-128-frame chunks, regenerates labels and the declared runtime/teacher geometry mixture, rebuilds
-manifests, trains and calibrates ConfidenceNet, precomputes directional predictions and Refiner
-inputs, then trains and evaluates the Refiner. Its final stage applies the locked four-system
-promotion gate and refuses to mark the Refiner releasable on a partial or regressed report.
+128-frame chunks, first bootstraps source-only manifests, regenerates labels and the declared
+runtime/teacher geometry mixture, then rebuilds strict training manifests. It trains and calibrates
+ConfidenceNet, precomputes directional predictions and Refiner inputs, then trains and evaluates
+the Refiner. Its final stage applies the locked four-system promotion gate and refuses to mark the
+Refiner releasable on a partial or regressed report.
+Long geometry stages display an outer sequence bar plus per-sequence shot-scan and geometry-pair
+bars. A third active-chunk bar reports frame and depth loading, RAFT batches, pair geometry,
+bundle-adjustment windows, geometry refresh, and artifact writes. The pair bar reports the active
+chunk, its frame interval, cached versus newly computed pairs, throughput, elapsed time, and ETA.
+Progress output is streamed live through the production runner and copied into the stage log; the
+runner also prints the current stage number out of the selected stages. Pass `--no-progress`
+directly to
+`precompute_geometry.py` only when machine-readable output is required.
 Successful stages and exact commands are recorded in
 `artifacts/production_release/training_state.json`; logs are written beside it. `--start-at`,
 `--stop-after`, and `--dry-run` support controlled operation. A completed stage is skipped only

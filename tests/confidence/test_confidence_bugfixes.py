@@ -640,6 +640,18 @@ def test_manifest_entry_includes_upgraded_artifact_paths(tmp_path: Path) -> None
         seq / "confidence" / "labels" / "mono_m_eu_000000.npy",
         np.ones((2, 2), dtype=np.float32),
     )
+    for name in (
+        "e_u_prev",
+        "e_u_next",
+        "y_u_prev",
+        "y_u_next",
+        "m_eu_prev",
+        "m_eu_next",
+    ):
+        np.save(
+            seq / "confidence" / "labels" / f"mono_{name}_000000.npy",
+            np.ones((2, 2), dtype=np.float32),
+        )
     np.save(
         seq / "confidence" / "labels" / "mono_e_rel_000000.npy",
         np.ones((2, 2), dtype=np.float32),
@@ -700,6 +712,9 @@ def test_manifest_entry_includes_upgraded_artifact_paths(tmp_path: Path) -> None
     assert entry["mc_dir"] == str(seq / "confidence" / "mc")
     assert entry["mprev_dir"] == str(seq / "geometry" / "maps")
     assert entry["mnext_dir"] == str(seq / "geometry" / "maps")
+    (seq / "confidence" / "labels" / "mono_e_u_prev_000000.npy").unlink()
+    assert module._sequence_entry(seq, include_incomplete=False) is None
+    assert module._sequence_entry(seq, include_incomplete=True) is not None
 
 
 def test_manifest_entry_skips_incomplete_artifacts_when_strict(tmp_path: Path) -> None:

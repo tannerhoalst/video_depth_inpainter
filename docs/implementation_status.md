@@ -34,7 +34,8 @@ not used to copy neighboring RGB into the right eye.
 Offline Refiner overlap windows are independent and raised-cosine blended; no forward state is
 carried across shared input frames. Temporal correctness, flicker, and static-edge losses use full
 camera transforms, target-camera optical-axis depth, visibility, and z-buffering. The production
-path writes calibrated refined-depth confidence and passes it into the stereo edit mask.
+path disables the old unwarped temporal-median anchor, writes calibrated refined-depth confidence,
+and passes it into the stereo edit mask.
 
 The evaluator implements the locked raw Depth Pro, EMA, geometry-aware robust, and Refiner SSM
 matrix plus a fail-closed promotion report. This code does not by itself promote the currently

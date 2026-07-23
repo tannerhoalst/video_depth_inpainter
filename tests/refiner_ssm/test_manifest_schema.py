@@ -24,7 +24,14 @@ def _manifest_payload(entries: list[dict[str, object]]) -> dict[str, object]:
 
 def test_load_manifest_entries_accepts_schema_versioned_payload(tmp_path: Path) -> None:
     dict_path = tmp_path / "dict.json"
-    entries = [{"rgb_dir": "/tmp/rgb", "depthpro_dir": "/tmp/depthpro", "prefix": "mono"}]
+    entries = [
+        {
+            "rgb_dir": "/tmp/rgb",
+            "depthpro_dir": "/tmp/depthpro",
+            "prefix": "mono",
+            "geometry_artifact_id": "geometry-v2-production",
+        }
+    ]
 
     _write_manifest(dict_path, _manifest_payload(entries))
 
@@ -141,6 +148,7 @@ def test_load_train_sequences_returns_typed_sequences(tmp_path: Path) -> None:
                     "K_path": str(seq_root / "K.npy"),
                     "poses_path": str(seq_root / "poses.npy"),
                     "prefix": "mono",
+                    "geometry_artifact_id": "geometry-v2-production",
                 }
             ]
         ),
@@ -150,3 +158,4 @@ def test_load_train_sequences_returns_typed_sequences(tmp_path: Path) -> None:
     assert len(sequences) == 1
     assert sequences[0].name == "seq0"
     assert sequences[0].depthpro_dir == seq_root / "depthpro"
+    assert sequences[0].geometry_artifact_id == "geometry-v2-production"

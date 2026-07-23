@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import time
 from dataclasses import dataclass, replace
-from typing import Sequence
+from typing import Callable, Sequence
 
 import cv2
 import numpy as np
@@ -227,16 +227,12 @@ class PairGeometryEstimator:
                 dense_backward.valid,
                 self.config.motion,
             )
-            backward_static = backward_static_probability[
-                target_pixels[:, 1], target_pixels[:, 0]
-            ]
+            backward_static = backward_static_probability[target_pixels[:, 1], target_pixels[:, 0]]
             keep_forward = forward_static >= 0.5
             keep_backward = backward_static >= 0.5
             if keep_forward.sum() >= minimum and keep_backward.sum() >= minimum:
                 second = solve_joint_pnp(
-                    _subset_correspondences(
-                        correspondences_forward, keep_forward, forward_static
-                    ),
+                    _subset_correspondences(correspondences_forward, keep_forward, forward_static),
                     _subset_correspondences(
                         correspondences_backward, keep_backward, backward_static
                     ),
@@ -580,9 +576,7 @@ class PairGeometryEstimator:
             ),
             message=f"{pair.diagnostics.message} Shot BA artifacts refreshed.",
         )
-        pair_value = pair_reliability(
-            diagnostics, pair.status, self.config.reliability
-        )
+        pair_value = pair_reliability(diagnostics, pair.status, self.config.reliability)
         forward_std = pose_projection_std(
             estimate.source_depth,
             estimate.intrinsics_source,
@@ -673,9 +667,8 @@ class PairGeometryEstimator:
             elapsed_seconds=compute_seconds,
             message=message,
         )
-        def rejected_direction(
-            flow: FlowResult, direction: ValidatedFlow
-        ) -> DirectionalGeometry:
+
+        def rejected_direction(flow: FlowResult, direction: ValidatedFlow) -> DirectionalGeometry:
             return DirectionalGeometry(
                 observed_flow=_numpy(flow.flow).astype(np.float32),
                 valid=_numpy(direction.valid),
@@ -684,9 +677,7 @@ class PairGeometryEstimator:
                 static_probability=zeros.copy(),
                 dynamic_probability=zeros.copy(),
                 rigid_inlier=np.zeros((height, width), dtype=bool),
-                rigid_reprojection_error=np.full(
-                    (height, width), 1e6, dtype=np.float32
-                ),
+                rigid_reprojection_error=np.full((height, width), 1e6, dtype=np.float32),
                 pixel_reliability=zeros.copy(),
             )
 
@@ -765,6 +756,8 @@ class TemporalGeometryEngine:
         depths: Sequence[np.ndarray],
         intrinsics: Sequence[np.ndarray],
         timestamps: Sequence[float],
+        *,
+        progress: Callable[[str, int, int], None] | None = None,
     ) -> ShotGeometry:
         frame_count = len(rgb_frames)
         if not (frame_count == len(depths) == len(intrinsics) == len(timestamps)):
@@ -781,13 +774,29 @@ class TemporalGeometryEngine:
             )
         ]
         estimate_batch = getattr(self.provider, "estimate_batch", None)
-        flows = (
-            estimate_batch(directional_pairs)
-            if estimate_batch is not None
-            else [self.provider.estimate(source, target) for source, target in directional_pairs]
-        )
+        if estimate_batch is not None:
+            flows = estimate_batch(
+                directional_pairs,
+                progress=(
+                    (lambda completed, total: progress("RAFT flow", completed, total))
+                    if progress is not None
+                    else None
+                ),
+            )
+        else:
+            flows = []
+            flow_total = len(directional_pairs)
+            if progress is not None:
+                progress("RAFT flow", 0, flow_total)
+            for flow_index, (source, target) in enumerate(directional_pairs, start=1):
+                flows.append(self.provider.estimate(source, target))
+                if progress is not None:
+                    progress("RAFT flow", flow_index, flow_total)
         if len(flows) != 2 * (frame_count - 1):
             raise RuntimeError("Correspondence provider returned an invalid batch length.")
+        pair_total = frame_count - 1
+        if progress is not None:
+            progress("pair geometry", 0, pair_total)
         for source in range(frame_count - 1):
             target = source + 1
             forward = flows[2 * source]
@@ -805,6 +814,8 @@ class TemporalGeometryEngine:
                     elapsed_seconds=timestamps[target] - timestamps[source],
                 )
             )
+            if progress is not None:
+                progress("pair geometry", source + 1, pair_total)
         relative = {
             (item.pair.source_index, item.pair.target_index): item.pair.transform_target_from_source
             for item in estimates
@@ -812,16 +823,30 @@ class TemporalGeometryEngine:
         }
         initial = initialize_trajectory(frame_count, relative)
         edges = [item.edge for item in estimates if item.edge is not None]
-        optimized = self.bundle_adjuster.optimize(initial, edges)
+        optimized = self.bundle_adjuster.optimize(
+            initial,
+            edges,
+            progress=(
+                (lambda completed, total: progress("bundle adjustment", completed, total))
+                if progress is not None
+                else None
+            ),
+        )
         if edges and self.config.bundle_adjustment.enabled:
-            pairs = tuple(
-                self.pair_estimator.refresh_after_bundle_adjustment(
-                    item,
-                    optimized[item.pair.target_index]
-                    @ np.linalg.inv(optimized[item.pair.source_index]),
+            refreshed_pairs = []
+            if progress is not None:
+                progress("geometry refresh", 0, len(estimates))
+            for index, item in enumerate(estimates, start=1):
+                refreshed_pairs.append(
+                    self.pair_estimator.refresh_after_bundle_adjustment(
+                        item,
+                        optimized[item.pair.target_index]
+                        @ np.linalg.inv(optimized[item.pair.source_index]),
+                    )
                 )
-                for item in estimates
-            )
+                if progress is not None:
+                    progress("geometry refresh", index, len(estimates))
+            pairs = tuple(refreshed_pairs)
         else:
             pairs = tuple(item.pair for item in estimates)
         return ShotGeometry(

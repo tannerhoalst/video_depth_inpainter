@@ -17,7 +17,7 @@ _OPTIONAL_PATH_KEYS = {
     "poses_path",
 }
 _OPTIONAL_BOOL_KEYS = {"camera_forward_neg_z", "depth_is_euclidean"}
-_OPTIONAL_STR_KEYS = {"name", "dataset"}
+_OPTIONAL_STR_KEYS = {"name", "dataset", "geometry_artifact_id"}
 _REQUIRED_STR_KEYS = {"prefix"}
 _REQUIRED_PATH_KEYS = {"rgb_dir", "depthpro_dir"}
 _REQUIRED_SEQUENCE_PATH_KEYS = (

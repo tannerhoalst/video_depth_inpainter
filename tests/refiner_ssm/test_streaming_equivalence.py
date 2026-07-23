@@ -1,15 +1,9 @@
-import importlib
-
 import pytest
 import torch
 from refiner_ssm.runtime import SSMRuntimeConfig, refine_sequence_streaming
 
 from refiner_ssm import SSMInputs, SSMRefiner, SSMRefinerConfig
 
-try:
-    importlib.import_module("models.videomamba.videomamba")
-except ImportError:
-    pytest.skip("VideoMamba is required for SSM streaming tests.", allow_module_level=True)
 if not torch.cuda.is_available():
     pytest.skip("CUDA is required for VideoMamba streaming tests.", allow_module_level=True)
 

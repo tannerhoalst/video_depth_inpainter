@@ -679,7 +679,7 @@ def _loss_cfg_for_epoch(
         return cfg, "phase1_identity"
 
     if epoch < _CURRICULUM_PHASE2_END:
-        # Linear ramp over epochs 5..9 (inclusive) for GT and MV anchor.
+        # Linear ramp over epochs 5..9 (inclusive) for supervised depth.
         phase_t = (float(epoch) - float(_CURRICULUM_PHASE1_END)) / float(
             max(1, _CURRICULUM_PHASE2_END - _CURRICULUM_PHASE1_END - 1)
         )
@@ -687,7 +687,7 @@ def _loss_cfg_for_epoch(
         cfg.lambda_identity = 0.0
         cfg.lambda_gt = 0.5 * phase_t
         cfg.lambda_anchor = 1.0
-        cfg.lambda_mv = 0.5 * phase_t
+        cfg.lambda_mv = 0.0
         cfg.lambda_flicker = 1.0
         cfg.lambda_temp = 1.0
         cfg.lambda_drift = 0.0
@@ -700,7 +700,7 @@ def _loss_cfg_for_epoch(
     cfg.lambda_identity = 0.0
     cfg.lambda_gt = 0.2
     cfg.lambda_anchor = 1.0
-    cfg.lambda_mv = 1.0
+    cfg.lambda_mv = 0.0
     cfg.lambda_flicker = 1.0
     cfg.lambda_temp = 1.0
     cfg.lambda_drift = 0.1
@@ -715,7 +715,7 @@ def _curriculum_log_line(stage_name: str, cfg: SSMLossConfig, epoch: int) -> str
     if stage_name == "phase1_identity":
         title = "Phase 1 - Identity Learning (Identity + Anchor-Frame)"
     elif stage_name == "phase2_temporal_stability":
-        title = "Phase 2 - Temporal Stability (GT Ramp + Flicker + Temp + Anchor-MV Ramp)"
+        title = "Phase 2 - Temporal Stability (GT Ramp + Geometry-Warped Temporal Losses)"
     elif stage_name == "phase3_full_refinement":
         title = "Phase 3 - Full Refinement"
     else:

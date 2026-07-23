@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from contextlib import nullcontext
-from typing import Protocol, Sequence
+from typing import Callable, Protocol, Sequence
 
 import torch
 from torch.nn import functional as F
@@ -14,7 +14,10 @@ class CorrespondenceProvider(Protocol):
     def estimate(self, source_rgb: torch.Tensor, target_rgb: torch.Tensor) -> FlowResult: ...
 
     def estimate_batch(
-        self, pairs: Sequence[tuple[torch.Tensor, torch.Tensor]]
+        self,
+        pairs: Sequence[tuple[torch.Tensor, torch.Tensor]],
+        *,
+        progress: Callable[[int, int], None] | None = None,
     ) -> list[FlowResult]: ...
 
 
@@ -50,9 +53,7 @@ class TorchvisionRAFTProvider:
             raise ValueError(f"Unsupported Torchvision RAFT backend: {config.backend}")
 
         weights = (
-            weights_type.DEFAULT
-            if config.weights == "DEFAULT"
-            else weights_type[config.weights]
+            weights_type.DEFAULT if config.weights == "DEFAULT" else weights_type[config.weights]
         )
         self._model = builder(weights=weights, progress=True).eval().to(config.device)
         self._transforms = weights.transforms()
@@ -74,12 +75,20 @@ class TorchvisionRAFTProvider:
 
     @torch.inference_mode()
     def estimate_batch(
-        self, pairs: Sequence[tuple[torch.Tensor, torch.Tensor]]
+        self,
+        pairs: Sequence[tuple[torch.Tensor, torch.Tensor]],
+        *,
+        progress: Callable[[int, int], None] | None = None,
     ) -> list[FlowResult]:
         results: list[FlowResult] = []
+        total = len(pairs)
+        if progress is not None:
+            progress(0, total)
         for offset in range(0, len(pairs), self._batch_size):
             chunk = pairs[offset : offset + self._batch_size]
             results.extend(self._estimate_chunk(chunk))
+            if progress is not None:
+                progress(min(offset + len(chunk), total), total)
         return results
 
     def _estimate_chunk(
@@ -139,9 +148,20 @@ class PrecomputedFlowProvider:
         return self.result
 
     def estimate_batch(
-        self, pairs: Sequence[tuple[torch.Tensor, torch.Tensor]]
+        self,
+        pairs: Sequence[tuple[torch.Tensor, torch.Tensor]],
+        *,
+        progress: Callable[[int, int], None] | None = None,
     ) -> list[FlowResult]:
-        return [self.estimate(source, target) for source, target in pairs]
+        total = len(pairs)
+        if progress is not None:
+            progress(0, total)
+        results = []
+        for index, (source, target) in enumerate(pairs, start=1):
+            results.append(self.estimate(source, target))
+            if progress is not None:
+                progress(index, total)
+        return results
 
 
 def build_correspondence_provider(config: FlowConfig) -> CorrespondenceProvider:

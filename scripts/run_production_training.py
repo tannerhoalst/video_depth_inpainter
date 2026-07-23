@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import codecs
 import json
 import os
 import subprocess
@@ -49,6 +50,16 @@ def _stages(python: str) -> tuple[Stage, ...]:
         "--resume",
     )
     return (
+        Stage(
+            "source_manifests",
+            (
+                python,
+                "scripts/confidence/build_confidence_manifest.py",
+                "--config",
+                "configs/confidence/manifest.yaml",
+                "--include-incomplete",
+            ),
+        ),
         *(
             Stage(
                 f"geometry_{split}",
@@ -213,6 +224,8 @@ def _run_stage(root: Path, stage: Stage, log_path: Path) -> None:
     log_path.parent.mkdir(parents=True, exist_ok=True)
     environment = os.environ.copy()
     environment.setdefault("XDG_CACHE_HOME", "/tmp/video-depth-cache")
+    environment.setdefault("PYTHONUNBUFFERED", "1")
+    environment.setdefault("TQDM_MININTERVAL", "1")
     with log_path.open("a", encoding="utf-8", buffering=1) as log:
         log.write(f"\n[{datetime.now(UTC).isoformat()}] {' '.join(stage.command)}\n")
         process = subprocess.Popen(
@@ -221,13 +234,21 @@ def _run_stage(root: Path, stage: Stage, log_path: Path) -> None:
             env=environment,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
-            text=True,
-            bufsize=1,
+            text=False,
+            bufsize=0,
         )
         assert process.stdout is not None
-        for line in process.stdout:
-            print(line, end="", flush=True)
-            log.write(line)
+        decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+        while chunk := os.read(process.stdout.fileno(), 64 * 1024):
+            text = decoder.decode(chunk)
+            sys.stdout.write(text)
+            sys.stdout.flush()
+            log.write(text)
+        tail = decoder.decode(b"", final=True)
+        if tail:
+            sys.stdout.write(tail)
+            sys.stdout.flush()
+            log.write(tail)
         return_code = process.wait()
     if return_code != 0:
         raise subprocess.CalledProcessError(return_code, stage.command)
@@ -243,7 +264,7 @@ def main() -> None:
     completed = state["completed"]
     assert isinstance(completed, dict)
 
-    for stage in stages:
+    for stage_index, stage in enumerate(stages, start=1):
         command = list(stage.command)
         previous = completed.get(stage.name)
         if previous is not None:
@@ -251,9 +272,12 @@ def main() -> None:
                 raise RuntimeError(
                     f"Completed stage {stage.name!r} was recorded with a different command."
                 )
-            print(f"[skip] {stage.name}", flush=True)
+            print(f"[skip {stage_index}/{len(stages)}] {stage.name}", flush=True)
             continue
-        print(f"[run] {stage.name}: {' '.join(command)}", flush=True)
+        print(
+            f"[run {stage_index}/{len(stages)}] {stage.name}: {' '.join(command)}",
+            flush=True,
+        )
         if args.dry_run:
             continue
         _run_stage(

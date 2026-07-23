@@ -163,6 +163,25 @@ def test_streaming_dataset_requires_full_canonical_artifacts(tmp_path: Path) -> 
         _ = SSMStreamingDataset(_seq(tmp_path), cfg)
 
 
+def test_streaming_dataset_does_not_require_unwarped_temporal_median(
+    tmp_path: Path,
+) -> None:
+    _write_canonical_sequence(tmp_path, n_frames=3)
+    for path in (tmp_path / "refiner_ssm").glob("mono_rho_pro_median_*.npy"):
+        path.unlink()
+    cfg = SSMStreamingDatasetConfig(
+        window_len=2,
+        stride=1,
+        window_overlap=1,
+        include_depth_gt=False,
+        include_masks=False,
+    )
+
+    sample = SSMStreamingDataset(_seq(tmp_path), cfg)[0]
+
+    assert "rho_pro_median" not in sample
+
+
 def test_u_scale_must_be_positive(tmp_path: Path) -> None:
     _write_canonical_sequence(tmp_path, n_frames=1)
     np.save(

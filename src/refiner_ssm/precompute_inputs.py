@@ -38,7 +38,7 @@ class PrecomputeSSMInputsConfig:
     compute_f_flicker: bool = False
     compute_c_final: bool = False
     compute_m_dyn: bool = True
-    compute_rho_pro_median: bool = True
+    compute_rho_pro_median: bool = False
     rho_median_half_window: int = 5
     save_r_warp_raw: bool = True
     m_dyn_tau: float = 1.0
