@@ -102,12 +102,11 @@ import mamba_ssm
 import tilelang
 import tvm_ffi
 from inpainter import M2SVideoInpainter
-from warping import RectilinearStereoRenderer, SphericalStereoRenderer
+from warping import RectilinearStereoRenderer
 print("torch", torch.__version__, "cuda", torch.version.cuda)
 print("torchvision", torchvision.__version__)
 print("gpu", torch.cuda.get_device_name(0))
 print("Rectilinear renderer", RectilinearStereoRenderer)
-print("VR180 renderer", SphericalStereoRenderer)
 print("M2SVid runtime", M2SVideoInpainter)
 assert torch.cuda.is_available()
 assert torch.cuda.get_device_capability(0) == (12, 0)

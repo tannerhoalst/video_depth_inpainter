@@ -19,8 +19,9 @@ from refiner_ssm.manifest import (
 )
 from refiner_ssm.metrics import compute_metrics, drift_metric
 from refiner_ssm.precompute_inputs import load_conf
-from refiner_ssm.runtime import SSMRuntimeConfig
+from refiner_ssm.runtime import SSMRuntimeConfig, refine_sequence_offline
 from refiner_ssm.training import build_inputs_from_batch
+from refiner_ssm.uncertainty import refined_depth_confidence
 from torch.nn import functional as F
 
 from refiner_ssm import SSMInputs, SSMRefiner, SSMRefinerConfig, SSMSequence
@@ -90,6 +91,72 @@ def test_train_checkpoint_metric_validation_is_strict() -> None:
 
 def test_train_defaults_keep_chunk_gradients_connected() -> None:
     assert _TRAIN_SCRIPT._DEFAULTS["detach_state_between_chunks"] is False  # noqa: SLF001
+
+
+def test_offline_overlap_windows_reset_state_and_blend_independently() -> None:
+    class _StateRecordingModel:
+        def __init__(self) -> None:
+            self.config = SimpleNamespace(low_res_factor=1)
+            self.training = True
+            self.received_states: list[object] = []
+
+        def eval(self) -> "_StateRecordingModel":
+            self.training = False
+            return self
+
+        def train(self, mode: bool = True) -> "_StateRecordingModel":
+            self.training = mode
+            return self
+
+        def forward_offline_window(self, inputs: SSMInputs, state):
+            self.received_states.append(state)
+            rho = inputs.rho_pro
+            next_state = [torch.full((1,), float(rho.shape[1]))]
+            return SimpleNamespace(rho_final=rho), next_state
+
+    rho = torch.arange(7, dtype=torch.float32).view(1, 7, 1, 1)
+    inputs = SSMInputs(rho_pro=rho)
+    model = _StateRecordingModel()
+    refined, state = refine_sequence_offline(
+        model,
+        inputs,
+        SSMRuntimeConfig(
+            offline_window_len=4,
+            offline_window_overlap=2,
+            offline_blend_mode="raised_cosine",
+        ),
+    )
+
+    torch.testing.assert_close(refined, rho, rtol=0.0, atol=0.0)
+    assert model.received_states == [None, None, None]
+    assert state is None
+    assert model.training is True
+
+
+def test_offline_overlap_rejects_external_carried_state() -> None:
+    class _IdentityModel:
+        def __init__(self) -> None:
+            self.config = SimpleNamespace(low_res_factor=1)
+            self.training = False
+
+        def eval(self) -> "_IdentityModel":
+            return self
+
+        def train(self, mode: bool = True) -> "_IdentityModel":
+            self.training = mode
+            return self
+
+        def forward_offline_window(self, inputs: SSMInputs, state):
+            return SimpleNamespace(rho_final=inputs.rho_pro), state
+
+    inputs = SSMInputs(rho_pro=torch.ones((1, 6, 1, 1)))
+    with pytest.raises(ValueError, match="cannot accept a carried SSM state"):
+        _ = refine_sequence_offline(
+            _IdentityModel(),
+            inputs,
+            SSMRuntimeConfig(offline_window_len=4, offline_window_overlap=2),
+            ssm_state=[torch.zeros(1)],
+        )
 
 
 def test_train_eval_defaults_include_scene_cut_controls() -> None:
@@ -223,6 +290,49 @@ def test_train_streaming_cfg_disables_runtime_f_flicker_recompute() -> None:
     assert cfg.recompute_f_flicker_with_runtime_covis is False
 
 
+def test_training_overlap_windows_never_receive_carried_state() -> None:
+    state = [torch.ones(1)]
+    assert (
+        _TRAIN_SCRIPT._state_for_training_window(  # noqa: SLF001
+            state,
+            window_overlap=4,
+        )
+        is None
+    )
+    assert (
+        _TRAIN_SCRIPT._state_for_training_window(  # noqa: SLF001
+            state,
+            window_overlap=0,
+        )
+        is state
+    )
+
+
+def test_validation_can_force_non_overlapping_independent_windows() -> None:
+    args = SimpleNamespace(
+        window_overlap=4,
+        confidence_subdir="pred",
+        confidence_prefix="mono",
+        covis_sharp_beta=0.5,
+        prefer_precomputed_covis_sharp=False,
+        rho_diff_scale=0.1,
+        rho_diff_scale_per_second=1.0,
+        input_fps=10.0,
+        use_precomputed_ssm=True,
+        r_warp_downsample="bilinear",
+        r_warp_percentile=0.9,
+        r_warp_multiscale_pool="max_pool",
+    )
+    cfg = _TRAIN_SCRIPT._make_streaming_cfg(  # noqa: SLF001
+        args,
+        window_len=16,
+        low_res_factor=4,
+        force_window_overlap=0,
+    )
+    assert cfg.window_overlap == 0
+    assert cfg.stride == 16
+
+
 def test_confidence_precompute_manifest_requires_explicit_dirs(tmp_path: Path) -> None:
     manifest = tmp_path / "confidence_manifest.json"
     manifest.write_text(
@@ -287,6 +397,20 @@ def test_precompute_inputs_load_conf_rejects_invalid_probability_map(tmp_path: P
     np.save(tmp_path / "mono_c_depth_000000.npy", np.full((4, 4), 1.2, dtype=np.float32))
     with pytest.raises(ValueError, match="must be in \\[0,1\\]"):
         _ = load_conf(tmp_path, "mono", "c_depth", 0)
+
+
+def test_refined_depth_confidence_is_strict_calibrated_conjunction() -> None:
+    metric_safe = torch.tensor([[[[1.0, 0.8], [0.5, 0.0]]]])
+    temporal_support = torch.tensor([[[[0.5, 0.25], [1.0, 1.0]]]])
+
+    confidence = refined_depth_confidence(metric_safe, temporal_support)
+
+    torch.testing.assert_close(
+        confidence,
+        torch.tensor([[[[0.5, 0.2], [0.5, 0.0]]]]),
+        rtol=0.0,
+        atol=0.0,
+    )
 
 
 def test_guardrail_with_baseline_handles_missing_metrics() -> None:

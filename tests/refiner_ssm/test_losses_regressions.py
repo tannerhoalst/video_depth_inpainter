@@ -330,8 +330,8 @@ def test_compute_supervised_losses_requires_flicker_artifacts(
 
 def test_transition_valid_masks_flicker_term() -> None:
     bsz, time, height, width = 1, 2, 2, 2
-    rho_final = torch.zeros(bsz, time, height, width)
-    rho_final[:, 1] = 1.0
+    rho_final = torch.ones(bsz, time, height, width)
+    rho_final[:, 1] = 2.0
     rho_pro = rho_final.clone()
     rho_gt = rho_final.clone()
     depth_gt = torch.ones_like(rho_final)
@@ -378,8 +378,10 @@ def test_transition_valid_masks_flicker_term() -> None:
         f_flicker=torch.zeros_like(rho_final),
         r_temporal=torch.zeros_like(rho_final),
         r_temporal_max=torch.zeros_like(rho_final),
-        poses=None,
-        K=None,
+        poses=torch.eye(4).view(1, 1, 4, 4).expand(bsz, time, 4, 4).clone(),
+        K=torch.tensor(
+            [[[2.0, 0.0, 0.5], [0.0, 2.0, 0.5], [0.0, 0.0, 1.0]]]
+        ),
         cfg=cfg,
     )
 

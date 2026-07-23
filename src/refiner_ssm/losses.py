@@ -576,7 +576,7 @@ def loss_temp(
     if rho_final.shape[1] < 2:
         return rho_final.new_tensor(0.0)
     if poses is None or K is None:
-        raise ValueError("loss_temp requires poses and K for pull-warp supervision.")
+        raise ValueError("loss_temp requires poses and K for geometry-correct supervision.")
     if poses.dim() != 4 or poses.shape[2:] != (4, 4):
         raise ValueError(f"poses must be shaped (B,T,4,4), got {tuple(poses.shape)}.")
     if poses.shape[:2] != rho_final.shape[:2]:
@@ -590,63 +590,27 @@ def loss_temp(
             f"got depth_gt={tuple(depth_gt.shape)} vs rho_final={tuple(rho_final.shape)}."
         )
 
-    bsz, time, height, width = rho_final.shape
-    K_batch = _prepare_intrinsics_batch(K, bsz).to(device=rho_final.device, dtype=rho_final.dtype)
-    pair_count = (time - 1) * bsz
-    K_pairs = K_batch.unsqueeze(1).expand(-1, time - 1, -1, -1).reshape(pair_count, 3, 3)
-
-    rho_prev_src = rho_final[:, :-1].reshape(pair_count, height, width)
-    rho_next_src = rho_final[:, 1:].reshape(pair_count, height, width)
-    rho_gt_prev_src = rho_gt[:, :-1].reshape(pair_count, height, width)
-    rho_gt_next_src = rho_gt[:, 1:].reshape(pair_count, height, width)
-    depth_ref_prev = depth_gt[:, 1:].reshape(pair_count, height, width)
-    depth_ref_next = depth_gt[:, :-1].reshape(pair_count, height, width)
-
-    poses_prev = poses[:, :-1].reshape(pair_count, 4, 4)
-    poses_curr = poses[:, 1:].reshape(pair_count, 4, 4)
-    T_curr_to_prev = relative_transform(poses_curr, poses_prev)
-    T_curr_to_next = relative_transform(poses_prev, poses_curr)
-
-    rho_prev_warp, valid_prev = _warp_invdepth_pull_train(
-        rho_prev_src,
-        depth_ref_prev,
-        T_curr_to_prev,
-        K_pairs,
+    pred_prev, valid_prev, pred_next, valid_next = _warp_neighbors_to_target(
+        rho_final,
+        poses,
+        K,
+        occlusion_tol=float(cfg.occlusion_tol),
         min_depth=float(cfg.min_depth),
     )
-    rho_next_warp, valid_next = _warp_invdepth_pull_train(
-        rho_next_src,
-        depth_ref_next,
-        T_curr_to_next,
-        K_pairs,
-        min_depth=float(cfg.min_depth),
-    )
-    rho_gt_prev_warp, valid_prev_gt = _warp_invdepth_pull_train(
-        rho_gt_prev_src,
-        depth_ref_prev,
-        T_curr_to_prev,
-        K_pairs,
-        min_depth=float(cfg.min_depth),
-    )
-    rho_gt_next_warp, valid_next_gt = _warp_invdepth_pull_train(
-        rho_gt_next_src,
-        depth_ref_next,
-        T_curr_to_next,
-        K_pairs,
+    gt_prev, valid_prev_gt, gt_next, valid_next_gt = _warp_neighbors_to_target(
+        rho_gt,
+        poses,
+        K,
+        occlusion_tol=float(cfg.occlusion_tol),
         min_depth=float(cfg.min_depth),
     )
 
-    rho_prev_warp = rho_prev_warp.reshape(bsz, time - 1, height, width)
-    rho_next_warp = rho_next_warp.reshape(bsz, time - 1, height, width)
-    rho_gt_prev_warp = rho_gt_prev_warp.reshape(bsz, time - 1, height, width)
-    rho_gt_next_warp = rho_gt_next_warp.reshape(bsz, time - 1, height, width)
-    valid_prev = valid_prev.reshape(bsz, time - 1, height, width)
-    valid_next = valid_next.reshape(bsz, time - 1, height, width)
-    valid_prev_gt = valid_prev_gt.reshape(bsz, time - 1, height, width)
-    valid_next_gt = valid_next_gt.reshape(bsz, time - 1, height, width)
-
-    diff_prev = (rho_final[:, 1:] - rho_prev_warp) - (rho_gt[:, 1:] - rho_gt_prev_warp)
-    diff_next = (rho_final[:, :-1] - rho_next_warp) - (rho_gt[:, :-1] - rho_gt_next_warp)
+    diff_prev = (rho_final[:, 1:] - pred_prev[:, 1:]) - (
+        rho_gt[:, 1:] - gt_prev[:, 1:]
+    )
+    diff_next = (rho_final[:, :-1] - pred_next[:, :-1]) - (
+        rho_gt[:, :-1] - gt_next[:, :-1]
+    )
     if cfg.use_huber:
         diff_prev = _huber(diff_prev, cfg.huber_delta)
         diff_next = _huber(diff_next, cfg.huber_delta)
@@ -654,13 +618,13 @@ def loss_temp(
         diff_prev = diff_prev.abs()
         diff_next = diff_next.abs()
 
-    w_prev = valid_prev * valid_prev_gt
+    w_prev = valid_prev[:, 1:] * valid_prev_gt[:, 1:]
     if m_covis_prev is not None:
         w_prev = w_prev * m_covis_prev[:, 1:]
     if m_gt is not None:
         w_prev = w_prev * m_gt[:, 1:]
 
-    w_next = valid_next * valid_next_gt
+    w_next = valid_next[:, :-1] * valid_next_gt[:, :-1]
     if m_covis_next is not None:
         w_next = w_next * m_covis_next[:, :-1]
     if m_gt is not None:
@@ -791,9 +755,11 @@ def loss_edge_static(
     m_dyn: Optional[Tensor] = None,
     transition_valid: Optional[Tensor] = None,
 ) -> Tensor:
-    del poses, K
+    del m_prev, m_next
     if rho_final.shape[1] < 2:
         return rho_final.new_tensor(0.0)
+    if poses is None or K is None:
+        raise ValueError("loss_edge_static requires poses and K.")
     g_y = _grad_mag(_luma_from_rgb(rgb))
     g_rho = _grad_mag(rho_final)
     m_edge = (g_y > cfg.edge_tau).float()
@@ -808,30 +774,41 @@ def loss_edge_static(
         cfg=cfg,
         m_dyn=m_dyn,
     )
-    g_rho_prev = g_rho[:, :-1]
-    g_rho_prev_warp, vflag = _sample_prev_map(g_rho_prev, m_prev)
-    g_rho_next = g_rho[:, 1:]
-    g_rho_next_warp, vflag_next = _sample_next_map(g_rho_next, m_next)
-    e_prev = torch.zeros_like(g_rho)
-    valid_prev = torch.zeros_like(g_rho)
-    e_prev[:, 1:] = (g_rho[:, 1:] - g_rho_prev_warp).abs()
-    valid_prev[:, 1:] = vflag
-    e_next = torch.zeros_like(g_rho)
-    valid_next = torch.zeros_like(g_rho)
-    e_next[:, :-1] = (g_rho[:, :-1] - g_rho_next_warp).abs()
-    valid_next[:, :-1] = vflag_next
-    diff, valid = _masked_reduce_min(e_prev, e_next, valid_prev, valid_next)
-    weight = valid * m_edge * w_geo * w_dyn
+    rho_prev, valid_prev, rho_next, valid_next = _warp_neighbors_to_target(
+        rho_final,
+        poses,
+        K,
+        occlusion_tol=float(cfg.occlusion_tol),
+        min_depth=float(cfg.min_depth),
+    )
+    g_prev = _grad_mag(rho_prev)
+    g_next = _grad_mag(rho_next)
+
+    # A gradient uses the center, right, and lower pixels. Exclude gradients
+    # touching forward-warp holes so hole boundaries are not trained as depth edges.
+    def _gradient_validity(validity: Tensor) -> Tensor:
+        valid_right = F.pad(validity[..., 1:], (0, 1, 0, 0))
+        valid_down = F.pad(validity[..., 1:, :], (0, 0, 0, 1))
+        return validity * valid_right * valid_down
+
+    valid_prev = _gradient_validity(valid_prev)
+    valid_next = _gradient_validity(valid_next)
+    e_prev = (g_rho - g_prev).abs()
+    e_next = (g_rho - g_next).abs()
+    base_weight = m_edge * w_geo * w_dyn
 
     if b_covis is not None:
         b_map = _strip_channel(b_covis, name="b_covis")
         if b_map is not None:
-            weight = weight * torch.clamp(1.0 - cfg.beta * b_map, 0.0, 1.0)
+            base_weight = base_weight * torch.clamp(1.0 - cfg.beta * b_map, 0.0, 1.0)
     transition_weight = _resolve_transition_weight(transition_valid, spatial_size)
     if transition_weight is not None:
-        weight = weight * transition_weight
+        base_weight = base_weight * transition_weight
 
-    return _masked_mean(diff, weight)
+    return 0.5 * (
+        _masked_mean(e_prev, base_weight * valid_prev)
+        + _masked_mean(e_next, base_weight * valid_next)
+    )
 
 
 def loss_flicker_mc(
@@ -851,9 +828,11 @@ def loss_flicker_mc(
     m_dyn: Optional[Tensor] = None,
     transition_valid: Optional[Tensor] = None,
 ) -> Tensor:
-    del poses, K
+    del m_prev, m_next, f_flicker
     if rho_final.shape[1] < 2:
         return rho_final.new_tensor(0.0)
+    if poses is None or K is None:
+        raise ValueError("loss_flicker_mc requires poses and K.")
     spatial_size = (int(rho_final.shape[-2]), int(rho_final.shape[-1]))
     if r_temporal is None or r_temporal_max is None:
         raise ValueError("loss_flicker_mc requires r_temporal and r_temporal_max.")
@@ -865,43 +844,45 @@ def loss_flicker_mc(
         cfg=cfg,
         m_dyn=m_dyn,
     )
-    rho_prev = rho_final[:, :-1]
-    rho_prev_warp, vflag = _sample_prev_map(rho_prev, m_prev)
-    e_prev = (rho_final[:, 1:] - rho_prev_warp).abs()
-    e_prev_full = torch.zeros_like(rho_final)
-    valid_prev_full = torch.zeros_like(rho_final)
-    e_prev_full[:, 1:] = e_prev
-    valid_prev_full[:, 1:] = vflag
-    rho_next = rho_final[:, 1:]
-    rho_next_warp, vflag_next = _sample_next_map(rho_next, m_next)
-    e_next = (rho_final[:, :-1] - rho_next_warp).abs()
-    e_next_full = torch.zeros_like(rho_final)
-    valid_next_full = torch.zeros_like(rho_final)
-    e_next_full[:, :-1] = e_next
-    valid_next_full[:, :-1] = vflag_next
-    e_bi, valid = _masked_reduce_min(
-        e_prev_full,
-        e_next_full,
-        valid_prev_full,
-        valid_next_full,
+    rho_prev, valid_prev, rho_next, valid_next = _warp_neighbors_to_target(
+        rho_final,
+        poses,
+        K,
+        occlusion_tol=float(cfg.occlusion_tol),
+        min_depth=float(cfg.min_depth),
     )
-    weight = valid * w_geo * w_dyn
+    e_prev = (rho_final - rho_prev).abs()
+    e_next = (rho_final - rho_next).abs()
+    base_weight = w_geo * w_dyn
     if b_covis is not None:
         b_map = _strip_channel(b_covis, name="b_covis")
         if b_map is not None:
-            weight = weight * torch.clamp(1.0 - cfg.beta * b_map, 0.0, 1.0)
+            base_weight = base_weight * torch.clamp(1.0 - cfg.beta * b_map, 0.0, 1.0)
     err_norm = _normalize_err_u(err_u, u_scale)
     if err_norm is not None:
-        weight = weight * torch.clamp(1.0 - err_norm, 0.0, 1.0)
-    if f_flicker is not None:
-        f_map = _strip_channel(f_flicker, name="f_flicker")
-        if f_map is not None:
-            weight = weight * torch.clamp(1.0 + cfg.gamma * f_map, 1.0, cfg.w_max)
+        base_weight = base_weight * torch.clamp(1.0 - err_norm, 0.0, 1.0)
     transition_weight = _resolve_transition_weight(transition_valid, spatial_size)
     if transition_weight is not None:
-        weight = weight * transition_weight
+        base_weight = base_weight * transition_weight
 
-    return _masked_mean(e_bi, weight)
+    # Hard-example weighting is derived from the same geometry-correct residual,
+    # not from a same-pixel or scalar-sampled precomputed flicker map.
+    weight_prev = base_weight * valid_prev
+    weight_next = base_weight * valid_next
+    weight_prev = weight_prev * torch.clamp(
+        1.0 + cfg.gamma * e_prev.detach(),
+        1.0,
+        cfg.w_max,
+    )
+    weight_next = weight_next * torch.clamp(
+        1.0 + cfg.gamma * e_next.detach(),
+        1.0,
+        cfg.w_max,
+    )
+    return 0.5 * (
+        _masked_mean(e_prev, weight_prev)
+        + _masked_mean(e_next, weight_next)
+    )
 
 
 def loss_dyn_spatial(

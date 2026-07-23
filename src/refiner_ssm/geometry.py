@@ -127,16 +127,20 @@ def forward_warp(
     z_flat = z.reshape(bsz, -1)
     value_flat = value_prev.reshape(bsz, -1)
     if transform_inverse_depth:
-        value_valid = torch.isfinite(value_flat) & (value_flat > 0)
+        value_input_valid = torch.isfinite(value_flat) & (value_flat > 0)
         value_depth = torch.where(
-            value_valid,
+            value_input_valid,
             1.0 / torch.clamp(value_flat, min=1e-8),
             torch.zeros_like(value_flat),
         )
         xyz_value_source = (K_inv @ pix) * value_depth.unsqueeze(1)
         xyz_value_target = R @ xyz_value_source + t
         value_target_depth = xyz_value_target[:, 2]
-        value_valid &= torch.isfinite(value_target_depth) & (value_target_depth > min_depth)
+        value_valid = (
+            value_input_valid
+            & torch.isfinite(value_target_depth)
+            & (value_target_depth > min_depth)
+        )
         value_flat = torch.where(
             value_valid,
             1.0 / torch.clamp(value_target_depth, min=min_depth),

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import math
+
 import torch
 from inpainter.pipeline import InpaintConditioning, InpaintMaskConfig, StereoVideoPipeline
 from warping.stereo_renderer import (
@@ -9,9 +11,11 @@ from warping.stereo_renderer import (
 
 
 def _calibration(batch: int, height: int, width: int) -> tuple[torch.Tensor, torch.Tensor]:
-    intrinsics = torch.tensor(
-        [[20.0, 0.0, (width - 1) / 2], [0.0, 20.0, (height - 1) / 2], [0.0, 0.0, 1.0]]
-    ).unsqueeze(0).repeat(batch, 1, 1)
+    intrinsics = (
+        torch.tensor([[20.0, 0.0, (width - 1) / 2], [0.0, 20.0, (height - 1) / 2], [0.0, 0.0, 1.0]])
+        .unsqueeze(0)
+        .repeat(batch, 1, 1)
+    )
     transform = torch.eye(4).unsqueeze(0).repeat(batch, 1, 1)
     transform[:, 0, 3] = -0.1
     return intrinsics, transform
@@ -51,6 +55,33 @@ def test_nearer_surface_wins_z_buffer_collision() -> None:
     assert torch.any(collision_values > 0.9)
 
 
+def test_yaw_rotation_matches_analytic_pinhole_projection() -> None:
+    height = width = 9
+    focal = 20.0
+    intrinsics = torch.tensor([[focal, 0.0, 4.0], [0.0, focal, 4.0], [0.0, 0.0, 1.0]])
+    left = torch.zeros((1, 1, height, width))
+    left[0, 0, 4, 4] = 1.0
+    depth = torch.zeros((1, height, width))
+    depth[0, 4, 4] = 2.0
+    angle = math.atan(1 / focal)
+    cosine, sine = math.cos(angle), math.sin(angle)
+    transform = torch.eye(4)
+    transform[:3, :3] = torch.tensor([[cosine, 0.0, sine], [0.0, 1.0, 0.0], [-sine, 0.0, cosine]])
+
+    output = RectilinearStereoRenderer(RectilinearStereoRendererConfig(edge_dilation_px=0))(
+        left, depth, intrinsics, intrinsics, transform
+    )
+
+    assert output.coverage[0, 4, 5]
+    torch.testing.assert_close(output.right_warped[0, 0, 4, 5], torch.tensor(1.0))
+    torch.testing.assert_close(
+        output.target_depth[0, 4, 5],
+        torch.tensor(2 * cosine),
+        atol=1e-6,
+        rtol=0,
+    )
+
+
 class _WhiteInpainter:
     def __call__(self, conditioning: InpaintConditioning) -> torch.Tensor:
         return torch.ones_like(conditioning.warped_right)
@@ -80,4 +111,36 @@ def test_pipeline_preserves_every_known_renderer_pixel_exactly() -> None:
         output.right.masked_select(known.unsqueeze(2)),
         output.warped_right.masked_select(known.unsqueeze(2)),
     )
+    assert torch.all(output.right.masked_select(output.inpaint_mask.unsqueeze(2)) == 1)
+
+
+def test_refined_depth_confidence_expands_stereo_edit_mask() -> None:
+    height, width = 6, 10
+    left = torch.rand((1, 1, 3, height, width))
+    depth = torch.full((1, 1, height, width), 2.0)
+    confidence = torch.ones_like(depth)
+    confidence[..., 2:4, 4:6] = 0.0
+    intrinsics, transform = _calibration(1, height, width)
+    pipeline = StereoVideoPipeline(
+        RectilinearStereoRenderer(
+            RectilinearStereoRendererConfig(edge_dilation_px=0, edge_threshold=10.0)
+        ),
+        _WhiteInpainter(),
+        InpaintMaskConfig(
+            confidence_threshold=0.05,
+            include_edge_uncertainty=False,
+            dilation_px=0,
+        ),
+    )
+
+    output = pipeline(
+        left,
+        depth,
+        intrinsics,
+        intrinsics,
+        transform,
+        confidence_left=confidence,
+    )
+
+    assert output.inpaint_mask[..., 2:4, 3:5].all()
     assert torch.all(output.right.masked_select(output.inpaint_mask.unsqueeze(2)) == 1)

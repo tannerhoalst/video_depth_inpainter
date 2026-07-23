@@ -3,11 +3,16 @@
 Run every command from the repository root after activating `.venv`. Configuration files contain
 machine-specific dataset and checkpoint paths; inspect them before launching a job.
 
-The implemented workflow currently reaches conventional rectilinear side-by-side stereo through
+The implemented workflow produces rectangular side-by-side stereoscopic video for VR-headset and
+3D-player playback through
 explicit temporal geometry, directional ConfidenceNet predictions, the fifteen-channel Refiner
-contract, the rectilinear stereo renderer, and the released mask-aware M2SVid model. It does not yet
-produce the immersive VR180 target defined in `geometry.md`. New model contracts require newly
-trained checkpoints; production commands deliberately refuse incompatible assets.
+contract, the rectilinear stereo renderer, and the released mask-aware M2SVid model. This is the
+primary product workflow. New model contracts require newly trained checkpoints; production
+commands deliberately refuse incompatible assets.
+
+The temporal geometry stack stabilizes depth. Right-eye generation itself remains simple:
+same-frame rectangular warping, a renderer-derived edit mask, M2SVid completion, and exact
+trusted-pixel composition.
 
 ## 1. Environment
 
@@ -122,7 +127,9 @@ python scripts/run_production_training.py
 It validates the locked calibration, processes train/validation/test geometry with bounded
 128-frame chunks, regenerates labels and the declared runtime/teacher geometry mixture, rebuilds
 manifests, trains and calibrates ConfidenceNet, precomputes directional predictions and Refiner
-inputs, then trains and evaluates the Refiner. Successful stages and exact commands are recorded in
+inputs, then trains and evaluates the Refiner. Its final stage applies the locked four-system
+promotion gate and refuses to mark the Refiner releasable on a partial or regressed report.
+Successful stages and exact commands are recorded in
 `artifacts/production_release/training_state.json`; logs are written beside it. `--start-at`,
 `--stop-after`, and `--dry-run` support controlled operation. A completed stage is skipped only
 when its recorded command exactly matches the current command.
@@ -177,7 +184,15 @@ python scripts/refiner_ssm/train_ssm_refiner_streaming.py \
 
 python scripts/refiner_ssm/eval_ssm_refiner.py \
   --config configs/refiner_ssm/eval.yaml
+
+python scripts/refiner_ssm/check_refiner_promotion.py \
+  --evaluation reports/refiner_ssm/metrics_val.json \
+  --out reports/refiner_ssm/promotion_val.json
 ```
+
+The evaluation report contains raw Depth Pro, EMA, geometry-aware robust filtering, and Refiner
+SSM under the same geometry and masks. A nonzero promotion-check exit is a release rejection, not
+an infrastructure warning.
 
 Run the state/determinism check after changes to temporal execution:
 
@@ -208,23 +223,18 @@ video orchestration command.
 
 `warping.RectilinearStereoRenderer` is the calibrated planar implementation. It accepts general
 intrinsics and (T_{R\leftarrow L}), and emits the warped right eye, target depth, coverage,
-disocclusion, collision, edge uncertainty, confidence, and source provenance.
+disocclusion, collision, edge uncertainty, confidence, and source coordinates.
 
-This renderer is not the target VR180 renderer. A VR180 command must instead declare the source
-pixel-to-ray model, per-eye half-equirectangular or mesh mapping, per-eye output dimensions,
-parallel-eye baseline, spherical atlas configuration, and platform export profile. Until those
-paths are implemented, no command in this section should be described as immersive VR180.
+This renderer is the production target for conventional rectangular left/right stereo. It does
+not convert the source projection into a sphere.
 
 The obsolete flow-only preview warper was removed. Use
 `inpainter.StereoVideoPipeline` for renderer-to-video-inpainter integration. It composites
 generated content only under the renderer-derived mask and preserves all known warped pixels
 exactly.
 
-`warping.SphericalStereoRenderer` is the immersive left-eye-to-right-eye renderer. It accepts a
-declared pinhole, Kannala-Brandt fisheye, or VR180 source projection and a physical
-`transform_right_from_left`; resolves visibility by right-eye range on an overlapping tangent
-atlas; and emits a half-equirectangular right eye with coverage, collision, edge, confidence,
-source-UV, solid-angle, and categorical provenance artifacts.
+`inpainter.StereoVideoPipeline` converts this output into M2SVid conditioning and preserves all
+pixels outside the renderer-derived edit mask exactly.
 
 ## 10. Production M2SVid inpainter
 
@@ -270,7 +280,7 @@ python scripts/inpainter/train_real.py \
 
 Do not promote an experimental checkpoint until all gates in `evaluation.md` pass.
 
-## 12. Rectilinear end-to-end diagnostic
+## 12. Rectilinear end-to-end conversion
 
 After the production geometry configuration and both new checkpoints have passed their gates:
 
@@ -278,20 +288,29 @@ After the production geometry configuration and both new checkpoints have passed
 python scripts/run_stereo_pipeline.py \
   --input /path/to/input.mp4 \
   --output /path/to/output-sbs.mkv \
+  --right-output /path/to/output-right.mkv \
   --work-dir /path/to/resumable-work \
   --config configs/pipeline/production.yaml \
   --resume
 ```
 
 The command decodes video, preserves shot boundaries through every temporal stage, runs Depth Pro,
-geometry, ConfidenceNet, Refiner, rendering, and M2SVid, applies the configured rectilinear
-disparity limit, encodes side-by-side stereo, copies audio, and remuxes source metadata. It is a
-diagnostic dependency for the future VR180 path, not the production immersive exporter. Use
-`--skip-inpaint` only for a geometry-only diagnostic and `--max-frames` only for smoke tests.
+geometry, ConfidenceNet, Refiner, same-frame stereo rendering, and M2SVid. It applies the
+configured rectilinear angular-parallax limit and runs overlapping 25-frame generation windows
+within each shot. Overlaps blend only editable pixels; trusted warped pixels are copied exactly.
+The Refiner writes a per-frame calibrated confidence artifact, which the renderer propagates into
+the right view and thresholds as part of the edit mask.
+The command then encodes side-by-side stereo, optionally encodes the standalone rectangular right
+eye, copies audio, and remuxes source metadata. Omit `--right-output` when only side-by-side stereo
+is needed. Use `--skip-inpaint` only for a geometry-only diagnostic and `--max-frames` only for
+smoke tests.
 
-The future production VR180 command must fail closed unless it can validate source angular
-calibration, spherical renderer and completion checkpoints, packed-eye isolation, angular comfort,
-and Spherical Video V2 or selected platform metadata after remux.
+The full side-by-side output contains the source-derived left eye followed by the generated right
+eye. Each eye is an ordinary rectangular pinhole view with matching dimensions, so the packed
+output is twice the per-eye width. Select the player's `3D SBS`, `SBS`, or `left/right` projection
+mode if it does not recognize the `stereo_mode=left_right` stream metadata automatically.
+
+This is the primary and only VR playback workflow supported by this repository.
 
 ## 13. Repository checks
 

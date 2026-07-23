@@ -9,7 +9,12 @@ from .data import (
 )
 from .loss_provider import DepthProLossConfig, DepthProLossProvider
 from .losses import MaskedLPIPS, masked_l1_loss
-from .m2svid import M2SVideoConfig, M2SVideoInpainter
+from .m2svid import (
+    M2SVideoConfig,
+    M2SVideoInpainter,
+    blend_temporal_overlap,
+    temporal_window_starts,
+)
 from .pipeline import (
     InpaintConditioning,
     InpaintMaskConfig,
@@ -40,5 +45,7 @@ __all__ = [
     "WarpConfig",
     "build_context_tensor",
     "build_warped_inputs",
+    "blend_temporal_overlap",
     "masked_l1_loss",
+    "temporal_window_starts",
 ]

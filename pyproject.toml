@@ -74,22 +74,12 @@ M2SVID = "https://github.com/google-research/m2svid"
 [build-system]
 requires = [
     "scikit-build-core==1.0.3",
-    "torch==2.13.0",
     "packaging==26.0",
-    "ninja==1.13.0",
 ]
 build-backend = "scikit_build_core.build"
 
 [tool.scikit-build]
 cmake.version = ">=3.24"
-build.targets = ["spherical_splat_cuda"]
-cmake.args = [
-    "-DCMAKE_BUILD_TYPE=Release",
-    "-DCMAKE_CUDA_COMPILER=/usr/local/cuda-13.2/bin/nvcc",
-    "-DCUDA_NVCC_EXECUTABLE=/usr/local/cuda-13.2/bin/nvcc",
-    "-DCUDA_TOOLKIT_ROOT_DIR=/usr/local/cuda-13.2",
-    "-DCUDAToolkit_ROOT=/usr/local/cuda-13.2",
-]
 wheel.packages = [
     "src/depth_pro",
     "src/confidence",

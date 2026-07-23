@@ -83,12 +83,12 @@ class RectilinearStereoRenderer(nn.Module):
         geometry_dtype = (
             torch.float32 if left.dtype in {torch.float16, torch.bfloat16} else left.dtype
         )
-        intrinsics_left = _as_batched(
-            intrinsics_left, batch, (3, 3), "intrinsics_left"
-        ).to(device=left.device, dtype=geometry_dtype)
-        intrinsics_right = _as_batched(
-            intrinsics_right, batch, (3, 3), "intrinsics_right"
-        ).to(device=left.device, dtype=geometry_dtype)
+        intrinsics_left = _as_batched(intrinsics_left, batch, (3, 3), "intrinsics_left").to(
+            device=left.device, dtype=geometry_dtype
+        )
+        intrinsics_right = _as_batched(intrinsics_right, batch, (3, 3), "intrinsics_right").to(
+            device=left.device, dtype=geometry_dtype
+        )
         transform = _as_batched(
             transform_right_from_left, batch, (4, 4), "transform_right_from_left"
         ).to(device=left.device, dtype=geometry_dtype)
@@ -122,12 +122,8 @@ class RectilinearStereoRenderer(nn.Module):
         )
         pixels = torch.stack((x, y, torch.ones_like(x)), dim=0).reshape(1, 3, -1)
         pixels = pixels.expand(batch, -1, -1)
-        points_left = (torch.linalg.inv(intrinsics_left) @ pixels) * depth.reshape(
-            batch, 1, -1
-        )
-        points_right = (
-            transform[:, :3, :3] @ points_left + transform[:, :3, 3:4]
-        )
+        points_left = (torch.linalg.inv(intrinsics_left) @ pixels) * depth.reshape(batch, 1, -1)
+        points_right = transform[:, :3, :3] @ points_left + transform[:, :3, 3:4]
         z = points_right[:, 2]
         projected = intrinsics_right @ points_right
         u = projected[:, 0] / z.clamp_min(1e-8)
@@ -176,28 +172,22 @@ class RectilinearStereoRenderer(nn.Module):
         du = u.unsqueeze(-1) - u0.unsqueeze(-1)
         dv = v.unsqueeze(-1) - v0.unsqueeze(-1)
         weights = torch.stack(
-            ((1 - du[..., 0]) * (1 - dv[..., 0]), du[..., 0] * (1 - dv[..., 0]),
-             (1 - du[..., 0]) * dv[..., 0], du[..., 0] * dv[..., 0]),
+            (
+                (1 - du[..., 0]) * (1 - dv[..., 0]),
+                du[..., 0] * (1 - dv[..., 0]),
+                (1 - du[..., 0]) * dv[..., 0],
+                du[..., 0] * dv[..., 0],
+            ),
             dim=-1,
         )
         in_bounds = (
-            (neighbors_u >= 0)
-            & (neighbors_u < width)
-            & (neighbors_v >= 0)
-            & (neighbors_v < height)
+            (neighbors_u >= 0) & (neighbors_u < width) & (neighbors_v >= 0) & (neighbors_v < height)
         )
         valid = (
-            source_valid.unsqueeze(-1)
-            & in_bounds
-            & (weights >= self.config.minimum_splat_weight)
+            source_valid.unsqueeze(-1) & in_bounds & (weights >= self.config.minimum_splat_weight)
         )
-        target = (neighbors_v.long() * width + neighbors_u.long()).clamp(
-            0, height * width - 1
-        )
-        offsets = (
-            torch.arange(batch, device=left.device).reshape(batch, 1, 1)
-            * (height * width)
-        )
+        target = (neighbors_v.long() * width + neighbors_u.long()).clamp(0, height * width - 1)
+        offsets = torch.arange(batch, device=left.device).reshape(batch, 1, 1) * (height * width)
         target_global = (target + offsets).reshape(-1)
         valid_flat = valid.reshape(-1)
         target_global = torch.where(valid_flat, target_global, torch.zeros_like(target_global))
@@ -210,14 +200,17 @@ class RectilinearStereoRenderer(nn.Module):
         ).scatter_reduce_(0, target_global, z_candidates, reduce="amin", include_self=True)
         max_z = torch.full(
             (output_count,), -float("inf"), device=left.device, dtype=z.dtype
-        ).scatter_reduce_(0, target_global, torch.where(valid_flat, z_candidates, -inf),
-                          reduce="amax", include_self=True)
+        ).scatter_reduce_(
+            0,
+            target_global,
+            torch.where(valid_flat, z_candidates, -inf),
+            reduce="amax",
+            include_self=True,
+        )
         visible_tolerance = self.config.z_tolerance_m + self.config.relative_z_tolerance * min_z[
             target_global
         ].clamp_min(0)
-        visible = valid_flat & (
-            z_candidates <= min_z[target_global] + visible_tolerance
-        )
+        visible = valid_flat & (z_candidates <= min_z[target_global] + visible_tolerance)
         splat_weight = torch.where(
             visible, weights.reshape(-1), torch.zeros_like(weights.reshape(-1))
         )
@@ -226,8 +219,8 @@ class RectilinearStereoRenderer(nn.Module):
             output_count, device=left.device, dtype=splat_weight.dtype
         ).scatter_add_(0, target_global, splat_weight)
         finite_left = torch.where(torch.isfinite(left), left, torch.zeros_like(left))
-        source_values = finite_left.to(weights.dtype).permute(0, 2, 3, 1).reshape(
-            batch, source_count, channels
+        source_values = (
+            finite_left.to(weights.dtype).permute(0, 2, 3, 1).reshape(batch, source_count, channels)
         )
         source_values = source_values.unsqueeze(2).expand(-1, -1, 4, -1).reshape(-1, channels)
         numerator = torch.zeros(
@@ -238,9 +231,11 @@ class RectilinearStereoRenderer(nn.Module):
             target_global[:, None].expand(-1, channels),
             source_values * splat_weight[:, None],
         )
-        right = (numerator / denominator.clamp_min(1e-8)[:, None]).reshape(
-            batch, height, width, channels
-        ).permute(0, 3, 1, 2)
+        right = (
+            (numerator / denominator.clamp_min(1e-8)[:, None])
+            .reshape(batch, height, width, channels)
+            .permute(0, 3, 1, 2)
+        )
         coverage = denominator.reshape(batch, height, width) >= self.config.coverage_threshold
 
         confidence_values = confidence.reshape(batch, source_count).unsqueeze(-1).expand(-1, -1, 4)
@@ -268,20 +263,33 @@ class RectilinearStereoRenderer(nn.Module):
         edge_uncertainty = edge_target >= self.config.edge_threshold
         if self.config.edge_dilation_px > 0:
             kernel = 2 * self.config.edge_dilation_px + 1
-            edge_uncertainty = F.max_pool2d(
-                edge_uncertainty[:, None].to(splat_weight.dtype), kernel, stride=1,
-                padding=self.config.edge_dilation_px,
-            )[:, 0] > 0
+            edge_uncertainty = (
+                F.max_pool2d(
+                    edge_uncertainty[:, None].to(splat_weight.dtype),
+                    kernel,
+                    stride=1,
+                    padding=self.config.edge_dilation_px,
+                )[:, 0]
+                > 0
+            )
 
         source_index = torch.arange(source_count, device=left.device).reshape(1, -1, 1)
         source_index = source_index.expand(batch, -1, 4).reshape(-1)
         sentinel = torch.full_like(source_index, source_count)
-        winner_candidate = torch.where(visible, source_index, sentinel)
+        maximum_weight = torch.zeros(
+            output_count, device=left.device, dtype=splat_weight.dtype
+        ).scatter_reduce_(
+            0,
+            target_global,
+            splat_weight,
+            reduce="amax",
+            include_self=True,
+        )
+        dominant = visible & (splat_weight >= maximum_weight[target_global])
+        winner_candidate = torch.where(dominant, source_index, sentinel)
         provenance = torch.full(
             (output_count,), source_count, device=left.device, dtype=torch.long
-        ).scatter_reduce_(
-            0, target_global, winner_candidate, reduce="amin", include_self=True
-        )
+        ).scatter_reduce_(0, target_global, winner_candidate, reduce="amin", include_self=True)
         provenance = torch.where(provenance < source_count, provenance, -1).reshape(
             batch, height, width
         )

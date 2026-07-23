@@ -392,14 +392,30 @@ def _maybe_state_dropout(state, prob: float):
     return state
 
 
+def _state_for_training_window(state, *, window_overlap: int):
+    """Reset state for independent windows that share input frames."""
+    if window_overlap > 0:
+        return None
+    return state
+
+
 def _make_streaming_cfg(
     args: argparse.Namespace,
     *,
     window_len: int,
     low_res_factor: int,
+    force_window_overlap: Optional[int] = None,
 ) -> SSMStreamingDatasetConfig:
-    requested_overlap = int(getattr(args, "window_overlap", 0))
-    if requested_overlap <= 0 and int(window_len) > 1:
+    requested_overlap = (
+        int(force_window_overlap)
+        if force_window_overlap is not None
+        else int(getattr(args, "window_overlap", 0))
+    )
+    if (
+        force_window_overlap is None
+        and requested_overlap <= 0
+        and int(window_len) > 1
+    ):
         requested_overlap = max(1, int(round(float(window_len) * 0.25)))
     window_overlap = min(max(0, requested_overlap), max(0, int(window_len) - 1))
     stride = max(1, int(window_len) - window_overlap)
@@ -846,6 +862,7 @@ def _evaluate_temporal_stability_mc(
                 args,
                 window_len=window_len,
                 low_res_factor=model.config.low_res_factor,
+                force_window_overlap=0,
             )
             dataset = SSMStreamingDataset(seq, cfg)
             state = None
@@ -863,6 +880,10 @@ def _evaluate_temporal_stability_mc(
             seq_depthpro_mae_den = 0.0
 
             for idx in range(len(dataset)):
+                # Validation windows do not overlap and are independent. The
+                # bidirectional backward stream is window-local, so carrying only
+                # forward state across windows would mix two inference semantics.
+                state = None
                 batch = _add_batch_dim(dataset[idx])
                 batch = _move_batch_to_device(batch, device)
                 start_idx = int(batch["index_start"].view(-1)[0].item())
@@ -2142,6 +2163,10 @@ def main() -> None:
     ):
         model.train()
         optimizer.zero_grad(set_to_none=True)
+        state = _state_for_training_window(
+            state,
+            window_overlap=window_overlap,
+        )
         state = _maybe_state_dropout(state, args.state_dropout_prob)
         batch = _move_batch_to_device(batch, device)
         batch, stage2b_branch = _apply_stage2b_batch_mix(
@@ -2186,6 +2211,8 @@ def main() -> None:
         else:
             optimizer.step()
         state = _detach_state(state)
+        if window_overlap > 0:
+            state = None
         return {k: v.detach() for k, v in losses.items()}, state, None, stage2b_branch
 
     def train_window(

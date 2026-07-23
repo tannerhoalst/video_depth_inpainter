@@ -137,14 +137,6 @@ def refine_sequence_offline(
         else:
             inputs_for_model = inputs
 
-        if ssm_state is None:
-            ssm_state = _init_streaming_state(
-                model,
-                inputs,
-                device=rho_pro.device,
-                dtype=rho_pro.dtype,
-            )
-
         window_len = int(cfg.offline_window_len)
         if window_len <= 0:
             window_len = int(cfg.streaming_chunk_len) if int(cfg.streaming_chunk_len) > 0 else time
@@ -163,9 +155,16 @@ def refine_sequence_offline(
         starts = _window_starts(time, window_len, overlap)
         if not starts:
             return rho_pro[:, :0], ssm_state
+        independent_overlap = len(starts) > 1
+        if independent_overlap and ssm_state is not None:
+            raise ValueError(
+                "Independent overlapping-window inference cannot accept a carried SSM state. "
+                "Reset state at the shot boundary or use non-overlapping streaming inference."
+            )
 
         acc = torch.zeros_like(rho_pro)
         weight_sum = torch.zeros_like(rho_pro)
+        final_state: Optional[Sequence[Any]] = None
         with torch.no_grad():
             for i, start in enumerate(starts):
                 end = min(time, start + window_len)
@@ -174,7 +173,13 @@ def refine_sequence_offline(
                     raise AttributeError(
                         "Model must implement forward_offline_window for offline overlap inference."
                     )
-                out, ssm_state = model.forward_offline_window(chunk_inputs, ssm_state)
+                # Overlap windows are independent bidirectional contexts. Carrying the
+                # preceding window's forward state would consume overlap frames twice
+                # while the backward stream remains window-local.
+                window_state = None if independent_overlap else ssm_state
+                out, next_state = model.forward_offline_window(chunk_inputs, window_state)
+                if not independent_overlap:
+                    final_state = next_state
                 rho_chunk = out.rho_final
                 w = _window_weights(
                     end - start,
@@ -188,7 +193,7 @@ def refine_sequence_offline(
                 acc[:, start:end] = acc[:, start:end] + rho_chunk * w
                 weight_sum[:, start:end] = weight_sum[:, start:end] + w
         rho_out = acc / torch.clamp(weight_sum, min=1e-8)
-        return rho_out, ssm_state
+        return rho_out, final_state
     finally:
         if was_training:
             model.train()

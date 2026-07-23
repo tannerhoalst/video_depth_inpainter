@@ -37,8 +37,12 @@ The transform describes global camera motion. Optical flow describes total image
 independently moving objects. Downstream modules use the two sources according to their validity;
 neither is treated as a substitute for the other.
 
-The geometry engine is needed for temporally correct depth transfer. It is not needed for the
-per-frame left-to-right stereo transform.
+The geometry engine is used to align temporal evidence for depth refinement. It is not used to
+define the per-frame left-to-right stereo transform, and the product pipeline does not reproject
+neighboring RGB into the right eye.
+
+A valid global trajectory does not make every pixel safe for temporal depth constraints. Dynamic
+regions require validated correspondence and otherwise remain unsupported.
 
 ## 2. Inputs
 

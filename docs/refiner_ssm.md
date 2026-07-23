@@ -294,7 +294,10 @@ failure and has its own diagnostic metric.
    validation gates.
 
 Train and evaluate only center-supported frames when using independent overlap windows. Reset state
-at synthetic and real shot boundaries.
+at every overlapping-window boundary as well as synthetic and real shot boundaries. A state from
+one overlap window must never seed the next window; those frames are already present in both
+windows and would otherwise be consumed twice. Non-overlapping streaming is a separate,
+forward-state-carry mode and is not mixed with bidirectional overlap inference.
 
 ## 9. Runtime
 
@@ -308,6 +311,18 @@ Runtime order per shot:
 6. upsample the bounded residual;
 7. recover metric depth and write validity/uncertainty metadata;
 8. pass final depth to the stereo renderer.
+
+The current Refiner does not claim a learned calibrated uncertainty head. Until one is trained and
+calibrated, its runtime confidence is the strict conjunction of calibrated ConfidenceNet metric
+safety and sharp temporal covisibility, with no training floor:
+
+$$
+c_{\mathrm{refined}}=p_{\mathrm{metric\ safe}}\,c_{\mathrm{covis,\ sharp}}.
+$$
+
+This map travels with refined depth into the stereo renderer. Low-confidence projected pixels join
+the edit mask and are delegated to M2SVid; confidence is never silently replaced by an all-ones
+map.
 
 No ground-truth correspondence, pose, depth, or training-only statistic may be read at runtime.
 
@@ -326,6 +341,18 @@ The Refiner must simultaneously satisfy:
 - improved downstream stereo warp quality or no regression.
 
 An improvement in flicker alone is insufficient.
+
+The locked comparison contains exactly four systems using identical frames, masks, camera
+geometry, stereo baseline, and resolution:
+
+1. raw Depth Pro;
+2. same-pixel causal EMA;
+3. symmetric geometry-aware robust filtering of physically warped neighboring depth;
+4. learned Refiner SSM.
+
+The Refiner is promoted only if it beats the best non-learned system on motion-compensated depth
+stability, disparity flicker, depth-boundary F1, and warp-hole rate, while remaining within the
+declared metric-accuracy regression budget.
 
 ## 11. Required tests
 

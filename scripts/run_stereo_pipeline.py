@@ -21,18 +21,20 @@ from inpainter import (
     M2SVideoConfig,
     M2SVideoInpainter,
     StereoVideoPipeline,
+    blend_temporal_overlap,
+    temporal_window_starts,
 )
 from PIL import Image
 from refiner_ssm.data import SSMSequence
 from refiner_ssm.precompute_inputs import PrecomputeSSMInputsConfig, precompute_sequence
 from refiner_ssm.runtime import SSMRuntimeConfig, refine_sequence
 from refiner_ssm.training import build_inputs_from_batch
+from refiner_ssm.uncertainty import refined_depth_confidence
 
 from refiner_ssm import SSMClipDataset, SSMClipDatasetConfig, SSMRefiner, SSMRefinerConfig
 from warping import (
     AngularParallaxBaselineSelector,
     AngularParallaxConfig,
-    PinholeProjection,
     RectilinearStereoRenderer,
     RectilinearStereoRendererConfig,
 )
@@ -53,8 +55,10 @@ class ReleaseConfig:
     maximum_angular_parallax_deg: float = 2.0
     inpainter_tile_size: int = 512
     inpainter_tile_overlap: int = 64
+    inpainter_temporal_overlap: int = 5
     refiner_window: int = 128
     refiner_overlap: int = 32
+    refined_confidence_threshold: float = 0.05
 
     @classmethod
     def load(cls, path: Path) -> "ReleaseConfig":
@@ -92,6 +96,10 @@ class ReleaseConfig:
             raise ValueError("maximum_angular_parallax_deg must lie in (0,180).")
         if config.confidence_m_scale <= 0 or config.confidence_u_scale <= 0:
             raise ValueError("Confidence normalization scales must be positive.")
+        if not 0 <= config.inpainter_temporal_overlap < 25:
+            raise ValueError("inpainter_temporal_overlap must lie in [0,25).")
+        if not 0 <= config.refined_confidence_threshold <= 1:
+            raise ValueError("refined_confidence_threshold must lie in [0,1].")
         return config
 
     def validate_assets(self) -> None:
@@ -120,6 +128,11 @@ def _parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--input", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument(
+        "--right-output",
+        type=Path,
+        help="Optional standalone rectangular right-eye video.",
+    )
     parser.add_argument(
         "--release",
         "--config",
@@ -277,12 +290,18 @@ def _refine_depth(
     device: torch.device,
     fps: float,
     resume: bool,
-) -> Path:
+) -> tuple[Path, Path]:
     output_dir = sequence / "refined_invdepth"
+    confidence_output_dir = sequence / "refined_confidence"
     output_dir.mkdir(parents=True, exist_ok=True)
+    confidence_output_dir.mkdir(parents=True, exist_ok=True)
     frame_count = len(_frame_paths(sequence / "image"))
-    if resume and len(list(output_dir.glob("*.npy"))) == frame_count:
-        return output_dir
+    if (
+        resume
+        and len(list(output_dir.glob("*.npy"))) == frame_count
+        and len(list(confidence_output_dir.glob("*.npy"))) == frame_count
+    ):
+        return output_dir, confidence_output_dir
     model = _safe_load_refiner(release.refiner_checkpoint, device)
     for start, stop in zip(boundaries[:-1], boundaries[1:]):
         length = stop - start
@@ -319,6 +338,15 @@ def _refine_depth(
             for key, value in sample.items()
         }
         inputs = build_inputs_from_batch(batch)
+        conf_depth = batch.get("conf_depth")
+        conf_covis_sharp = batch.get("conf_covis_sharp")
+        if not isinstance(conf_depth, torch.Tensor) or not isinstance(
+            conf_covis_sharp, torch.Tensor
+        ):
+            raise KeyError(
+                "Refiner inference requires calibrated conf_depth and conf_covis_sharp maps."
+            )
+        depth_confidence = refined_depth_confidence(conf_depth, conf_covis_sharp)
         refined, _ = refine_sequence(
             model,
             inputs,
@@ -335,9 +363,13 @@ def _refine_depth(
                 output_dir / f"{start + offset:06d}.npy",
                 value.detach().float().cpu().numpy().astype(np.float32),
             )
-        del batch, inputs, refined, dataset
+            np.save(
+                confidence_output_dir / f"{start + offset:06d}.npy",
+                depth_confidence[0, offset].detach().float().cpu().numpy().astype(np.float32),
+            )
+        del batch, inputs, refined, depth_confidence, dataset
         torch.cuda.empty_cache()
-    return output_dir
+    return output_dir, confidence_output_dir
 
 
 def _load_video_chunk(paths: Sequence[Path], device: torch.device) -> torch.Tensor:
@@ -354,12 +386,23 @@ def _load_depth_chunk(root: Path, indices: Sequence[int], device: torch.device) 
     depth = np.zeros_like(inverse, dtype=np.float32)
     valid = np.isfinite(inverse) & (inverse > 1e-6)
     depth[valid] = 1.0 / inverse[valid]
-    return torch.from_numpy(depth).to(device=device, dtype=torch.float16).unsqueeze(0)
+    return torch.from_numpy(depth).to(device=device, dtype=torch.float32).unsqueeze(0)
+
+
+def _load_confidence_chunk(
+    root: Path,
+    indices: Sequence[int],
+    device: torch.device,
+) -> torch.Tensor:
+    confidence = np.stack([np.load(root / f"{index:06d}.npy") for index in indices])
+    if not np.isfinite(confidence).all() or np.any((confidence < 0.0) | (confidence > 1.0)):
+        raise ValueError(f"Invalid refined-depth confidence artifact in {root}.")
+    return torch.from_numpy(confidence).to(device=device, dtype=torch.float32).unsqueeze(0)
 
 
 def _save_sbs(left: torch.Tensor, right: torch.Tensor, root: Path, start: int) -> None:
-    left_u8 = (left[0].float().clamp(0, 1).mul(255).byte().cpu().permute(0, 2, 3, 1).numpy())
-    right_u8 = (right[0].float().clamp(0, 1).mul(255).byte().cpu().permute(0, 2, 3, 1).numpy())
+    left_u8 = left[0].float().clamp(0, 1).mul(255).byte().cpu().permute(0, 2, 3, 1).numpy()
+    right_u8 = right[0].float().clamp(0, 1).mul(255).byte().cpu().permute(0, 2, 3, 1).numpy()
     for offset, (left_frame, right_frame) in enumerate(zip(left_u8, right_u8)):
         Image.fromarray(np.concatenate((left_frame, right_frame), axis=1)).save(
             root / f"{start + offset:06d}.png"
@@ -390,6 +433,7 @@ def _render_and_inpaint(
     release: ReleaseConfig,
     boundaries: Sequence[int],
     refined_dir: Path,
+    refined_confidence_dir: Path,
     *,
     device: torch.device,
     skip_inpaint: bool,
@@ -400,10 +444,9 @@ def _render_and_inpaint(
     output_dir.mkdir(parents=True, exist_ok=True)
     if resume and len(list(output_dir.glob("*.png"))) == len(image_paths):
         return output_dir, {"resumed": True}
-    with Image.open(image_paths[0]) as image:
-        width, height = image.size
     renderer = RectilinearStereoRenderer(RectilinearStereoRendererConfig()).to(device)
     if skip_inpaint:
+
         class _WarpOnly:
             def __call__(self, conditioning):
                 return conditioning.warped_right
@@ -417,10 +460,15 @@ def _render_and_inpaint(
                 device=str(device),
                 tile_size=release.inpainter_tile_size,
                 tile_overlap=release.inpainter_tile_overlap,
+                temporal_overlap=release.inpainter_temporal_overlap,
             ),
             eager=True,
         )
-    pipeline = StereoVideoPipeline(renderer, inpainter, InpaintMaskConfig()).to(device)
+    pipeline = StereoVideoPipeline(
+        renderer,
+        inpainter,
+        InpaintMaskConfig(confidence_threshold=release.refined_confidence_threshold),
+    ).to(device)
     intrinsics = np.load(sequence / "K.npy").astype(np.float32)
     baseline_selector = AngularParallaxBaselineSelector(
         AngularParallaxConfig(
@@ -445,13 +493,13 @@ def _render_and_inpaint(
         )
         selection = baseline_selector.select(
             sampled_depth,
-            PinholeProjection(sampled_intrinsics, width, height),
+            sampled_intrinsics,
             release.baseline_m,
         )
         transform = baseline_selector.right_from_left(
             selection.selected_baseline_m,
             device=device,
-            dtype=torch.float16,
+            dtype=torch.float32,
         )
         baseline_reports.append(
             {
@@ -464,46 +512,91 @@ def _render_and_inpaint(
             }
         )
         del sampled_depth, sampled_intrinsics
-        for start in range(shot_start, shot_stop, 25):
+        starts = [
+            shot_start + offset
+            for offset in temporal_window_starts(
+                shot_length,
+                25,
+                release.inpainter_temporal_overlap,
+            )
+        ]
+        pending_right: torch.Tensor | None = None
+        pending_mask: torch.Tensor | None = None
+        pending_start: int | None = None
+        for window_index, start in enumerate(starts):
             stop = min(start + 25, shot_stop)
             indices = list(range(start, stop))
             left = _load_video_chunk(image_paths[start:stop], device)
             depth = _load_depth_chunk(refined_dir, indices, device)
-            K = torch.from_numpy(intrinsics[start:stop]).to(device=device, dtype=torch.float16)
+            depth_confidence = _load_confidence_chunk(
+                refined_confidence_dir,
+                indices,
+                device,
+            )
+            K = torch.from_numpy(intrinsics[start:stop]).to(device=device, dtype=torch.float32)
             with torch.inference_mode():
-                output = pipeline(left, depth, K.unsqueeze(0), K.unsqueeze(0), transform)
+                output = pipeline(
+                    left,
+                    depth,
+                    K.unsqueeze(0),
+                    K.unsqueeze(0),
+                    transform,
+                    confidence_left=depth_confidence,
+                )
+            right = output.right
+            if pending_right is not None:
+                if pending_mask is None or pending_start != start:
+                    raise RuntimeError("Temporal overlap state is inconsistent.")
+                overlap = pending_right.shape[1]
+                if overlap <= 0 or overlap > right.shape[1]:
+                    raise RuntimeError("Temporal overlap has an invalid length.")
+                prefix = blend_temporal_overlap(
+                    pending_right,
+                    right[:, :overlap],
+                    pending_mask,
+                    output.inpaint_mask[:, :overlap],
+                )
+                right = torch.cat((prefix, right[:, overlap:]), dim=1)
+            next_start = starts[window_index + 1] if window_index + 1 < len(starts) else stop
+            emit_count = next_start - start
+            if not 0 < emit_count <= right.shape[1]:
+                raise RuntimeError("Temporal window schedule produced an invalid output span.")
             known = ~output.inpaint_mask
             if known.any():
-                error = (output.right - output.warped_right).abs().masked_select(
-                    known.unsqueeze(2)
-                )
+                error = (output.right - output.warped_right).abs().masked_select(known.unsqueeze(2))
                 known_max_error = max(known_max_error, float(error.max()))
             mask_fractions.append(float(output.inpaint_mask.float().mean()))
-            if output.right.shape[1] > 1:
-                temporal_right.append(
-                    float((output.right[:, 1:] - output.right[:, :-1]).abs().mean())
-                )
-                temporal_left.append(
-                    float((output.left[:, 1:] - output.left[:, :-1]).abs().mean())
-                )
-            gradient_x = (output.right[..., 1:] - output.right[..., :-1]).abs()
-            gradient_y = (output.right[..., 1:, :] - output.right[..., :-1, :]).abs()
+            if right.shape[1] > 1:
+                temporal_right.append(float((right[:, 1:] - right[:, :-1]).abs().mean()))
+                temporal_left.append(float((output.left[:, 1:] - output.left[:, :-1]).abs().mean()))
+            gradient_x = (right[..., 1:] - right[..., :-1]).abs()
+            gradient_y = (right[..., 1:, :] - right[..., :-1, :]).abs()
             image_gradients.extend((float(gradient_x.mean()), float(gradient_y.mean())))
             for boundary in _tile_boundaries(
-                output.right.shape[-1],
+                right.shape[-1],
                 release.inpainter_tile_size,
                 release.inpainter_tile_overlap,
             ):
                 seam_gradients.append(float(gradient_x[..., boundary - 1].mean()))
             for boundary in _tile_boundaries(
-                output.right.shape[-2],
+                right.shape[-2],
                 release.inpainter_tile_size,
                 release.inpainter_tile_overlap,
             ):
                 seam_gradients.append(float(gradient_y[..., boundary - 1, :].mean()))
-            _save_sbs(output.left, output.right, output_dir, start)
-            del left, depth, K, output
+            _save_sbs(
+                output.left[:, :emit_count],
+                right[:, :emit_count],
+                output_dir,
+                start,
+            )
+            pending_right = right[:, emit_count:].detach().clone()
+            pending_mask = output.inpaint_mask[:, emit_count:].detach().clone()
+            pending_start = next_start
+            del left, depth, depth_confidence, K, output, right
             torch.cuda.empty_cache()
+        if pending_right is None or pending_right.shape[1] != 0:
+            raise RuntimeError("Temporal overlap left un-emitted frames.")
     report = {
         "known_pixel_max_absolute_error": known_max_error,
         "mean_inpaint_mask_fraction": float(np.mean(mask_fractions)),
@@ -522,38 +615,47 @@ def _render_and_inpaint(
         "maximum_angular_parallax_deg": release.maximum_angular_parallax_deg,
         "shot_baselines": baseline_reports,
         "inpainter": "warp-only" if skip_inpaint else "M2SVid",
+        "inpainter_temporal_overlap": release.inpainter_temporal_overlap,
+        "refined_confidence_threshold": release.refined_confidence_threshold,
     }
     if known_max_error != 0.0:
         raise RuntimeError("Known-pixel preservation invariant was violated.")
     return output_dir, report
 
 
-def _encode(
+def _encode_video(
     frames: Path,
     source: Path,
     output: Path,
     metadata: VideoMetadata,
     ffmpeg: Path,
+    *,
+    video_filter: str | None = None,
+    stereo_mode: str,
 ) -> None:
     output.parent.mkdir(parents=True, exist_ok=True)
-    _run(
-        [
-            str(ffmpeg),
-            "-y",
-            "-framerate",
-            metadata.frame_rate,
-            "-start_number",
-            "0",
-            "-i",
-            str(frames / "%06d.png"),
-            "-i",
-            str(source),
-            "-map",
-            "0:v:0",
-            "-map",
-            "1:a?",
-            "-map_metadata",
-            "1",
+    command = [
+        str(ffmpeg),
+        "-y",
+        "-framerate",
+        metadata.frame_rate,
+        "-start_number",
+        "0",
+        "-i",
+        str(frames / "%06d.png"),
+        "-i",
+        str(source),
+        "-map",
+        "0:v:0",
+        "-map",
+        "1:a?",
+        "-map_metadata",
+        "1",
+    ]
+    if video_filter is not None:
+        command.extend(("-vf", video_filter))
+    command.extend(
+        (
             "-c:v",
             "hevc_nvenc",
             "-preset",
@@ -569,11 +671,40 @@ def _encode(
             "-c:a",
             "copy",
             "-metadata:s:v:0",
-            "stereo_mode=left_right",
+            f"stereo_mode={stereo_mode}",
             "-shortest",
             str(output),
-        ]
+        )
     )
+    _run(command)
+
+
+def _encode_outputs(
+    frames: Path,
+    source: Path,
+    stereo_output: Path,
+    right_output: Path | None,
+    metadata: VideoMetadata,
+    ffmpeg: Path,
+) -> None:
+    _encode_video(
+        frames,
+        source,
+        stereo_output,
+        metadata,
+        ffmpeg,
+        stereo_mode="left_right",
+    )
+    if right_output is not None:
+        _encode_video(
+            frames,
+            source,
+            right_output,
+            metadata,
+            ffmpeg,
+            video_filter="crop=iw/2:ih:iw/2:0",
+            stereo_mode="mono",
+        )
 
 
 def main() -> None:
@@ -582,6 +713,8 @@ def main() -> None:
         raise FileNotFoundError(args.input)
     if args.max_frames < 0 or args.working_width < 0:
         raise ValueError("--max-frames and --working-width must be non-negative.")
+    if args.right_output is not None and args.right_output.resolve() == args.output.resolve():
+        raise ValueError("--right-output must differ from --output.")
     if not args.ffmpeg.exists() or not args.ffprobe.exists():
         raise FileNotFoundError("The configured ffmpeg/ffprobe binaries do not exist.")
     release = ReleaseConfig.load(args.release.resolve())
@@ -698,7 +831,7 @@ def main() -> None:
                 geometry_artifact_id=release.geometry_artifact_id,
             ),
         )
-    refined_dir = _refine_depth(
+    refined_dir, refined_confidence_dir = _refine_depth(
         sequence,
         release,
         boundaries,
@@ -711,15 +844,24 @@ def main() -> None:
         release,
         boundaries,
         refined_dir,
+        refined_confidence_dir,
         device=device,
         skip_inpaint=args.skip_inpaint,
         resume=args.resume,
     )
-    _encode(stereo_frames, args.input, args.output, metadata, args.ffmpeg)
+    _encode_outputs(
+        stereo_frames,
+        args.input,
+        args.output,
+        args.right_output,
+        metadata,
+        args.ffmpeg,
+    )
     report.update(
         {
             "input": str(args.input),
             "output": str(args.output),
+            "right_output": str(args.right_output) if args.right_output is not None else None,
             "frame_count": len(frames),
             "shot_boundaries": boundaries,
             "fps": metadata.fps,
@@ -730,6 +872,8 @@ def main() -> None:
     if not args.keep_work_dir:
         shutil.rmtree(work_dir)
     print(f"Stereo video: {args.output}")
+    if args.right_output is not None:
+        print(f"Right-eye video: {args.right_output}")
     print(f"Validation report: {report_path}")
 
 

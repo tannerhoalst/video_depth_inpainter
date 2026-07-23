@@ -13,5 +13,7 @@ baseline_m: 0.065
 maximum_angular_parallax_deg: 2.0
 inpainter_tile_size: 512
 inpainter_tile_overlap: 64
+inpainter_temporal_overlap: 5
 refiner_window: 128
 refiner_overlap: 32
+refined_confidence_threshold: 0.05

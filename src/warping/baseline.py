@@ -7,8 +7,6 @@ from dataclasses import dataclass
 import torch
 from torch import Tensor
 
-from .projections import DepthRepresentation, ProjectionModel
-
 
 @dataclass(frozen=True)
 class AngularParallaxConfig:
@@ -47,11 +45,7 @@ class BaselineSelection:
 
 
 class AngularParallaxBaselineSelector:
-    """Choose one left-to-right translation for an entire shot.
-
-    The statistic is computed directly from the angle between left-eye and
-    right-eye rays to each reconstructed point, so it is projection-independent.
-    """
+    """Choose one physical left-to-right translation for a rectilinear shot."""
 
     def __init__(self, config: AngularParallaxConfig) -> None:
         self.config = config
@@ -70,10 +64,8 @@ class AngularParallaxBaselineSelector:
     def select(
         self,
         depth: Tensor,
-        source_projection: ProjectionModel,
+        intrinsics: Tensor,
         requested_baseline_m: float,
-        *,
-        depth_representation: DepthRepresentation | None = None,
     ) -> BaselineSelection:
         if requested_baseline_m <= 0:
             raise ValueError("requested_baseline_m must be positive.")
@@ -81,19 +73,36 @@ class AngularParallaxBaselineSelector:
             depth = depth.unsqueeze(0)
         if depth.ndim != 3:
             raise ValueError("depth must have shape [T,H,W] or [H,W].")
-        if depth.shape[-2:] != (source_projection.height, source_projection.width):
-            raise ValueError("depth size must match source_projection.")
+        time, height, width = depth.shape
+        if intrinsics.ndim == 2:
+            intrinsics = intrinsics.unsqueeze(0)
+        if intrinsics.shape == (1, 3, 3) and time > 1:
+            intrinsics = intrinsics.expand(time, -1, -1)
+        if intrinsics.shape != (time, 3, 3):
+            raise ValueError("intrinsics must have shape [T,3,3] or [3,3].")
+        intrinsics = intrinsics.to(device=depth.device, dtype=depth.dtype)
+        if not torch.isfinite(intrinsics).all():
+            raise ValueError("intrinsics must be finite.")
+        if torch.any(torch.linalg.det(intrinsics).abs() <= 1e-8):
+            raise ValueError("intrinsics must be invertible.")
 
         stride = self.config.sample_stride
         sampled_depth = depth[:, ::stride, ::stride]
-        grid = source_projection.pixel_grid(device=depth.device, dtype=depth.dtype)
-        pixels = grid[::stride, ::stride].reshape(1, -1, 2).expand(depth.shape[0], -1, -1)
-        points, valid = source_projection.unproject(
-            pixels,
-            sampled_depth.reshape(depth.shape[0], -1),
-            depth_representation,
+        y, x = torch.meshgrid(
+            torch.arange(0, height, stride, device=depth.device, dtype=depth.dtype),
+            torch.arange(0, width, stride, device=depth.device, dtype=depth.dtype),
+            indexing="ij",
         )
-        valid &= torch.isfinite(points).all(dim=-1)
+        pixels = torch.stack((x, y, torch.ones_like(x)), dim=0).reshape(1, 3, -1)
+        pixels = pixels.expand(time, -1, -1)
+        points = (torch.linalg.inv(intrinsics) @ pixels) * sampled_depth.reshape(time, 1, -1)
+        points = points.transpose(1, 2)
+        valid = (
+            torch.isfinite(sampled_depth).reshape(time, -1)
+            & (sampled_depth.reshape(time, -1) > 0)
+            & torch.isfinite(points).all(dim=-1)
+            & (points[..., 2] > 0)
+        )
         points = points[valid]
         if points.numel() == 0:
             raise ValueError("The shot contains no valid depth samples for baseline selection.")

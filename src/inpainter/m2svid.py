@@ -16,6 +16,56 @@ from .pipeline import InpaintConditioning
 _BUNDLED_RUNTIME = Path(__file__).resolve().parent / "_vendor" / "m2svid_runtime"
 
 
+def temporal_window_starts(length: int, window: int, overlap: int) -> list[int]:
+    if length <= 0 or window <= 0:
+        raise ValueError("length and window must be positive.")
+    if not 0 <= overlap < window:
+        raise ValueError("overlap must lie in [0, window).")
+    if length <= window:
+        return [0]
+    stride = window - overlap
+    starts = list(range(0, length - window + 1, stride))
+    final = length - window
+    if starts[-1] != final:
+        starts.append(final)
+    return starts
+
+
+def blend_temporal_overlap(
+    previous_right: Tensor,
+    current_right: Tensor,
+    previous_edit_mask: Tensor,
+    current_edit_mask: Tensor,
+) -> Tensor:
+    """Blend generated overlap while copying trusted fused pixels exactly."""
+    if previous_right.ndim != 5 or current_right.ndim != 5:
+        raise ValueError("Overlap videos must have shape [B,T,C,H,W].")
+    if previous_right.shape != current_right.shape:
+        raise ValueError("Overlap videos must have identical shapes.")
+    expected_mask = previous_right.shape[:2] + previous_right.shape[-2:]
+    if previous_edit_mask.shape != expected_mask or current_edit_mask.shape != expected_mask:
+        raise ValueError("Overlap edit masks must have shape [B,T,H,W].")
+    overlap = previous_right.shape[1]
+    if overlap <= 0:
+        raise ValueError("Overlap videos must contain at least one frame.")
+    alpha = torch.linspace(
+        1 / (overlap + 1),
+        overlap / (overlap + 1),
+        overlap,
+        device=current_right.device,
+        dtype=current_right.dtype,
+    ).reshape(1, overlap, 1, 1, 1)
+    blended = previous_right * (1 - alpha) + current_right * alpha
+    both_editable = previous_edit_mask & current_edit_mask
+    previous_is_only_trusted = ~previous_edit_mask & current_edit_mask
+    trusted = torch.where(
+        previous_is_only_trusted.unsqueeze(2),
+        previous_right,
+        current_right,
+    )
+    return torch.where(both_editable.unsqueeze(2), blended, trusted)
+
+
 @dataclass(frozen=True)
 class M2SVideoConfig:
     runtime_root: Path = _BUNDLED_RUNTIME
@@ -110,14 +160,7 @@ class M2SVideoInpainter(nn.Module):
 
     @staticmethod
     def _window_starts(length: int, window: int, overlap: int) -> list[int]:
-        if length <= window:
-            return [0]
-        stride = window - overlap
-        starts = list(range(0, max(length - window, 0) + 1, stride))
-        final = length - window
-        if starts[-1] != final:
-            starts.append(final)
-        return starts
+        return temporal_window_starts(length, window, overlap)
 
     @staticmethod
     def _axis_starts(length: int, tile: int, overlap: int) -> list[int]:
@@ -201,12 +244,8 @@ class M2SVideoInpainter(nn.Module):
         model_input = {
             "video": (left.permute(0, 2, 1, 3, 4) * 2.0 - 1.0).to(device),
             "video_2nd_view": (left.permute(0, 2, 1, 3, 4) * 2.0 - 1.0).to(device),
-            "reprojected_video": (
-                masked_warped.permute(0, 2, 1, 3, 4) * 2.0 - 1.0
-            ).to(device),
-            "reprojected_mask": (
-                latent_mask.permute(0, 2, 1, 3, 4) * 2.0 - 1.0
-            ).to(device),
+            "reprojected_video": (masked_warped.permute(0, 2, 1, 3, 4) * 2.0 - 1.0).to(device),
+            "reprojected_mask": (latent_mask.permute(0, 2, 1, 3, 4) * 2.0 - 1.0).to(device),
             "fps_id": torch.full((batch,), self.config.fps_condition, device=device),
             "motion_bucket_id": torch.full((batch,), 127, device=device),
             "caption": [""] * batch,
@@ -300,4 +339,9 @@ class M2SVideoInpainter(nn.Module):
         return accumulated / weights.clamp_min(1e-6)
 
 
-__all__ = ["M2SVideoConfig", "M2SVideoInpainter"]
+__all__ = [
+    "M2SVideoConfig",
+    "M2SVideoInpainter",
+    "blend_temporal_overlap",
+    "temporal_window_starts",
+]

@@ -4,6 +4,7 @@ from typing import Dict, Optional
 
 import torch
 from torch import Tensor
+from torch.nn import functional as F
 
 from .geometry import forward_warp, relative_transform
 from .losses import _grad_mag, _luma_from_rgb
@@ -63,7 +64,7 @@ def motion_compensated_temporal_stability(
 ) -> Tensor:
     if rho_pred.shape[1] < 2:
         return rho_pred.new_tensor(0.0)
-    warped = _compute_temporal_warp(
+    warped, warp_valid = _compute_temporal_warp(
         rho_pred,
         depth_ref,
         poses,
@@ -72,17 +73,111 @@ def motion_compensated_temporal_stability(
         min_depth=min_depth,
     )
     diff = (rho_pred[:, 1:] - warped[:, 1:]).abs()
-    w = None
+    w: Optional[Tensor] = warp_valid[:, 1:]
     if mask is not None:
-        w = mask[:, 1:]
+        w = w * mask[:, 1:]
     if m_covis_prev is not None:
-        w = m_covis_prev[:, 1:] if w is None else w * m_covis_prev[:, 1:]
-    if w is None:
-        return diff.mean()
+        w = w * m_covis_prev[:, 1:]
     denom = w.sum()
     if float(denom.item()) <= 0.0:
         return diff.new_tensor(0.0)
     return (diff * w).sum() / denom
+
+
+def disparity_flicker(
+    rho_pred: Tensor,
+    depth_ref: Tensor,
+    poses: Tensor,
+    K: Tensor,
+    *,
+    baseline_m: float = 0.065,
+    mask: Optional[Tensor] = None,
+    m_covis_prev: Optional[Tensor] = None,
+    occlusion_tol: float = 0.01,
+    min_depth: float = 1e-4,
+) -> Tensor:
+    """Motion-compensated horizontal-disparity flicker in pixels."""
+    if baseline_m <= 0:
+        raise ValueError("baseline_m must be positive.")
+    if rho_pred.shape[1] < 2:
+        return rho_pred.new_tensor(0.0)
+    if K.ndim == 2:
+        K = K.unsqueeze(0)
+    warped, warp_valid = _compute_temporal_warp(
+        rho_pred,
+        depth_ref,
+        poses,
+        K,
+        occlusion_tol=occlusion_tol,
+        min_depth=min_depth,
+    )
+    fx_baseline = K[:, 0, 0].to(rho_pred).view(-1, 1, 1, 1) * float(baseline_m)
+    diff = (rho_pred[:, 1:] - warped[:, 1:]).abs() * fx_baseline
+    weight = warp_valid[:, 1:]
+    if mask is not None:
+        weight = weight * mask[:, 1:]
+    if m_covis_prev is not None:
+        weight = weight * m_covis_prev[:, 1:]
+    denominator = weight.sum()
+    if float(denominator.item()) <= 0.0:
+        return diff.new_tensor(0.0)
+    return (diff * weight).sum() / denominator
+
+
+def depth_boundary_f1(
+    rho_pred: Tensor,
+    rho_gt: Tensor,
+    *,
+    mask: Optional[Tensor] = None,
+    log_gradient_threshold: float = 0.05,
+    tolerance_px: int = 1,
+) -> Tensor:
+    """Depth-boundary F1 with a fixed log-inverse-depth threshold and pixel tolerance."""
+    if log_gradient_threshold <= 0:
+        raise ValueError("log_gradient_threshold must be positive.")
+    if tolerance_px < 0:
+        raise ValueError("tolerance_px must be non-negative.")
+    pred_log = torch.log(torch.clamp(rho_pred, min=1e-8))
+    gt_log = torch.log(torch.clamp(rho_gt, min=1e-8))
+    pred_edge = _grad_mag(pred_log) > log_gradient_threshold
+    gt_edge = _grad_mag(gt_log) > log_gradient_threshold
+    valid = torch.ones_like(pred_edge, dtype=torch.bool)
+    if mask is not None:
+        valid &= mask > 0
+    pred_edge &= valid
+    gt_edge &= valid
+
+    if tolerance_px > 0:
+        kernel = 2 * tolerance_px + 1
+        pred_near = (
+            F.max_pool2d(
+                pred_edge.reshape(-1, 1, *pred_edge.shape[-2:]).float(),
+                kernel,
+                stride=1,
+                padding=tolerance_px,
+            ).reshape_as(pred_edge)
+            > 0
+        )
+        gt_near = (
+            F.max_pool2d(
+                gt_edge.reshape(-1, 1, *gt_edge.shape[-2:]).float(),
+                kernel,
+                stride=1,
+                padding=tolerance_px,
+            ).reshape_as(gt_edge)
+            > 0
+        )
+    else:
+        pred_near = pred_edge
+        gt_near = gt_edge
+
+    pred_count = pred_edge.sum().to(dtype=rho_pred.dtype)
+    gt_count = gt_edge.sum().to(dtype=rho_pred.dtype)
+    if float(pred_count.item()) == 0.0 and float(gt_count.item()) == 0.0:
+        return rho_pred.new_tensor(1.0)
+    precision = (pred_edge & gt_near).sum().to(rho_pred.dtype) / pred_count.clamp_min(1.0)
+    recall = (gt_edge & pred_near).sum().to(rho_pred.dtype) / gt_count.clamp_min(1.0)
+    return 2.0 * precision * recall / (precision + recall).clamp_min(1e-8)
 
 
 def per_frame_motion_compensated_stability(
@@ -98,7 +193,7 @@ def per_frame_motion_compensated_stability(
 ) -> Tensor:
     if rho_pred.shape[1] < 2:
         return rho_pred.new_zeros((rho_pred.shape[1],))
-    warped = _compute_temporal_warp(
+    warped, warp_valid = _compute_temporal_warp(
         rho_pred,
         depth_ref,
         poses,
@@ -107,9 +202,11 @@ def per_frame_motion_compensated_stability(
         min_depth=min_depth,
     )
     diff = (rho_pred - warped).abs()
-    w = mask
+    w: Optional[Tensor] = warp_valid
+    if mask is not None:
+        w = w * mask
     if m_covis_prev is not None:
-        w = m_covis_prev if w is None else w * m_covis_prev
+        w = w * m_covis_prev
     diff = diff[:, 1:]
     w = w[:, 1:] if w is not None else None
     curve = _masked_mean_per_frame(diff, w)
@@ -160,14 +257,15 @@ def _compute_temporal_warp(
     K: Tensor,
     occlusion_tol: float = 0.01,
     min_depth: float = 1e-4,
-) -> Tensor:
+) -> tuple[Tensor, Tensor]:
     _, time, _, _ = value_seq.shape
     warped = torch.zeros_like(value_seq)
+    valid = torch.zeros_like(value_seq)
     for t in range(1, time):
         T_prev_to_curr = relative_transform(poses[:, t - 1], poses[:, t])
         value_prev = value_seq[:, t - 1 : t]
         depth_prev = depth_seq[:, t - 1 : t]
-        warp, _ = forward_warp(
+        warp, mask = forward_warp(
             value_prev,
             depth_prev,
             T_prev_to_curr,
@@ -177,7 +275,8 @@ def _compute_temporal_warp(
             transform_inverse_depth=True,
         )
         warped[:, t : t + 1] = warp
-    return warped
+        valid[:, t : t + 1] = mask
+    return warped, valid
 
 
 def compute_metrics(
@@ -193,9 +292,22 @@ def compute_metrics(
     metrics: Dict[str, Tensor] = {}
     if rho_gt is not None:
         metrics["mae_rho"] = mae_rho(rho_pred, rho_gt, mask)
+        metrics["depth_boundary_f1"] = depth_boundary_f1(
+            rho_pred,
+            rho_gt,
+            mask=mask,
+        )
     metrics["temporal_stability"] = temporal_stability(rho_pred, mask)
     if poses is not None and K is not None and depth_ref is not None:
         metrics["temporal_stability_mc"] = motion_compensated_temporal_stability(
+            rho_pred,
+            depth_ref,
+            poses,
+            K,
+            mask=mask,
+            m_covis_prev=m_covis_prev,
+        )
+        metrics["disparity_flicker_px"] = disparity_flicker(
             rho_pred,
             depth_ref,
             poses,
@@ -255,6 +367,8 @@ __all__ = [
     "temporal_stability",
     "per_frame_temporal_stability",
     "motion_compensated_temporal_stability",
+    "disparity_flicker",
+    "depth_boundary_f1",
     "per_frame_motion_compensated_stability",
     "drift_metric",
     "edge_boiling",

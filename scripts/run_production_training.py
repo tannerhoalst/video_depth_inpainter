@@ -152,6 +152,17 @@ def _stages(python: str) -> tuple[Stage, ...]:
                 "configs/refiner_ssm/eval.yaml",
             ),
         ),
+        Stage(
+            "refiner_promotion",
+            (
+                python,
+                "scripts/refiner_ssm/check_refiner_promotion.py",
+                "--evaluation",
+                "reports/refiner_ssm/metrics_val.json",
+                "--out",
+                "reports/refiner_ssm/promotion_val.json",
+            ),
+        ),
     )
 
 

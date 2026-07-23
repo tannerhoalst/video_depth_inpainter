@@ -45,10 +45,7 @@ def _load(args: argparse.Namespace, device: torch.device) -> tuple[torch.Tensor,
     depth_root = args.sequence / "depthpro"
     if not depth_root.exists():
         depth_root = args.sequence / "depth"
-    depth_paths = [
-        depth_root / f"mono_depth_{index:06d}.npy"
-        for index in range(len(paths))
-    ]
+    depth_paths = [depth_root / f"mono_depth_{index:06d}.npy" for index in range(len(paths))]
     depth = torch.from_numpy(np.stack([np.load(path) for path in depth_paths])).unsqueeze(1)
     depth = F.interpolate(
         depth,
@@ -64,8 +61,8 @@ def _load(args: argparse.Namespace, device: torch.device) -> tuple[torch.Tensor,
     intrinsics[:, 1] *= args.resolution / original_height
     return (
         left.to(device=device, dtype=torch.float16).unsqueeze(0),
-        depth.to(device=device, dtype=torch.float16).unsqueeze(0),
-        torch.from_numpy(intrinsics).to(device=device, dtype=torch.float16).unsqueeze(0),
+        depth.to(device=device, dtype=torch.float32).unsqueeze(0),
+        torch.from_numpy(intrinsics).to(device=device, dtype=torch.float32).unsqueeze(0),
     )
 
 
@@ -77,13 +74,11 @@ def main() -> None:
         raise RuntimeError("M2SVid evaluation requires CUDA.")
     device = torch.device("cuda:0")
     left, depth, intrinsics = _load(args, device)
-    transform = torch.eye(4, device=device, dtype=torch.float16)
+    transform = torch.eye(4, device=device, dtype=torch.float32)
     transform[0, 3] = -float(args.baseline)
     pipeline = StereoVideoPipeline(
         RectilinearStereoRenderer(RectilinearStereoRendererConfig()),
-        M2SVideoInpainter(
-            M2SVideoConfig(tile_size=256, tile_overlap=32), eager=True
-        ),
+        M2SVideoInpainter(M2SVideoConfig(tile_size=256, tile_overlap=32), eager=True),
     ).to(device)
     with torch.inference_mode():
         output = pipeline(left, depth, intrinsics, intrinsics, transform)

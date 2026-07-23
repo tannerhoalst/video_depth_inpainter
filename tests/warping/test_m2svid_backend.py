@@ -4,7 +4,13 @@ from pathlib import Path
 
 import pytest
 import torch
-from inpainter import InpaintConditioning, M2SVideoConfig, M2SVideoInpainter
+from inpainter import (
+    InpaintConditioning,
+    M2SVideoConfig,
+    M2SVideoInpainter,
+    blend_temporal_overlap,
+    temporal_window_starts,
+)
 
 
 def _conditioning(*, time: int, height: int, width: int, masked: bool) -> InpaintConditioning:
@@ -86,3 +92,31 @@ def test_released_checkpoint_mask_morphology_closes_small_known_islands() -> Non
     prepared = inpainter._prepare_mask(mask)  # noqa: SLF001
 
     assert prepared.all()
+
+
+def test_temporal_window_schedule_has_declared_overlap_and_covers_tail() -> None:
+    assert temporal_window_starts(55, 25, 5) == [0, 20, 30]
+
+
+def test_temporal_overlap_blends_only_editable_pixels() -> None:
+    previous = torch.zeros((1, 3, 1, 2, 2))
+    current = torch.ones_like(previous)
+    previous_mask = torch.zeros((1, 3, 2, 2), dtype=torch.bool)
+    current_mask = torch.zeros_like(previous_mask)
+    previous_mask[..., 0, 0] = True
+    current_mask[..., 0, 0] = True
+    current_mask[..., 0, 1] = True
+
+    blended = blend_temporal_overlap(
+        previous,
+        current,
+        previous_mask,
+        current_mask,
+    )
+
+    assert torch.equal(blended[..., 1, 1], current[..., 1, 1])
+    torch.testing.assert_close(
+        blended[0, :, 0, 0, 0],
+        torch.tensor([0.25, 0.5, 0.75]),
+    )
+    assert torch.equal(blended[..., 0, 1], previous[..., 0, 1])

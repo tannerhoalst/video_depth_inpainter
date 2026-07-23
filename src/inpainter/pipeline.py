@@ -104,9 +104,7 @@ class StereoVideoPipeline(nn.Module):
             elif value.ndim == 3:
                 value = value[:, None].expand(-1, time, -1, -1)
             if value.shape != (batch, time, size, size):
-                raise ValueError(
-                    f"Calibration matrix must broadcast to [B,T,{size},{size}]."
-                )
+                raise ValueError(f"Calibration matrix must broadcast to [B,T,{size},{size}].")
             return value.reshape(flat, size, size)
 
         confidence_flat = None
@@ -134,12 +132,15 @@ class StereoVideoPipeline(nn.Module):
             mask |= edge
         if self.mask_config.dilation_px > 0:
             kernel = 2 * self.mask_config.dilation_px + 1
-            mask = F.max_pool2d(
-                mask.reshape(flat, 1, height, width).to(warped.dtype),
-                kernel,
-                stride=1,
-                padding=self.mask_config.dilation_px,
-            ).reshape(batch, time, height, width) > 0
+            mask = (
+                F.max_pool2d(
+                    mask.reshape(flat, 1, height, width).to(warped.dtype),
+                    kernel,
+                    stride=1,
+                    padding=self.mask_config.dilation_px,
+                ).reshape(batch, time, height, width)
+                > 0
+            )
         conditioning = InpaintConditioning(
             left_video=left_video,
             warped_right=warped,

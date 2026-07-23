@@ -23,6 +23,9 @@ prefer_precomputed_covis_sharp: false
 rho_diff_scale: 0.1
 rho_diff_scale_per_second: 1.0
 input_fps: 10.0
+ema_alpha: 0.9
+geometry_filter_neighbor_weight: 1.0
+geometry_filter_residual_scale_log: 0.08
 weight_by: frames
 out: reports/refiner_ssm/metrics_val.json
 per_seq_out: reports/refiner_ssm/metrics_val_per_sequence.json

@@ -37,7 +37,7 @@ sequence/
 ├── image/                         RGB frames
 ├── depth/                         ground-truth optical-axis depth, training only
 ├── K.npy                          per-sequence or per-frame intrinsics
-├── projection.json                source pixel-to-ray model and angular footprint
+├── projection.json                calibrated pinhole model and distortion state
 ├── poses.npy                      world-from-camera poses, training only
 ├── sequence.json                  geometry, timing, provenance, and shot metadata
 ├── depthpro/                      per-frame predicted depth and inverse depth
@@ -55,11 +55,10 @@ sequence/
 │   ├── pred/                      calibrated predictions
 │   └── meta/                      scales and calibration identifiers
 ├── refiner_ssm/                   refiner inputs and refined depth
-└── vr180/
-    ├── projection.json            per-eye sphere-to-texture and packing contract
-    ├── range/                     per-eye spherical range where geometry exists
-    ├── masks/                     source footprint, periphery, disocclusion, and validity
-    └── provenance/                source, fused, peripheral-generated, or stereo-generated
+└── right_view/
+    ├── warp/                      same-frame right RGB, depth, confidence, and masks
+    ├── inpaint/                   generated right-eye predictions
+    └── output/                    composed right eye and optional SBS frames
 ```
 
 Ground-truth fields are forbidden in inference manifests.
@@ -72,15 +71,13 @@ Ground-truth fields are forbidden in inference manifests.
 - width, height, frame count, timestamps or frame rate;
 - color space and orientation;
 - shot boundaries;
-- source projection model, angular coverage, calibration source, and whether it varies by frame;
-- intrinsics source and whether they vary by frame, for pinhole inputs only;
-- fisheye coefficients, vendor mesh identifier, or explicit pixel-to-ray calibration when
-  applicable;
+- pinhole intrinsics source and whether it varies by frame;
 - distortion and rectification state;
 - source depth convention and any conversion to optical-axis $Z$;
-- source range convention when the source itself is spherical;
 - pose convention and conversion to world-from-camera CV coordinates;
-- target VR180 projection, orientation, stereo packing, eye order, and per-eye dimensions;
+- rectangular stereo orientation, side-by-side eye order, and per-eye dimensions;
+- renderer, mask-policy, and M2SVid artifact versions;
+- temporal-window and spatial-tile overlap policies;
 - artifact schema version.
 
 Do not hard-code `640×640` or one intrinsic matrix as a universal contract. Those values may be a
@@ -100,7 +97,7 @@ TartanAir is the primary supervised geometry dataset. Preparation must:
 Train, calibration/validation, and test splits are environment- or trajectory-disjoint. Dataset
 licenses and downloaded source revisions are recorded outside generated model artifacts.
 
-## 5. Real stereo and VR180 data
+## 5. Real stereo data
 
 Each real stereo sequence requires:
 
@@ -112,16 +109,13 @@ Each real stereo sequence requires:
 - shot boundaries;
 - calibration quality report.
 
-Native VR180 data additionally requires the calibrated fisheye-to-sphere or mesh mapping for each
-eye, the head-relative eye poses, per-eye angular coverage, pole orientation, and packing metadata.
-If only rectilinear stereo is available, preprocessing reprojects both calibrated eye images onto
-the canonical spherical grid and records the supported angular footprint; it does not claim ground
-truth outside that footprint.
+Preprocessing emits equal-size, synchronized rectangular eye streams under one calibrated pinhole
+projection contract. It records residual vertical disparity and synchronization error. Sequences
+outside configured tolerances are excluded or placed in explicit robustness subsets.
 
-Preprocessing emits equal-size, synchronized eye streams under one declared projection. It records
-residual viewer-tangent vertical angular error, synchronization error, atlas resampling validity,
-and solid-angle weights. Sequences outside configured tolerances are excluded or placed in explicit
-robustness subsets.
+Temporal-depth calibration records trusted temporal camera poses and rolling-shutter state when
+available. Frozen runtime geometry remains the required product evaluation path even when teacher
+poses exist.
 
 ## 6. Correspondence maps
 
@@ -133,11 +127,29 @@ Temporal correspondence for a center-frame pixel stores:
 
 Direction is center-to-neighbor. A map named `prev` answers whether and where the center surface is
 visible in the previous frame. Stereo correspondence is stored separately and includes source-eye
-and target-eye labels. For VR180 it stores either target unit directions or coordinates under the
-immutable target projection, plus tangent-space angular disparity. Raw equirectangular pixel
-displacement is not a projection-independent correspondence label.
+and target-eye labels.
 
-## 7. Calibration and statistics
+## 7. Refined-depth artifacts
+
+Production inference stores one refined inverse-depth map and one calibrated confidence map per
+frame. Confidence is metric safety multiplied by sharp temporal covisibility, lies in $[0,1]$, and
+uses the same frame index, resolution, and shot identity as refined depth. The stereo renderer
+must load both artifacts together.
+
+## 8. Right-view artifacts
+
+Persisted renderer artifacts contain:
+
+- warped right RGB and target-camera depth;
+- coverage, disocclusion, collision, edge uncertainty, and confidence;
+- dominant source UV;
+- the final binary edit mask and its mask-policy version.
+
+Inpainter artifacts record the M2SVid checkpoint, window/tile settings, generated prediction, and
+final composed right eye. Evaluation may retain the pre-encode SBS frames to verify eye order and
+exact known-pixel preservation.
+
+## 9. Calibration and statistics
 
 Version the following with checkpoints:
 
@@ -148,21 +160,22 @@ Version the following with checkpoints:
 - distributional calibration parameters;
 - covisibility calibration;
 - runtime error tolerances used to derive safe probabilities.
+- stereo-renderer confidence and mask thresholds;
+- M2SVid temporal-window and spatial-tile overlap settings.
 
 Percentiles are computed from valid training samples with a declared sampling strategy and seed.
 Never compute a new percentile independently for each inference clip.
 
-## 8. Precision and storage
+## 10. Precision and storage
 
 - Geometry labels and transforms are generated in float32 or float64 as numerically appropriate.
 - Model feature caches may use float16/bfloat16 after an error-bound test.
 - Depth stored in float16 must pass near/far quantization analysis; float32 is the safe default.
-- Spherical range stored in float16 must pass the same analysis and is never named `depth`.
 - Masks are boolean or uint8.
 - Large arrays may be memory-mapped, but writes are atomic at the artifact level.
 - Generated metadata includes checksums or completion markers so partial precompute is detectable.
 
-## 9. Provenance and leakage
+## 11. Provenance and leakage
 
 Every model input is classified as:
 
@@ -177,7 +190,10 @@ geometry source (`ground_truth`, `perturbed_teacher`, `explicit_runtime`, `exter
 runtime geometry artifact records the correspondence provider, solver configuration, reliability
 calibrator, and whether an external pose was accepted or rejected.
 
-## 10. Temporal geometry artifacts
+Real target-right RGB/depth is label-only. It may score stereo visibility, masks, and generation,
+but it may not enter an inference conditioning artifact.
+
+## 12. Temporal geometry artifacts
 
 The persistent schema from `geometry_engine.md` is keyed by shot and ordered frame pair. At minimum
 it contains:
@@ -195,20 +211,19 @@ it contains:
 Rejected pairs still produce a complete metadata record, an explicit failure code, invalid
 transform status, and zero reliability. Consumers must never infer rejection from a missing file.
 
-## 11. Validation
+## 13. Validation
 
 Before training, validate:
 
 - frame and tensor counts agree;
 - all tensors are finite on valid masks;
 - depth is positive and in metres;
-- pinhole intrinsics match frame resolution, or the non-pinhole pixel-to-ray descriptor matches the
-  source raster exactly;
-- every VR180 pixel ray is finite, unit length, correctly oriented, and inside the front hemisphere;
-- exactly one target geometry representation (`depth_target` or `range_target`) is present;
-- source-footprint, unsupported-periphery, stereo-disocclusion, and invalid masks are mutually
-  consistent;
-- packed-eye boundaries and rear-hemisphere boundaries never wrap;
+- pinhole intrinsics match frame resolution;
+- target geometry uses optical-axis `depth_target`;
+- disocclusion, uncertainty, and edit masks are mutually consistent;
+- all pixels outside the edit mask remain unchanged by final composition;
+- temporal windows and spatial tiles preserve trusted pixels;
+- packed-eye boundaries remain isolated;
 - pose round trips are identity within tolerance;
 - correspondence has plausible in-bounds and occlusion fractions;
 - rejected or degenerate geometry has exactly zero reliability;

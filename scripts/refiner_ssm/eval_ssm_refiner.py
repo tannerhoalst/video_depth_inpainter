@@ -12,6 +12,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple, cast
 
 import numpy as np
 import torch
+from refiner_ssm.baselines import geometry_aware_robust_filter, temporal_ema
 from refiner_ssm.checkpoint_io import safe_load_checkpoint
 from refiner_ssm.config_io import load_config
 from refiner_ssm.geometry import forward_warp, relative_transform
@@ -77,6 +78,8 @@ _DEFAULTS = {
     "out": None,
     "out_dir": Path("reports/refiner_ssm"),
     "ema_alpha": 0.9,
+    "geometry_filter_neighbor_weight": 1.0,
+    "geometry_filter_residual_scale_log": 0.08,
     "streaming_chunk_len": 0,
     "state_decay": 0.0,
     "state_decay_interval": 0,
@@ -226,16 +229,6 @@ def _model_config_from_checkpoint(
     if c_final_floor is not None:
         model_cfg.c_final_floor = float(c_final_floor)
     return model_cfg
-
-
-def temporal_ema(rho: torch.Tensor, alpha: float) -> torch.Tensor:
-    if rho.shape[1] == 0:
-        return rho
-    ema = torch.zeros_like(rho)
-    ema[:, 0] = rho[:, 0]
-    for t in range(1, rho.shape[1]):
-        ema[:, t] = alpha * ema[:, t - 1] + (1.0 - alpha) * rho[:, t]
-    return ema
 
 
 def _move_inputs_to_device(inputs: SSMInputs, device: torch.device) -> SSMInputs:
@@ -1397,14 +1390,38 @@ def _evaluate_sequence(
                 depth_ref=depth_gt,
                 m_covis_prev=batch.get("m_covis_prev"),
             )
+        poses = batch.get("poses")
+        K = batch.get("K")
+        if poses is None or K is None:
+            raise ValueError("Locked geometry-aware baseline requires poses and K.")
+        rho_geometry = geometry_aware_robust_filter(
+            rho_pro,
+            poses,
+            K,
+            support_prev=batch.get("support_prev", batch.get("m_covis_prev")),
+            support_next=batch.get("support_next", batch.get("m_covis_next")),
+            neighbor_weight=float(args.geometry_filter_neighbor_weight),
+            residual_scale_log=float(args.geometry_filter_residual_scale_log),
+        )
+        metrics_geometry = compute_metrics(
+            rho_pred=rho_geometry,
+            rho_gt=rho_gt,
+            mask=batch.get("m_gt"),
+            rgb=batch.get("rgb"),
+            poses=poses,
+            K=K,
+            depth_ref=depth_gt,
+            m_covis_prev=batch.get("m_covis_prev"),
+        )
         micro_pbar.update(1)
 
         refined_out = _metrics_to_floats(metrics_refined)
         payload: Dict[str, Any] = {
             "sequence": seq.name,
             "metrics": {
-                "refined": refined_out,
-                "depthpro": _metrics_to_floats(metrics_depthpro),
+                "refiner_ssm": refined_out,
+                "raw_depth_pro": _metrics_to_floats(metrics_depthpro),
+                "geometry_aware_robust": _metrics_to_floats(metrics_geometry),
             },
             "improvement_over_depthpro": {
                 key: _metrics_to_floats(metrics_depthpro)[key] - refined_out[key]
@@ -1414,7 +1431,7 @@ def _evaluate_sequence(
             "frames": int(dataset.n_frames),
         }
         if metrics_ema is not None:
-            payload["metrics"]["ema_rho_pro"] = _metrics_to_floats(metrics_ema)
+            payload["metrics"]["simple_ema"] = _metrics_to_floats(metrics_ema)
         micro_pbar.update(1)
 
         if args.curves_out:
@@ -1461,6 +1478,19 @@ def _evaluate_sequence(
                         m_covis_prev=batch.get("m_covis_prev"),
                     )
                 )
+            curves.update(
+                _collect_curves(
+                    "geometry_aware_robust",
+                    rho_geometry,
+                    rho_gt=rho_gt,
+                    mask=batch.get("m_gt"),
+                    rgb=batch.get("rgb"),
+                    poses=poses,
+                    K=K,
+                    depth_ref=depth_gt,
+                    m_covis_prev=batch.get("m_covis_prev"),
+                )
+            )
             curves_out: Dict[str, np.ndarray] = {
                 k: (v.detach().cpu().numpy() if torch.is_tensor(v) else np.asarray(v))
                 for k, v in curves.items()
@@ -1616,6 +1646,13 @@ def main() -> None:
         },
         "baselines": {
             "ema_alpha": args.ema_alpha,
+            "geometry_filter_neighbor_weight": args.geometry_filter_neighbor_weight,
+            "geometry_filter_residual_scale_log": args.geometry_filter_residual_scale_log,
+        },
+        "metric_contract": {
+            "stereo_baseline_m": 0.065,
+            "depth_boundary_log_gradient_threshold": 0.05,
+            "depth_boundary_tolerance_px": 1,
         },
         "summary": summary,
     }
