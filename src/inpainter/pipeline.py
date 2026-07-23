@@ -6,7 +6,10 @@ from typing import Protocol
 import torch
 from torch import Tensor, nn
 from torch.nn import functional as F
-from warping.stereo_renderer import StereoRenderer, StereoRenderOutput
+from warping.stereo_renderer import (
+    RectilinearStereoRenderer,
+    RectilinearStereoRenderOutput,
+)
 
 
 @dataclass(frozen=True)
@@ -62,7 +65,7 @@ class StereoVideoOutput:
     warped_right: Tensor
     generated_right: Tensor
     inpaint_mask: Tensor
-    render: StereoRenderOutput
+    render: RectilinearStereoRenderOutput
 
 
 class StereoVideoPipeline(nn.Module):
@@ -70,7 +73,7 @@ class StereoVideoPipeline(nn.Module):
 
     def __init__(
         self,
-        renderer: StereoRenderer,
+        renderer: RectilinearStereoRenderer,
         inpainter: VideoInpainter,
         mask_config: InpaintMaskConfig | None = None,
     ) -> None:

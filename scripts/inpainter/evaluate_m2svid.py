@@ -12,7 +12,7 @@ from inpainter import M2SVideoConfig, M2SVideoInpainter, StereoVideoPipeline
 from PIL import Image
 from torch.nn import functional as F
 
-from warping import StereoRenderer, StereoRendererConfig
+from warping import RectilinearStereoRenderer, RectilinearStereoRendererConfig
 
 
 def _parse_args() -> argparse.Namespace:
@@ -80,9 +80,7 @@ def main() -> None:
     transform = torch.eye(4, device=device, dtype=torch.float16)
     transform[0, 3] = -float(args.baseline)
     pipeline = StereoVideoPipeline(
-        StereoRenderer(
-            StereoRendererConfig(max_disparity_px=0.03 * args.resolution)
-        ),
+        RectilinearStereoRenderer(RectilinearStereoRendererConfig()),
         M2SVideoInpainter(
             M2SVideoConfig(tile_size=256, tile_overlap=32), eager=True
         ),
@@ -132,7 +130,7 @@ def main() -> None:
         "tile_seam_gradient_ratio": (
             float(np.mean(seams)) / max(all_gradient, 1e-8) if seams else 0.0
         ),
-        "maximum_disparity_px": 0.03 * args.resolution,
+        "baseline_m": args.baseline,
     }
     if known_error != 0.0 or not report["finite"]:
         raise RuntimeError(f"Inpainter validation invariant failed: {report}")

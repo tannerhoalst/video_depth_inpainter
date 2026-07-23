@@ -82,7 +82,7 @@ build-backend = "scikit_build_core.build"
 
 [tool.scikit-build]
 cmake.version = ">=3.24"
-build.targets = ["forward_warp_cuda"]
+build.targets = ["spherical_splat_cuda"]
 cmake.args = [
     "-DCMAKE_BUILD_TYPE=Release",
     "-DCMAKE_CUDA_COMPILER=/usr/local/cuda-13.2/bin/nvcc",

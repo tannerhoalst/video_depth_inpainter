@@ -8,16 +8,17 @@ $$
 V_{\mathrm{stereo}}=\{(I^L_t,I^R_t)\}_{t=0}^{T-1}
 $$
 
-where the original video is the left eye and the right eye is a temporally coherent virtual view.
-The system must preserve source identity, produce plausible disocclusions, and satisfy explicit
-stereo-comfort bounds.
+where each eye is a front-hemisphere spherical view for immersive VR180. Source-supported samples
+from the original video are preserved in the left eye, and the right eye is a temporally coherent
+virtual view. The system must preserve source identity, complete any unsupported peripheral field
+of view, produce plausible stereo disocclusions, and satisfy explicit headset comfort bounds.
 
 ## 2. End-to-end pipeline
 
 ```text
 input video
     │
-    ├── decode, orient, color-normalize, detect shots and focal changes
+    ├── decode, orient, color-normalize, detect shots and source projection
     │
     ├── Depth Pro per frame ─────────────────────────┐
     │        metric depth + focal estimate            │
@@ -33,15 +34,15 @@ input video
                            temporally stable metric depth
                                            │
                                            ▼
-                                  stereo renderer
-                         warped right + visibility/provenance
+                           spherical stereo renderer
+                     per-eye VR180 rays + visibility/provenance
                                            │
                                            ▼
-                              stereo video inpainter
-                         completed and refined right eye
+                         VR180 video completion
+                 peripheral completion + right-eye disocclusions
                                            │
                                            ▼
-                           disparity safety + stereo export
+                    angular comfort safety + VR180 export
 ```
 
 The temporal geometry path improves depth consistency. It does not create stereo disparity: the
@@ -64,10 +65,24 @@ Before model inference:
 5. Read camera intrinsics from trustworthy metadata when available.
 6. Track crop, resize, stabilization, and lens-distortion transforms. Every spatial transform must
    update intrinsics.
+7. Classify the source projection as calibrated pinhole, calibrated fisheye, monoscopic VR180, or
+   an explicitly unsupported model. Record its pixel-to-ray mapping and angular footprint.
+8. Select the immutable target projection and packing profile before rendering or generation.
 
 Inputs should be undistorted before pinhole warping. If distortion is intentionally retained, all
 projection functions must use the same calibrated distortion model; mixing distorted RGB with
 pinhole geometry is invalid.
+
+For immersive VR180, a conventional rectilinear frame supplies only its calibrated angular
+footprint. It cannot be stretched to fill the hemisphere. The uncovered periphery is a separate
+generation problem for both eyes and remains explicitly masked as `unsupported_periphery`. A
+source that already represents a calibrated $180^\circ$ fisheye or monoscopic VR180 hemisphere
+does not require this peripheral expansion.
+
+The existing Depth Pro and metric-PnP path is a pinhole-source implementation. A fisheye or
+spherical source must use projection-calibrated tangent views with reconciled predictions, or a
+depth and correspondence provider that natively consumes its ray model. It must not pass
+half-equirectangular pixels and a fabricated $K$ through the pinhole path.
 
 ## 4. Depth initialization
 
@@ -130,80 +145,90 @@ optical-flow or scene-flow correspondence when available. Otherwise they are exp
 downweighted and receive spatial refinement only. A dynamic mask is a safety mechanism, not a
 replacement for motion correspondence.
 
-## 6. Stereo rendering
+## 6. VR180 stereo rendering
 
-The original frame is treated as the left camera. The default virtual rig is rectified, with the
-right camera translated horizontally by baseline $B$. Rendering uses the full equations in
-`geometry.md` and returns:
+The original camera is treated as the left eye unless a cyclopean calibration is declared. The
+default virtual rig has parallel eye orientations and translates the right-eye origin horizontally
+by baseline $B$. Each output eye is rendered from its own origin onto the canonical spherical ray
+grid in `geometry.md`. Rendering returns:
 
-- warped right RGB;
-- target-view depth and source coordinates;
+- warped left and right VR180 RGB within the source-supported angular footprint;
+- target-eye range and source coordinates;
 - geometric coverage;
-- disocclusion mask;
+- separate unsupported-periphery and stereo-disocclusion masks;
 - collision and depth-edge uncertainty;
-- per-pixel provenance.
+- per-pixel and per-eye provenance.
 
-A CUDA forward splat with a nearest-depth z-buffer is the baseline renderer. Production quality
-should use subpixel footprint splatting or a differentiable soft rasterizer during training to
-reduce cracks without allowing background color to bleed across foreground boundaries.
+A CUDA spherical forward splat with a nearest-range z-buffer is the baseline renderer. Production
+quality should use subpixel solid-angle footprints on overlapping tangent tiles or a cubemap-like
+atlas. Atlas seams must share analytic rays, preserve depth competition, and be blended before a
+single resample to the half-equirectangular output. The two rear boundaries do not wrap; pole caps
+are fused in direction space.
 
-Stereo strength is controlled by effective disparity, not merely by a nominal interpupillary
-distance. Let raw disparity be
-
-$$
-d_t(x)=\frac{f_{x,t}B}{Z_t(x)}.
-$$
-
-The exporter chooses an effective baseline and optional convergence shift so that disparity
-percentiles stay within the configured display and comfort envelope. This permits deterministic
-content-dependent reduction in stereo strength, never an unconstrained increase.
+Stereo strength is controlled by effective baseline and binocular angular parallax, not raw
+equirectangular pixel displacement. The exporter chooses a shot-smoothed effective baseline so
+viewer-tangent angular disparity stays inside the configured headset profile. The canonical rig
+has parallel eyes and zero parallax at infinity. Global texture shifts and toe-in convergence are
+forbidden because their error varies with spherical direction.
 
 ## 7. Right-eye completion
 
-The inpainter receives at least:
+The completion model receives at least:
 
-- original left video;
-- geometrically warped right video;
-- stereo disocclusion and unreliable-warp masks;
-- refined depth or disparity;
+- source video and its spherical angular-footprint mask;
+- geometrically warped left and right VR180 videos;
+- unsupported-periphery, stereo-disocclusion, and unreliable-warp masks;
+- refined source depth plus target-eye range or angular stereo features;
 - warp provenance and confidence;
 - temporal correspondence features.
 
-It may modify a narrow uncertainty band around warp boundaries, but known high-confidence warped
-pixels are preserved through loss constraints and final confidence-aware compositing. The model is
-not asked to regenerate the whole frame without evidence.
+It may modify a narrow uncertainty band around warp and atlas boundaries, but known
+high-confidence samples are preserved through loss constraints and final confidence-aware
+compositing. Peripheral synthesis and right-eye disocclusion synthesis remain different provenance
+classes because the former may cover most of the hemisphere for a narrow-FOV source.
 
-Training with synchronized, rectified, real stereo pairs is supervised training. The real target
-eye is the ground truth. Depth estimated on that eye is a pseudo-label, not independent ground
-truth.
+Training with synchronized, calibrated real stereo pairs is supervised training. Rectilinear pairs
+must be reprojected through their calibrated rays into the target spherical domain; native VR180
+pairs retain their calibrated mesh or fisheye-to-sphere mapping. The real target eye is the ground
+truth. Depth or range estimated on that eye is a pseudo-label, not independent ground truth.
 
 ## 8. Output contract
 
-The final exporter must produce:
+The production exporter must produce:
 
-- equal-size, synchronized left and right streams;
+- equal-size, synchronized $180^\circ\times180^\circ$ left and right eye views;
 - identical frame timestamps and color metadata;
-- side-by-side, over-under, or two-track stereo layout;
-- declared eye order and projection metadata;
+- a declared side-by-side, top-bottom, or layered stereo layout;
+- declared eye order, half-equirectangular or mesh mapping, $180^\circ$ coverage, and orientation;
+- validated Spherical Video V2 VR180 metadata and/or a separately selected platform profile such as
+  Apple Projected Media Profile;
 - no silent frame duplication or dropping;
-- a machine-readable run manifest containing model versions, intrinsics, effective baseline,
-  convergence shift, disparity limits, and quality-gate results.
+- a machine-readable run manifest containing model versions, source and target projection
+  descriptors, per-eye ray convention, effective baseline, angular-comfort limits, packing,
+  provenance fractions, and quality-gate results.
 
-The left eye should remain bitwise or perceptually identical to the decoded source after the chosen
-encoding path. Any left-eye processing must be explicit and symmetric where required for color
-matching.
+Source-supported left-eye samples should remain perceptually identical after the required spherical
+resampling and chosen encoding path. Exact bitwise identity is not meaningful after a projection
+change. Any generated left-eye periphery or boundary editing must be explicit in provenance and
+must remain binocularly consistent with the right eye.
 
 ## 9. Failure policy
 
 The system must degrade conservatively:
 
 - Missing or unreliable depth: reduce local disparity toward zero and increase inpainting risk.
+- Unknown or uncalibrated source projection: fail closed rather than guessing a $180^\circ$ field
+  of view.
+- Narrow source field of view: preserve its angular footprint and mark the remainder as unsupported
+  periphery; never silently stretch it.
 - Unreliable or degenerate geometry: set the affected directional reliability and temporal support
   to zero; never treat an invalid warp as zero residual.
 - Dynamic motion without correspondence: use spatial refinement and retain the per-frame anchor.
 - Shot boundary: reset all temporal state and disable cross-shot blending.
-- Excessive predicted disparity: reduce the effective baseline for the shot or local region under
-  a spatially smooth policy.
+- Excessive binocular angular parallax: reduce the effective baseline for the shot or local region
+  under a spatially and temporally smooth policy.
+- Pole or atlas-seam uncertainty: fuse alternate atlas samples or increase the editable mask; do
+  not wrap across the rear boundary.
 - Inpainter uncertainty: prefer lower stereo strength and source-supported pixels over unconstrained
   hallucination.
 
@@ -218,6 +243,7 @@ Development proceeds only when the previous stage passes `evaluation.md`:
 4. Verify ConfidenceNet calibration with both teacher and frozen runtime geometry.
 5. Verify Refiner do-no-harm behavior, first with teacher geometry and then with frozen runtime
    geometry artifacts.
-6. Verify stereo rendering without inpainting.
-7. Train and verify right-eye completion on real stereo pairs.
-8. Verify complete VR comfort and long-video consistency.
+6. Verify spherical per-eye rays, range visibility, pole behavior, and atlas seams analytically.
+7. Verify VR180 stereo rendering without completion.
+8. Train and verify peripheral and right-eye completion on calibrated VR180 stereo pairs.
+9. Verify platform metadata, headset playback, angular comfort, and long-video consistency.

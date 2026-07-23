@@ -9,7 +9,10 @@ import torch
 from PIL import Image
 from torch.nn import functional as F
 from torch.utils.data import Dataset
-from warping.stereo_renderer import StereoRenderer, StereoRendererConfig
+from warping.stereo_renderer import (
+    RectilinearStereoRenderer,
+    RectilinearStereoRendererConfig,
+)
 
 
 @dataclass
@@ -370,8 +373,8 @@ def build_warped_inputs(
     transform[:, 0, 3] = torch.where(
         direction_bt == 0, -baseline_bt, baseline_bt
     )
-    renderer = StereoRenderer(
-        StereoRendererConfig(
+    renderer = RectilinearStereoRenderer(
+        RectilinearStereoRendererConfig(
             min_depth_m=cfg.depth_min,
             max_depth_m=cfg.depth_max,
             edge_dilation_px=0,

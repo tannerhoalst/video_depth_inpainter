@@ -111,39 +111,39 @@ find_library(
 )
 
 # 2. Define the CUDA extension module
-Python_add_library(forward_warp_cuda MODULE
-    src/warping/cuda/forward_warp_cuda.cpp
-    src/warping/cuda/forward_warp_cuda_kernel.cu
+Python_add_library(spherical_splat_cuda MODULE
+    src/warping/cuda/spherical_splat_cuda.cpp
+    src/warping/cuda/spherical_splat_cuda_kernel.cu
     WITH_SOABI
 )
-target_compile_features(forward_warp_cuda PRIVATE cxx_std_20 cuda_std_20)
+target_compile_features(spherical_splat_cuda PRIVATE cxx_std_20 cuda_std_20)
 
 # 3. Configure includes and libraries
-target_include_directories(forward_warp_cuda PRIVATE
+target_include_directories(spherical_splat_cuda PRIVATE
     "${PROJECT_SOURCE_DIR}/src/warping/cuda"
     ${TORCH_INCLUDE_DIRS}
 )
 
-target_link_libraries(forward_warp_cuda PRIVATE
+target_link_libraries(spherical_splat_cuda PRIVATE
     ${TORCH_LIBRARIES}
     ${TORCH_PYTHON_LIBRARY}
 )
 
 # 4. Apply PyTorch-specific definitions and flags
-target_compile_definitions(forward_warp_cuda PRIVATE TORCH_EXTENSION_NAME=forward_warp_cuda)
+target_compile_definitions(spherical_splat_cuda PRIVATE TORCH_EXTENSION_NAME=spherical_splat_cuda)
 
 if(TORCH_CXX_FLAGS)
     separate_arguments(TORCH_CXX_FLAGS_LIST NATIVE_COMMAND "${TORCH_CXX_FLAGS}")
-    target_compile_options(forward_warp_cuda PRIVATE ${TORCH_CXX_FLAGS_LIST})
+    target_compile_options(spherical_splat_cuda PRIVATE ${TORCH_CXX_FLAGS_LIST})
 endif()
 
-target_compile_options(forward_warp_cuda PRIVATE
+target_compile_options(spherical_splat_cuda PRIVATE
     $<$<COMPILE_LANGUAGE:CUDA>:--use_fast_math>
 )
 set_property(
-    TARGET forward_warp_cuda
+    TARGET spherical_splat_cuda
     PROPERTY CUDA_ARCHITECTURES "${_FORWARD_WARP_CUDA_ARCHITECTURES}"
 )
 
 # 5. Install to the correct relative path in the wheel
-install(TARGETS forward_warp_cuda DESTINATION warping)
+install(TARGETS spherical_splat_cuda DESTINATION warping)

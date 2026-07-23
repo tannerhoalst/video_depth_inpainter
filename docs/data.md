@@ -37,6 +37,7 @@ sequence/
 ├── image/                         RGB frames
 ├── depth/                         ground-truth optical-axis depth, training only
 ├── K.npy                          per-sequence or per-frame intrinsics
+├── projection.json                source pixel-to-ray model and angular footprint
 ├── poses.npy                      world-from-camera poses, training only
 ├── sequence.json                  geometry, timing, provenance, and shot metadata
 ├── depthpro/                      per-frame predicted depth and inverse depth
@@ -53,7 +54,12 @@ sequence/
 │   ├── labels/                    training labels
 │   ├── pred/                      calibrated predictions
 │   └── meta/                      scales and calibration identifiers
-└── refiner_ssm/                   refiner inputs and refined depth
+├── refiner_ssm/                   refiner inputs and refined depth
+└── vr180/
+    ├── projection.json            per-eye sphere-to-texture and packing contract
+    ├── range/                     per-eye spherical range where geometry exists
+    ├── masks/                     source footprint, periphery, disocclusion, and validity
+    └── provenance/                source, fused, peripheral-generated, or stereo-generated
 ```
 
 Ground-truth fields are forbidden in inference manifests.
@@ -66,10 +72,15 @@ Ground-truth fields are forbidden in inference manifests.
 - width, height, frame count, timestamps or frame rate;
 - color space and orientation;
 - shot boundaries;
-- intrinsics source and whether they vary by frame;
+- source projection model, angular coverage, calibration source, and whether it varies by frame;
+- intrinsics source and whether they vary by frame, for pinhole inputs only;
+- fisheye coefficients, vendor mesh identifier, or explicit pixel-to-ray calibration when
+  applicable;
 - distortion and rectification state;
 - source depth convention and any conversion to optical-axis $Z$;
+- source range convention when the source itself is spherical;
 - pose convention and conversion to world-from-camera CV coordinates;
+- target VR180 projection, orientation, stereo packing, eye order, and per-eye dimensions;
 - artifact schema version.
 
 Do not hard-code `640×640` or one intrinsic matrix as a universal contract. Those values may be a
@@ -89,7 +100,7 @@ TartanAir is the primary supervised geometry dataset. Preparation must:
 Train, calibration/validation, and test splits are environment- or trajectory-disjoint. Dataset
 licenses and downloaded source revisions are recorded outside generated model artifacts.
 
-## 5. Real stereo data
+## 5. Real stereo and VR180 data
 
 Each real stereo sequence requires:
 
@@ -101,9 +112,16 @@ Each real stereo sequence requires:
 - shot boundaries;
 - calibration quality report.
 
-Preprocessing emits rectified equal-size eye streams with updated intrinsics. It also records
-residual vertical disparity and synchronization error. Sequences outside configured tolerances are
-excluded or placed in explicit robustness subsets.
+Native VR180 data additionally requires the calibrated fisheye-to-sphere or mesh mapping for each
+eye, the head-relative eye poses, per-eye angular coverage, pole orientation, and packing metadata.
+If only rectilinear stereo is available, preprocessing reprojects both calibrated eye images onto
+the canonical spherical grid and records the supported angular footprint; it does not claim ground
+truth outside that footprint.
+
+Preprocessing emits equal-size, synchronized eye streams under one declared projection. It records
+residual viewer-tangent vertical angular error, synchronization error, atlas resampling validity,
+and solid-angle weights. Sequences outside configured tolerances are excluded or placed in explicit
+robustness subsets.
 
 ## 6. Correspondence maps
 
@@ -115,7 +133,9 @@ Temporal correspondence for a center-frame pixel stores:
 
 Direction is center-to-neighbor. A map named `prev` answers whether and where the center surface is
 visible in the previous frame. Stereo correspondence is stored separately and includes source-eye
-and target-eye labels.
+and target-eye labels. For VR180 it stores either target unit directions or coordinates under the
+immutable target projection, plus tangent-space angular disparity. Raw equirectangular pixel
+displacement is not a projection-independent correspondence label.
 
 ## 7. Calibration and statistics
 
@@ -137,6 +157,7 @@ Never compute a new percentile independently for each inference clip.
 - Geometry labels and transforms are generated in float32 or float64 as numerically appropriate.
 - Model feature caches may use float16/bfloat16 after an error-bound test.
 - Depth stored in float16 must pass near/far quantization analysis; float32 is the safe default.
+- Spherical range stored in float16 must pass the same analysis and is never named `depth`.
 - Masks are boolean or uint8.
 - Large arrays may be memory-mapped, but writes are atomic at the artifact level.
 - Generated metadata includes checksums or completion markers so partial precompute is detectable.
@@ -181,7 +202,13 @@ Before training, validate:
 - frame and tensor counts agree;
 - all tensors are finite on valid masks;
 - depth is positive and in metres;
-- intrinsics match frame resolution;
+- pinhole intrinsics match frame resolution, or the non-pinhole pixel-to-ray descriptor matches the
+  source raster exactly;
+- every VR180 pixel ray is finite, unit length, correctly oriented, and inside the front hemisphere;
+- exactly one target geometry representation (`depth_target` or `range_target`) is present;
+- source-footprint, unsupported-periphery, stereo-disocclusion, and invalid masks are mutually
+  consistent;
+- packed-eye boundaries and rear-hemisphere boundaries never wrap;
 - pose round trips are identity within tolerance;
 - correspondence has plausible in-bounds and occlusion fractions;
 - rejected or degenerate geometry has exactly zero reliability;

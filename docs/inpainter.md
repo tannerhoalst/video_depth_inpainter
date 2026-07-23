@@ -1,34 +1,38 @@
-# Stereo video inpainter
+# VR180 video completion
 
-The stereo video inpainter completes and refines the virtual right eye after geometric rendering.
-It is allowed to synthesize content only because a monocular source cannot reveal surfaces hidden
-behind foreground objects.
+The VR180 video completion stage completes and refines both spherical eye views after geometric
+rendering. It may synthesize content for two distinct reasons: a monocular source cannot reveal
+surfaces hidden from the virtual right eye, and a conventional rectilinear source does not observe
+the peripheral hemisphere required by immersive VR180.
 
 The current `src/inpainter` implementation includes a production adapter for the released M2SVid
-mask-aware one-step model plus the renderer/compositing contract. This document defines both that
-baseline and the quality gates required before release; passing an inference smoke test is not a
-substitute for calibrated stereo evaluation.
+mask-aware one-step model plus the rectilinear renderer/compositing contract. That implementation is
+a right-eye disocclusion baseline, not yet a spherical peripheral-completion model. This document
+defines the VR180 target and its release gates; passing the existing inference smoke test is not a
+VR180 quality claim.
 
 ## 1. Problem
 
 For each shot, the stereo renderer supplies:
 
-- original left video $I^L$;
-- warped right video $I^{R,\mathrm{warp}}$;
+- source video, source projection, and source angular-footprint mask;
+- warped VR180 left and right videos $I^{L,\mathrm{warp}},I^{R,\mathrm{warp}}$;
 - stereo edit mask $M_{\mathrm{edit}}$;
 - hard disocclusion seed $M_{\mathrm{seed}}$;
-- refined depth or disparity;
+- unsupported-periphery mask $M_{\mathrm{periphery}}$ for each eye;
+- refined source depth and spherical target-eye range;
 - coverage, collision, edge-uncertainty, warp-confidence, and provenance maps.
 
-The inpainter predicts $I^{R,\mathrm{pred}}$, a temporally coherent right view. The final eye is
-confidence-aware composition, not an unconstrained regeneration:
+The model predicts temporally coherent spherical views $I^{e,\mathrm{pred}}$ for
+$e\in\{L,R\}$. Each final eye is confidence-aware composition, not unconstrained regeneration:
 
 $$
-I^R=(1-\alpha)I^{R,\mathrm{warp}}+\alpha I^{R,\mathrm{pred}},
+I^e=(1-\alpha_e)I^{e,\mathrm{warp}}+\alpha_e I^{e,\mathrm{pred}},
 $$
 
-where $\alpha=1$ in true disocclusions, approaches zero on reliable source-supported pixels, and
-changes smoothly across the editable boundary band.
+where $\alpha_e=1$ in unsupported periphery and true disocclusions, approaches zero on reliable
+source-supported pixels, and changes smoothly across the editable boundary band. Provenance keeps
+peripheral generation distinct from stereo-disocclusion generation.
 
 ## 2. Training data
 
@@ -42,26 +46,33 @@ Use real paired stereo video when licensing and calibration permit. Every sequen
 - shot boundaries;
 - color/exposure metadata where available.
 
+VR180 training additionally requires a calibrated per-eye fisheye/mesh-to-sphere mapping or a
+known spherical target projection, head-relative eye origins, pole orientation, angular coverage,
+and solid-angle weights. Rectilinear stereo pairs supervise only their reprojected angular
+footprint; they provide no peripheral ground truth outside it.
+
 Reject or separately model samples with excessive synchronization error, rolling-shutter mismatch,
 unresolved vertical disparity, autofocus mismatch, or severe cross-eye exposure differences.
 
-After rectification, vertical disparity should be near zero. Crop to the common valid rectangle and
-update both intrinsics. Rectification, resize, crop, and random augmentation must be identical for
-the source/target geometric relationship.
+For rectilinear data, rectify before spherical reprojection and update both intrinsics. For native
+VR180, validate the supplied ray maps directly. Projection, resize, crop, atlas construction, and
+random augmentation must preserve the source/target ray relationship. A planar crop or horizontal
+flip is not automatically a valid spherical augmentation.
 
 Training randomly uses left-to-right and right-to-left directions. The baseline transform and
 disparity sign are reversed together. A direction swap is not a horizontal image flip.
 
-The real target eye is supervised ground truth. Depth estimated on it is a pseudo-label.
+The real target eyes are supervised ground truth. Depth or spherical range estimated on them is a
+pseudo-label.
 
 ## 3. Renderer-derived masks
 
-The canonical masks come from `geometry.md`:
+The canonical stereo-hole masks come from `geometry.md`:
 
 $$
 M_{\mathrm{seed}}
 =\neg\mathrm{coverage}
-\lor\mathrm{invalid\_depth}
+\lor\mathrm{invalid\_geometry}
 \lor\mathrm{unresolved\_collision}.
 $$
 
@@ -73,16 +84,19 @@ Random free-form or box masks may regularize the model, but they supplement real
 Track the fraction of training pixels from geometric holes, uncertainty bands, and artificial masks.
 
 Temporal reprojection risk can reduce trust in the warp. It does not identify stereo disocclusion.
+The source angular-footprint complement defines unsupported periphery and is never inferred from
+temporal confidence. Peripheral and stereo-hole masks may overlap only under an explicit precedence
+rule in the provenance schema.
 
 ## 4. Conditioning
 
 The model receives enough information to distinguish evidence from missing content:
 
-- original left RGB video;
-- masked warped-right RGB video;
-- hard and soft stereo masks;
-- normalized disparity or inverse depth;
-- right-view target depth after rendering;
+- source RGB video;
+- masked warped-left and warped-right spherical videos;
+- source-footprint, periphery, hard-hole, and soft uncertainty masks;
+- normalized inverse depth, per-eye range, and tangent-space angular stereo features;
+- immutable per-eye ray or atlas-position encoding;
 - warp confidence and provenance;
 - collision and boundary uncertainty;
 - optional temporal flow features.
@@ -101,10 +115,18 @@ rather than assuming a generic encoder will learn the intended gate from channel
 
 ## 5. Recommended model
 
-The primary baseline is an M2SVid-style extension of Stable Video Diffusion: condition jointly on
-the left video, warped right video, and disocclusion masks, and give missing pixels access to full
-temporal context. The released [M2SVid](https://github.com/google-research/m2svid) implementation is
-the first benchmark because it addresses this exact task.
+The rectilinear right-eye baseline is an M2SVid-style extension of Stable Video Diffusion:
+condition jointly on the left video, warped right video, and disocclusion masks, and give missing
+pixels access to full temporal context. The released
+[M2SVid](https://github.com/google-research/m2svid) implementation is the first benchmark for that
+subproblem.
+
+VR180 production requires a spherical adaptation or a separately validated model. Learned
+processing runs on overlapping tangent tiles or a cubemap-like atlas with shared low-resolution
+spherical context and per-ray positional encoding. Applying the planar M2SVid checkpoint directly
+to a half-equirectangular raster, especially across pole rows, is not a supported substitution.
+Peripheral completion must generate both eyes jointly or share a world-consistent latent so the two
+views do not invent incompatible scene content.
 
 The published SVD 1.1 checkpoint is image-to-video, not a native masked-video-inpainting model.
 Production code must not silently fall back from a requested inpainting pipeline to ordinary SVD.
@@ -147,31 +169,40 @@ objective.
 
 ## 7. Losses
 
-Let $M_h$ be the hard disocclusion mask, $M_b$ its uncertainty boundary band, and
-$M_k=1-M_{\mathrm{edit}}$ the reliable known region.
+For eye $e\in\{L,R\}$, let $M_{h,e}$ be the hard stereo-disocclusion mask,
+$M_{p,e}$ the unsupported-periphery mask, $M_{b,e}$ the uncertainty boundary band, and
+$M_{k,e}=1-M_{\mathrm{edit},e}$ the reliable known region. Every spherical image reduction uses
+the solid-angle weight $w_\Omega$ from `geometry.md`.
 
 ### 7.1 Reconstruction
 
 $$
 L_{\mathrm{hole}}
-=\frac{\lVert M_h\odot(I^{R,\mathrm{pred}}-I^{R,*})\rVert_1}
-{\lVert M_h\rVert_1+\varepsilon},
+=\frac{\sum_e\lVert w_\Omega M_{h,e}\odot(I^{e,\mathrm{pred}}-I^{e,*})\rVert_1}
+{\sum_e\lVert w_\Omega M_{h,e}\rVert_1+\varepsilon},
+$$
+
+$$
+L_{\mathrm{periphery}}
+=\frac{\sum_e\lVert w_\Omega M_{p,e}\odot(I^{e,\mathrm{pred}}-I^{e,*})\rVert_1}
+{\sum_e\lVert w_\Omega M_{p,e}\rVert_1+\varepsilon},
 $$
 
 $$
 L_{\mathrm{boundary}}
-=\frac{\lVert M_b\odot(I^{R,\mathrm{pred}}-I^{R,*})\rVert_1}
-{\lVert M_b\rVert_1+\varepsilon}.
+=\frac{\sum_e\lVert w_\Omega M_{b,e}\odot(I^{e,\mathrm{pred}}-I^{e,*})\rVert_1}
+{\sum_e\lVert w_\Omega M_{b,e}\rVert_1+\varepsilon}.
 $$
 
-Boundary loss is important because a perfect hole interior with a visible seam is not acceptable.
+Peripheral loss is enabled only where calibrated VR180 ground truth exists. Boundary loss is
+important because a perfect hole interior with a visible seam is not acceptable.
 
 ### 7.2 Known-region preservation
 
 $$
 L_{\mathrm{known}}
-=\frac{\lVert M_k\odot(I^{R,\mathrm{pred}}-I^{R,\mathrm{warp}})\rVert_1}
-{\lVert M_k\rVert_1+\varepsilon}.
+=\frac{\sum_e\lVert w_\Omega M_{k,e}\odot(I^{e,\mathrm{pred}}-I^{e,\mathrm{warp}})\rVert_1}
+{\sum_e\lVert w_\Omega M_{k,e}\rVert_1+\varepsilon}.
 $$
 
 Where real target evidence shows a systematic renderer error, the editable uncertainty band may be
@@ -189,8 +220,8 @@ Use validated target-eye optical flow or correspondence to compare predictions a
 
 $$
 L_{\mathrm{video}}
-=\operatorname{mean}_{m_F}
-\psi(I^{R,\mathrm{pred}}_t-\mathcal W_F(I^{R,\mathrm{pred}}_{t-1})).
+=\operatorname{mean}_{e,m_F,w_\Omega}
+\psi(I^{e,\mathrm{pred}}_t-\mathcal W_F(I^{e,\mathrm{pred}}_{t-1})).
 $$
 
 The validity mask rejects occlusion and inconsistent flow. Camera pose alone cannot align dynamic
@@ -202,12 +233,16 @@ On source-supported pixels, warp the predicted right eye back to the left and co
 features or color after exposure compensation. Do not apply this loss inside true right-eye
 disocclusions, which have no left-eye observation.
 
-### 7.6 Depth consistency
+In generated periphery, use calibrated real stereo targets when available. Otherwise enforce
+binocular feature and geometry consistency through a predicted or frozen spherical range field,
+while preserving an uncertainty mask so self-consistency cannot be reported as ground truth.
 
-An optional frozen depth network may compare generated right-eye depth with a target-eye pseudo
-label. To train the generator through this loss:
+### 7.6 Geometry consistency
 
-- freeze the depth network's parameters;
+An optional frozen geometry network may compare generated per-eye spherical range with a target-eye
+pseudo-label. To train the generator through this loss:
+
+- freeze the geometry network's parameters;
 - set it to evaluation mode;
 - retain autograd with respect to generated pixels;
 - do **not** wrap its forward pass in `torch.no_grad()` or detach its output.
@@ -223,12 +258,14 @@ For the single-step formulation, a representative objective is
 $$
 L=
 \lambda_hL_{\mathrm{hole}}
++\lambda_oL_{\mathrm{periphery}}
 +\lambda_bL_{\mathrm{boundary}}
 +\lambda_kL_{\mathrm{known}}
 +\lambda_pL_{\mathrm{perceptual}}
 +\lambda_vL_{\mathrm{video}}
 +\lambda_sL_{\mathrm{stereo}}
-+\lambda_dL_{\mathrm{depth}}.
++\lambda_iL_{\mathrm{binocular}}
++\lambda_gL_{\mathrm{geometry}}.
 $$
 
 For diffusion fine-tuning, add these carefully weighted terms to the canonical diffusion objective.
@@ -239,23 +276,28 @@ Train on clips but infer per shot with overlap. Windows use deterministic tempor
 consistent noise initialization in overlaps. Generated content must not change identity at window
 boundaries.
 
-For high resolution, prefer spatial tiling with overlap, globally shared low-resolution context,
-and deterministic tile blending. A framewise image upscaler is not acceptable because it can
-reintroduce flicker. Use a temporally consistent video super-resolution stage only if native or
-tiled generation cannot meet the target resolution.
+For high resolution, use overlapping spherical tangent tiles or an equivalent cubemap atlas with
+globally shared low-resolution context. Blending is solid-angle-aware, depth-aware at geometric
+boundaries, and deterministic in temporal overlaps. Do not use periodic padding across the two
+rear boundaries, and do not blend across packed eyes. A framewise image upscaler is not acceptable
+because it can reintroduce flicker. Use a temporally consistent video super-resolution stage only
+if native or tiled generation cannot meet the target resolution.
 
 ## 9. Inference
 
-1. Render the right-eye warp and all masks at output geometry.
-2. Enforce disparity safety before generation so conditioning matches final geometry.
-3. Build normalized conditioning without target-eye leakage.
-4. Run overlapping video inference within each shot.
-5. Compose predicted and warped right eyes with confidence-aware $\alpha$.
-6. Apply temporal seam and tile blending.
-7. Validate stereo geometry and comfort before encoding.
+1. Render both eye warps, range, footprint, disocclusion, and periphery masks on the spherical
+   atlas.
+2. Enforce angular-parallax safety before generation so conditioning matches final geometry.
+3. Reproject trustworthy neighboring-frame evidence into holes before invoking the generator.
+4. Build normalized per-ray conditioning without target-eye leakage.
+5. Run overlapping spherical-atlas video inference within each shot.
+6. Compose predicted and warped eye views with confidence-aware $\alpha_e$.
+7. Resolve atlas seams and pole caps in direction space, then resample once to the export texture.
+8. Validate stereo geometry, metadata, and headset comfort before encoding.
 
-The model never modifies the original left eye except through explicitly declared output color
-management.
+The model never modifies source-supported left-eye samples except inside an explicitly declared
+uncertainty band. Spherical reprojection and peripheral generation are unavoidable changes to the
+left output canvas and remain visible in provenance.
 
 ## 10. Evaluation gates
 
@@ -263,10 +305,12 @@ The inpainter must improve or preserve:
 
 - hole-region L1/PSNR/SSIM and perceptual quality;
 - boundary-seam error;
+- pole-cap and spherical-atlas seam error;
 - known-region preservation;
 - temporal warping error in generated regions;
 - left/right feature consistency on source-supported surfaces;
-- disparity and vertical-alignment correctness;
+- tangent-space angular disparity and vertical-alignment correctness;
+- binocular consistency in generated periphery;
 - long-window identity consistency;
 - human preference and VR comfort.
 
@@ -282,5 +326,8 @@ thin structures, and shot boundaries.
 - unconstrained output versus known-region preservation/compositing;
 - no temporal loss versus flow-valid temporal loss;
 - native resolution versus tiled generation or video super-resolution.
+- planar raster processing versus spherical-atlas processing;
+- independent-eye versus joint/world-consistent peripheral completion;
+- generator-only holes versus temporal source-evidence fusion followed by generation.
 
 Complexity is retained only when it wins the relevant held-out gate.

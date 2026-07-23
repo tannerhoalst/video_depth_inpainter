@@ -2,7 +2,10 @@ from __future__ import annotations
 
 import torch
 from inpainter.pipeline import InpaintConditioning, InpaintMaskConfig, StereoVideoPipeline
-from warping.stereo_renderer import StereoRenderer, StereoRendererConfig
+from warping.stereo_renderer import (
+    RectilinearStereoRenderer,
+    RectilinearStereoRendererConfig,
+)
 
 
 def _calibration(batch: int, height: int, width: int) -> tuple[torch.Tensor, torch.Tensor]:
@@ -20,8 +23,8 @@ def test_rectified_plane_has_expected_disparity_and_hole() -> None:
     left = left.expand(1, 1, height, width) / width
     depth = torch.full((1, height, width), 2.0)
     intrinsics, transform = _calibration(1, height, width)
-    renderer = StereoRenderer(
-        StereoRendererConfig(edge_dilation_px=0, edge_threshold=10.0)
+    renderer = RectilinearStereoRenderer(
+        RectilinearStereoRendererConfig(edge_dilation_px=0, edge_threshold=10.0)
     )
 
     output = renderer(left, depth, intrinsics, intrinsics, transform)
@@ -39,7 +42,7 @@ def test_nearer_surface_wins_z_buffer_collision() -> None:
     depth = torch.full((1, height, width), 4.0)
     depth[:, :, 3] = 2.0
     intrinsics, transform = _calibration(1, height, width)
-    output = StereoRenderer(StereoRendererConfig(edge_dilation_px=0))(
+    output = RectilinearStereoRenderer(RectilinearStereoRendererConfig(edge_dilation_px=0))(
         left, depth, intrinsics, intrinsics, transform
     )
 
@@ -59,8 +62,8 @@ def test_pipeline_preserves_every_known_renderer_pixel_exactly() -> None:
     depth = torch.full((1, 2, height, width), 2.0)
     intrinsics, transform = _calibration(1, height, width)
     pipeline = StereoVideoPipeline(
-        StereoRenderer(
-            StereoRendererConfig(edge_dilation_px=0, edge_threshold=10.0)
+        RectilinearStereoRenderer(
+            RectilinearStereoRendererConfig(edge_dilation_px=0, edge_threshold=10.0)
         ),
         _WhiteInpainter(),
         InpaintMaskConfig(

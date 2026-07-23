@@ -29,7 +29,13 @@ from refiner_ssm.runtime import SSMRuntimeConfig, refine_sequence
 from refiner_ssm.training import build_inputs_from_batch
 
 from refiner_ssm import SSMClipDataset, SSMClipDatasetConfig, SSMRefiner, SSMRefinerConfig
-from warping import StereoRenderer, StereoRendererConfig
+from warping import (
+    AngularParallaxBaselineSelector,
+    AngularParallaxConfig,
+    PinholeProjection,
+    RectilinearStereoRenderer,
+    RectilinearStereoRendererConfig,
+)
 
 
 @dataclass(frozen=True)
@@ -44,8 +50,7 @@ class ReleaseConfig:
     inpainter_checkpoint: Path
     open_clip_checkpoint: Path
     baseline_m: float = 0.065
-    maximum_disparity_fraction: float = 0.03
-    convergence_offset_px: float = 0.0
+    maximum_angular_parallax_deg: float = 2.0
     inpainter_tile_size: int = 512
     inpainter_tile_overlap: int = 64
     refiner_window: int = 128
@@ -81,8 +86,10 @@ class ReleaseConfig:
             value = Path(str(values[name]))
             values[name] = value if value.is_absolute() else (path.parent / value).resolve()
         config = cls(**values)
-        if config.baseline_m <= 0 or config.maximum_disparity_fraction <= 0:
-            raise ValueError("baseline_m and maximum_disparity_fraction must be positive.")
+        if config.baseline_m <= 0:
+            raise ValueError("baseline_m must be positive.")
+        if not 0 < config.maximum_angular_parallax_deg < 180:
+            raise ValueError("maximum_angular_parallax_deg must lie in (0,180).")
         if config.confidence_m_scale <= 0 or config.confidence_u_scale <= 0:
             raise ValueError("Confidence normalization scales must be positive.")
         return config
@@ -394,13 +401,8 @@ def _render_and_inpaint(
     if resume and len(list(output_dir.glob("*.png"))) == len(image_paths):
         return output_dir, {"resumed": True}
     with Image.open(image_paths[0]) as image:
-        width, _ = image.size
-    renderer = StereoRenderer(
-        StereoRendererConfig(
-            max_disparity_px=release.maximum_disparity_fraction * width,
-            convergence_offset_px=release.convergence_offset_px,
-        )
-    ).to(device)
+        width, height = image.size
+    renderer = RectilinearStereoRenderer(RectilinearStereoRendererConfig()).to(device)
     if skip_inpaint:
         class _WarpOnly:
             def __call__(self, conditioning):
@@ -420,8 +422,13 @@ def _render_and_inpaint(
         )
     pipeline = StereoVideoPipeline(renderer, inpainter, InpaintMaskConfig()).to(device)
     intrinsics = np.load(sequence / "K.npy").astype(np.float32)
-    transform = torch.eye(4, device=device, dtype=torch.float16)
-    transform[0, 3] = -release.baseline_m
+    baseline_selector = AngularParallaxBaselineSelector(
+        AngularParallaxConfig(
+            maximum_angle_rad=np.deg2rad(release.maximum_angular_parallax_deg),
+            sample_stride=8,
+        )
+    )
+    baseline_reports: list[dict[str, float | int]] = []
     known_max_error = 0.0
     mask_fractions: list[float] = []
     temporal_right: list[float] = []
@@ -429,6 +436,34 @@ def _render_and_inpaint(
     seam_gradients: list[float] = []
     image_gradients: list[float] = []
     for shot_start, shot_stop in zip(boundaries[:-1], boundaries[1:]):
+        shot_length = shot_stop - shot_start
+        frame_stride = max(1, (shot_length + 31) // 32)
+        sample_indices = list(range(shot_start, shot_stop, frame_stride))
+        sampled_depth = _load_depth_chunk(refined_dir, sample_indices, device)[0].float()
+        sampled_intrinsics = torch.from_numpy(intrinsics[sample_indices]).to(
+            device=device, dtype=torch.float32
+        )
+        selection = baseline_selector.select(
+            sampled_depth,
+            PinholeProjection(sampled_intrinsics, width, height),
+            release.baseline_m,
+        )
+        transform = baseline_selector.right_from_left(
+            selection.selected_baseline_m,
+            device=device,
+            dtype=torch.float16,
+        )
+        baseline_reports.append(
+            {
+                "shot_start": shot_start,
+                "shot_stop": shot_stop,
+                "selected_baseline_m": selection.selected_baseline_m,
+                "requested_parallax_deg": float(np.rad2deg(selection.requested_parallax_rad)),
+                "selected_parallax_deg": float(np.rad2deg(selection.selected_parallax_rad)),
+                "valid_samples": selection.valid_samples,
+            }
+        )
+        del sampled_depth, sampled_intrinsics
         for start in range(shot_start, shot_stop, 25):
             stop = min(start + 25, shot_stop)
             indices = list(range(start, stop))
@@ -484,7 +519,8 @@ def _render_and_inpaint(
             if seam_gradients
             else 0.0
         ),
-        "maximum_disparity_px": release.maximum_disparity_fraction * width,
+        "maximum_angular_parallax_deg": release.maximum_angular_parallax_deg,
+        "shot_baselines": baseline_reports,
         "inpainter": "warp-only" if skip_inpaint else "M2SVid",
     }
     if known_max_error != 0.0:

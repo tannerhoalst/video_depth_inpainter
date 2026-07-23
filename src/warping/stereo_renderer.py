@@ -8,7 +8,7 @@ from torch.nn import functional as F
 
 
 @dataclass(frozen=True)
-class StereoRendererConfig:
+class RectilinearStereoRendererConfig:
     min_depth_m: float = 0.05
     max_depth_m: float = 500.0
     z_tolerance_m: float = 0.01
@@ -17,20 +17,16 @@ class StereoRendererConfig:
     coverage_threshold: float = 1e-3
     edge_threshold: float = 0.03
     edge_dilation_px: int = 1
-    convergence_offset_px: float = 0.0
-    max_disparity_px: float | None = None
 
     def __post_init__(self) -> None:
         if not 0 < self.min_depth_m < self.max_depth_m:
             raise ValueError("Expected 0 < min_depth_m < max_depth_m.")
         if self.z_tolerance_m < 0 or self.relative_z_tolerance < 0:
             raise ValueError("Z-buffer tolerances must be non-negative.")
-        if self.max_disparity_px is not None and self.max_disparity_px <= 0:
-            raise ValueError("max_disparity_px must be positive when provided.")
 
 
 @dataclass(frozen=True)
-class StereoRenderOutput:
+class RectilinearStereoRenderOutput:
     right_warped: Tensor
     target_depth: Tensor
     coverage: Tensor
@@ -56,12 +52,17 @@ def _as_batched(matrix: Tensor, batch: int, shape: tuple[int, int], name: str) -
     return matrix
 
 
-class StereoRenderer(nn.Module):
-    """General calibrated left-to-right renderer with CUDA-friendly subpixel splatting."""
+class RectilinearStereoRenderer(nn.Module):
+    """Calibrated pinhole left-eye to right-eye renderer.
 
-    def __init__(self, config: StereoRendererConfig | None = None) -> None:
+    ``transform_right_from_left`` maps physical left-camera points into the physical
+    right camera. Comfort constraints must be applied by selecting that transform at
+    shot level; the renderer never modifies projected pixels independently.
+    """
+
+    def __init__(self, config: RectilinearStereoRendererConfig | None = None) -> None:
         super().__init__()
-        self.config = config or StereoRendererConfig()
+        self.config = config or RectilinearStereoRendererConfig()
 
     def forward(
         self,
@@ -71,7 +72,7 @@ class StereoRenderer(nn.Module):
         intrinsics_right: Tensor,
         transform_right_from_left: Tensor,
         confidence_left: Tensor | None = None,
-    ) -> StereoRenderOutput:
+    ) -> RectilinearStereoRenderOutput:
         if left.ndim != 4:
             raise ValueError("left must have shape [B,C,H,W].")
         batch, channels, height, width = left.shape
@@ -91,17 +92,28 @@ class StereoRenderer(nn.Module):
         transform = _as_batched(
             transform_right_from_left, batch, (4, 4), "transform_right_from_left"
         ).to(device=left.device, dtype=geometry_dtype)
+        if not torch.isfinite(intrinsics_left).all() or not torch.isfinite(intrinsics_right).all():
+            raise ValueError("Camera intrinsics must be finite.")
+        if not torch.isfinite(transform).all():
+            raise ValueError("transform_right_from_left must be finite.")
+        if torch.any(torch.linalg.det(intrinsics_left).abs() <= 1e-8) or torch.any(
+            torch.linalg.det(intrinsics_right).abs() <= 1e-8
+        ):
+            raise ValueError("Camera intrinsics must be invertible.")
         depth = depth_left.to(device=left.device, dtype=geometry_dtype)
         if confidence_left is None:
             confidence = torch.ones_like(depth)
         else:
-            if confidence_left.ndim == 4 and confidence_left.shape[1] == 1:
-                confidence_left = confidence_left[:, 0]
-            if confidence_left.shape != depth.shape:
+            confidence_input = confidence_left
+            if confidence_input.ndim == 4 and confidence_input.shape[1] == 1:
+                confidence_input = confidence_input[:, 0]
+            if confidence_input.shape != depth.shape:
                 raise ValueError("confidence_left must have shape [B,H,W].")
-            confidence = confidence_left.to(device=left.device, dtype=geometry_dtype)
-            if torch.any((confidence < 0) | (confidence > 1)):
-                raise ValueError("confidence_left must lie in [0,1].")
+            confidence = confidence_input.to(device=left.device, dtype=geometry_dtype)
+            if not torch.isfinite(confidence).all() or torch.any(
+                (confidence < 0) | (confidence > 1)
+            ):
+                raise ValueError("confidence_left must be finite and lie in [0,1].")
 
         y, x = torch.meshgrid(
             torch.arange(height, device=left.device, dtype=geometry_dtype),
@@ -120,16 +132,6 @@ class StereoRenderer(nn.Module):
         projected = intrinsics_right @ points_right
         u = projected[:, 0] / z.clamp_min(1e-8)
         v = projected[:, 1] / z.clamp_min(1e-8)
-        source_u = pixels[:, 0]
-        if self.config.max_disparity_px is not None:
-            disparity = torch.clamp(
-                u - source_u,
-                -float(self.config.max_disparity_px),
-                float(self.config.max_disparity_px),
-            )
-            u = source_u + disparity
-        u = u + float(self.config.convergence_offset_px)
-
         source_valid = (
             torch.isfinite(depth.reshape(batch, -1))
             & (depth.reshape(batch, -1) >= self.config.min_depth_m)
@@ -138,6 +140,7 @@ class StereoRenderer(nn.Module):
             & torch.isfinite(v)
             & torch.isfinite(z)
             & (z > self.config.min_depth_m)
+            & torch.isfinite(left).all(dim=1).reshape(batch, -1)
         )
         return self._splat(
             left,
@@ -164,7 +167,7 @@ class StereoRenderer(nn.Module):
         channels: int,
         height: int,
         width: int,
-    ) -> StereoRenderOutput:
+    ) -> RectilinearStereoRenderOutput:
         batch, source_count = u.shape
         u0 = torch.floor(u)
         v0 = torch.floor(v)
@@ -215,12 +218,15 @@ class StereoRenderer(nn.Module):
         visible = valid_flat & (
             z_candidates <= min_z[target_global] + visible_tolerance
         )
-        splat_weight = weights.reshape(-1) * visible.to(weights.dtype)
+        splat_weight = torch.where(
+            visible, weights.reshape(-1), torch.zeros_like(weights.reshape(-1))
+        )
 
         denominator = torch.zeros(
             output_count, device=left.device, dtype=splat_weight.dtype
         ).scatter_add_(0, target_global, splat_weight)
-        source_values = left.to(weights.dtype).permute(0, 2, 3, 1).reshape(
+        finite_left = torch.where(torch.isfinite(left), left, torch.zeros_like(left))
+        source_values = finite_left.to(weights.dtype).permute(0, 2, 3, 1).reshape(
             batch, source_count, channels
         )
         source_values = source_values.unsqueeze(2).expand(-1, -1, 4, -1).reshape(-1, channels)
@@ -279,7 +285,7 @@ class StereoRenderer(nn.Module):
         provenance = torch.where(provenance < source_count, provenance, -1).reshape(
             batch, height, width
         )
-        return StereoRenderOutput(
+        return RectilinearStereoRenderOutput(
             right_warped=right,
             target_depth=target_depth,
             coverage=coverage,
@@ -296,7 +302,12 @@ class StereoRenderer(nn.Module):
         inverse = torch.where(depth > 0, depth.reciprocal(), torch.zeros_like(depth))
         dx = F.pad((inverse[:, :, 1:] - inverse[:, :, :-1]).abs(), (0, 1, 0, 0))
         dy = F.pad((inverse[:, 1:, :] - inverse[:, :-1, :]).abs(), (0, 0, 0, 1))
-        return torch.maximum(dx, dy)
+        edge = torch.maximum(dx, dy)
+        return torch.where(torch.isfinite(edge), edge, torch.ones_like(edge))
 
 
-__all__ = ["StereoRenderOutput", "StereoRenderer", "StereoRendererConfig"]
+__all__ = [
+    "RectilinearStereoRenderOutput",
+    "RectilinearStereoRenderer",
+    "RectilinearStereoRendererConfig",
+]

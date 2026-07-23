@@ -10,8 +10,7 @@ refiner_checkpoint: ../../checkpoints/refiner_ssm_15ch_v2/ssm_refiner_best_tempo
 inpainter_checkpoint: ../../checkpoints/m2svid/m2svid_weights.pt
 open_clip_checkpoint: ../../checkpoints/m2svid/open_clip_pytorch_model.bin
 baseline_m: 0.065
-maximum_disparity_fraction: 0.03
-convergence_offset_px: 0.0
+maximum_angular_parallax_deg: 2.0
 inpainter_tile_size: 512
 inpainter_tile_overlap: 64
 refiner_window: 128

@@ -1,7 +1,8 @@
 # Geometry contract
 
 This document is the single source of truth for coordinate frames, transforms, projection, depth,
-visibility, masks, and stereo rendering.
+range, visibility, masks, and stereo rendering. The production target is immersive stereoscopic
+VR180. Rectilinear stereo remains a diagnostic and compatibility mode.
 
 ## 1. Coordinate system and units
 
@@ -17,7 +18,14 @@ Camera coordinates follow the computer-vision convention:
 A pixel is $p=(u,v)$, with homogeneous form $\tilde p=(u,v,1)^\top$. Pixel centers use the
 same convention everywhere; implementations must not mix corner-aligned and center-aligned grids.
 
-## 2. Intrinsics
+## 2. Projection models and intrinsics
+
+Every image artifact declares a projection model. A matrix $K$ is valid only for a pinhole image;
+it must never be attached to a spherical image as if it described that image's rays. Projection
+models expose paired pixel-to-ray and ray-to-pixel operators under the pixel-center convention in
+Section 1.
+
+### 2.1 Pinhole projection
 
 The pinhole intrinsic matrix is
 
@@ -42,9 +50,58 @@ $$
 under the repository's fixed pixel-center convention. Cropping by offset $(o_x,o_y)$ changes
 $c_x\leftarrow c_x-o_x$ and $c_y\leftarrow c_y-o_y$.
 
-## 3. Depth convention
+### 2.2 Canonical VR180 projection
 
-All stored `depth` arrays represent optical-axis depth
+The canonical internal VR180 image for each eye is a $180^\circ\times180^\circ$
+half-equirectangular map of the front hemisphere. For a per-eye image of size $(W,H)$, pixel center
+$(u,v)$ maps to longitude $\lambda$ and latitude $\phi$ as
+
+$$
+\lambda=\pi\left(\frac{u+\tfrac12}{W}-\frac12\right),
+\qquad
+\phi=\pi\left(\frac12-\frac{v+\tfrac12}{H}\right).
+$$
+
+Latitude is positive upward even though image $+y$ points downward. The unit ray in eye-camera
+coordinates is
+
+$$
+\hat r(\lambda,\phi)=
+\begin{bmatrix}
+\cos\phi\sin\lambda\\
+-\sin\phi\\
+\cos\phi\cos\lambda
+\end{bmatrix}.
+$$
+
+For a finite nonzero direction $q$, let $\hat q=q/\lVert q\rVert_2$. Its inverse projection is
+
+$$
+\lambda=\operatorname{atan2}(\hat q_x,\hat q_z),
+\qquad
+\phi=\operatorname{atan2}
+\left(-\hat q_y,\sqrt{\hat q_x^2+\hat q_z^2}\right),
+$$
+
+followed by the inverse pixel-center map. The front-hemisphere validity condition is
+$\hat q_z\ge0$ with $|\lambda|,|\phi|\le\pi/2$. Longitude is undefined at an exact vertical pole;
+serialization uses the canonical value $\lambda=0$, while rasterization treats all longitudes at
+that pole as the same direction.
+
+The internal projection is independent of container packing. Export may use Spherical Video V2
+mesh metadata, half-equirectangular signaling, or another explicitly validated VR180 profile, but
+the manifest must record the exact sphere-to-texture mapping.
+
+### 2.3 Other source projections
+
+Calibrated fisheye, dual-fisheye, and vendor mesh inputs use their declared ray functions. They are
+not first treated as pinhole images. A conventional rectilinear source covers only the angular
+footprint of its calibrated field of view; reprojecting it onto a VR180 canvas leaves the remaining
+hemisphere unsupported. Stretching a rectilinear frame to $180^\circ\times180^\circ$ is forbidden.
+
+## 3. Depth and range conventions
+
+All stored pinhole `depth` arrays represent optical-axis depth
 
 $$
 Z=X_z>0
@@ -72,6 +129,20 @@ $$
 
 Every dataset preparation path must include an analytic test that projects a known plane and
 recovers the expected depth. The manifest should record the source depth convention and conversion.
+
+A spherical camera has no single optical axis suitable for a dense depth image. Spherical
+artifacts therefore store `range`, never `depth`:
+
+$$
+R=\lVert X\rVert_2>0,
+\qquad
+X=R\hat r(u,v).
+$$
+
+Visibility competition in a spherical target uses the smallest positive target-eye range. When a
+pinhole source point is rendered into a spherical target, transform its 3D point first and compute
+target range afterward. A numeric array must not change between optical-axis depth and range merely
+because a projection mode changed; the field name, unit, and representation tag change together.
 
 Inverse depth is
 
@@ -182,7 +253,7 @@ $$
 Consumers must reapply $m_{\mathrm{low}}$ before normalization, pooling, loss reduction, or
 channel mixing. The fill value does not mean perfect agreement.
 
-## 9. Rectified stereo rig
+## 9. Rectilinear stereo rig
 
 The monocular input is the left view. For a rectified virtual right camera whose center is
 $B>0$ metres to the right of the left camera,
@@ -209,12 +280,67 @@ formula into unrelated modules. The formula is the analytic test oracle.
 The baseline is a creative and comfort control, not guaranteed physical recovery of the camera
 that originally filmed the scene. Its sign must be reversed for right-to-left training examples.
 
-## 10. Stereo renderer outputs
+## 10. Spherical VR180 stereo rig
 
-For each right-eye target pixel, the renderer emits:
+The source camera is the left eye unless a separate cyclopean-to-eye calibration is declared. The
+default parallel-eye rig retains
+
+$$
+R_{R\leftarrow L}=I,
+\qquad
+t_{R\leftarrow L}=(-B,0,0)^\top.
+$$
+
+The two output textures use the same angular grid but different eye origins. For a source point
+$X_L$, the right-eye point and output ray are
+
+$$
+X_R=R_{R\leftarrow L}X_L+t_{R\leftarrow L},
+\qquad
+\hat r_R=\frac{X_R}{\lVert X_R\rVert_2}.
+$$
+
+Project $\hat r_R$ with the spherical operator in Section 2.2 and z-buffer by
+$R_R=\lVert X_R\rVert_2$. Per-eye ray origins are part of the geometry; shifting an already
+projected texture horizontally is not stereo rendering.
+
+For a conventional rectilinear source, map each valid source pixel to 3D. Reproject it from the
+original left-eye origin for the left spherical target, and transform it with
+$T_{R\leftarrow L}$ for the synthesized right spherical target. Pixels outside the source camera's angular footprint are
+`unsupported_periphery`, not stereo disocclusions. They require separately declared peripheral
+completion for both eyes. Pixels inside the source footprint that are hidden only by the eye
+translation are stereo disocclusions.
+
+### 10.1 Pole, boundary, and atlas handling
+
+The half-equirectangular left and right boundaries are distinct rear-hemisphere boundaries; they
+must not use periodic padding or wraparound blending. The north and south poles are coordinate
+singularities where longitude collapses. Production rendering and learned processing should use
+overlapping spherical tangent tiles or a cubemap-like internal atlas, then resample once to the
+canonical VR180 texture.
+
+Atlas requirements are:
+
+- tiles/faces share the same analytic per-eye rays;
+- overlap blending is solid-angle-aware and depth-aware;
+- a nearer surface wins consistently on both sides of every atlas seam;
+- no convolution, optical-flow sample, or temporal blend crosses an eye-packing boundary or the
+  rear boundary of the front hemisphere;
+- losses and aggregate metrics weight an equirectangular pixel by its solid angle, proportional to
+  $\cos\phi$ away from the discretized pole cap;
+- pole-cap values are fused in direction space rather than independently for every duplicated
+  longitude sample.
+
+Seams introduced only by temporal windows or model tiles remain separate from spherical atlas
+seams and are reported independently.
+
+## 11. Stereo renderer outputs
+
+For each target-eye pixel, the renderer emits:
 
 - `rgb_warp`: visible source color;
-- `depth_target`: z-buffered right-camera depth;
+- `depth_target`: z-buffered right-camera optical-axis depth for a pinhole target only;
+- `range_target`: z-buffered target-eye range for a spherical target only;
 - `source_uv`: winning left-eye coordinate;
 - `coverage`: at least one source footprint contributed;
 - `disocclusion`: no source surface covers the target pixel;
@@ -223,12 +349,16 @@ For each right-eye target pixel, the renderer emits:
 - `warp_confidence`: confidence in the winning geometry;
 - `provenance`: categorical source-supported/blended/generated status.
 
+VR180 additionally distinguishes `unsupported_periphery` from `stereo_disocclusion`, records the
+immutable target projection descriptor, and tracks which atlas tile supplied each sample. Exactly
+one of `depth_target` and `range_target` is present.
+
 The canonical hard inpaint seed is
 
 $$
 M_{\mathrm{seed}}
 =\neg\mathrm{coverage}
-\lor \mathrm{invalid\_depth}
+\lor \mathrm{invalid\_geometry}
 \lor \mathrm{unresolved\_collision}.
 $$
 
@@ -243,24 +373,39 @@ $$
 
 Temporal reprojection risk may modulate $M_{\mathrm{edit}}$, but cannot define disocclusion.
 
-## 11. Disparity and convergence control
+## 12. Stereo strength and convergence control
 
-Raw disparity is computed from the final refined depth. A global horizontal convergence shift
-$c$ produces display disparity
+### 12.1 Rectilinear output
+
+Raw disparity is computed from the final refined depth and a single physical transform. The
+exporter selects one effective baseline $B_{\mathrm{eff}}\le B_{\mathrm{requested}}$ per shot from
+robust angular-parallax statistics. It does not clamp individual disparities or shift the rendered
+texture for convergence; either operation would make output pixels inconsistent with the declared
+right-eye origin.
+
+### 12.2 VR180 output
+
+Equirectangular pixel displacement is not a globally valid disparity measure. Even with parallel
+eye orientations, corresponding pixels follow spherical epipolar great circles and need not have
+zero vertical texture displacement near the poles. For corresponding unit directions
+$\hat r_L,\hat r_R$, measure binocular angular parallax
 
 $$
-d_{\mathrm{display}}(x)=d(x)-c.
+\delta_{\mathrm{ang}}=\arccos
+\left(\operatorname{clamp}(\hat r_L^\top\hat r_R,-1,1)\right)
 $$
 
-The exporter selects effective baseline $B_{\mathrm{eff}}\le B_{\mathrm{requested}}$ and convergence
-shift from robust valid-depth statistics. Limits are expressed both in pixels and as a fraction of
-display width. The exact comfort policy is a product configuration validated by user testing; it
-must not be hidden inside a learned model.
+and decompose the correspondence into horizontal and vertical components in the viewer's local
+tangent plane. Comfort gates operate on these angular components after the declared headset/player
+projection, not on raw equirectangular pixels or a fraction of encoded width.
 
-Local disparity limiting, if enabled, must be spatially and temporally smooth and must preserve
-depth ordering. Abrupt clipping creates cardboard layers and temporal pumping.
+The production default is a parallel-eye rig with zero parallax at infinity. A global texture
+shift or toe-in rotation is forbidden as a convergence control because it creates direction-
+dependent vertical error. Stereo strength is reduced by a shot-smoothed effective baseline or a
+validated, order-preserving depth remap. Any finite-convergence transform requires its own
+spherical derivation, metadata, and headset validation.
 
-## 12. Dynamic motion
+## 13. Dynamic motion
 
 Camera-pose warping explains only rigid background motion. For a moving point, use a separate
 correspondence field $F_{s\to t}$ or scene flow. Dynamic support is valid only when correspondence
@@ -273,7 +418,7 @@ Without reliable dynamic correspondence:
 - retain per-frame metric anchoring;
 - allow the video inpainter to use appearance motion, not camera SE(3), for generated pixels.
 
-## 13. Required analytic tests
+## 14. Required analytic tests
 
 Geometry changes are incomplete until these pass:
 
@@ -287,4 +432,12 @@ Geometry changes are incomplete until these pass:
 8. validity-aware pooling cannot turn unsupported pixels into low residual;
 9. left-to-right and right-to-left training directions have opposite disparity signs;
 10. projected vertical disparity is zero for the rectified rig within numerical tolerance.
-
+11. every VR180 pixel-center ray has unit norm and lies in the front hemisphere;
+12. spherical pixel-to-ray-to-pixel round trips away from the exact poles;
+13. all longitudes converge to one direction at each exact pole;
+14. spherical z-buffer competition selects the nearest target-eye range;
+15. a point at infinity has zero binocular angular parallax for the parallel-eye rig;
+16. atlas rendering agrees across overlapping face seams without foreground/background reversal;
+17. no sample wraps across the two rear boundaries or across packed eye images;
+18. solid-angle-weighted reductions are invariant within tolerance to equivalent VR180 raster
+    resolutions.

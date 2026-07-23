@@ -53,9 +53,9 @@ training input construction, device transfer, and model packing support the dire
 Inverse-depth temporal warps now transform the represented 3D point into the target camera before
 computing target optical-axis inverse depth. Analytic tests cover identity and axial translation.
 
-### Stereo renderer and M2SVid inpainter
+### Rectilinear stereo renderer and M2SVid inpainter
 
-`warping.StereoRenderer` implements general (K_L,K_R,T_{R\leftarrow L}) projection,
+`warping.RectilinearStereoRenderer` implements general (K_L,K_R,T_{R\leftarrow L}) projection,
 depth-aware subpixel splatting, a z-buffer, and the following outputs:
 
 - warped right RGB and target depth;
@@ -76,29 +76,59 @@ rejects non-inpainting checkpoints instead of silently substituting an incompati
 The required upstream inference code is a curated, licensed snapshot inside `src/inpainter`; no
 runtime dependency on a `third_party/` checkout remains.
 
-The RTX 5090 real-footage smoke test passes finite-output and exact known-pixel invariants. Its
+`warping.SphericalStereoRenderer` implements the physical left-eye-to-right-eye VR180 geometry:
+
+- shared pinhole, Kannala-Brandt fisheye, and half-equirectangular projection interfaces;
+- explicit optical-axis-depth versus radial-range unprojection;
+- right-eye unit directions and Euclidean range from `transform_right_from_left`;
+- five overlapping tangent faces covering the front hemisphere without rear-boundary wrapping;
+- depth-edge-aware EWA footprints;
+- a compiled RTX 5090 CUDA backend with a nearest-range/collision pass followed by visible
+  RGB/attribute/source-UV accumulation;
+- one analytic resample to half-equirectangular output with solid-angle weights and categorical
+  provenance.
+
+`AngularParallaxBaselineSelector` selects one physical baseline for every detected shot. The
+production rectilinear command now uses this angular policy and no longer clamps projected pixels
+or applies a convergence texture shift. `TemporalEvidenceFusion` combines visibility-consistent
+neighboring renders before generation while preserving current-frame supported pixels by default.
+
+The obsolete flow-only CUDA warper and preview command were removed; there is one rectilinear and
+one spherical rendering implementation.
+
+The RTX 5090 rectilinear real-footage smoke test passes finite-output and exact known-pixel
+invariants. Its
 machine-readable report is written under `artifacts/inpainter_smoke_real/`; seam and temporal
 metrics remain release-quality baselines to improve on a calibrated stereo validation set.
 
-### End-to-end release command
+### Rectilinear end-to-end command
 
 `scripts/run_stereo_pipeline.py` implements resumable decode, shot detection, Depth Pro,
 geometry, directional ConfidenceNet, 15-channel Refiner, stereo render/inpaint, disparity comfort
 limits, side-by-side encode, audio copy, and source-metadata remux. It validates every release
 asset before processing, so the command cannot accidentally run with legacy checkpoints.
 
+This command still emits conventional side-by-side rectilinear stereo. The reusable VR180 renderer
+is implemented, but end-to-end spherical video orchestration, binocular peripheral completion,
+VR180 packing/metadata export, and headset playback validation are not yet wired into this command.
+
 ## Remaining release work
 
 Implementation does not by itself establish model quality. Before a production release:
 
-1. precompute `geometry-v2-production` on the locked train, calibration, validation, and test
+1. finish calibrated GPU validation of atlas seams, pole caps, and source angular-footprint masks;
+2. implement joint peripheral completion for both eyes and adapt or replace the planar M2SVid
+   backend for spherical-atlas processing;
+3. implement Spherical Video V2 and selected headset/platform export profiles with metadata
+   round-trip tests;
+4. precompute `geometry-v2-production` on the locked train, calibration, validation, and test
    splits, then regenerate all transform-dependent labels and inputs;
-2. retrain and calibrate the directional ConfidenceNet checkpoint;
-3. retrain the fifteen-channel Refiner checkpoint and pass the gates in `evaluation.md`;
-4. benchmark the released M2SVid backend against calibrated real stereo, then tune or fine-tune it
-   if seam, temporal, stereo-consistency, or depth-consistency gates fail;
-5. run the complete command on representative source videos and lock color, encoder, memory, and
-   throughput budgets.
+5. retrain and calibrate the directional ConfidenceNet checkpoint;
+6. retrain the fifteen-channel Refiner checkpoint and pass the gates in `evaluation.md`;
+7. benchmark the released M2SVid backend and spherical alternatives against calibrated VR180, then
+   tune or fine-tune them if seam, temporal, stereo-consistency, or geometry-consistency gates fail;
+8. run the complete command on representative source videos and lock color, encoder, memory,
+   headset comfort, and throughput budgets.
 
 The held-out geometry calibration is now locked from 1,190 metric-pose pairs: 858 positive and 332
 negative examples. At 95% target precision, the selected reliability threshold achieves 95.04%

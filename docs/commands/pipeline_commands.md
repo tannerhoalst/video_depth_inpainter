@@ -3,10 +3,11 @@
 Run every command from the repository root after activating `.venv`. Configuration files contain
 machine-specific dataset and checkpoint paths; inspect them before launching a job.
 
-The implemented workflow reaches final side-by-side stereo through explicit temporal geometry,
-directional ConfidenceNet predictions, the fifteen-channel Refiner contract, the production
-stereo renderer, and the released mask-aware M2SVid model. New model contracts require newly
-trained checkpoints; the final command deliberately refuses legacy assets.
+The implemented workflow currently reaches conventional rectilinear side-by-side stereo through
+explicit temporal geometry, directional ConfidenceNet predictions, the fifteen-channel Refiner
+contract, the rectilinear stereo renderer, and the released mask-aware M2SVid model. It does not yet
+produce the immersive VR180 target defined in `geometry.md`. New model contracts require newly
+trained checkpoints; production commands deliberately refuse incompatible assets.
 
 ## 1. Environment
 
@@ -203,28 +204,27 @@ The obsolete all-in-one PoseSSM visualization wrapper was removed. Use checkpoin
 normalization, and geometry artifacts from one compatible model release when adding the final
 video orchestration command.
 
-## 9. Stereo rendering
+## 9. Rectilinear stereo rendering
 
-`warping.StereoRenderer` is the canonical implementation. It accepts general calibrated
+`warping.RectilinearStereoRenderer` is the calibrated planar implementation. It accepts general
 intrinsics and (T_{R\leftarrow L}), and emits the warped right eye, target depth, coverage,
-disocclusion, collision, edge uncertainty, confidence, and source provenance. The legacy command
-below remains useful for quick rectified previews but does not expose the complete artifact set.
+disocclusion, collision, edge uncertainty, confidence, and source provenance.
 
-Left to virtual right:
+This renderer is not the target VR180 renderer. A VR180 command must instead declare the source
+pixel-to-ray model, per-eye half-equirectangular or mesh mapping, per-eye output dimensions,
+parallel-eye baseline, spherical atlas configuration, and platform export profile. Until those
+paths are implemented, no command in this section should be described as immersive VR180.
 
-```bash
-python -m warping.warp_video \
-  --left-video /path/to/left.mp4 \
-  --depth-npz /path/to/depth.npz \
-  --output-dir /path/to/warp-output \
-  --baseline 0.065 \
-  --device cuda
-```
-
-The depth file must contain positive optical-axis depth in metres. Use
+The obsolete flow-only preview warper was removed. Use
 `inpainter.StereoVideoPipeline` for renderer-to-video-inpainter integration. It composites
 generated content only under the renderer-derived mask and preserves all known warped pixels
 exactly.
+
+`warping.SphericalStereoRenderer` is the immersive left-eye-to-right-eye renderer. It accepts a
+declared pinhole, Kannala-Brandt fisheye, or VR180 source projection and a physical
+`transform_right_from_left`; resolves visibility by right-eye range on an overlapping tangent
+atlas; and emits a half-equirectangular right eye with coverage, collision, edge, confidence,
+source-UV, solid-angle, and categorical provenance artifacts.
 
 ## 10. Production M2SVid inpainter
 
@@ -270,7 +270,7 @@ python scripts/inpainter/train_real.py \
 
 Do not promote an experimental checkpoint until all gates in `evaluation.md` pass.
 
-## 12. End-to-end conversion
+## 12. Rectilinear end-to-end diagnostic
 
 After the production geometry configuration and both new checkpoints have passed their gates:
 
@@ -284,9 +284,14 @@ python scripts/run_stereo_pipeline.py \
 ```
 
 The command decodes video, preserves shot boundaries through every temporal stage, runs Depth Pro,
-geometry, ConfidenceNet, Refiner, rendering, and M2SVid, applies the configured disparity comfort
-limit, encodes side-by-side stereo, copies audio, and remuxes source metadata. Use `--skip-inpaint`
-only for a geometry-only diagnostic and `--max-frames` only for smoke tests.
+geometry, ConfidenceNet, Refiner, rendering, and M2SVid, applies the configured rectilinear
+disparity limit, encodes side-by-side stereo, copies audio, and remuxes source metadata. It is a
+diagnostic dependency for the future VR180 path, not the production immersive exporter. Use
+`--skip-inpaint` only for a geometry-only diagnostic and `--max-frames` only for smoke tests.
+
+The future production VR180 command must fail closed unless it can validate source angular
+calibration, spherical renderer and completion checkpoints, packed-eye isolation, angular comfort,
+and Spherical Video V2 or selected platform metadata after remux.
 
 ## 13. Repository checks
 
