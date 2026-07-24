@@ -5,8 +5,6 @@ from __future__ import annotations
 import argparse
 import json
 import math
-import os
-import sys
 from contextlib import nullcontext
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -25,18 +23,7 @@ from confidence.network.confidence_net import ConfidenceNet, ConfidenceNetConfig
 from confidence.utils.appearance_augment import AppearanceAugmentConfig, ConfidenceAppearanceAugment
 from torch.utils.data import DataLoader
 from tqdm import tqdm
-
-
-def _progress_layout() -> dict[str, object]:
-    """Keep tqdm on one physical line when a workflow runner captures stderr."""
-    if sys.stderr.isatty():
-        return {"dynamic_ncols": True}
-
-    try:
-        ncols = int(os.environ.get("TQDM_NCOLS", "100"))
-    except ValueError:
-        ncols = 100
-    return {"dynamic_ncols": False, "ncols": max(1, ncols)}
+from video_depth_impainter.progress import progress_layout
 
 
 def _live_metrics(losses: dict[str, torch.Tensor]) -> dict[str, str]:
@@ -685,7 +672,7 @@ def main() -> None:
             loader,
             desc=f"Epoch {epoch + 1}/{args.epochs}",
             unit="batch",
-            **_progress_layout(),
+            **progress_layout(),
         )
         for batch in progress:
             batch = {

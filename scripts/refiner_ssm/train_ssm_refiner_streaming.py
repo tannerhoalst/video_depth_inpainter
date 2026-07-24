@@ -40,6 +40,7 @@ from refiner_ssm.training import (
 from torch.nn import functional as F
 from torch.utils.data import ConcatDataset, DataLoader
 from tqdm import tqdm
+from video_depth_impainter.progress import progress_layout
 
 from refiner_ssm import (
     SSMLossConfig,
@@ -146,6 +147,23 @@ _DEFAULTS = {
     "resume": False,
     "resume_checkpoint": None,
 }
+
+_LIVE_METRIC_ALIASES = (
+    ("total", "loss"),
+    ("gt", "gt"),
+    ("flicker_mc", "flicker"),
+    ("temp", "temp"),
+    ("edge_static", "edge"),
+)
+
+
+def _live_metrics(summary: Dict[str, float]) -> Dict[str, str]:
+    """Keep high-signal refiner losses visible within one terminal line."""
+    return {
+        label: f"{summary[key]:.4f}"
+        for key, label in _LIVE_METRIC_ALIASES
+        if key in summary
+    }
 
 _CKPT_RE = re.compile(r"^ssm_refiner_epoch_(\d{3})\.pt$")
 _IN_PROGRESS_RE = re.compile(r"^ssm_refiner_epoch_(\d{3})\.in_progress$")
@@ -2263,6 +2281,8 @@ def main() -> None:
             loader,
             total=len(loader),
             desc=f"Epoch {epoch + 1}/{args.epochs} [{stage_name}]",
+            unit="batch",
+            **progress_layout(),
         )
         for step, batch in enumerate(loader_iter, start=1):
             seq_id = _extract_sequence_id(batch.get("sequence_id"))
@@ -2290,7 +2310,7 @@ def main() -> None:
                     t_total = branch_running.get("teacher", {}).get("total", 0.0) / t_denom
                     f_total = branch_running.get("fallback", {}).get("total", 0.0) / f_denom
                     summary["stage2b_delta_total"] = f_total - t_total
-                loader_iter.set_postfix({k: f"{v:.4f}" for k, v in summary.items()})
+                loader_iter.set_postfix(_live_metrics(summary), refresh=False)
         denom = max(1, len(loader))
         summary = {k: v / denom for k, v in running.items()}
         if bool(args.stage2b_enable):

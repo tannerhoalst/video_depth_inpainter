@@ -87,6 +87,7 @@ wheel.packages = [
     "src/refiner_ssm",
     "src/warping",
     "src/inpainter",
+    "src/video_depth_impainter",
 ]
 
 [tool.pyright]

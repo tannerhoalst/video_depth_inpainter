@@ -29,6 +29,7 @@ from inpainter import (
 )
 from torch.utils.data import ConcatDataset, DataLoader
 from tqdm import tqdm
+from video_depth_impainter.progress import progress_layout
 
 
 def parse_args() -> argparse.Namespace:
@@ -226,7 +227,12 @@ def main() -> None:
     args.save_dir.mkdir(parents=True, exist_ok=True)
     for epoch in range(args.epochs):
         running: Dict[str, float] = {}
-        loader_iter = tqdm(loader, desc=f"Epoch {epoch + 1}/{args.epochs}")
+        loader_iter = tqdm(
+            loader,
+            desc=f"Epoch {epoch + 1}/{args.epochs}",
+            unit="batch",
+            **progress_layout(),
+        )
         for step, batch in enumerate(loader_iter, start=1):
             optimizer.zero_grad(set_to_none=True)
             rng = np.random.default_rng(args.seed + step if args.seed is not None else None)
@@ -278,7 +284,10 @@ def main() -> None:
             if step % args.log_every == 0:
                 denom = max(1, step)
                 summary = {k: v / denom for k, v in running.items()}
-                loader_iter.set_postfix({k: f"{v:.4f}" for k, v in summary.items()})
+                loader_iter.set_postfix(
+                    {k: f"{v:.4f}" for k, v in summary.items()},
+                    refresh=False,
+                )
 
         ckpt = {
             "adapter": adapter.state_dict(),

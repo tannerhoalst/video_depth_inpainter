@@ -68,10 +68,12 @@ def test_weighted_logits_bce_is_bf16_autocast_safe() -> None:
 
 def test_captured_progress_uses_runner_width(monkeypatch) -> None:
     module = _load_training_module()
-    monkeypatch.setattr(module.sys, "stderr", SimpleNamespace(isatty=lambda: False))
     monkeypatch.setenv("TQDM_NCOLS", "79")
 
-    assert module._progress_layout() == {"dynamic_ncols": False, "ncols": 79}
+    assert module.progress_layout(SimpleNamespace(isatty=lambda: False)) == {
+        "dynamic_ncols": False,
+        "ncols": 79,
+    }
 
 
 def test_live_metrics_are_compact() -> None:
