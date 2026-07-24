@@ -10,7 +10,6 @@ from pathlib import Path
 from typing import Any, Dict, List, Tuple
 
 from confidence.config_io import load_config
-from refiner_ssm.io_common import canonical_sequence_ssm_dir
 from refiner_ssm.manifest import SSM_MANIFEST_SCHEMA_VERSION
 
 
@@ -104,12 +103,19 @@ def _missing_indexed_files(
 
 
 def _tartanair_entries(
-    root: Path, geometry_artifact_id: str = "geometry-v2"
+    root: Path,
+    geometry_artifact_id: str = "geometry-v2",
+    *,
+    include_names: set[str] | None = None,
+    confidence_subdir: str = "pred",
+    ssm_subdir: str = "refiner_ssm",
 ) -> Tuple[List[Dict[str, Any]], Dict[str, List[str]]]:
     seqs: List[Dict[str, Any]] = []
     incomplete: Dict[str, List[str]] = {}
     for seq_dir in sorted(root.iterdir()):
         if not seq_dir.is_dir():
+            continue
+        if include_names is not None and seq_dir.name not in include_names:
             continue
         rgb_dir = seq_dir / "image"
         if not rgb_dir.exists():
@@ -118,7 +124,7 @@ def _tartanair_entries(
         depthpro_dir = seq_dir / "depthpro"
         depthpro_m_gt_dir = depthpro_dir / "m_gt"
         confidence_dir = seq_dir / "confidence"
-        confidence_pred_dir = confidence_dir / "pred"
+        confidence_pred_dir = confidence_dir / confidence_subdir
         confidence_meta_dir = confidence_dir / "meta"
         u_scale_path = confidence_meta_dir / "mono_u_scale.npy"
         depth_gt_dir = seq_dir / "depth"
@@ -199,7 +205,7 @@ def _tartanair_entries(
                 "depthpro_dir": str(depthpro_dir),
                 "confidence_dir": str(confidence_dir),
                 "geometry_dir": str(geometry_dir),
-                "ssm_dir": str(canonical_sequence_ssm_dir(seq_dir)),
+                "ssm_dir": str(seq_dir / ssm_subdir),
                 "depth_gt_dir": str(depth_gt_dir),
                 "K_path": str(intr),
                 "poses_path": str(poses_path),
@@ -230,6 +236,8 @@ def parse_args() -> argparse.Namespace:
     )
     p.add_argument("--seed", type=int, default=0, help="Shuffle seed for deterministic ordering.")
     p.add_argument("--geometry-artifact-id", default="geometry-v2-production")
+    p.add_argument("--confidence-subdir", default="pred")
+    p.add_argument("--ssm-subdir", default="refiner_ssm")
     _apply_config_defaults(p, defaults)
     return p.parse_args()
 
@@ -264,14 +272,17 @@ def main() -> None:
         raise SystemExit("When using multiple splits, include {split} in --out.")
 
     split_map = _load_splits(args.tartanair_split_json)
+    selected_names = {name for split in splits for name in split_map.get(split, [])}
     all_entries, incomplete = _tartanair_entries(
         args.tartanair_root,
         str(getattr(args, "geometry_artifact_id", "geometry-v2-production")),
+        include_names=selected_names,
+        confidence_subdir=str(getattr(args, "confidence_subdir", "pred")),
+        ssm_subdir=str(getattr(args, "ssm_subdir", "refiner_ssm")),
     )
     if incomplete:
         details = "\n".join(
-            f"- {seq}: missing {', '.join(missing)}"
-            for seq, missing in sorted(incomplete.items())
+            f"- {seq}: missing {', '.join(missing)}" for seq, missing in sorted(incomplete.items())
         )
         raise SystemExit(
             "Prepared root contains incomplete sequences referenced by SSM manifests.\n"

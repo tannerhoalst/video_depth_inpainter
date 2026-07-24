@@ -17,6 +17,11 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--min-relative-improvement", type=float, default=0.001)
     parser.add_argument("--max-mae-relative-regression", type=float, default=0.02)
+    parser.add_argument(
+        "--report-only",
+        action="store_true",
+        help="Write the decision without failing when the candidate is not promoted.",
+    )
     return parser.parse_args()
 
 
@@ -43,7 +48,7 @@ def main() -> None:
     args.out.write_text(json.dumps(decision, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     print(f"Refiner promotion decision: {decision['decision']}")
     print(f"Wrote promotion report to {args.out}")
-    if not decision["promoted"]:
+    if not decision["promoted"] and not args.report_only:
         raise SystemExit(2)
 
 

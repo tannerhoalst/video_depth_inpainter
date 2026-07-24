@@ -4,14 +4,18 @@
 from __future__ import annotations
 
 import argparse
+from dataclasses import replace
 from pathlib import Path
 
 from refiner_ssm.config_io import load_config
+from refiner_ssm.manifest import load_manifest_entries
 from refiner_ssm.precompute_inputs import PrecomputeSSMInputsConfig, precompute_sequence
 from tqdm import tqdm
 
 _DEFAULTS = {
     "root": "",
+    "manifests": [],
+    "out_subdir": None,
     "prefix": "mono",
     "confidence_subdir": "pred",
     "rho_diff_scale": 0.1,
@@ -68,6 +72,10 @@ def _parse_args() -> argparse.Namespace:
             raise SystemExit("Provide a single root path in the config.")
         root = root[0]
     cfg["root"] = Path(root) if root else None
+    manifests = cfg.get("manifests") or []
+    if isinstance(manifests, (str, Path)):
+        manifests = [manifests]
+    cfg["manifests"] = [Path(path) for path in manifests]
     return argparse.Namespace(**cfg)
 
 
@@ -78,15 +86,20 @@ def _run_one(seq_dir: Path, cfg: PrecomputeSSMInputsConfig) -> Path:
 def main() -> None:
     args = _parse_args()
     root: Path | None = args.root
-    if root is None:
-        raise SystemExit("Provide root in the config.")
-    seq_items = []
-    for seq in sorted(root.iterdir()):
-        if not seq.is_dir():
-            continue
-        if not (seq / "image").exists():
-            continue
-        seq_items.append(seq.resolve())
+    seq_items: list[Path] = []
+    if args.manifests:
+        for manifest in args.manifests:
+            for entry in load_manifest_entries(manifest):
+                seq_items.append(Path(str(entry["rgb_dir"])).parent.resolve())
+    elif root is not None:
+        for seq in sorted(root.iterdir()):
+            if not seq.is_dir():
+                continue
+            if not (seq / "image").exists():
+                continue
+            seq_items.append(seq.resolve())
+    else:
+        raise SystemExit("Provide root or manifests in the config.")
     if not seq_items:
         raise SystemExit("No sequences found under configured root.")
 
@@ -127,7 +140,10 @@ def main() -> None:
     )
 
     for seq in tqdm(seq_items, desc="Precompute SSM inputs"):
-        _run_one(seq, base_cfg)
+        sequence_cfg = base_cfg
+        if args.out_subdir:
+            sequence_cfg = replace(base_cfg, out_dir=seq / str(args.out_subdir))
+        _run_one(seq, sequence_cfg)
 
 
 if __name__ == "__main__":

@@ -6,6 +6,8 @@ Shared encoder-decoder trunk with heads:
 - eu_mu_next / eu_logvar_next: next-direction reprojection distribution
 - c_covis_sharp_prev / c_covis_sharp_next: directional covisibility probabilities
 - b_covis: occlusion-boundary probability
+
+The probability heads also expose their pre-sigmoid logits for numerically stable training.
 """
 
 from __future__ import annotations
@@ -216,10 +218,13 @@ class ConfidenceNet(nn.Module):
         eu_logvar_next = self.head_eu_logvar_next(x)
 
         boundary_feat = self.boundary_feat(x)
-        b_covis = torch.sigmoid(self.head_boundary(boundary_feat))
+        b_covis_logits = self.head_boundary(boundary_feat)
+        b_covis = torch.sigmoid(b_covis_logits)
         covis_input = torch.cat([x, boundary_feat], dim=1)
-        c_covis_sharp_prev = torch.sigmoid(self.head_covis_prev(covis_input))
-        c_covis_sharp_next = torch.sigmoid(self.head_covis_next(covis_input))
+        c_covis_sharp_prev_logits = self.head_covis_prev(covis_input)
+        c_covis_sharp_next_logits = self.head_covis_next(covis_input)
+        c_covis_sharp_prev = torch.sigmoid(c_covis_sharp_prev_logits)
+        c_covis_sharp_next = torch.sigmoid(c_covis_sharp_next_logits)
         c_covis_sharp_bi = torch.maximum(c_covis_sharp_prev, c_covis_sharp_next)
 
         return {
@@ -229,6 +234,9 @@ class ConfidenceNet(nn.Module):
             "eu_logvar_prev": eu_logvar_prev,
             "eu_mu_next": eu_mu_next,
             "eu_logvar_next": eu_logvar_next,
+            "c_covis_sharp_prev_logits": c_covis_sharp_prev_logits,
+            "c_covis_sharp_next_logits": c_covis_sharp_next_logits,
+            "b_covis_logits": b_covis_logits,
             "c_covis_sharp_prev": c_covis_sharp_prev,
             "c_covis_sharp_next": c_covis_sharp_next,
             "c_covis_sharp_bi": c_covis_sharp_bi,

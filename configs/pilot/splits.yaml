@@ -1,0 +1,6 @@
+source_template: manifests/confidence/tartanairv2_{split}.json
+output: artifacts/pilot_release/pilot_splits.json
+counts:
+  train: 6
+  val: 2
+  test: 1

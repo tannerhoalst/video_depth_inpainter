@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import importlib.util
+import os
 import sys
 from pathlib import Path
 
@@ -67,3 +68,28 @@ def test_stage_runner_preserves_carriage_return_progress(tmp_path: Path, capsys)
     expected = "progress 0%\rprogress 50%\rprogress 100%\n"
     assert capsys.readouterr().out == expected
     assert expected.encode() in log_path.read_bytes()
+
+
+def test_stage_runner_propagates_terminal_width(
+    tmp_path: Path,
+    capsys,
+    monkeypatch,
+) -> None:
+    module = _load_training_module()
+    monkeypatch.setattr(
+        module.shutil,
+        "get_terminal_size",
+        lambda fallback: os.terminal_size((88, 24)),
+    )
+    stage = module.Stage(
+        "terminal_width",
+        (
+            sys.executable,
+            "-c",
+            "import os; print(os.environ['TQDM_NCOLS'])",
+        ),
+    )
+
+    module._run_stage(tmp_path, stage, tmp_path / "terminal_width.log")
+
+    assert capsys.readouterr().out == "87\n"

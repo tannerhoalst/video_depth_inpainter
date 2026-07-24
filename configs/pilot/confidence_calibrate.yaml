@@ -1,0 +1,17 @@
+ckpt: checkpoints/pilot/confidence/confnet_epoch004.pt
+manifest: manifests/pilot/confidence/tartanairv2_val.json
+out: calibrations/pilot/confidence.json
+device: cuda
+precision: fp32
+
+rho_scale: 2.0
+rho_resid_scale: 1.0
+student_t_nu: 3.0
+max_pixels: 1000000
+log_interval: 20
+seed: 0
+
+covis_calibration: temperature
+boundary_calibration: none
+isotonic_max_points: 200
+lbfgs_max_iter: 80

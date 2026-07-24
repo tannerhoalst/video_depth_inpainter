@@ -31,8 +31,7 @@ def fit_temperature(
     def closure() -> torch.Tensor:
         opt.zero_grad()
         temp = torch.clamp(t, min=1e-3)
-        preds = torch.sigmoid(logits / temp)
-        loss = F.binary_cross_entropy(preds, targets)
+        loss = F.binary_cross_entropy_with_logits(logits / temp, targets)
         loss.backward()
         return loss
 

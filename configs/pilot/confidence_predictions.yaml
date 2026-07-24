@@ -1,0 +1,10 @@
+manifest_template: manifests/pilot/confidence/tartanairv2_{split}.json
+splits: train,val,test
+out_subdir: pred_pilot
+ckpt: checkpoints/pilot/confidence/confnet_epoch004.pt
+calibration: calibrations/pilot/confidence.json
+device: cuda
+precision: auto
+rho_scale: 2.0
+local_norm_ksize: 5
+max_frames: 0

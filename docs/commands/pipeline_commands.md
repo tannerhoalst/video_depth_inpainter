@@ -118,7 +118,32 @@ JSON. Then rerun geometry with `precompute.production.yaml` and the immutable
 storage; directional per-frame tensors are derived on demand. A successful run writes explicit
 records for rejected and shot-boundary pairs before ConfidenceNet or Refiner training.
 
-For the complete, restartable geometry-to-model workflow, use:
+For a first end-to-end experiment, run the isolated pilot before committing to the full corpus:
+
+```bash
+python scripts/run_pilot_training.py
+```
+
+The pilot deterministically selects one short sequence per scene before filling any remaining
+slots: six train sequences, two validation sequences, and one test sequence by default. The
+current selection contains 4,185 frames rather than roughly 90,000. It uses the locked production
+geometry configuration and `geometry-v2-production` artifact ID, so compatible completed geometry
+is resumed and remains useful to production. Model-dependent outputs are isolated:
+
+- manifests under `manifests/pilot/`;
+- ConfidenceNet predictions under each sequence's `confidence/pred_pilot/`;
+- Refiner packs under each sequence's `refiner_ssm_pilot/`;
+- checkpoints, calibration, reports, state, and logs under pilot-specific paths.
+
+The pilot trains ConfidenceNet for five epochs and the Refiner for four epochs, evaluates the same
+raw Depth Pro, EMA, robust geometry filter, and learned Refiner baselines, and writes the promotion
+decision in report-only mode. A pilot promotion is evidence that the approach is worth scaling,
+not a release approval: final thresholds must still pass on the complete locked splits. Pilot
+selection and stage completion are recorded in `artifacts/pilot_release/`. The same `--start-at`,
+`--stop-after`, and `--dry-run` controls are available.
+
+Only after the pilot executes correctly and its temporal metrics justify scaling, run the complete,
+restartable geometry-to-model workflow:
 
 ```bash
 python scripts/run_production_training.py

@@ -7,6 +7,7 @@ import argparse
 import codecs
 import json
 import os
+import shutil
 import subprocess
 import sys
 from dataclasses import dataclass
@@ -226,6 +227,8 @@ def _run_stage(root: Path, stage: Stage, log_path: Path) -> None:
     environment.setdefault("XDG_CACHE_HOME", "/tmp/video-depth-cache")
     environment.setdefault("PYTHONUNBUFFERED", "1")
     environment.setdefault("TQDM_MININTERVAL", "1")
+    terminal_columns = shutil.get_terminal_size(fallback=(100, 24)).columns
+    environment["TQDM_NCOLS"] = str(min(max(1, terminal_columns - 1), 120))
     with log_path.open("a", encoding="utf-8", buffering=1) as log:
         log.write(f"\n[{datetime.now(UTC).isoformat()}] {' '.join(stage.command)}\n")
         process = subprocess.Popen(

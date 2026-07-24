@@ -5,6 +5,8 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
+import sys
 from contextlib import nullcontext
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -23,6 +25,29 @@ from confidence.network.confidence_net import ConfidenceNet, ConfidenceNetConfig
 from confidence.utils.appearance_augment import AppearanceAugmentConfig, ConfidenceAppearanceAugment
 from torch.utils.data import DataLoader
 from tqdm import tqdm
+
+
+def _progress_layout() -> dict[str, object]:
+    """Keep tqdm on one physical line when a workflow runner captures stderr."""
+    if sys.stderr.isatty():
+        return {"dynamic_ncols": True}
+
+    try:
+        ncols = int(os.environ.get("TQDM_NCOLS", "100"))
+    except ValueError:
+        ncols = 100
+    return {"dynamic_ncols": False, "ncols": max(1, ncols)}
+
+
+def _live_metrics(losses: dict[str, torch.Tensor]) -> dict[str, str]:
+    """Return a compact status summary; detailed metrics belong in evaluation."""
+    return {
+        "loss": f"{losses['total'].item():.4f}",
+        "m": f"{losses['m_nll'].item():.4f}",
+        "c": f"{losses['c'].item():.4f}",
+        "b": f"{losses['b'].item():.4f}",
+        "eu": f"{losses['eu_invalid'].item():.4f}",
+    }
 
 
 def _apply_config_defaults(parser: argparse.ArgumentParser, defaults: Dict[str, object]) -> None:
@@ -88,12 +113,16 @@ def _student_t_nll(
     return _masked_sum(nll, weight)
 
 
-def _weighted_bce(pred: torch.Tensor, target: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
-    pred = _ensure_4d(pred)
+def _weighted_bce_with_logits(
+    logits: torch.Tensor,
+    target: torch.Tensor,
+    weight: torch.Tensor,
+) -> torch.Tensor:
+    logits = _ensure_4d(logits)
     target = _ensure_4d(target)
     weight = _ensure_4d(weight)
-    bce = F.binary_cross_entropy(
-        torch.clamp(pred, 1e-6, 1.0 - 1e-6),
+    bce = F.binary_cross_entropy_with_logits(
+        logits,
         target,
         reduction="none",
     )
@@ -190,12 +219,8 @@ def forward_loss(
     y_u_next = batch["labels_y_u_next"]
 
     v_m = torch.clamp(out["m_logvar"], min=float(args.v_m_min), max=float(args.v_m_max))
-    v_u_prev = torch.clamp(
-        out["eu_logvar_prev"], min=float(args.v_u_min), max=float(args.v_u_max)
-    )
-    v_u_next = torch.clamp(
-        out["eu_logvar_next"], min=float(args.v_u_min), max=float(args.v_u_max)
-    )
+    v_u_prev = torch.clamp(out["eu_logvar_prev"], min=float(args.v_u_min), max=float(args.v_u_max))
+    v_u_next = torch.clamp(out["eu_logvar_next"], min=float(args.v_u_min), max=float(args.v_u_max))
 
     loss_metric_nll = _student_t_nll(
         mu=out["m_mu"],
@@ -244,18 +269,22 @@ def forward_loss(
     w_bnd = 1.0 + float(args.lambda_bnd) * torch.exp(-d_covis / sigma_bnd)
     w_prev = m_gt * (1.0 + (float(args.w_pos) - 1.0) * (1.0 - m_valid_prev)) * w_bnd
     w_next = m_gt * (1.0 + (float(args.w_pos) - 1.0) * (1.0 - m_valid_next)) * w_bnd
-    loss_covis_prev = _weighted_bce(
-        out["c_covis_sharp_prev"],
+    loss_covis_prev = _weighted_bce_with_logits(
+        out["c_covis_sharp_prev_logits"],
         batch["labels_c_covis_prev"],
         w_prev,
     )
-    loss_covis_next = _weighted_bce(
-        out["c_covis_sharp_next"],
+    loss_covis_next = _weighted_bce_with_logits(
+        out["c_covis_sharp_next_logits"],
         batch["labels_c_covis_next"],
         w_next,
     )
     loss_covis = 0.5 * (loss_covis_prev + loss_covis_next)
-    loss_boundary = _weighted_bce(out["b_covis"], batch["labels_b_covis"], m_gt)
+    loss_boundary = _weighted_bce_with_logits(
+        out["b_covis_logits"],
+        batch["labels_b_covis"],
+        m_gt,
+    )
 
     zero = out["m_mu"].new_zeros(())
     loss_ct_m = zero
@@ -310,8 +339,7 @@ def forward_loss(
     guide_g = batch["features"][:, 5:6]
     loss_smooth = (
         0.5 * _edge_aware_smoothness(out["eu_mu_prev"], guide_g, alpha=float(args.alpha_smooth))
-        + 0.5
-        * _edge_aware_smoothness(out["eu_mu_next"], guide_g, alpha=float(args.alpha_smooth))
+        + 0.5 * _edge_aware_smoothness(out["eu_mu_next"], guide_g, alpha=float(args.alpha_smooth))
         + 0.5 * _edge_aware_smoothness(out["m_mu"], guide_g, alpha=float(args.alpha_smooth))
         + 0.5
         * _edge_aware_smoothness(out["c_covis_sharp_prev"], guide_g, alpha=float(args.alpha_smooth))
@@ -554,9 +582,7 @@ def create_multi_dataset_and_sampler(
             mprev_dir=Path(s["mprev_dir"]),
             mnext_dir=Path(s["mnext_dir"]),
             geometry_pairs_dir=(
-                Path(str(s["geometry_pairs_dir"]))
-                if s.get("geometry_pairs_dir")
-                else None
+                Path(str(s["geometry_pairs_dir"])) if s.get("geometry_pairs_dir") else None
             ),
             geometry_artifact_id=str(s.get("geometry_artifact_id", "geometry-v2")),
             prefix=prefix,
@@ -637,7 +663,7 @@ def main() -> None:
     optim = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
     amp_device = "cuda"
     amp_enabled = args.precision != "fp32"
-    scaler = torch.cuda.amp.GradScaler(enabled=amp_enabled)
+    scaler = torch.amp.GradScaler("cuda", enabled=amp_enabled)
     dtype_map = {"fp32": torch.float32, "bf16": torch.bfloat16, "fp16": torch.float16}
     amp_dtype = dtype_map[args.precision]
 
@@ -659,7 +685,7 @@ def main() -> None:
             loader,
             desc=f"Epoch {epoch + 1}/{args.epochs}",
             unit="batch",
-            dynamic_ncols=True,
+            **_progress_layout(),
         )
         for batch in progress:
             batch = {
@@ -680,22 +706,7 @@ def main() -> None:
             scaler.update()
 
             if global_step % args.log_interval == 0:
-                progress.set_postfix(
-                    total=f"{losses['total'].item():.4f}",
-                    m_nll=f"{losses['m_nll'].item():.4f}",
-                    c=f"{losses['c'].item():.4f}",
-                    b=f"{losses['b'].item():.4f}",
-                    eu_nll=f"{losses['eu_nll'].item():.4f}",
-                    eu_inv=f"{losses['eu_invalid'].item():.4f}",
-                    sreg=f"{losses['sreg'].item():.4f}",
-                    m_sreg=f"{losses['m_sreg'].item():.4f}",
-                    ct_m=f"{losses['ct_m'].item():.4f}",
-                    ct_bnd=f"{losses['ct_bnd'].item():.4f}",
-                    ct_eu=f"{losses['ct_eu'].item():.4f}",
-                    sm=f"{losses['sm'].item():.4f}",
-                    gn_mu=f"{losses['gn_mu'].item():.4f}",
-                    gn_m=f"{losses['gn_m'].item():.4f}",
-                )
+                progress.set_postfix(_live_metrics(losses), refresh=False)
             global_step += 1
 
         ckpt_path = args.save_dir / f"confnet_epoch{epoch:03d}.pt"

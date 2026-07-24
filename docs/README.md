@@ -54,6 +54,8 @@ Read these pages in order:
 
 `geometry.md` is normative for projection, depth, transform direction, visibility, and mask
 semantics. `implementation_status.md` is normative for claims about existing code and checkpoints.
+For a first training experiment, use the isolated pilot in `pipeline_commands.md`; do not begin
+with the full production corpus.
 
 ## Product output
 

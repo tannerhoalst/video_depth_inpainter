@@ -6,6 +6,7 @@ Requires precomputed DepthPro outputs in <seq>/depthpro.
 from __future__ import annotations
 
 import argparse
+import json
 from pathlib import Path
 from typing import List, Tuple
 
@@ -34,6 +35,8 @@ _DEFAULTS = {
     "mc_pose_noise_trans": 0.01,
     "mc_pose_seed": 0,
     "geometry_artifact_id": "geometry-v2-production",
+    "split_json": None,
+    "splits": None,
     "occlusion_tol": 0.01,
     "min_depth": 1e-4,
     "eps": 1e-8,
@@ -63,21 +66,55 @@ def parse_args() -> argparse.Namespace:
     cfg["roots"] = [Path(r) for r in roots]
     if cfg.get("u_scale_path"):
         cfg["u_scale_path"] = Path(cfg["u_scale_path"])
+    if cfg.get("split_json"):
+        cfg["split_json"] = Path(cfg["split_json"])
     return argparse.Namespace(**cfg)
 
 
-def _collect_sequence_dirs(roots: List[Path]) -> List[Path]:
+def _selected_sequence_names(split_json: Path | None, splits: object) -> set[str] | None:
+    if split_json is None:
+        return None
+    payload = json.loads(split_json.read_text(encoding="utf-8"))
+    split_map = payload.get("splits")
+    if not isinstance(split_map, dict):
+        raise ValueError(f"Split JSON is missing a 'splits' mapping: {split_json}")
+    if isinstance(splits, str):
+        requested = [item.strip() for item in splits.split(",") if item.strip()]
+    elif isinstance(splits, (list, tuple)):
+        requested = [str(item).strip() for item in splits if str(item).strip()]
+    elif splits is None:
+        requested = list(split_map)
+    else:
+        raise ValueError("splits must be a comma-separated string or list.")
+    selected: set[str] = set()
+    for split in requested:
+        names = split_map.get(split)
+        if not isinstance(names, list):
+            raise ValueError(f"Split {split!r} is missing or invalid in {split_json}.")
+        for name in names:
+            if not isinstance(name, str) or not name.strip():
+                raise ValueError(f"Split {split!r} contains an invalid sequence name.")
+            selected.add(name.strip())
+    if not selected:
+        raise ValueError("Split selection contains no sequences.")
+    return selected
+
+
+def _collect_sequence_dirs(roots: List[Path], selected_names: set[str] | None = None) -> List[Path]:
     seqs: List[Path] = []
     for root in roots:
         if not root.exists():
             raise FileNotFoundError(f"Prepared dataset root not found: {root}")
         if (root / "image").is_dir():
-            seqs.append(root)
+            if selected_names is None or root.name in selected_names:
+                seqs.append(root)
             continue
         for child in sorted(root.iterdir()):
             if not child.is_dir() or child.name == "splits":
                 continue
-            if (child / "image").is_dir():
+            if (child / "image").is_dir() and (
+                selected_names is None or child.name in selected_names
+            ):
                 seqs.append(child)
     return seqs
 
@@ -92,9 +129,15 @@ def main() -> None:
     failures: List[Tuple[str, str]] = []
     total_sequences = 0
 
-    seq_dirs = _collect_sequence_dirs(args.roots)
+    selected_names = _selected_sequence_names(args.split_json, args.splits)
+    seq_dirs = _collect_sequence_dirs(args.roots, selected_names)
     if not seq_dirs:
         raise SystemExit("No sequence dirs found under roots.")
+    if selected_names is not None:
+        found = {path.name for path in seq_dirs}
+        missing = sorted(selected_names - found)
+        if missing:
+            raise SystemExit(f"Selected pilot sequences were not found: {missing}")
 
     macro = tqdm(
         total=len(seq_dirs),
@@ -159,9 +202,7 @@ def main() -> None:
                     occlusion_tol=float(args.occlusion_tol),
                     min_depth=float(args.min_depth),
                     pose_source=str(args.mc_pose_source),
-                    pose_mix_probs=mc_precompute._parse_pose_mix_probs(
-                        str(args.mc_pose_mix_probs)
-                    ),
+                    pose_mix_probs=mc_precompute._parse_pose_mix_probs(str(args.mc_pose_mix_probs)),
                     pose_noise_rot_deg=float(args.mc_pose_noise_rot_deg),
                     pose_noise_trans=float(args.mc_pose_noise_trans),
                     pose_seed=int(args.mc_pose_seed),
