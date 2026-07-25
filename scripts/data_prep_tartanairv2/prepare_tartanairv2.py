@@ -15,8 +15,8 @@ from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 import numpy as np
-from confidence.config_io import load_config
 from PIL import Image
+from temporal_depth.config import load_config
 from tqdm import tqdm
 
 _INDEX_RE = re.compile(r"(\d+)")
@@ -453,7 +453,9 @@ def parse_args() -> argparse.Namespace:
     pre_args, _ = pre.parse_known_args()
     defaults = load_config(pre_args.config)
 
-    p = argparse.ArgumentParser(description="Prepare TartanAir v2 sequences for SSM training.")
+    p = argparse.ArgumentParser(
+        description="Prepare TartanAir v2 sequences for temporal-depth training."
+    )
     p.add_argument("--config", type=Path, help="Optional YAML/JSON config.")
     p.add_argument("--tartanair-root", type=Path, help="Root containing env/Data_* folders.")
     p.add_argument("--out-root", type=Path, help="Output root for prepared sequences.")

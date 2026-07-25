@@ -227,16 +227,25 @@ For each target-eye pixel, the renderer emits:
 
 - `rgb_warp`: visible source color;
 - `depth_target`: z-buffered right-camera optical-axis depth;
+- `depth_valid`: whether `depth_target` comes from a visible source surface;
 - `source_uv`: winning left-eye coordinate;
 - `coverage`: at least one source footprint contributed;
 - `disocclusion`: no source surface covers the target pixel;
 - `collision`: multiple materially different depths competed;
 - `edge_uncertainty`: proximity to a depth discontinuity or unstable footprint;
 - `warp_confidence`: confidence in the winning geometry;
+- `occluder_depth_lower_bound`: for a valid disocclusion, the target-camera metric depth of the
+  responsible foreground surface plus a declared separation margin;
+- `occluder_bound_valid`: whether that one-sided hidden-surface constraint is geometrically
+  attributable.
 
-For refined depth, the propagated source confidence is calibrated metric safety multiplied by
-sharp temporal covisibility. The renderer splats this confidence with the same winning surface as
-RGB and depth; the production pipeline never substitutes an all-ones map.
+The stabilizer's correction gate answers whether a proposed temporal correction should be applied;
+it is not automatically a calibrated probability that final metric depth is safe for stereo.
+Therefore the simple baseline derives its editable uncertainty from same-frame visibility,
+collisions, and a narrow depth-edge band. A learned source-confidence map may be splatted with the
+winning surface only after a held-out calibration proves that it predicts downstream metric or
+disparity risk. Until then it must not enlarge the mask merely because temporal correction was
+unnecessary.
 
 The same-frame renderer's missing mask is
 
@@ -259,6 +268,38 @@ $$
 
 The mask is derived from the current frame only. Neighboring RGB/depth fusion and layered depth
 images are outside the product contract.
+
+### 10.1. Occluder-relative depth bounds
+
+A stereo disocclusion is not devoid of geometric information. When a foreground surface reveals a
+previously hidden region, the hidden surface must lie behind that foreground surface even though
+its exact depth is unknown. In metric optical-axis depth, the valid constraint is
+
+$$
+Z_{\mathrm{hidden}}\ge
+Z_{\mathrm{occluder}}+\Delta_Z.
+$$
+
+For inverse depth $\rho=1/Z$, the equivalent constraint reverses:
+
+$$
+\rho_{\mathrm{hidden}}\le
+\frac{1}{Z_{\mathrm{occluder}}+\Delta_Z}
+<\rho_{\mathrm{occluder}}.
+$$
+
+The renderer records this as a lower bound in metric depth and, when useful to a learned model, an
+equivalent upper bound in inverse depth. It never stores the foreground depth as if it were the
+unknown background depth.
+
+Bound attribution follows the depth discontinuity and visibility event that created the
+disocclusion. It is not an unrestricted nearest-neighbor fill. `occluder_bound_valid` is false
+when the responsible surface is ambiguous, geometry is invalid, multiple incompatible boundaries
+compete, or the hole enters from outside the image. Consumers must treat an invalid bound as
+unknown.
+
+This is same-frame stereo metadata. It does not copy neighboring RGB/depth, create a hidden layer,
+or claim to reconstruct the occluded surface.
 
 ## 11. Stereo strength and convergence control
 
@@ -298,7 +339,9 @@ Geometry changes are incomplete until these pass:
 11. side-by-side packing places the left eye first and preserves both per-eye dimensions;
 12. standalone right-eye export matches the right half of the pre-encode side-by-side frames;
 13. pixels outside the edit mask remain bit-exact before encoding;
-14. temporal-window overlap never blends generated content into a trusted pixel.
+14. valid disocclusion bounds are farther than their attributed occluder in metric depth;
+15. ambiguous or border-originating disocclusions never receive a fabricated valid bound;
+16. temporal-window overlap never blends generated content into a trusted pixel.
 
 ## 14. Future geometry experiments
 

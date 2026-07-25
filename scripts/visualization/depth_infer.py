@@ -7,9 +7,9 @@ from typing import cast
 import depth_pro
 import numpy as np
 import torch
-from confidence.config_io import load_config
 from matplotlib import colormaps
 from PIL import Image
+from temporal_depth.config import load_config
 
 
 def parse_args() -> argparse.Namespace:

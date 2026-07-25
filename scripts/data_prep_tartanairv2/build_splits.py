@@ -9,7 +9,7 @@ import random
 from pathlib import Path
 from typing import Dict, List
 
-from confidence.config_io import load_config
+from temporal_depth.config import load_config
 
 
 def parse_args() -> argparse.Namespace:

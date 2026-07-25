@@ -37,6 +37,8 @@ def test_rectified_plane_has_expected_disparity_and_hole() -> None:
     assert torch.allclose(output.right_warped[:, :, :, :-1], left[:, :, :, 1:], atol=1e-6)
     assert torch.all(output.disocclusion[:, :, -1])
     assert torch.all(output.provenance[:, :, :-1] >= 0)
+    assert torch.all(output.source_uv[:, :, :-1] >= 0)
+    assert torch.all(output.source_uv[:, :, -1] == -1)
 
 
 def test_nearer_surface_wins_z_buffer_collision() -> None:
@@ -53,6 +55,46 @@ def test_nearer_surface_wins_z_buffer_collision() -> None:
     assert output.collision.any()
     collision_values = output.right_warped[0, 0][output.collision[0]]
     assert torch.any(collision_values > 0.9)
+
+
+def test_interior_disocclusion_has_conservative_occluder_depth_bound() -> None:
+    height, width = 3, 12
+    left = torch.zeros((1, 1, height, width))
+    depth = torch.full((1, height, width), 4.0)
+    depth[:, :, 4:7] = 1.0
+    intrinsics, transform = _calibration(1, height, width)
+    output = RectilinearStereoRenderer(
+        RectilinearStereoRendererConfig(
+            edge_dilation_px=0,
+            edge_threshold=10.0,
+            bound_separation_m=0.01,
+        )
+    )(left, depth, intrinsics, intrinsics, transform)
+
+    assert output.disocclusion[0, :, 5].all()
+    assert output.occluder_bound_valid[0, :, 5].all()
+    torch.testing.assert_close(
+        output.occluder_depth_lower_bound[0, :, 5],
+        torch.full((height,), 1.01),
+    )
+    assert torch.all(
+        output.occluder_depth_lower_bound[output.occluder_bound_valid]
+        > torch.tensor(1.0)
+    )
+
+
+def test_border_disocclusion_never_receives_depth_bound() -> None:
+    height, width = 3, 8
+    left = torch.zeros((1, 1, height, width))
+    depth = torch.full((1, height, width), 2.0)
+    intrinsics, transform = _calibration(1, height, width)
+    output = RectilinearStereoRenderer(
+        RectilinearStereoRendererConfig(edge_dilation_px=0, edge_threshold=10.0)
+    )(left, depth, intrinsics, intrinsics, transform)
+
+    assert output.disocclusion.any()
+    assert not output.occluder_bound_valid[output.disocclusion].any()
+    assert not output.occluder_depth_lower_bound[output.disocclusion].any()
 
 
 def test_yaw_rotation_matches_analytic_pinhole_projection() -> None:
@@ -107,6 +149,7 @@ def test_pipeline_preserves_every_known_renderer_pixel_exactly() -> None:
     output = pipeline(left, depth, intrinsics, intrinsics, transform)
     known = ~output.inpaint_mask
 
+    assert torch.equal(output.left, left)
     assert torch.equal(
         output.right.masked_select(known.unsqueeze(2)),
         output.warped_right.masked_select(known.unsqueeze(2)),
@@ -114,7 +157,7 @@ def test_pipeline_preserves_every_known_renderer_pixel_exactly() -> None:
     assert torch.all(output.right.masked_select(output.inpaint_mask.unsqueeze(2)) == 1)
 
 
-def test_refined_depth_confidence_expands_stereo_edit_mask() -> None:
+def test_calibrated_source_confidence_expands_stereo_edit_mask() -> None:
     height, width = 6, 10
     left = torch.rand((1, 1, 3, height, width))
     depth = torch.full((1, 1, height, width), 2.0)

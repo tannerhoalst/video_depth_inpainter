@@ -18,7 +18,7 @@ try:
 except ImportError:
     raise SystemExit("Error: Please install huggingface_hub (pip install huggingface_hub)")
 
-from confidence.config_io import load_config
+from temporal_depth.config import load_config
 
 # --- V2 Repository ID ---
 REPO_ID = "theairlabcmu/tartanair2"

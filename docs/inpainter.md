@@ -9,8 +9,10 @@ For each shot, the renderer supplies:
 
 - original left video $I^L$;
 - warped right video $I^{R,\mathrm{warp}}$;
-- target-view depth and confidence;
-- disocclusion, collision, and edge-uncertainty masks.
+- target-view depth, validity, and confidence;
+- disocclusion, collision, and edge-uncertainty masks;
+- an occluder-relative lower depth bound and bound-validity mask for attributable
+  disocclusions.
 
 The edit mask is:
 
@@ -31,6 +33,16 @@ I^R=(1-M_{\mathrm{edit}})I^{R,\mathrm{warp}}
 $$
 
 Reliable warped pixels are therefore preserved exactly before encoding.
+
+The depth bound does not assign a guessed depth to a hole. It says only that a generated hidden
+surface must remain behind the foreground surface that revealed it:
+
+$$
+Z_{\mathrm{generated}}\ge Z_{\mathrm{occluder}}+\Delta_Z.
+$$
+
+This gives the completion model useful depth ordering while leaving appearance and exact
+background geometry to temporal RGB context.
 
 ## 2. Why M2SVid
 
@@ -71,15 +83,29 @@ Production code must fail clearly rather than silently substitute it.
 - `left_video`;
 - `warped_right`;
 - `target_depth`;
+- `target_depth_valid`;
 - `renderer_confidence`;
 - `disocclusion`;
 - `collision`;
 - `edge_uncertainty`;
+- `occluder_depth_lower_bound`;
+- `occluder_bound_valid`;
 - final `mask`.
 
-The released M2SVid checkpoint directly consumes left RGB, warped-right RGB, and the mask.
-Additional learned channels require a separately trained compatible checkpoint; they must not be
-silently concatenated.
+The production architecture initializes from the released M2SVid checkpoint and adds a
+zero-initialized geometry-conditioning adapter. The base conditioning remains left RGB,
+warped-right RGB, and the edit mask. The adapter encodes:
+
+- z-buffered target depth and its validity;
+- renderer confidence and boundary uncertainty;
+- the occluder-relative depth bound and its validity;
+- optional signed distance to the causative disocclusion boundary.
+
+Zero initialization preserves the released model's behavior at the start of fine-tuning. The
+adapter injects residual features at declared denoiser blocks; it does not overload mask values or
+append untrained channels to an existing checkpoint. Production assets must identify both the base
+M2SVid checkpoint and a compatible geometry-adapter checkpoint. Execution fails closed when the
+configured adapter is missing or incompatible.
 
 No target-right image, target-right depth, or evaluation-only label may enter runtime
 conditioning.
@@ -113,6 +139,10 @@ The real target eye is supervised ground truth. Estimated target-eye depth is a 
 Training masks should primarily come from the production renderer so their geometry matches
 inference. Artificial masks may be used only as declared regularization.
 
+Each training example also carries renderer-derived target-depth validity and
+occluder-relative bounds. Calibrated right-eye depth may supervise the geometry adapter and depth
+ordering, but it is a label only and is never runtime conditioning.
+
 ## 7. Training objectives
 
 If fine-tuning becomes necessary, optimize the actual model formulation:
@@ -128,17 +158,31 @@ Useful auxiliary objectives include:
 - masked perceptual quality;
 - flow-valid temporal consistency;
 - stereo consistency on source-supported surfaces;
-- optional differentiable depth consistency.
+- differentiable depth consistency;
+- depth-order compliance in attributable disocclusions.
 
 Do not apply left/right consistency inside true right-eye disocclusions, because no left-eye sample
 exists there.
+
+For a generated or auxiliary predicted hole depth $\widehat Z$, the one-sided ordering loss is
+
+$$
+\mathcal L_{\mathrm{order}}
+=m_{\mathrm{bound}}\,
+\operatorname{ReLU}
+\left(Z_{\mathrm{lower\ bound}}-\widehat Z\right).
+$$
+
+The loss is evaluated only where `occluder_bound_valid` is true. A jointly trained auxiliary
+right-depth head is preferred for this loss; repeatedly applying an unrelated monocular depth
+model to generated RGB is acceptable only as a measured ablation.
 
 ## 8. Inference sequence
 
 1. Select the comfort-safe shot baseline.
 2. Render the rectangular right eye.
-3. Derive disocclusion and uncertainty masks.
-4. Build M2SVid conditioning.
+3. Derive disocclusion, uncertainty, and occluder-relative depth-bound metadata.
+4. Build RGB, mask, and geometry conditioning.
 5. Run shot-local overlapping inference.
 6. Composite generated pixels only under the edit mask.
 7. Blend temporal windows and spatial tiles without altering trusted pixels.
@@ -154,6 +198,7 @@ Measure:
 - boundary seam error;
 - exact known-region preservation;
 - temporal warping error in generated regions;
+- depth-order violation rate in attributable disocclusions;
 - left/right feature consistency on source-supported surfaces;
 - disparity and vertical alignment;
 - temporal-window and spatial-tile seams;
@@ -166,6 +211,7 @@ Required baseline comparisons are:
 - warp only;
 - M2SVid without final trusted-pixel restoration;
 - M2SVid with exact composition;
+- base M2SVid versus the depth-bound geometry adapter;
 - raw versus temporally refined depth;
 - native versus tiled/windowed inference.
 
@@ -173,11 +219,12 @@ Complexity is added only when it improves a locked held-out gate.
 
 ## 10. Future experiments
 
-If the M2SVid baseline leaves a repeatable failure, evaluate the smallest targeted change first:
+If the canonical depth-conditioned M2SVid pipeline leaves a repeatable failure, evaluate the
+smallest targeted change first:
 
 1. mask calibration;
 2. depth/boundary improvement;
-3. M2SVid fine-tuning;
+3. geometry-adapter or declared M2SVid fine-tuning;
 4. an alternative stereo-specific completion model;
 5. only then explicit multi-view recovery or layered depth.
 

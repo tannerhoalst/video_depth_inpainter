@@ -31,10 +31,13 @@ class InpaintConditioning:
     left_video: Tensor
     warped_right: Tensor
     target_depth: Tensor
+    target_depth_valid: Tensor
     renderer_confidence: Tensor
     disocclusion: Tensor
     collision: Tensor
     edge_uncertainty: Tensor
+    occluder_depth_lower_bound: Tensor
+    occluder_bound_valid: Tensor
     mask: Tensor
 
     @property
@@ -44,10 +47,13 @@ class InpaintConditioning:
                 self.left_video,
                 self.warped_right,
                 self.target_depth.unsqueeze(2),
+                self.target_depth_valid.unsqueeze(2).to(self.left_video.dtype),
                 self.renderer_confidence.unsqueeze(2),
                 self.disocclusion.unsqueeze(2).to(self.left_video.dtype),
                 self.collision.unsqueeze(2).to(self.left_video.dtype),
                 self.edge_uncertainty.unsqueeze(2).to(self.left_video.dtype),
+                self.occluder_depth_lower_bound.unsqueeze(2),
+                self.occluder_bound_valid.unsqueeze(2).to(self.left_video.dtype),
                 self.mask.unsqueeze(2).to(self.left_video.dtype),
             ),
             dim=2,
@@ -145,10 +151,23 @@ class StereoVideoPipeline(nn.Module):
             left_video=left_video,
             warped_right=warped,
             target_depth=render.target_depth.reshape(batch, time, height, width),
+            target_depth_valid=render.target_depth_valid.reshape(batch, time, height, width),
             renderer_confidence=renderer_confidence,
             disocclusion=disocclusion,
             collision=collision,
             edge_uncertainty=edge,
+            occluder_depth_lower_bound=render.occluder_depth_lower_bound.reshape(
+                batch,
+                time,
+                height,
+                width,
+            ),
+            occluder_bound_valid=render.occluder_bound_valid.reshape(
+                batch,
+                time,
+                height,
+                width,
+            ),
             mask=mask,
         )
         generated = self.inpainter(conditioning)

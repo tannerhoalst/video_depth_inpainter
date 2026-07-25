@@ -1,5 +1,5 @@
 [project]
-name = "video_depth_impainter"
+name = "video_depth_inpainter"
 authors = [
   {name = "Tanner Hoalst", email = "tanner.hoalst@gmail.com"}
 ]
@@ -29,14 +29,9 @@ dependencies = [
     "pycuda==2026.1",
     "pynvvideocodec==2.1.0",
 
-    # Mamba SSM Architecture Kernels
+    # Tensor utilities used by the temporal model and M2SVid runtime
     "einops==0.8.2",
     "packaging==26.0",
-    "mamba-ssm==2.3.2.post1",
-    "causal-conv1d==1.6.2.post1",
-    "video-mamba @ git+https://github.com/tannerhoalst/VideoMamba@166c2004ce7015e90dd8816d1a7063dde2ff7ba3",
-    # Mamba 2.3.2 requires <=0.1.9; newer releases duplicate TileLang registrations.
-    "apache-tvm-ffi==0.1.9",
 
     # Data
     "huggingface-hub==1.24.0",
@@ -82,12 +77,9 @@ build-backend = "scikit_build_core.build"
 cmake.version = ">=3.24"
 wheel.packages = [
     "src/depth_pro",
-    "src/confidence",
-    "src/geometry_engine",
-    "src/refiner_ssm",
+    "src/temporal_depth",
     "src/warping",
     "src/inpainter",
-    "src/video_depth_impainter",
 ]
 
 [tool.pyright]

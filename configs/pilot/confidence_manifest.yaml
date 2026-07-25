@@ -1,6 +1,0 @@
-out_dir: manifests/pilot/confidence
-out_prefix: tartanairv2
-geometry_artifact_id: geometry-v2-production
-tartanair_root: /mnt/vrdata/depth_ground_truth/tartanairv2_prepared
-tartanair_split_json: artifacts/pilot_release/pilot_splits.json
-tartanair_split_default: train

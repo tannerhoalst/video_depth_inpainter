@@ -40,21 +40,15 @@ sequence/
 ├── projection.json                calibrated pinhole model and distortion state
 ├── poses.npy                      world-from-camera poses, training only
 ├── sequence.json                  geometry, timing, provenance, and shot metadata
-├── depthpro/                      per-frame predicted depth and inverse depth
-├── geometry_teacher/
-│   ├── maps/                      ground-truth correspondence + validity, training only
-│   └── masks/                     ground-truth directional covisibility, training only
-├── geometry_engine/
-│   ├── flow/                      bidirectional flow, cycle error, and confidence
-│   ├── pairwise/                  SE(3), inliers, diagnostics, and pair reliability
-│   ├── maps/                      rigid correspondence, validity, residual, motion probability
-│   └── trajectory/                refined shot trajectory and graph diagnostics
-├── confidence/
-│   ├── mc/                        motion-compensated inference features
-│   ├── labels/                    training labels
-│   ├── pred/                      calibrated predictions
-│   └── meta/                      scales and calibration identifiers
-├── refiner_ssm/                   refiner inputs and refined depth
+├── depthpro_artifacts/            per-frame raw-depth `.npz` artifacts + `index.json`
+├── correspondence/
+│   ├── TTTTTT_NNNNNN.npz         ordered target-to-neighbor correspondence artifacts
+│   └── index.json                 provider identity, pair counts, and completion state
+├── stabilizer/
+│   ├── targets/                   training-only metric and temporal targets
+│   ├── features/                  optional resumable feature cache
+│   ├── output/                    stabilized depth, correction, and confidence
+│   └── meta/                      model, window, flow, and shot identity
 └── right_view/
     ├── warp/                      same-frame right RGB, depth, confidence, and masks
     ├── inpaint/                   generated right-eye predictions
@@ -62,6 +56,14 @@ sequence/
 ```
 
 Ground-truth fields are forbidden in inference manifests.
+
+The canonical training manifest is schema
+`temporal-depth-training-manifest-v2`. Each sequence entry stores ordered RGB and ground-truth
+paths plus a SHA-256 digest for every source file. Raw-depth and correspondence artifacts use
+schema `temporal-depth-v2`; they bind the provider checkpoint/configuration identity to the exact
+target RGB digest and, for flow, the exact neighbor RGB digest. Resume reuses an artifact only
+when all identities match, so changing one frame invalidates that frame's depth and only the flow
+pairs that depend on it.
 
 ## 3. Sequence metadata
 
@@ -76,16 +78,23 @@ Ground-truth fields are forbidden in inference manifests.
 - source depth convention and any conversion to optical-axis $Z$;
 - pose convention and conversion to world-from-camera CV coordinates;
 - rectangular stereo orientation, side-by-side eye order, and per-eye dimensions;
-- renderer, mask-policy, and M2SVid artifact versions;
+- renderer, mask-policy, base M2SVid, and geometry-adapter artifact versions;
 - temporal-window and spatial-tile overlap policies;
 - artifact schema version.
 
 Do not hard-code `640×640` or one intrinsic matrix as a universal contract. Those values may be a
 specific prepared TartanAir baseline.
 
-## 4. TartanAir v2
+## 4. Temporal-depth datasets
 
-TartanAir is the primary supervised geometry dataset. Preparation must:
+The supervised training mixture must cover camera motion, dynamic objects, metric scale, and thin
+boundaries. Run the pinned Depth Pro checkpoint on every RGB frame in every dataset; those
+predictions are model inputs, while ground-truth depth remains a target.
+
+### 4.1 TartanAir v2
+
+TartanAir supplies varied camera motion, dense metric depth, optical flow, poses, and diverse
+synthetic environments. Preparation must:
 
 1. select a declared camera stream;
 2. convert poses to the CV coordinate convention;
@@ -96,6 +105,32 @@ TartanAir is the primary supervised geometry dataset. Preparation must:
 
 Train, calibration/validation, and test splits are environment- or trajectory-disjoint. Dataset
 licenses and downloaded source revisions are recorded outside generated model artifacts.
+
+### 4.2 Virtual KITTI 2
+
+Virtual KITTI 2 supplies metric outdoor depth, moving vehicles, optical flow, scene flow,
+segmentation, camera parameters, and poses. Use it to train and evaluate dynamic foreground,
+occlusion, large depth range, weather, and illumination behavior.
+
+Weather and camera variants derived from one source sequence remain in the same split. Record the
+official release identity and license.
+
+### 4.3 Dynamic Replica
+
+Dynamic Replica supplies articulated people and animals in dynamic indoor scenes. Use it for
+moving-object boundaries, self-occlusion, non-rigid motion, and indoor depth ranges. Access,
+redistribution, and model-use policy must follow the dataset's license; manifests record the
+accepted license revision and source checksum.
+
+### 4.4 Real unlabeled monocular video
+
+Real adaptation data should include handheld and static cameras, people, faces, text, thin
+structures, indoor and outdoor scenes, blur, compression, illumination changes, and fast motion.
+It does not require metric depth labels. The pinned Depth Pro output is the spatial teacher and
+validated flow supplies temporal evidence.
+
+Split by original source video before clip extraction. Near-duplicate encodes, edits, and adjacent
+shots from one source remain in one split.
 
 ## 5. Real stereo data
 
@@ -113,54 +148,58 @@ Preprocessing emits equal-size, synchronized rectangular eye streams under one c
 projection contract. It records residual vertical disparity and synchronization error. Sequences
 outside configured tolerances are excluded or placed in explicit robustness subsets.
 
-Temporal-depth calibration records trusted temporal camera poses and rolling-shutter state when
-available. Frozen runtime geometry remains the required product evaluation path even when teacher
-poses exist.
+Temporal-depth evaluation records trusted temporal camera poses and rolling-shutter state when
+available. Runtime stabilization still consumes only RGB, raw Depth Pro, timing, shot boundaries,
+and the frozen correspondence provider.
 
-## 6. Correspondence maps
+## 6. Correspondence artifacts
 
-Temporal correspondence for a center-frame pixel stores:
+Temporal correspondence for a target-frame pixel stores:
 
-- subpixel neighbor coordinate $(u,v)$;
-- binary visibility/validity;
-- optional projected depth and occlusion margin.
+- target-to-neighbor and neighbor-to-target flow;
+- cycle error and in-bounds validity;
+- calibrated flow confidence;
+- directional occlusion evidence;
+- optional ground-truth flow, segmentation, or scene flow as label-only fields.
 
-Direction is center-to-neighbor. A map named `prev` answers whether and where the center surface is
-visible in the previous frame. Stereo correspondence is stored separately and includes source-eye
-and target-eye labels.
+Direction is target-to-neighbor. Every artifact records source and target frame identity,
+resolution, pixel units, resize/crop history, temporal offset, and provider version. Stereo
+correspondence is stored separately and includes source-eye and target-eye labels.
 
-## 7. Refined-depth artifacts
+## 7. Stabilized-depth artifacts
 
-Production inference stores one refined inverse-depth map and one calibrated confidence map per
-frame. Confidence is metric safety multiplied by sharp temporal covisibility, lies in $[0,1]$, and
-uses the same frame index, resolution, and shot identity as refined depth. The stereo renderer
-must load both artifacts together.
+Production inference stores one stabilized inverse-depth map, one bounded correction map, and one
+calibrated correction-confidence map per frame. They use the same frame index, resolution,
+timestamp, and shot identity. The stereo renderer loads stabilized depth and confidence together.
+Metadata records the raw Depth Pro, stabilizer, flow provider, window, cache, and calibration
+identifiers.
 
 ## 8. Right-view artifacts
 
 Persisted renderer artifacts contain:
 
-- warped right RGB and target-camera depth;
+- warped right RGB, target-camera depth, and target-depth validity;
 - coverage, disocclusion, collision, edge uncertainty, and confidence;
+- occluder-relative metric-depth lower bounds and bound validity;
 - dominant source UV;
 - the final binary edit mask and its mask-policy version.
 
-Inpainter artifacts record the M2SVid checkpoint, window/tile settings, generated prediction, and
-final composed right eye. Evaluation may retain the pre-encode SBS frames to verify eye order and
-exact known-pixel preservation.
+Inpainter artifacts record the base M2SVid checkpoint, geometry-adapter checkpoint, window/tile
+settings, generated prediction, and final composed right eye. Evaluation may retain the pre-encode
+SBS frames to verify eye order, depth-order compliance, and exact known-pixel preservation.
 
 ## 9. Calibration and statistics
 
 Version the following with checkpoints:
 
-- inverse-depth feature normalization;
-- residual/error normalization;
-- metric and reprojection risk standardization;
-- Student-$t$ degrees of freedom and variance bounds;
-- distributional calibration parameters;
-- covisibility calibration;
-- runtime error tolerances used to derive safe probabilities.
+- RGB and inverse-depth feature normalization;
+- bounded residual scale;
+- flow-cycle, confidence, and occlusion policy;
+- correction-gate calibration;
+- window offsets and local-attention search bounds;
+- model crop, resize, and padding policy;
 - stereo-renderer confidence and mask thresholds;
+- stereo-renderer depth-bound margin and attribution policy;
 - M2SVid temporal-window and spatial-tile overlap settings.
 
 Percentiles are computed from valid training samples with a declared sampling strategy and seed.
@@ -177,7 +216,7 @@ Never compute a new percentile independently for each inference clip.
 
 ## 11. Provenance and leakage
 
-Every model input is classified as:
+Every model field is classified as:
 
 - available at product inference;
 - teacher-only training geometry;
@@ -185,31 +224,27 @@ Every model input is classified as:
 - derived from one of the above.
 
 Manifest builders reject teacher-only fields in inference packs. Evaluation reports record
-geometry source (`ground_truth`, `perturbed_teacher`, `explicit_runtime`, `external`, or
-`foundation_proposal`) because teacher-geometry scores are not product-runtime scores. Every
-runtime geometry artifact records the correspondence provider, solver configuration, reliability
-calibrator, and whether an external pose was accepted or rejected.
+correspondence source (`ground_truth`, `frozen_runtime`, or `external`) because teacher-flow scores
+are not product-runtime scores. Every runtime correspondence artifact records the provider,
+configuration, confidence policy, temporal offset, and explicit failure state.
 
 Real target-right RGB/depth is label-only. It may score stereo visibility, masks, and generation,
 but it may not enter an inference conditioning artifact.
 
-## 12. Temporal geometry artifacts
+## 12. Temporal correspondence schema
 
-The persistent schema from `geometry_engine.md` is keyed by shot and ordered frame pair. At minimum
-it contains:
+The persistent schema from `temporal_correspondence.md` is keyed by shot and ordered frame pair. At
+minimum it contains:
 
-- source and target frame IDs and timestamps;
-- $K_s,K_t,T_{t\leftarrow s}$, transform direction, and coordinate convention;
-- forward/backward flow, cycle consistency, flow validity, and flow confidence;
-- PnP inlier mask, static probability, dynamic probability, and rigid residual;
-- directional pixel reliability $w_{g,s\to t}$ and pair reliability;
-- inlier count and ratio, image coverage, parallax, residual quantiles, condition diagnostics, and
-  explicit failure code;
-- raw pairwise transform and shot-level refined transform;
-- software/configuration hashes and schema version.
+- source and target frame IDs, timestamps, and temporal offset;
+- forward and backward flow in source-resolution pixels;
+- cycle error, confidence, in-bounds validity, and directional occlusion evidence;
+- crop, resize, padding, and flow-vector scaling metadata;
+- provider checkpoint, preprocessing, precision, software/configuration hashes, and schema version;
+- explicit completion or failure state.
 
-Rejected pairs still produce a complete metadata record, an explicit failure code, invalid
-transform status, and zero reliability. Consumers must never infer rejection from a missing file.
+Rejected pairs still produce a complete metadata record, an explicit failure code, and zero
+validity. Consumers must never infer rejection from a missing file.
 
 ## 13. Validation
 
@@ -226,8 +261,9 @@ Before training, validate:
 - packed-eye boundaries remain isolated;
 - pose round trips are identity within tolerance;
 - correspondence has plausible in-bounds and occlusion fractions;
-- rejected or degenerate geometry has exactly zero reliability;
-- refined adjacent transforms and stored shot trajectory agree within tolerance;
+- rejected or cycle-inconsistent correspondence has exactly zero validity;
+- flow scaling and direction remain correct after every resize and crop;
+- cached and freshly computed correspondence agree within tolerance;
 - splits are disjoint;
 - training statistics reference only the training split;
 - no ground-truth path is present in runtime manifests.

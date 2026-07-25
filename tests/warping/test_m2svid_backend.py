@@ -23,10 +23,13 @@ def _conditioning(*, time: int, height: int, width: int, masked: bool) -> Inpain
         left_video=left,
         warped_right=warped,
         target_depth=scalar,
+        target_depth_valid=boolean,
         renderer_confidence=scalar,
         disocclusion=boolean,
         collision=boolean,
         edge_uncertainty=boolean,
+        occluder_depth_lower_bound=scalar,
+        occluder_bound_valid=boolean,
         mask=mask,
     )
 

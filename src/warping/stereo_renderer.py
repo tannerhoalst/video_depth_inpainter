@@ -17,25 +17,39 @@ class RectilinearStereoRendererConfig:
     coverage_threshold: float = 1e-3
     edge_threshold: float = 0.03
     edge_dilation_px: int = 1
+    bound_depth_discontinuity_m: float = 0.02
+    bound_relative_discontinuity: float = 0.01
+    bound_separation_m: float = 1e-3
+    bound_max_gap_px: int = 64
 
     def __post_init__(self) -> None:
         if not 0 < self.min_depth_m < self.max_depth_m:
             raise ValueError("Expected 0 < min_depth_m < max_depth_m.")
         if self.z_tolerance_m < 0 or self.relative_z_tolerance < 0:
             raise ValueError("Z-buffer tolerances must be non-negative.")
+        if self.bound_depth_discontinuity_m < 0 or self.bound_relative_discontinuity < 0:
+            raise ValueError("Depth-bound discontinuity thresholds must be non-negative.")
+        if self.bound_separation_m < 0:
+            raise ValueError("bound_separation_m must be non-negative.")
+        if self.bound_max_gap_px < 1:
+            raise ValueError("bound_max_gap_px must be positive.")
 
 
 @dataclass(frozen=True)
 class RectilinearStereoRenderOutput:
     right_warped: Tensor
     target_depth: Tensor
+    target_depth_valid: Tensor
     coverage: Tensor
     disocclusion: Tensor
     collision: Tensor
     edge_uncertainty: Tensor
     confidence: Tensor
+    source_uv: Tensor
     provenance: Tensor
     source_valid: Tensor
+    occluder_depth_lower_bound: Tensor
+    occluder_bound_valid: Tensor
 
     @property
     def inpaint_mask(self) -> Tensor:
@@ -293,16 +307,91 @@ class RectilinearStereoRenderer(nn.Module):
         provenance = torch.where(provenance < source_count, provenance, -1).reshape(
             batch, height, width
         )
+        source_uv = torch.stack(
+            (
+                torch.remainder(provenance, width),
+                torch.div(provenance, width, rounding_mode="floor"),
+            ),
+            dim=-1,
+        ).to(target_depth.dtype)
+        source_uv = torch.where(
+            (provenance >= 0).unsqueeze(-1),
+            source_uv,
+            torch.full_like(source_uv, -1),
+        )
+        occluder_depth_lower_bound, occluder_bound_valid = self._occluder_depth_bounds(
+            target_depth,
+            coverage,
+        )
         return RectilinearStereoRenderOutput(
             right_warped=right,
             target_depth=target_depth,
+            target_depth_valid=coverage,
             coverage=coverage,
             disocclusion=~coverage,
             collision=collision,
             edge_uncertainty=edge_uncertainty,
             confidence=torch.where(coverage, confidence_out, torch.zeros_like(confidence_out)),
+            source_uv=source_uv,
             provenance=provenance,
             source_valid=source_valid.reshape(batch, height, width),
+            occluder_depth_lower_bound=occluder_depth_lower_bound,
+            occluder_bound_valid=occluder_bound_valid,
+        )
+
+    def _occluder_depth_bounds(
+        self,
+        target_depth: Tensor,
+        coverage: Tensor,
+    ) -> tuple[Tensor, Tensor]:
+        """Attribute interior horizontal disocclusions to a bracketing depth edge.
+
+        Rectified stereo disocclusions appear between projected surfaces along an epipolar
+        scanline. A valid attribution requires visible support on both sides of one contiguous
+        uncovered run and a material depth discontinuity between those supports. This excludes
+        image-border holes and does not morphologically propagate arbitrary nearby depth.
+        """
+
+        batch, height, width = target_depth.shape
+        del batch, height
+        x = torch.arange(width, device=target_depth.device).reshape(1, 1, width)
+        left_markers = torch.where(coverage, x, torch.full_like(x, -1))
+        left_indices = torch.cummax(left_markers, dim=-1).values
+        right_markers = torch.where(coverage, x, torch.full_like(x, width))
+        right_indices = torch.flip(
+            torch.cummin(torch.flip(right_markers, dims=(-1,)), dim=-1).values,
+            dims=(-1,),
+        )
+
+        has_left = left_indices >= 0
+        has_right = right_indices < width
+        left_depth = torch.gather(target_depth, -1, left_indices.clamp(0, width - 1))
+        right_depth = torch.gather(target_depth, -1, right_indices.clamp(0, width - 1))
+        foreground_depth = torch.minimum(left_depth, right_depth)
+        depth_difference = torch.abs(left_depth - right_depth)
+        discontinuity_threshold = (
+            self.config.bound_depth_discontinuity_m
+            + self.config.bound_relative_discontinuity * foreground_depth
+        )
+        gap_width = right_indices - left_indices - 1
+        valid = (
+            ~coverage
+            & has_left
+            & has_right
+            & (gap_width > 0)
+            & (gap_width <= self.config.bound_max_gap_px)
+            & (depth_difference > discontinuity_threshold)
+            & torch.isfinite(foreground_depth)
+            & (foreground_depth >= self.config.min_depth_m)
+        )
+        separation = torch.minimum(
+            torch.full_like(foreground_depth, self.config.bound_separation_m),
+            0.5 * depth_difference,
+        )
+        lower_bound = foreground_depth + separation
+        return (
+            torch.where(valid, lower_bound, torch.zeros_like(lower_bound)),
+            valid,
         )
 
     @staticmethod

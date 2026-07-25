@@ -1,0 +1,230 @@
+from __future__ import annotations
+
+import hashlib
+from pathlib import Path
+
+import numpy as np
+import pytest
+import torch
+from PIL import Image
+from torch import nn
+
+from temporal_depth import (
+    CorrespondenceValidationConfig,
+    FrozenBidirectionalRAFT,
+    FrozenRAFTConfig,
+    ProviderIdentity,
+    TemporalWindowDataset,
+    TemporalWindowDatasetConfig,
+    TrainingManifest,
+    collate_temporal_windows,
+    discover_prepared_sequence,
+    load_training_manifest,
+    precompute_depth_sequence,
+    precompute_flow_sequence,
+    save_training_manifest,
+)
+
+
+class _MetricDepth:
+    def __init__(self) -> None:
+        self.calls = 0
+
+    def __call__(self, rgb: torch.Tensor) -> torch.Tensor:
+        self.calls += 1
+        return torch.full(rgb.shape[-2:], 2.0, device=rgb.device)
+
+
+class _CountingZeroFlow(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.calls = 0
+
+    def forward(self, image1: torch.Tensor, image2: torch.Tensor) -> torch.Tensor:
+        del image2
+        self.calls += 1
+        return torch.zeros(
+            (image1.shape[0], 2, image1.shape[-2], image1.shape[-1]),
+            device=image1.device,
+        )
+
+
+def _identity(name: str) -> ProviderIdentity:
+    digest = hashlib.sha256(name.encode()).hexdigest()
+    return ProviderIdentity(
+        name=name,
+        version="1",
+        checkpoint_sha256=digest,
+        config_sha256=digest,
+    )
+
+
+def _prepared_sequence(root: Path, frame_count: int = 7) -> None:
+    (root / "image").mkdir(parents=True)
+    (root / "depth").mkdir()
+    for index in range(frame_count):
+        rgb = np.full((36, 40, 3), 32 + index, dtype=np.uint8)
+        Image.fromarray(rgb).save(root / "image" / f"{index:06d}.png")
+        np.save(
+            root / "depth" / f"{index:06d}.npy",
+            np.full((36, 40), 2.0 + 0.01 * index, dtype=np.float32),
+        )
+
+
+def _manifest(root: Path) -> TrainingManifest:
+    depth_provider = _identity("depth")
+    flow_provider = _identity("flow")
+    entry = discover_prepared_sequence(
+        root,
+        source_group="environment-a",
+        fps=10,
+    )
+    return TrainingManifest(
+        splits={
+            "train": (entry,),
+            "calibration": (),
+            "validation": (),
+            "test": (),
+        },
+        depth_provider=depth_provider,
+        flow_provider=flow_provider,
+    )
+
+
+def test_manifest_round_trip_and_source_group_leakage(tmp_path: Path) -> None:
+    sequence = tmp_path / "sequence"
+    _prepared_sequence(sequence)
+    manifest = _manifest(sequence)
+    path = tmp_path / "manifest.json"
+
+    save_training_manifest(path, manifest)
+    loaded = load_training_manifest(path)
+
+    assert loaded.entries("train")[0].rgb_files == manifest.entries("train")[0].rgb_files
+    assert loaded.entries("train")[0].rgb_sha256 == manifest.entries("train")[0].rgb_sha256
+    leaked = discover_prepared_sequence(
+        sequence,
+        sequence_id="other",
+        source_group="environment-a",
+    )
+    with pytest.raises(ValueError, match="leaks"):
+        TrainingManifest(
+            splits={
+                "train": manifest.entries("train"),
+                "calibration": (leaked,),
+                "validation": (),
+                "test": (),
+            },
+            depth_provider=manifest.depth_provider,
+            flow_provider=manifest.flow_provider,
+        )
+
+
+def test_resumable_precompute_and_five_frame_loading(tmp_path: Path) -> None:
+    sequence = tmp_path / "sequence"
+    _prepared_sequence(sequence)
+    manifest = _manifest(sequence)
+    entry = manifest.entries("train")[0]
+    depth = _MetricDepth()
+    estimator = _CountingZeroFlow()
+    flow = FrozenBidirectionalRAFT(
+        FrozenRAFTConfig(
+            autocast_dtype=None,
+            validity=CorrespondenceValidationConfig(
+                minimum_confidence=0,
+                maximum_occlusion_probability=1,
+            ),
+        ),
+        estimator=estimator,
+    )
+
+    depth_first = precompute_depth_sequence(
+        entry,
+        depth,
+        manifest.depth_provider,
+        device="cpu",
+    )
+    flow_first = precompute_flow_sequence(
+        entry,
+        flow,
+        manifest.flow_provider,
+        device="cpu",
+    )
+    depth_second = precompute_depth_sequence(
+        entry,
+        depth,
+        manifest.depth_provider,
+        device="cpu",
+    )
+    flow_second = precompute_flow_sequence(
+        entry,
+        flow,
+        manifest.flow_provider,
+        device="cpu",
+    )
+
+    assert depth_first["computed"] == 7
+    assert depth_second["reused"] == 7
+    assert depth.calls == 7
+    assert flow_first["computed_pairs"] == 11
+    assert flow_second["reused_pairs"] == 11
+    assert estimator.calls == 11
+
+    dataset = TemporalWindowDataset(
+        manifest,
+        "train",
+        TemporalWindowDatasetConfig(crop_height=32, crop_width=32),
+    )
+    sample = dataset[0]
+    batch = collate_temporal_windows([sample, sample])
+
+    assert len(dataset) == 3
+    assert batch.model.rgb.shape == (2, 5, 3, 32, 32)
+    assert batch.model.flow_target_to_frame.shape == (2, 5, 2, 32, 32)
+    assert batch.ground_truth_depth_m.shape == (2, 5, 32, 32)
+    assert not batch.model.correspondence_valid[:, 2].any()
+
+
+def test_changed_rgb_invalidates_only_dependent_depth_and_flow_artifacts(
+    tmp_path: Path,
+) -> None:
+    sequence = tmp_path / "sequence"
+    _prepared_sequence(sequence)
+    manifest = _manifest(sequence)
+    entry = manifest.entries("train")[0]
+    depth = _MetricDepth()
+    estimator = _CountingZeroFlow()
+    flow = FrozenBidirectionalRAFT(
+        FrozenRAFTConfig(
+            autocast_dtype=None,
+            validity=CorrespondenceValidationConfig(
+                minimum_confidence=0,
+                maximum_occlusion_probability=1,
+            ),
+        ),
+        estimator=estimator,
+    )
+    precompute_depth_sequence(entry, depth, manifest.depth_provider, device="cpu")
+    precompute_flow_sequence(entry, flow, manifest.flow_provider, device="cpu")
+
+    changed = np.full((36, 40, 3), 240, dtype=np.uint8)
+    Image.fromarray(changed).save(sequence / "image" / "000003.png")
+    updated_manifest = _manifest(sequence)
+    updated_entry = updated_manifest.entries("train")[0]
+    depth_report = precompute_depth_sequence(
+        updated_entry,
+        depth,
+        updated_manifest.depth_provider,
+        device="cpu",
+    )
+    flow_report = precompute_flow_sequence(
+        updated_entry,
+        flow,
+        updated_manifest.flow_provider,
+        device="cpu",
+    )
+
+    assert depth_report["computed"] == 1
+    assert depth_report["reused"] == 6
+    assert flow_report["computed_pairs"] == 4
+    assert flow_report["reused_pairs"] == 7

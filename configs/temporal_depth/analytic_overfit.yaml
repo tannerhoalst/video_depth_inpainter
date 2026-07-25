@@ -1,0 +1,16 @@
+model:
+  window_size: 5
+  channels: [8, 12, 16]
+  attention_samples: 3
+steps: 500
+learning_rate: 0.002
+batch_size: 7
+height: 32
+width: 48
+flicker_amplitude_log: 0.12
+true_motion_m_per_frame: 0.025
+minimum_flicker_reduction: 0.5
+maximum_log_depth_mae: 0.03
+seed: 7
+device: cuda:0
+amp_dtype: bfloat16

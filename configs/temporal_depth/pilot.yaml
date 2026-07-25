@@ -1,0 +1,44 @@
+report_dir: ../../artifacts/temporal_depth/pilot/reports
+
+training:
+  manifest: ../../manifests/temporal_depth/tartanairv2_pilot.json
+  output_dir: ../../artifacts/temporal_depth/pilot
+  model:
+    window_size: 5
+    channels: [16, 24, 32]
+    attention_samples: 3
+    maximum_deform_offset_px: 1.5
+    maximum_log_inverse_depth_correction: 0.35
+    minimum_depth_m: 0.05
+    maximum_depth_m: 500.0
+  epochs: 4
+  batch_size: 1
+  gradient_accumulation_steps: 4
+  learning_rate: 0.0003
+  weight_decay: 0.0001
+  warmup_steps: 50
+  maximum_steps: 500
+  checkpoint_every_steps: 50
+  crop_height: 256
+  crop_width: 384
+  cross_window_weight: 0.1
+  temporal_gradient_weight: 0.25
+  seed: 17
+  device: cuda:0
+  amp_dtype: bfloat16
+  num_workers: 0
+
+analytic:
+  steps: 500
+  learning_rate: 0.002
+  batch_size: 7
+  height: 32
+  width: 48
+  minimum_flicker_reduction: 0.5
+  maximum_log_depth_mae: 0.03
+
+promotion_thresholds:
+  minimum_temporal_improvement: 0.05
+  maximum_metric_log_regression: 0.01
+  maximum_boundary_regression: 0.01
+  maximum_calibration_ece: 0.1

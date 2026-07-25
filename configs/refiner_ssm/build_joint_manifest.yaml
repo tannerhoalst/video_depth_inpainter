@@ -1,9 +1,0 @@
-out: manifests/refiner_ssm/tartanair_ssm_{split}.json
-tartanair_root: /mnt/vrdata/depth_ground_truth/tartanairv2_prepared
-tartanair_split_json: /mnt/vrdata/depth_ground_truth/tartanairv2_prepared/splits/tartanairv2_splits.json
-splits:
-  - train
-  - val
-  - test
-seed: 0
-geometry_artifact_id: geometry-v2-production

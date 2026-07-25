@@ -2,7 +2,8 @@
 
 Run all commands from the repository root. The validated target is Linux x86-64, Python 3.12,
 CUDA Toolkit 13.2, PyTorch 2.13.0+cu130, and an NVIDIA Blackwell GPU (SM120). The NVIDIA driver may
-be newer than the toolkit, but `${CUDA_HOME}/bin/nvcc` must report CUDA 13.2 for extension builds.
+be newer than the toolkit. The repository-local renderer and temporal model use native PyTorch
+operators; the toolkit is retained for the complete GPU video/visualization dependency set.
 
 ## 1. System prerequisites
 
@@ -18,9 +19,9 @@ ffmpeg -version
 nvidia-smi
 ```
 
-`CMakeLists.txt` targets SM120, so CUDA 13.2 is required for the RTX 5090 build used by this
-project. Do not compile the local extensions with a different toolkit and then reuse them with this
-environment.
+`CMakeLists.txt` is intentionally a minimal packaging project and does not compile a custom CUDA
+kernel. PyTorch, torchvision, and xformers still must be the declared CUDA 13.0/SM120-compatible
+wheels.
 
 ## 2. Create the complete environment
 
@@ -42,8 +43,8 @@ The supported default is the complete editable development and production enviro
 includes the training stack, test/lint tools, and M2SVid runtime dependencies. A bare
 `pip install -e .` is not the recommended setup for this repository.
 
-Install the exact CUDA 13.0 PyTorch wheels from the official PyTorch index first. This prevents an
-isolated extension build from resolving a CPU or different-CUDA Torch wheel:
+Install the exact CUDA 13.0 PyTorch wheels from the official PyTorch index first. This prevents the
+remaining dependency resolution from selecting a CPU or different-CUDA Torch wheel:
 
 ```bash
 python -m pip install \
@@ -67,13 +68,10 @@ export CUDA_HOME=/usr/local/cuda-13.2
 export CUDACXX=/usr/local/cuda-13.2/bin/nvcc
 export TORCH_CUDA_ARCH_LIST=12.0
 export MAX_JOBS=16
-export CAUSAL_CONV1D_FORCE_BUILD=TRUE
-export MAMBA_FORCE_BUILD=TRUE
 
 python -m pip install \
   --constraint constraints/py312-cu130.lock \
   --no-build-isolation \
-  --no-binary causal-conv1d,mamba-ssm \
   --no-cache-dir \
   --extra-index-url https://download.pytorch.org/whl/cu130 \
   -e '.[dev,inpainter]'
@@ -82,24 +80,19 @@ python -m pip install \
 This final command installs:
 
 - the repository in editable mode;
-- Depth Pro, geometry, ConfidenceNet, Refiner SSM, warping, and export dependencies;
-- the pinned VideoMamba, Mamba SSM, causal-conv1d, TileLang, and TVM-FFI stack;
+- Depth Pro, optical flow, RGB-D temporal stabilization, warping, and export dependencies;
 - all M2SVid/OpenCLIP runtime dependencies from the `inpainter` extra;
 - Ruff, Pytest, and Pyright from the `dev` extra.
 
 All direct Python dependencies are exact-pinned in `pyproject.toml`; the complete transitive
-resolution is frozen in `constraints/py312-cu130.lock`. Both Git dependencies are pinned to
-immutable commit hashes. `mamba-ssm==2.3.2.post1`,
-`causal-conv1d==1.6.2.post1`, TileLang 0.1.8, and `apache-tvm-ffi==0.1.9` are a tested unit;
-TVM-FFI 0.1.10 and newer cause duplicate TileLang registrations during pytest collection.
+resolution is frozen in `constraints/py312-cu130.lock`. Git dependencies are pinned to immutable
+commit hashes.
 
 The M2SVid inference source and both upstream licenses are packaged inside `src/inpainter`; a
 separate clone or submodule is neither required nor supported.
 
-The source-build controls are intentional. Both upstream setup scripts can download a prebuilt
-extension during `bdist_wheel`, bypassing pip's `--no-binary` policy. The two `FORCE_BUILD`
-variables prevent that behavior, `--no-build-isolation` builds against the already-installed
-Torch ABI, and `--no-cache-dir` prevents reuse of an incompatible wheel.
+`--no-build-isolation` keeps packaging on the already-installed Torch environment, and
+`--no-cache-dir` prevents reuse of an incompatible locally built wheel.
 
 ## 3. Download all model assets
 
@@ -107,10 +100,12 @@ Torch ABI, and `--no-cache-dir` prevents reuse of an incompatible wheel.
 bash scripts/get_pretrained_models.sh
 ```
 
-The script downloads Depth Pro, M2SVid, and OpenCLIP weights into ignored `checkpoints/` paths and
-verifies their SHA-256 digests. Existing verified files are reused. Model weights are not packaged
-in the wheel or committed to Git. This step is part of the complete setup; the production pipeline
-will fail closed when any required model asset is absent.
+The script downloads the available base assets—Depth Pro, M2SVid, and OpenCLIP—into ignored
+`checkpoints/` paths and verifies their SHA-256 digests. Existing verified files are reused. The
+temporal-depth checkpoint is produced by this repository's training and promotion workflow; it is
+not a downloadable pretrained asset. The placeholder path and all-zero digest in
+`configs/pipeline/production.yaml` must be replaced by the promoted checkpoint and its real digest.
+The production pipeline intentionally fails closed until that happens.
 
 ## 4. Verify the installation
 
@@ -120,57 +115,44 @@ python -m pip check
 python -c '
 import torch
 import torchvision
-import causal_conv1d
-import mamba_ssm
-import tilelang
-import tvm_ffi
-from models.videomamba.videomamba import create_block
 from inpainter import M2SVideoInpainter
+from temporal_depth import FullShotTemporalDepthRuntime, TemporalDepthStabilizer
 from warping import RectilinearStereoRenderer
 print("torch", torch.__version__, "cuda", torch.version.cuda)
 print("torchvision", torchvision.__version__)
 print("gpu", torch.cuda.get_device_name(0))
-print("VideoMamba block factory", create_block)
 print("Rectilinear renderer", RectilinearStereoRenderer)
 print("M2SVid runtime", M2SVideoInpainter)
+print("Temporal model", TemporalDepthStabilizer)
+print("Full-shot runtime", FullShotTemporalDepthRuntime)
 assert torch.cuda.is_available()
 assert torch.cuda.get_device_capability(0) == (12, 0)
 '
 
 ruff check .
 pytest -q
-
-pytest -q \
-  tests/refiner_ssm/test_streaming_equivalence.py \
-  tests/refiner_ssm/test_pipeline_bugfix_regressions.py::test_model_forward_ignores_c_final_for_soft_anchoring
 ```
 
-The last command must execute on the GPU rather than report CUDA skips. The ordinary full-suite
-command may skip those two tests in a sandbox that hides the NVIDIA device.
+GPU integration tests must execute rather than report CUDA skips on the reference workstation.
 
 ## 5. Rebuild after a toolchain change
 
-Do not reuse compiled `.so` files after changing Python, Torch, CUDA, or the compiler. With the
-environment activated, rebuild the two ABI-sensitive extensions from source:
+After changing Python, Torch, CUDA, or the compiler, reinstall the editable package and rerun the
+full verification:
 
 ```bash
 export CUDA_HOME=/usr/local/cuda-13.2
 export CUDACXX=/usr/local/cuda-13.2/bin/nvcc
 export TORCH_CUDA_ARCH_LIST=12.0
 export MAX_JOBS=16
-export CAUSAL_CONV1D_FORCE_BUILD=TRUE
-export MAMBA_FORCE_BUILD=TRUE
 
 python -m pip install \
   --constraint constraints/py312-cu130.lock \
   --no-build-isolation \
-  --no-binary causal-conv1d,mamba-ssm \
   --no-cache-dir \
   --force-reinstall \
-  --no-deps \
   --extra-index-url https://download.pytorch.org/whl/cu130 \
-  'causal-conv1d==1.6.2.post1' \
-  'mamba-ssm==2.3.2.post1'
+  -e '.[dev,inpainter]'
 ```
 
 Then repeat the verification section. Archive `python -m pip freeze` and `nvidia-smi` with each

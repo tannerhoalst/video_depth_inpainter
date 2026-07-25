@@ -1,0 +1,8 @@
+so should we now delete:
+src/geometry_engine
+src/refiner_ssm
+
+im not sure if were still using this but if not we can also delete this: src/confidence
+
+(since we now have)  : src/temporal_depth
+which is much better

@@ -4,12 +4,14 @@
 from __future__ import annotations
 
 import argparse
-import inspect
+import hashlib
 import json
+import os
 import shutil
 import subprocess
 import sys
-from dataclasses import MISSING, dataclass
+import tempfile
+from dataclasses import MISSING, asdict, dataclass
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
@@ -25,13 +27,19 @@ from inpainter import (
     temporal_window_starts,
 )
 from PIL import Image
-from refiner_ssm.data import SSMSequence
-from refiner_ssm.precompute_inputs import PrecomputeSSMInputsConfig, precompute_sequence
-from refiner_ssm.runtime import SSMRuntimeConfig, refine_sequence
-from refiner_ssm.training import build_inputs_from_batch
-from refiner_ssm.uncertainty import refined_depth_confidence
+from tqdm import tqdm
 
-from refiner_ssm import SSMClipDataset, SSMClipDatasetConfig, SSMRefiner, SSMRefinerConfig
+from temporal_depth import (
+    FrameKey,
+    FrozenBidirectionalRAFT,
+    FrozenRAFTConfig,
+    FullShotTemporalDepthRuntime,
+    HardCutDetectorConfig,
+    ProviderIdentity,
+    RawRGBDFrame,
+    detect_hard_cut_boundaries,
+    load_stabilizer_checkpoint,
+)
 from warping import (
     AngularParallaxBaselineSelector,
     AngularParallaxConfig,
@@ -42,23 +50,18 @@ from warping import (
 
 @dataclass(frozen=True)
 class ReleaseConfig:
-    geometry_config: Path
-    geometry_artifact_id: str
-    confidence_checkpoint: Path
-    confidence_calibration: Path
-    confidence_m_scale: float
-    confidence_u_scale: float
-    refiner_checkpoint: Path
+    temporal_depth_checkpoint: Path
+    temporal_depth_checkpoint_sha256: str
     inpainter_checkpoint: Path
     open_clip_checkpoint: Path
+    flow_weights: str = "C_T_SKHT_V2"
+    shot_cut_threshold: float = 0.35
     baseline_m: float = 0.065
     maximum_angular_parallax_deg: float = 2.0
     inpainter_tile_size: int = 512
     inpainter_tile_overlap: int = 64
     inpainter_temporal_overlap: int = 5
-    refiner_window: int = 128
-    refiner_overlap: int = 32
-    refined_confidence_threshold: float = 0.05
+    renderer_confidence_threshold: float = 0.0
 
     @classmethod
     def load(cls, path: Path) -> "ReleaseConfig":
@@ -78,10 +81,7 @@ class ReleaseConfig:
         if missing:
             raise ValueError(f"Missing release config keys: {sorted(missing)}")
         path_fields = {
-            "geometry_config",
-            "confidence_checkpoint",
-            "confidence_calibration",
-            "refiner_checkpoint",
+            "temporal_depth_checkpoint",
             "inpainter_checkpoint",
             "open_clip_checkpoint",
         }
@@ -94,23 +94,24 @@ class ReleaseConfig:
             raise ValueError("baseline_m must be positive.")
         if not 0 < config.maximum_angular_parallax_deg < 180:
             raise ValueError("maximum_angular_parallax_deg must lie in (0,180).")
-        if config.confidence_m_scale <= 0 or config.confidence_u_scale <= 0:
-            raise ValueError("Confidence normalization scales must be positive.")
+        digest = config.temporal_depth_checkpoint_sha256
+        if len(digest) != 64 or any(character not in "0123456789abcdef" for character in digest):
+            raise ValueError(
+                "temporal_depth_checkpoint_sha256 must be a lowercase SHA-256 digest."
+            )
+        if not 0 < config.shot_cut_threshold <= 1:
+            raise ValueError("shot_cut_threshold must lie in (0,1].")
         if not 0 <= config.inpainter_temporal_overlap < 25:
             raise ValueError("inpainter_temporal_overlap must lie in [0,25).")
-        if not 0 <= config.refined_confidence_threshold <= 1:
-            raise ValueError("refined_confidence_threshold must lie in [0,1].")
+        if not 0 <= config.renderer_confidence_threshold <= 1:
+            raise ValueError("renderer_confidence_threshold must lie in [0,1].")
         return config
 
-    def validate_assets(self) -> None:
-        for name in (
-            "geometry_config",
-            "confidence_checkpoint",
-            "confidence_calibration",
-            "refiner_checkpoint",
-            "inpainter_checkpoint",
-            "open_clip_checkpoint",
-        ):
+    def validate_assets(self, *, require_inpainter: bool) -> None:
+        names = ["temporal_depth_checkpoint"]
+        if require_inpainter:
+            names.extend(("inpainter_checkpoint", "open_clip_checkpoint"))
+        for name in names:
             path = getattr(self, name)
             if not path.exists():
                 raise FileNotFoundError(f"Release asset {name} does not exist: {path}")
@@ -156,6 +157,30 @@ def _parse_args() -> argparse.Namespace:
 def _run(command: Sequence[str]) -> None:
     print("+", " ".join(command), flush=True)
     subprocess.run(list(command), check=True)
+
+
+def _write_json_atomic(path: Path, payload: Mapping[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            dir=path.parent,
+            delete=False,
+        ) as handle:
+            temporary_path = Path(handle.name)
+            json.dump(payload, handle, indent=2)
+            handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary_path, path)
+        temporary_path = None
+    finally:
+        if temporary_path is not None:
+            temporary_path.unlink(missing_ok=True)
 
 
 def _probe(path: Path, ffprobe: Path) -> VideoMetadata:
@@ -236,53 +261,112 @@ def _write_intrinsics(sequence: Path, frame_count: int) -> np.ndarray:
     return intrinsics
 
 
-def _write_sequence_manifest(sequence: Path, path: Path) -> None:
-    entry = {
-        "name": sequence.name,
-        "rgb_dir": str(sequence / "image"),
-        "depthpro_dir": str(sequence / "depthpro"),
-        "confidence_dir": str(sequence / "confidence"),
-        "geometry_dir": str(sequence / "geometry"),
-        "K_path": str(sequence / "K.npy"),
-        "focal_series_path": str(sequence / "depthpro" / "mono_focal_locked_px_series.npy"),
-        "prefix": "mono",
-    }
-    path.write_text(json.dumps({"sequences": [entry]}, indent=2) + "\n", encoding="utf-8")
+def _load_rgb_frame(path: Path) -> torch.Tensor:
+    with Image.open(path) as image:
+        array = np.array(image.convert("RGB"), dtype=np.uint8, copy=True)
+    return torch.from_numpy(array).permute(2, 0, 1).float().div_(255)
 
 
-def _shot_boundaries(sequence: Path, artifact_id: str, frame_count: int) -> list[int]:
-    path = sequence / "geometry" / f"shot_boundaries_{artifact_id}.json"
-    payload = json.loads(path.read_text(encoding="utf-8"))
-    boundaries = [int(value) for value in payload["boundaries"]]
-    if not boundaries or boundaries[0] != 0 or boundaries[-1] != frame_count:
-        raise ValueError(f"Invalid geometry shot boundaries in {path}.")
+def _detect_shots(
+    image_paths: Sequence[Path],
+    sequence: Path,
+    *,
+    threshold: float,
+    resume: bool,
+) -> list[int]:
+    artifact_path = sequence / "shot_boundaries.json"
+    if resume and artifact_path.is_file():
+        payload = json.loads(artifact_path.read_text(encoding="utf-8"))
+        boundaries = [int(value) for value in payload["boundaries"]]
+        if boundaries and boundaries[0] == 0 and boundaries[-1] == len(image_paths):
+            return boundaries
+    boundaries = detect_hard_cut_boundaries(
+        (
+            _load_rgb_frame(path)
+            for path in tqdm(image_paths, desc="Detecting hard cuts", unit="frame")
+        ),
+        HardCutDetectorConfig(threshold=threshold),
+    )
+    _write_json_atomic(
+        artifact_path,
+        {
+            "schema_version": "hard-cuts-v1",
+            "frame_count": len(image_paths),
+            "threshold": threshold,
+            "boundaries": boundaries,
+        },
+    )
     return boundaries
 
 
-def _safe_load_refiner(path: Path, device: torch.device) -> SSMRefiner:
-    kwargs = {"map_location": "cpu"}
-    if "weights_only" in inspect.signature(torch.load).parameters:
-        kwargs["weights_only"] = False
-    if hasattr(torch.serialization, "safe_globals"):
-        with torch.serialization.safe_globals([SSMRefinerConfig]):
-            checkpoint = torch.load(path, **kwargs)
-    else:
-        checkpoint = torch.load(path, **kwargs)
-    raw_config = checkpoint.get("config")
-    if isinstance(raw_config, SSMRefinerConfig):
-        model_config = raw_config
-    elif isinstance(raw_config, Mapping):
-        model_config = SSMRefinerConfig(**raw_config)
-    else:
-        raise ValueError("Refiner checkpoint does not contain its model configuration.")
-    if model_config.in_channels != 15:
-        raise ValueError("Refiner checkpoint is not compatible with the 15-channel contract.")
-    model = SSMRefiner(model_config).to(device).eval()
-    model.load_state_dict(checkpoint["model"], strict=True)
-    return model
+class _DepthProShotSource:
+    def __init__(
+        self,
+        image_paths: Sequence[Path],
+        depth_dir: Path,
+        *,
+        sequence_id: str,
+        shot_id: str,
+        global_start: int,
+        fps: float,
+        minimum_depth_m: float,
+        maximum_depth_m: float,
+    ) -> None:
+        if not image_paths:
+            raise ValueError("A shot source cannot be empty.")
+        self.image_paths = list(image_paths)
+        self.depth_dir = depth_dir
+        self.sequence_id = sequence_id
+        self.shot_id = shot_id
+        self.global_start = global_start
+        self.fps = fps
+        self.minimum_depth_m = minimum_depth_m
+        self.maximum_depth_m = maximum_depth_m
+
+    def __len__(self) -> int:
+        return len(self.image_paths)
+
+    def load(self, index: int) -> RawRGBDFrame:
+        if not 0 <= index < len(self):
+            raise IndexError(index)
+        global_index = self.global_start + index
+        rgb = _load_rgb_frame(self.image_paths[index])
+        depth_path = self.depth_dir / f"mono_depth_{global_index:06d}.npy"
+        depth_array = np.asarray(np.load(depth_path), dtype=np.float32)
+        height, width = rgb.shape[-2:]
+        if depth_array.shape != (height, width):
+            raise ValueError(
+                f"Depth shape {depth_array.shape} does not match RGB shape {(height, width)}: "
+                f"{depth_path}"
+            )
+        depth = torch.from_numpy(np.array(depth_array, copy=True))
+        valid = (
+            torch.isfinite(depth)
+            & (depth >= self.minimum_depth_m)
+            & (depth <= self.maximum_depth_m)
+        )
+        depth = torch.where(valid, depth, torch.zeros_like(depth))
+        return RawRGBDFrame(
+            frame=FrameKey(
+                sequence_id=self.sequence_id,
+                shot_id=self.shot_id,
+                frame_index=global_index,
+                timestamp_s=global_index / self.fps,
+                width=width,
+                height=height,
+            ),
+            rgb=rgb,
+            depth_m=depth,
+            valid=valid,
+        )
 
 
-def _refine_depth(
+def _model_config_digest(config: object) -> str:
+    payload = json.dumps(asdict(config), sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def _stabilize_depth(
     sequence: Path,
     release: ReleaseConfig,
     boundaries: Sequence[int],
@@ -290,86 +374,114 @@ def _refine_depth(
     device: torch.device,
     fps: float,
     resume: bool,
-) -> tuple[Path, Path]:
-    output_dir = sequence / "refined_invdepth"
-    confidence_output_dir = sequence / "refined_confidence"
-    output_dir.mkdir(parents=True, exist_ok=True)
-    confidence_output_dir.mkdir(parents=True, exist_ok=True)
-    frame_count = len(_frame_paths(sequence / "image"))
-    if (
-        resume
-        and len(list(output_dir.glob("*.npy"))) == frame_count
-        and len(list(confidence_output_dir.glob("*.npy"))) == frame_count
-    ):
-        return output_dir, confidence_output_dir
-    model = _safe_load_refiner(release.refiner_checkpoint, device)
-    for start, stop in zip(boundaries[:-1], boundaries[1:]):
-        length = stop - start
-        if length <= 0:
-            continue
-        seq = SSMSequence(
-            name=sequence.name,
-            rgb_dir=sequence / "image",
-            depthpro_dir=sequence / "depthpro",
-            confidence_dir=sequence / "confidence",
-            ssm_dir=sequence / "refiner_ssm",
-            geometry_dir=sequence / "geometry",
-            K_path=sequence / "K.npy",
-            prefix="mono",
-            geometry_artifact_id=release.geometry_artifact_id,
+) -> tuple[Path, dict[str, Any]]:
+    image_paths = _frame_paths(sequence / "image")
+    output_dir = sequence / "stabilized_depth"
+    correction_dir = sequence / "stabilizer_correction_confidence"
+    support_dir = sequence / "stabilizer_temporal_support"
+    manifest_path = sequence / "stabilized_depth_manifest.json"
+    for path in (output_dir, correction_dir, support_dir):
+        path.mkdir(parents=True, exist_ok=True)
+    frame_count = len(image_paths)
+
+    model, metadata = load_stabilizer_checkpoint(
+        release.temporal_depth_checkpoint,
+        device=device,
+        expected_sha256=release.temporal_depth_checkpoint_sha256,
+    )
+    expected_identity = {
+        "schema_version": "stabilized-depth-run-v1",
+        "frame_count": frame_count,
+        "shot_boundaries": list(boundaries),
+        "checkpoint_sha256": metadata.sha256,
+        "checkpoint_epoch": metadata.epoch,
+        "checkpoint_global_step": metadata.global_step,
+        "model_config_sha256": _model_config_digest(metadata.model_config),
+        "flow_weights": release.flow_weights,
+    }
+    if resume and manifest_path.is_file():
+        completed = json.loads(manifest_path.read_text(encoding="utf-8"))
+        identity_matches = all(
+            completed.get(name) == value
+            for name, value in expected_identity.items()
         )
-        dataset = SSMClipDataset(
-            seq,
-            SSMClipDatasetConfig(
-                clip_len=length,
-                stride=1,
-                random_start=False,
-                confidence_subdir="pred",
-                input_fps=fps,
-                include_depth_gt=False,
-                include_masks=False,
-                use_precomputed_ssm=True,
-                strict_refiner_pack=True,
-            ),
+        file_counts_match = (
+            len(list(output_dir.glob("*.npy"))) == frame_count
+            and len(list(correction_dir.glob("*.npy"))) == frame_count
+            and len(list(support_dir.glob("*.npy"))) == frame_count
         )
-        sample = dataset[start]
-        batch = {
-            key: value.unsqueeze(0).to(device) if isinstance(value, torch.Tensor) else value
-            for key, value in sample.items()
-        }
-        inputs = build_inputs_from_batch(batch)
-        conf_depth = batch.get("conf_depth")
-        conf_covis_sharp = batch.get("conf_covis_sharp")
-        if not isinstance(conf_depth, torch.Tensor) or not isinstance(
-            conf_covis_sharp, torch.Tensor
+        if identity_matches and file_counts_match:
+            return output_dir, {
+                "resumed": True,
+                **expected_identity,
+                "shots": completed.get("shots", []),
+            }
+
+    flow_provider = FrozenBidirectionalRAFT(
+        FrozenRAFTConfig(weights=release.flow_weights)
+    )
+    provider = ProviderIdentity(
+        name="rgbd-temporal-depth-stabilizer",
+        version=metadata.schema_version,
+        checkpoint_sha256=metadata.sha256,
+        config_sha256=_model_config_digest(metadata.model_config),
+    )
+    shot_reports: list[dict[str, int]] = []
+    progress = tqdm(total=frame_count, desc="Stabilizing metric depth", unit="frame")
+    try:
+        for shot_number, (start, stop) in enumerate(
+            zip(boundaries[:-1], boundaries[1:], strict=True)
         ):
-            raise KeyError(
-                "Refiner inference requires calibrated conf_depth and conf_covis_sharp maps."
+            source = _DepthProShotSource(
+                image_paths[start:stop],
+                sequence / "depthpro",
+                sequence_id=sequence.name,
+                shot_id=f"shot-{shot_number:04d}",
+                global_start=start,
+                fps=fps,
+                minimum_depth_m=model.config.minimum_depth_m,
+                maximum_depth_m=model.config.maximum_depth_m,
             )
-        depth_confidence = refined_depth_confidence(conf_depth, conf_covis_sharp)
-        refined, _ = refine_sequence(
-            model,
-            inputs,
-            SSMRuntimeConfig(
-                offline_enable=True,
-                offline_window_len=min(release.refiner_window, length),
-                offline_window_overlap=min(release.refiner_overlap, max(0, length - 1)),
-                offline_blend_mode="raised_cosine",
-                reference_fps=fps,
-            ),
-        )
-        for offset, value in enumerate(refined[0]):
-            np.save(
-                output_dir / f"{start + offset:06d}.npy",
-                value.detach().float().cpu().numpy().astype(np.float32),
+            runtime = FullShotTemporalDepthRuntime(
+                model,
+                flow_provider,
+                output_provider=provider,
             )
-            np.save(
-                confidence_output_dir / f"{start + offset:06d}.npy",
-                depth_confidence[0, offset].detach().float().cpu().numpy().astype(np.float32),
+            for output in runtime.stabilize(source):
+                index = output.frame.frame_index
+                np.save(
+                    output_dir / f"{index:06d}.npy",
+                    output.depth_m.numpy().astype(np.float32, copy=False),
+                )
+                np.save(
+                    correction_dir / f"{index:06d}.npy",
+                    output.correction_confidence.numpy().astype(np.float32, copy=False),
+                )
+                np.save(
+                    support_dir / f"{index:06d}.npy",
+                    output.temporal_support.numpy(),
+                )
+                progress.update()
+            shot_reports.append(
+                {
+                    "start": start,
+                    "stop": stop,
+                    "encoded_frames": runtime.stats.encoded_frames,
+                    "flow_pairs": runtime.stats.flow_pairs,
+                    "maximum_feature_cache_frames": (
+                        runtime.stats.maximum_feature_cache_frames
+                    ),
+                    "maximum_flow_cache_pairs": runtime.stats.maximum_flow_cache_pairs,
+                }
             )
-        del batch, inputs, refined, depth_confidence, dataset
-        torch.cuda.empty_cache()
-    return output_dir, confidence_output_dir
+    finally:
+        progress.close()
+    report = {
+        **expected_identity,
+        "shots": shot_reports,
+    }
+    _write_json_atomic(manifest_path, report)
+    return output_dir, report
 
 
 def _load_video_chunk(paths: Sequence[Path], device: torch.device) -> torch.Tensor:
@@ -382,22 +494,13 @@ def _load_video_chunk(paths: Sequence[Path], device: torch.device) -> torch.Tens
 
 
 def _load_depth_chunk(root: Path, indices: Sequence[int], device: torch.device) -> torch.Tensor:
-    inverse = np.stack([np.load(root / f"{index:06d}.npy") for index in indices])
-    depth = np.zeros_like(inverse, dtype=np.float32)
-    valid = np.isfinite(inverse) & (inverse > 1e-6)
-    depth[valid] = 1.0 / inverse[valid]
+    depth = np.stack([np.load(root / f"{index:06d}.npy") for index in indices]).astype(
+        np.float32,
+        copy=False,
+    )
+    if not np.isfinite(depth).all() or np.any(depth < 0):
+        raise ValueError(f"Invalid stabilized metric-depth artifact in {root}.")
     return torch.from_numpy(depth).to(device=device, dtype=torch.float32).unsqueeze(0)
-
-
-def _load_confidence_chunk(
-    root: Path,
-    indices: Sequence[int],
-    device: torch.device,
-) -> torch.Tensor:
-    confidence = np.stack([np.load(root / f"{index:06d}.npy") for index in indices])
-    if not np.isfinite(confidence).all() or np.any((confidence < 0.0) | (confidence > 1.0)):
-        raise ValueError(f"Invalid refined-depth confidence artifact in {root}.")
-    return torch.from_numpy(confidence).to(device=device, dtype=torch.float32).unsqueeze(0)
 
 
 def _save_sbs(left: torch.Tensor, right: torch.Tensor, root: Path, start: int) -> None:
@@ -432,8 +535,7 @@ def _render_and_inpaint(
     sequence: Path,
     release: ReleaseConfig,
     boundaries: Sequence[int],
-    refined_dir: Path,
-    refined_confidence_dir: Path,
+    stabilized_depth_dir: Path,
     *,
     device: torch.device,
     skip_inpaint: bool,
@@ -467,7 +569,7 @@ def _render_and_inpaint(
     pipeline = StereoVideoPipeline(
         renderer,
         inpainter,
-        InpaintMaskConfig(confidence_threshold=release.refined_confidence_threshold),
+        InpaintMaskConfig(confidence_threshold=release.renderer_confidence_threshold),
     ).to(device)
     intrinsics = np.load(sequence / "K.npy").astype(np.float32)
     baseline_selector = AngularParallaxBaselineSelector(
@@ -487,7 +589,7 @@ def _render_and_inpaint(
         shot_length = shot_stop - shot_start
         frame_stride = max(1, (shot_length + 31) // 32)
         sample_indices = list(range(shot_start, shot_stop, frame_stride))
-        sampled_depth = _load_depth_chunk(refined_dir, sample_indices, device)[0].float()
+        sampled_depth = _load_depth_chunk(stabilized_depth_dir, sample_indices, device)[0].float()
         sampled_intrinsics = torch.from_numpy(intrinsics[sample_indices]).to(
             device=device, dtype=torch.float32
         )
@@ -527,12 +629,7 @@ def _render_and_inpaint(
             stop = min(start + 25, shot_stop)
             indices = list(range(start, stop))
             left = _load_video_chunk(image_paths[start:stop], device)
-            depth = _load_depth_chunk(refined_dir, indices, device)
-            depth_confidence = _load_confidence_chunk(
-                refined_confidence_dir,
-                indices,
-                device,
-            )
+            depth = _load_depth_chunk(stabilized_depth_dir, indices, device)
             K = torch.from_numpy(intrinsics[start:stop]).to(device=device, dtype=torch.float32)
             with torch.inference_mode():
                 output = pipeline(
@@ -541,7 +638,6 @@ def _render_and_inpaint(
                     K.unsqueeze(0),
                     K.unsqueeze(0),
                     transform,
-                    confidence_left=depth_confidence,
                 )
             right = output.right
             if pending_right is not None:
@@ -593,7 +689,7 @@ def _render_and_inpaint(
             pending_right = right[:, emit_count:].detach().clone()
             pending_mask = output.inpaint_mask[:, emit_count:].detach().clone()
             pending_start = next_start
-            del left, depth, depth_confidence, K, output, right
+            del left, depth, K, output, right
             torch.cuda.empty_cache()
         if pending_right is None or pending_right.shape[1] != 0:
             raise RuntimeError("Temporal overlap left un-emitted frames.")
@@ -616,7 +712,7 @@ def _render_and_inpaint(
         "shot_baselines": baseline_reports,
         "inpainter": "warp-only" if skip_inpaint else "M2SVid",
         "inpainter_temporal_overlap": release.inpainter_temporal_overlap,
-        "refined_confidence_threshold": release.refined_confidence_threshold,
+        "renderer_confidence_threshold": release.renderer_confidence_threshold,
     }
     if known_max_error != 0.0:
         raise RuntimeError("Known-pixel preservation invariant was violated.")
@@ -718,7 +814,7 @@ def main() -> None:
     if not args.ffmpeg.exists() or not args.ffprobe.exists():
         raise FileNotFoundError("The configured ffmpeg/ffprobe binaries do not exist.")
     release = ReleaseConfig.load(args.release.resolve())
-    release.validate_assets()
+    release.validate_assets(require_inpainter=not args.skip_inpaint)
     if not torch.cuda.is_available():
         raise RuntimeError("The production stereo pipeline requires CUDA.")
     device = torch.device(f"cuda:{args.gpu_id}")
@@ -742,7 +838,7 @@ def main() -> None:
         _run(
             [
                 sys.executable,
-                "scripts/confidence/precompute_dataset_depthpro.py",
+                "scripts/temporal_depth/precompute_depthpro.py",
                 "--rgb-dir",
                 str(sequence / "image"),
                 "--out-dir",
@@ -760,78 +856,13 @@ def main() -> None:
             ]
         )
     _write_intrinsics(sequence, len(frames))
-    manifest = work_dir / "sequence_manifest.json"
-    _write_sequence_manifest(sequence, manifest)
-    geometry_sentinel = (
-        sequence / "geometry" / f"shot_boundaries_{release.geometry_artifact_id}.json"
+    boundaries = _detect_shots(
+        frames,
+        sequence,
+        threshold=release.shot_cut_threshold,
+        resume=args.resume,
     )
-    if len(frames) > 1 and not (args.resume and geometry_sentinel.exists()):
-        _run(
-            [
-                sys.executable,
-                "scripts/geometry_engine/precompute_geometry.py",
-                "--manifest",
-                str(manifest),
-                "--config",
-                str(release.geometry_config),
-                "--fps",
-                str(metadata.fps),
-                "--artifact-id",
-                release.geometry_artifact_id,
-                "--resume",
-            ]
-        )
-    boundaries = _shot_boundaries(sequence, release.geometry_artifact_id, len(frames))
-    meta_dir = sequence / "confidence" / "meta"
-    meta_dir.mkdir(parents=True, exist_ok=True)
-    np.save(meta_dir / "mono_m_scale.npy", np.array([release.confidence_m_scale], np.float32))
-    np.save(meta_dir / "mono_u_scale.npy", np.array([release.confidence_u_scale], np.float32))
-    mc_sentinel = sequence / "confidence" / "mc" / f"mono_mc_valid_next_{len(frames) - 1:06d}.npy"
-    if not (args.resume and mc_sentinel.exists()):
-        _run(
-            [
-                sys.executable,
-                "scripts/confidence/precompute_dataset_mc_features.py",
-                "--root",
-                str(sequence),
-                "--pose-source",
-                "geometry",
-                "--geometry-artifact-id",
-                release.geometry_artifact_id,
-                "--device",
-                str(device),
-            ]
-        )
-    pred_sentinel = sequence / "confidence" / "pred" / f"mono_support_{len(frames) - 1:06d}.npy"
-    if not (args.resume and pred_sentinel.exists()):
-        _run(
-            [
-                sys.executable,
-                "scripts/confidence/precompute_confidence_predictions.py",
-                "--seq-dir",
-                str(sequence),
-                "--ckpt",
-                str(release.confidence_checkpoint),
-                "--calibration",
-                str(release.confidence_calibration),
-                "--geometry-artifact-id",
-                release.geometry_artifact_id,
-                "--device",
-                str(device),
-            ]
-        )
-    ssm_sentinel = sequence / "refiner_ssm" / f"mono_m_dyn_{len(frames) - 1:06d}.npy"
-    if not (args.resume and ssm_sentinel.exists()):
-        precompute_sequence(
-            sequence,
-            PrecomputeSSMInputsConfig(
-                input_fps=metadata.fps,
-                compute_f_flicker=True,
-                motion_source="geometry",
-                geometry_artifact_id=release.geometry_artifact_id,
-            ),
-        )
-    refined_dir, refined_confidence_dir = _refine_depth(
+    stabilized_depth_dir, temporal_depth_report = _stabilize_depth(
         sequence,
         release,
         boundaries,
@@ -843,8 +874,7 @@ def main() -> None:
         sequence,
         release,
         boundaries,
-        refined_dir,
-        refined_confidence_dir,
+        stabilized_depth_dir,
         device=device,
         skip_inpaint=args.skip_inpaint,
         resume=args.resume,
@@ -865,6 +895,7 @@ def main() -> None:
             "frame_count": len(frames),
             "shot_boundaries": boundaries,
             "fps": metadata.fps,
+            "temporal_depth": temporal_depth_report,
         }
     )
     report_path = args.output.with_suffix(".report.json")

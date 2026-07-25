@@ -1,6 +1,7 @@
-# TartanAir v2 data prep (SSM + Depth Pro pipeline)
+# TartanAir v2 data preparation
 
-This folder contains small helpers to download, customize, and prepare TartanAir v2 into the sequence layout used by the SSM refiner and ConfidenceNet.
+This folder contains small helpers to download, customize, and prepare TartanAir v2 for the
+canonical RGB-D temporal-depth pipeline.
 
 ## Requirements
 
@@ -13,7 +14,8 @@ This folder contains small helpers to download, customize, and prepare TartanAir
 
 ## 1) Download a subset (recommended)
 
-Download only what you need for SSM training: RGB + depth for a small set of cameras.
+Download only what is needed for temporal-depth training: RGB and metric depth for a small set of
+cameras.
 
 ```bash
 .venv/bin/python scripts/data_prep_tartanairv2/download.py \
@@ -66,7 +68,7 @@ Each customized folder also contains `camera_model_params_*` with intrinsics; th
 
 ## 3) Prepare sequences for training
 
-The SSM loaders expect a simple layout with `image/`, `depth/`, `K.npy`, and `poses.npy`.
+The temporal-depth loaders use a simple layout with `image/`, `depth/`, `K.npy`, and `poses.npy`.
 The script below prepares that structure and converts depth to float32 `.npy`.
 
 ```bash
@@ -82,19 +84,16 @@ Notes:
 - Default intrinsics assume 640x640 with 90 deg HFOV (fx=fy=320). Override with `--fx/--fy/--cx/--cy` if needed.
 - If a `camera_model_params_*.json` exists in the image folder (customized data), its intrinsics are used automatically.
 
-## 4) Build SSM manifests (optional)
+## 4) Build canonical temporal-depth manifests
 
 ```bash
-.venv/bin/python scripts/data_prep_tartanairv2/build_ssm_manifests.py \
-  --tartanair-root /data/tartanairv2_prepared \
-  --out-dir /data/manifests \
-  --out-prefix tartanairv2_ssm
+.venv/bin/python scripts/temporal_depth/build_manifests.py \
+  --config configs/temporal_depth/manifests.yaml
 ```
 
 ## 5) Next steps in this repo
 
-After preparing sequences:
-1) `scripts/confidence/precompute_dataset_depthpro.py`
-2) `scripts/confidence/precompute_dataset_geometry.py`
-3) `scripts/confidence/precompute_dataset_confidence_labels.py`
-4) Train the SSM refiner with `scripts/refiner_ssm/train_ssm_refiner_streaming.py` (manifest or `--seq-dir`)
+After preparing sequences, follow the canonical preprocessing, correspondence, pilot, and
+promotion workflow in
+[`docs/commands/pipeline_commands.md`](../../docs/commands/pipeline_commands.md). The
+document defines the active model inputs, artifacts, training stages, and promotion gates.

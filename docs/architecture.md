@@ -35,10 +35,11 @@ temporal depth refinement
 comfort-bounded rectangular stereo warp
         │
         ├── warped right eye
-        └── disocclusion/uncertainty mask
+        ├── disocclusion/uncertainty mask
+        └── visible depth + valid occluder-relative depth bounds
                     │
                     ▼
-        M2SVid right-eye completion
+        depth-conditioned M2SVid right-eye completion
                     │
                     ▼
         exact trusted-pixel composition
@@ -68,27 +69,38 @@ Fisheye, equirectangular, and spherical inputs are out of scope.
 
 ## 4. Temporally stable depth
 
-Depth Pro initializes positive optical-axis depth $Z_t$ in metres. The current implementation then
-uses:
+Depth Pro initializes positive optical-axis depth $Z_t$ in metres independently for every frame.
+The canonical stabilizer then uses:
 
 ```text
-temporal geometry
-→ ConfidenceNet
-→ Refiner SSM
-→ stable metric depth
+RGB + framewise Depth Pro
+        ↓
+frozen bidirectional optical flow and validity
+        ↓
+flow-guided local cross-attention over a five-frame window
+        ↓
+confidence-gated bounded residual in log inverse depth
+        ↓
+stable metric depth
 ```
 
-These are internal components of one conceptual stage: temporal depth refinement. Their purpose is
-to reduce depth flicker, scale breathing, and unstable boundaries without erasing real motion.
-They do not generate the right eye.
+The model is target-centered and bidirectional. Neighboring RGB-D features provide evidence through
+local attention around flow-proposed correspondence; neighboring depth values are not blindly
+averaged or copied. The raw Depth Pro estimate remains an explicit high-resolution skip so the
+model corrects temporal error without relearning all spatial detail.
 
 The minimum contract for this stage is:
 
-- finite positive optical-axis depth;
-- compatible pinhole intrinsics;
-- stable scale and boundaries within each shot;
-- no temporal state crossing a shot boundary;
-- conservative fallback where motion or correspondence is unreliable.
+- required runtime inputs are RGB, positive metric Depth Pro, timing, and shot boundaries;
+- one output depth frame matches every input frame and timestamp;
+- stable metric scale and boundaries within each shot;
+- real camera-space depth changes remain present;
+- invalid, occluded, or ambiguous correspondence cannot force a correction;
+- no feature cache or temporal evidence crosses a shot boundary;
+- training and inference fit one 32 GB RTX 5090 under the declared resource budget.
+
+The normative design is [Temporal depth stabilizer](temporal_depth_stabilizer.md). Flow direction,
+validity, caching, and confidence follow [Temporal correspondence](temporal_correspondence.md).
 
 ## 5. Virtual stereo rig
 
@@ -120,10 +132,12 @@ It returns:
 
 - warped right RGB;
 - right-camera target depth;
+- target-depth validity;
 - source coordinates;
 - coverage and disocclusion;
 - collision and depth-edge uncertainty;
-- propagated confidence.
+- propagated confidence;
+- an occluder-relative metric-depth lower bound and validity for attributable disocclusions.
 
 The edit mask is built directly from disocclusion plus a narrow declared uncertainty band. It
 should be as small as possible while covering genuine cracks and unreliable depth boundaries.
@@ -131,13 +145,19 @@ should be as small as possible while covering genuine cracks and unreliable dept
 ## 7. M2SVid completion
 
 M2SVid is the default completion model because its released architecture directly matches this
-task. It conditions on:
+task. The production model initializes from those weights and uses a zero-initialized
+geometry-conditioning adapter. It conditions on:
 
 - the original left video;
 - the depth-warped right video;
-- the right-eye disocclusion/edit mask.
+- the right-eye disocclusion/edit mask;
+- z-buffered target depth and validity;
+- renderer confidence and boundary uncertainty;
+- the valid one-sided constraint that a revealed surface lies behind its foreground occluder.
 
 The model uses temporal context to fill missing right-eye regions and refine warp artifacts.
+The depth condition is an inequality, not a filled-in hidden-depth estimate. In metric depth,
+$Z_{\mathrm{hidden}}\ge Z_{\mathrm{occluder}}+\Delta_Z$; in inverse depth the inequality reverses.
 Long shots use overlapping, shot-local 25-frame windows. Large frames use spatial overlap tiling.
 Neither windowing nor tiling may mix the two packed eyes.
 
@@ -176,7 +196,7 @@ The full-SBS frame is twice the per-eye width. Players should use their `3D SBS`
 ## 10. Failure policy
 
 - Unreliable depth: reduce stereo strength and enlarge only the justified uncertainty mask.
-- Hard cut: reset geometry, depth refinement, and M2SVid overlap.
+- Hard cut: reset flow caches, depth stabilization, and M2SVid overlap.
 - Unsupported dynamic motion: avoid aggressive temporal depth correction.
 - Excessive parallax: lower the shot baseline.
 - Missing M2SVid assets: fail rather than silently substitute an incompatible generator.
@@ -201,7 +221,7 @@ as an isolated ablation and is promoted only if it clearly beats the simple pipe
 ## 12. Release order
 
 1. Validate depth units, intrinsics, transforms, and analytic stereo geometry.
-2. Validate temporal depth stability and do-no-harm behavior.
+2. Validate temporal correspondence, depth stability, and do-no-harm behavior.
 3. Validate the same-frame rectangular warp and edit mask.
 4. Establish M2SVid quality at its native training resolution.
 5. Validate temporal-window and spatial-tile stitching.

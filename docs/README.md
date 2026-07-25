@@ -12,9 +12,9 @@ temporally stable metric depth + focal calibration
         ↓
 calibrated rectangular left-to-right warp
         ↓
-disocclusion and narrow uncertainty mask
+disocclusion mask + occluder-relative depth bounds
         ↓
-M2SVid right-eye completion
+depth-conditioned M2SVid right-eye completion
         ↓
 preserve trustworthy warped pixels
         ↓
@@ -28,14 +28,15 @@ This is the complete product pipeline. It is intentionally not a general 3D reco
 1. The source video remains the left eye.
 2. Depth should be stable across time so stereo disparity does not flicker.
 3. The right eye is produced by calibrated pinhole geometry, not spherical warping.
-4. M2SVid receives the left video, warped right video, and renderer-derived edit mask.
+4. M2SVid receives the left video, warped right video, edit mask, visible target depth, and valid
+   one-sided depth bounds for attributable holes.
 5. The generator may change only masked holes and narrowly declared unreliable boundaries.
 6. The final output contains two synchronized rectangular views in `[ LEFT | RIGHT ]` order.
 
-Temporal depth stabilization and temporal video inpainting are both required. Explicitly
-reprojecting neighboring RGB/depth into each right-eye frame is not required and is not implemented.
-It may be reconsidered only if the simple pipeline exhibits a measured failure that M2SVid cannot
-solve.
+Temporal depth stabilization and temporal video inpainting are both required. The depth stage uses
+short-window RGB-D feature correspondence; the right-eye stage remains a same-frame stereo render
+followed by masked M2SVid completion. Neighboring RGB/depth is not explicitly reprojected into the
+right eye.
 
 ## Documentation map
 
@@ -43,14 +44,14 @@ Read these pages in order:
 
 1. [System architecture](architecture.md) — the canonical product pipeline.
 2. [Geometry contract](geometry.md) — depth, intrinsics, transforms, rendering, and masks.
-3. [Temporal geometry engine](geometry_engine.md) — camera motion used by depth stabilization.
-4. [ConfidenceNet](confidence.md) — uncertainty and temporal support for depth refinement.
-5. [Refiner SSM](refiner_ssm.md) — temporally stable metric-depth refinement.
-6. [Stereo video inpainter](inpainter.md) — M2SVid conditioning and exact compositing.
-7. [Evaluation](evaluation.md) — release metrics and quality gates.
-8. [Data and artifacts](data.md) — dataset and manifest contracts.
-9. [Implementation status](implementation_status.md) — what exists and what remains.
-10. [Pipeline commands](pipeline_commands.md) — runnable workflows.
+3. [Temporal correspondence](temporal_correspondence.md) — bidirectional flow and validity.
+4. [Temporal depth stabilizer](temporal_depth_stabilizer.md) — the canonical RGB-D model.
+5. [Stereo video inpainter](inpainter.md) — M2SVid conditioning and exact compositing.
+6. [Evaluation](evaluation.md) — release metrics and quality gates.
+7. [Data and artifacts](data.md) — dataset and manifest contracts.
+8. [Implementation status](implementation_status.md) — what exists and what remains.
+9. [Implementation TODO](todo.md) — ordered work and definitions of done.
+10. [Pipeline commands](pipeline_commands.md) — workflow and command contracts.
 
 `geometry.md` is normative for projection, depth, transform direction, visibility, and mask
 semantics. `implementation_status.md` is normative for claims about existing code and checkpoints.
@@ -77,10 +78,13 @@ navigable 3D scene.
 | Stage | Status |
 | --- | --- |
 | Depth Pro initialization | Implemented |
-| Temporal geometry, ConfidenceNet, and Refiner SSM | Implemented; release checkpoints still require validation |
+| RGB-D temporal depth stabilizer | Model, losses, exact-resume trainer, evaluation, and bounded full-shot runtime implemented; checkpoint training pending |
+| Bidirectional flow correspondence and caching | Frozen provider plus bounded runtime and resumable corpus caches implemented |
 | Rectilinear right-eye renderer | Implemented and unit-tested |
 | Renderer-derived edit mask | Implemented |
+| Occluder-relative disocclusion depth bounds | Implemented and unit-tested |
 | Released M2SVid adapter | Implemented |
+| M2SVid geometry-conditioning adapter | Approved blueprint; implementation and fine-tuning pending |
 | Temporal/spatial overlap for M2SVid | Implemented |
 | Exact trusted-pixel composition | Implemented |
 | Full-SBS and standalone right-eye export | Implemented |
@@ -102,7 +106,8 @@ The first production release does not promise:
 
 ## Future-work policy
 
-Do not add multi-view reprojection, scene flow, layered depth, or a different generator merely
-because it is theoretically useful. First establish the simple M2SVid baseline on calibrated
-rectangular stereo. Add complexity only when an ablation demonstrates a specific quality gain that
-outweighs its runtime and failure modes.
+Do not add right-eye multi-view recovery, scene-flow rendering, layered depth, or a different
+generator merely because it is theoretically useful. First establish the canonical RGB-D
+stabilizer and depth-conditioned M2SVid pipeline on calibrated rectangular stereo. Add complexity
+only when an ablation demonstrates a specific quality gain that outweighs its runtime and failure
+modes.

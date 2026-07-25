@@ -1,18 +1,12 @@
-# Pipeline commands
+# Pipeline command contract
 
-Run every command from the repository root after activating `.venv`. Configuration files contain
-machine-specific dataset and checkpoint paths; inspect them before launching a job.
+This page defines the command-line workflow the implementation must expose. The source of truth
+for command availability is [Implementation status](../implementation_status.md). Commands whose
+stage is not yet implemented are interface requirements for the implementation phase, not claims
+that a script already exists.
 
-The implemented workflow produces rectangular side-by-side stereoscopic video for VR-headset and
-3D-player playback through
-explicit temporal geometry, directional ConfidenceNet predictions, the fifteen-channel Refiner
-contract, the rectilinear stereo renderer, and the released mask-aware M2SVid model. This is the
-primary product workflow. New model contracts require newly trained checkpoints; production
-commands deliberately refuse incompatible assets.
-
-The temporal geometry stack stabilizes depth. Right-eye generation itself remains simple:
-same-frame rectangular warping, a renderer-derived edit mask, M2SVid completion, and exact
-trusted-pixel composition.
+Run commands from the repository root after activating `.venv`. Every long-running command must
+support resumable atomic artifacts, visible progress, a machine-readable report, and `--help`.
 
 ## 1. Environment
 
@@ -20,260 +14,221 @@ trusted-pixel composition.
 source .venv/bin/activate
 ```
 
-Installation and extension rebuild instructions are in
-[installation_commands.md](installation_commands.md).
+Use [Reproducible installation](installation_commands.md) for the complete environment.
 
-## 2. Prepare TartanAir v2
+## 2. Build the canonical pilot manifest
 
-Review these files first:
-
-- `configs/data_prep/tartanairv2_download.yaml`
-- `configs/data_prep/tartanairv2_prepare.yaml`
-- `configs/data_prep/tartanairv2_splits.yaml`
+The implemented manifest builder consumes the prepared TartanAir v2 sequence layout and an
+existing source split. It assigns complete source groups to train, calibration, validation, and
+test before any five-frame windows are extracted:
 
 ```bash
-python scripts/data_prep_tartanairv2/download.py \
-  --config configs/data_prep/tartanairv2_download.yaml
+python scripts/temporal_depth/build_manifests.py \
+  --config configs/temporal_depth/manifests.yaml
 
-python scripts/data_prep_tartanairv2/prepare_tartanairv2.py \
-  --config configs/data_prep/tartanairv2_prepare.yaml
-
-python scripts/data_prep_tartanairv2/build_splits.py \
-  --config configs/data_prep/tartanairv2_splits.yaml
+python scripts/temporal_depth/validate_manifests.py \
+  --manifest manifests/temporal_depth/tartanairv2_pilot.json
 ```
 
-Before continuing, verify the prepared depth convention, intrinsics, and pose convention against
-`geometry.md`. Dataset preparation is not considered valid merely because files were produced.
+The manifest records ordered RGB and metric-ground-truth paths, per-file SHA-256 digests, shot
+boundaries, source groups, frame rate, artifact directories, and exact Depth Pro/RAFT provider
+identities. The loader rejects duplicate sequences and any source group crossing split boundaries.
+Virtual KITTI 2, Dynamic Replica, and real-video adapters are not implemented yet.
 
-## 3. Precompute Depth Pro and teacher labels
+## 3. Precompute the exact raw-depth input
 
-Run Depth Pro on the prepared corpus:
-
-```bash
-python scripts/confidence/precompute_dataset_depthpro.py \
-  --config configs/confidence/precompute_depthpro.yaml
-```
-
-Compute the global reprojection-error scale from the training split:
+Run the pinned Depth Pro checkpoint on every RGB frame:
 
 ```bash
-python scripts/confidence/compute_u_scale.py \
-  --config configs/confidence/precompute_u_scale.yaml
-```
-
-Generate ground-truth correspondence, visibility, and confidence labels. These are teacher-only;
-runtime motion-compensated features must come from the temporal geometry engine.
-
-```bash
-python scripts/confidence/precompute_confidence_geometry_labels_corpus.py \
-  --config configs/confidence/precompute_geometry.yaml
-```
-
-Build split manifests:
-
-```bash
-python scripts/confidence/build_confidence_manifest.py \
-  --config configs/confidence/manifest.yaml
-```
-
-Check label health before training:
-
-```bash
-python scripts/confidence/label_health_check.py \
-  --manifest manifests/confidence/tartanairv2_train.json \
-  --out reports/confidence/label_health.json \
-  --plot-dir reports/confidence/label_plots
-```
-
-## 4. Precompute temporal geometry
-
-First generate a held-out calibration corpus and evaluate it against metric poses:
-
-```bash
-python scripts/geometry_engine/precompute_geometry.py \
-  --manifest manifests/confidence/tartanairv2_val.json \
-  --config configs/geometry_engine/precompute.yaml \
-  --fps 10 \
-  --artifact-id geometry-v2-calibration \
+python scripts/temporal_depth/precompute_depthpro.py \
+  --config configs/temporal_depth/depthpro.yaml \
   --resume
-
-python scripts/geometry_engine/evaluate_geometry.py \
-  --manifest manifests/confidence/tartanairv2_val.json \
-  --artifact-id geometry-v2-calibration \
-  --output artifacts/geometry_calibration/evaluation.json \
-  --calibration-jsonl artifacts/geometry_calibration/rows.jsonl
-
-python scripts/geometry_engine/calibrate_reliability.py \
-  --input artifacts/geometry_calibration/rows.jsonl \
-  --output artifacts/geometry_calibration/calibration.json \
-  --minimum-samples 1000 \
-  --target-precision 0.95 \
-  --base-config configs/geometry_engine/precompute.yaml \
-  --config-output configs/geometry_engine/precompute.production.yaml
 ```
 
-Reliability calibration uses only the calibration split. Require `"locked": true` in the resulting
-JSON. Then rerun geometry with `precompute.production.yaml` and the immutable
-`geometry-v2-production` artifact ID on every downstream split. Pair artifacts are the canonical
-storage; directional per-frame tensors are derived on demand. A successful run writes explicit
-records for rejected and shot-boundary pairs before ConfidenceNet or Refiner training.
+Ground-truth depth is never used as model input. Every output records the RGB frame checksum,
+Depth Pro checkpoint, preprocessing, optical-axis convention, metres unit, resolution, and finite
+validity.
 
-For a first end-to-end experiment, run the isolated pilot before committing to the full corpus:
+## 4. Precompute temporal correspondence
+
+Run the frozen bidirectional optical-flow provider for offsets required by the five-frame window:
 
 ```bash
-python scripts/run_pilot_training.py
+python scripts/temporal_depth/precompute_correspondence.py \
+  --config configs/temporal_depth/correspondence.yaml \
+  --resume
 ```
 
-The pilot deterministically selects one short sequence per scene before filling any remaining
-slots: six train sequences, two validation sequences, and one test sequence by default. The
-current selection contains 4,185 frames rather than roughly 90,000. It uses the locked production
-geometry configuration and `geometry-v2-production` artifact ID, so compatible completed geometry
-is resumed and remains useful to production. Model-dependent outputs are isolated:
-
-- manifests under `manifests/pilot/`;
-- ConfidenceNet predictions under each sequence's `confidence/pred_pilot/`;
-- Refiner packs under each sequence's `refiner_ssm_pilot/`;
-- checkpoints, calibration, reports, state, and logs under pilot-specific paths.
-
-The pilot trains ConfidenceNet for five epochs and the Refiner for four epochs, evaluates the same
-raw Depth Pro, EMA, robust geometry filter, and learned Refiner baselines, and writes the promotion
-decision in report-only mode. A pilot promotion is evidence that the approach is worth scaling,
-not a release approval: final thresholds must still pass on the complete locked splits. Pilot
-selection and stage completion are recorded in `artifacts/pilot_release/`. The same `--start-at`,
-`--stop-after`, and `--dry-run` controls are available.
-
-Only after the pilot executes correctly and its temporal metrics justify scaling, run the complete,
-restartable geometry-to-model workflow:
+The stage writes flow, cycle error, confidence, in-bounds validity, and directional occlusion
+evidence. It does not write corrected depth. After both precomputes, require complete compatible
+artifacts:
 
 ```bash
-python scripts/run_production_training.py
+python scripts/temporal_depth/validate_manifests.py \
+  --manifest manifests/temporal_depth/tartanairv2_pilot.json \
+  --require-artifacts
 ```
 
-It validates the locked calibration, processes train/validation/test geometry with bounded
-128-frame chunks, first bootstraps source-only manifests, regenerates labels and the declared
-runtime/teacher geometry mixture, then rebuilds strict training manifests. It trains and calibrates
-ConfidenceNet, precomputes directional predictions and Refiner inputs, then trains and evaluates
-the Refiner. Its final stage applies the locked four-system promotion gate and refuses to mark the
-Refiner releasable on a partial or regressed report.
-Long geometry stages display an outer sequence bar plus per-sequence shot-scan and geometry-pair
-bars. A third active-chunk bar reports frame and depth loading, RAFT batches, pair geometry,
-bundle-adjustment windows, geometry refresh, and artifact writes. The pair bar reports the active
-chunk, its frame interval, cached versus newly computed pairs, throughput, elapsed time, and ETA.
-Progress output is streamed live through the production runner and copied into the stage log; the
-runner also prints the current stage number out of the selected stages. Pass `--no-progress`
-directly to
-`precompute_geometry.py` only when machine-readable output is required.
-Successful stages and exact commands are recorded in
-`artifacts/production_release/training_state.json`; logs are written beside it. `--start-at`,
-`--stop-after`, and `--dry-run` support controlled operation. A completed stage is skipped only
-when its recorded command exactly matches the current command.
+Manifest validation fails on split leakage, changed/missing source files, stale provider or
+source-frame identities, missing windows, and incomplete artifacts. Independent RAFT quality
+evaluation and complete non-finite corpus scanning remain release work.
 
-## 5. Train and calibrate ConfidenceNet
+## 5. Analytic overfit gate
+
+Before corpus training, overfit a deterministic sequence containing known camera-space depth
+change, a thin foreground structure, and injected structured framewise depth flicker:
 
 ```bash
-python scripts/confidence/train_confidence_net.py \
-  --config configs/confidence/train.yaml
-
-python scripts/confidence/calibrate_confidence_net.py \
-  --config configs/confidence/calibrate.yaml
-
-python scripts/confidence/eval_confidence_net.py \
-  --config configs/confidence/eval.yaml
+python scripts/temporal_depth/run_analytic_overfit.py \
+  --config configs/temporal_depth/analytic_overfit.yaml \
+  --report artifacts/temporal_depth/analytic.json
 ```
 
-Calibration must precede downstream prediction precompute. Do not fit calibration on the test
-manifest.
+The gate requires:
 
-## 6. Precompute calibrated ConfidenceNet predictions
+- substantial motion-compensated flicker reduction;
+- correct changing camera-space depth;
+- retained thin-boundary detail;
+- overfit completion within the declared step budget.
+
+Failure blocks larger training.
+
+Then prove an actual training checkpoint can resume exactly after one optimizer step:
 
 ```bash
-python scripts/confidence/precompute_confidence_predictions_splits.py \
-  --config configs/confidence/precompute_confidence_predictions_splits.yaml
+python scripts/temporal_depth/run_training_smoke.py \
+  --config configs/temporal_depth/train.yaml \
+  --report artifacts/temporal_depth/smoke.json
 ```
 
-The output used by the Refiner must reference the locked ConfidenceNet calibration, training-split
-normalization statistics, and exact frozen geometry-engine artifact version.
+## 6. Pilot training
 
-## 7. Train the Refiner SSM
-
-Build joint manifests and validate required upstream artifacts:
+The pilot uses small sequence-disjoint subsets from every supervised dataset:
 
 ```bash
-python scripts/refiner_ssm/build_joint_ssm_manifest.py \
-  --config configs/refiner_ssm/build_joint_manifest.yaml
+python scripts/temporal_depth/run_pilot.py \
+  --config configs/temporal_depth/pilot.yaml \
+  --resume
 ```
 
-Precompute temporal Refiner inputs:
+The runner performs:
+
+1. deterministic analytic overfit;
+2. exact one-batch forward/backward/checkpoint/resume smoke;
+3. bounded BF16 pilot training;
+4. calibration-split evaluation;
+5. validation evaluation under the same baseline matrix and masks;
+6. correction-confidence calibration;
+7. fail-closed promotion decision.
+
+The smoke report records peak CUDA allocation. A separate production-resolution throughput gate
+is still required. The pilot proves learnability and infrastructure health; it cannot approve a
+production release.
+
+## 7. Production training
 
 ```bash
-python scripts/refiner_ssm/precompute_ssm_corpus.py \
-  --config configs/refiner_ssm/precompute.yaml
+python scripts/temporal_depth/run_training.py \
+  --config configs/temporal_depth/train.yaml \
+  --resume
 ```
 
-Train and evaluate:
+Training uses BF16, 384- or 512-pixel crops, gradient accumulation, precomputed Depth Pro and flow,
+and peak-memory guards for one 32 GB RTX 5090. It writes per-epoch validation, loss-mask coverage,
+gradient health, correction statistics, confidence coverage, memory, throughput, and checkpoint
+identity.
+
+No stage may silently restart from an incompatible checkpoint or accept a partial cache.
+
+## 8. Future real-video temporal adaptation
+
+Real-video adaptation is approved future work, but its command is not implemented. Its intended
+scope is to freeze the flow provider and most spatial encoder weights, then adapt temporal
+attention, fusion, gate, and decoder using raw Depth Pro anchoring, validated flow consistency,
+cross-window consistency, and do-no-harm validation. It cannot replace supervised metric
+evaluation.
+
+## 9. Calibration and locked evaluation
 
 ```bash
-python scripts/refiner_ssm/train_ssm_refiner_streaming.py \
-  --config configs/refiner_ssm/train.yaml
+python scripts/temporal_depth/evaluate.py \
+  --manifest manifests/temporal_depth/tartanairv2_pilot.json \
+  --checkpoint artifacts/temporal_depth/production/stabilizer_latest.pt \
+  --split calibration \
+  --output reports/temporal_depth/metrics_calibration.json
 
-python scripts/refiner_ssm/eval_ssm_refiner.py \
-  --config configs/refiner_ssm/eval.yaml
+python scripts/temporal_depth/calibrate.py \
+  --evaluation reports/temporal_depth/metrics_calibration.json \
+  --output reports/temporal_depth/calibration.json
 
-python scripts/refiner_ssm/check_refiner_promotion.py \
-  --evaluation reports/refiner_ssm/metrics_val.json \
-  --out reports/refiner_ssm/promotion_val.json
+python scripts/temporal_depth/evaluate.py \
+  --manifest manifests/temporal_depth/tartanairv2_pilot.json \
+  --checkpoint artifacts/temporal_depth/production/stabilizer_latest.pt \
+  --split validation \
+  --output reports/temporal_depth/metrics_validation.json
+
+python scripts/temporal_depth/check_promotion.py \
+  --evaluation reports/temporal_depth/metrics_validation.json \
+  --calibration reports/temporal_depth/calibration.json \
+  --analytic artifacts/temporal_depth/analytic.json \
+  --smoke artifacts/temporal_depth/smoke.json \
+  --thresholds configs/temporal_depth/promotion.yaml \
+  --output reports/temporal_depth/promotion_validation.json
 ```
 
-The evaluation report contains raw Depth Pro, EMA, geometry-aware robust filtering, and Refiner
-SSM under the same geometry and masks. A nonzero promotion-check exit is a release rejection, not
-an infrastructure warning.
+The evaluator compares raw Depth Pro, EMA, geometry-aware robust filtering, and the RGB-D temporal
+stabilizer under identical frames and masks. Promotion fails closed unless every quality,
+calibration, memory, determinism, and throughput gate in `docs/evaluation.md` passes.
 
-Run the state/determinism check after changes to temporal execution:
+## 10. Stabilize a video
+
+The standalone temporal-depth CLI remains to be extracted from the end-to-end runner. The
+implemented inference path in `scripts/run_stereo_pipeline.py`:
+
+1. decodes RGB and detects shots;
+2. loads or computes framewise Depth Pro;
+3. loads or computes frozen bidirectional flow;
+4. encodes each RGB-D frame once;
+5. predicts one target at a time from a cached five-frame window;
+6. writes stabilized depth, correction, confidence, and provenance;
+7. verifies constant-memory and shot-reset behavior.
+
+It supports `--max-frames` for smoke tests and fails clearly on incompatible assets.
+
+## 11. Rectilinear stereo rendering
+
+`warping.RectilinearStereoRenderer` consumes stabilized metric depth and calibrated pinhole
+intrinsics. It emits warped right RGB, target depth, coverage, disocclusion, collision, edge
+uncertainty, confidence, source coordinates, and valid occluder-relative depth bounds for
+attributable disocclusions.
+
+The right-eye stage uses only the current left frame and its stabilized depth. Temporal
+correspondence is not used to copy neighboring RGB or depth into the right eye.
+
+## 12. Train the M2SVid geometry adapter
+
+Initialize the base network from the pinned released M2SVid checkpoint and train only the declared
+geometry adapter and explicitly unfrozen blocks:
 
 ```bash
-python scripts/refiner_ssm/check_ssm_streaming_determinism.py \
-  --help
+python scripts/inpainter/train_m2svid_geometry_adapter.py \
+  --config configs/inpainter/geometry_adapter_train.yaml \
+  --resume
 ```
 
-Select the concrete arguments appropriate to the checkpoint and comparison mode. The canonical
-state semantics are defined in `refiner_ssm.md`; a script passing does not override that contract.
+Training consumes calibrated rectangular stereo. Runtime conditioning fields are left RGB, warped
+right RGB, edit mask, visible target depth and validity, renderer confidence, and valid
+occluder-relative depth bounds. Real target-right RGB/depth are labels only. The training report
+records depth-bound coverage, depth-order loss coverage, generated-region quality, known-region
+preservation, temporal consistency, peak memory, and exact base/adapter checkpoint identities.
 
-## 8. In-the-wild depth visualization
+The adapter is promoted only if it beats the frozen base M2SVid ablation on locked calibrated
+stereo without regressing trusted-pixel preservation, stereo geometry, temporal seams, or memory
+beyond the declared budgets.
 
-Per-frame Depth Pro visualization:
+## 13. M2SVid validation
 
-```bash
-python scripts/visualization/video_depth_infer.py \
-  --config configs/visualization/video_depth_infer.yaml \
-  --video /path/to/input.mp4 \
-  --out-dir /path/to/output
-```
-
-The obsolete all-in-one PoseSSM visualization wrapper was removed. Use checkpoint, calibration,
-normalization, and geometry artifacts from one compatible model release when adding the final
-video orchestration command.
-
-## 9. Rectilinear stereo rendering
-
-`warping.RectilinearStereoRenderer` is the calibrated planar implementation. It accepts general
-intrinsics and (T_{R\leftarrow L}), and emits the warped right eye, target depth, coverage,
-disocclusion, collision, edge uncertainty, confidence, and source coordinates.
-
-This renderer is the production target for conventional rectangular left/right stereo. It does
-not convert the source projection into a sphere.
-
-The obsolete flow-only preview warper was removed. Use
-`inpainter.StereoVideoPipeline` for renderer-to-video-inpainter integration. It composites
-generated content only under the renderer-derived mask and preserves all known warped pixels
-exactly.
-
-`inpainter.StereoVideoPipeline` converts this output into M2SVid conditioning and preserves all
-pixels outside the renderer-derived edit mask exactly.
-
-## 10. Production M2SVid inpainter
-
-Required runtime assets are declared in `configs/pipeline/production.yaml`. Validate the actual
-renderer-to-model path on a prepared real sequence:
+Validate renderer-to-inpainter integration on a calibrated prepared sequence:
 
 ```bash
 python scripts/inpainter/evaluate_m2svid.py \
@@ -283,40 +238,13 @@ python scripts/inpainter/evaluate_m2svid.py \
   --resolution 512
 ```
 
-This test requires CUDA and checks finite output, exact known-pixel preservation, temporal change,
-and gradients at the real overlap-tile edges. Promotion still requires calibrated real-stereo
-metrics from `evaluation.md`.
+This test checks finite output, exact trusted-pixel preservation, temporal behavior, overlap tile
+boundaries, and depth-order compliance where an occluder-relative bound is valid. Release still
+requires calibrated real-stereo metrics.
 
-## 11. Optional inpainter fine-tuning
+## 14. Rectilinear end-to-end conversion
 
-Use these scripts only when the released M2SVid baseline misses a locked quality gate. Ordinary SVD
-is not a drop-in inpainting model.
-
-Precompute a real stereo dataset:
-
-```bash
-python scripts/data_prep_inpainter/preprocess_real_data.py \
-  --manifest /path/to/stereo-manifest.json \
-  --run-ssm \
-  --ssm-checkpoint /path/to/refiner.pt
-```
-
-Train the experimental model:
-
-```bash
-python scripts/inpainter/train_real.py \
-  --manifest /path/to/stereo-manifest.json \
-  --svd-model /path/to/compatible-inpainting-model \
-  --phase 1 \
-  --amp \
-  --save-dir checkpoints/inpainter
-```
-
-Do not promote an experimental checkpoint until all gates in `evaluation.md` pass.
-
-## 12. Rectilinear end-to-end conversion
-
-After the production geometry configuration and both new checkpoints have passed their gates:
+After every checkpoint and compatibility gate passes:
 
 ```bash
 python scripts/run_stereo_pipeline.py \
@@ -328,31 +256,30 @@ python scripts/run_stereo_pipeline.py \
   --resume
 ```
 
-The command decodes video, preserves shot boundaries through every temporal stage, runs Depth Pro,
-geometry, ConfidenceNet, Refiner, same-frame stereo rendering, and M2SVid. It applies the
-configured rectilinear angular-parallax limit and runs overlapping 25-frame generation windows
-within each shot. Overlaps blend only editable pixels; trusted warped pixels are copied exactly.
-The Refiner writes a per-frame calibrated confidence artifact, which the renderer propagates into
-the right view and thresholds as part of the edit mask.
-The command then encodes side-by-side stereo, optionally encodes the standalone rectangular right
-eye, copies audio, and remuxes source metadata. Omit `--right-output` when only side-by-side stereo
-is needed. Use `--skip-inpaint` only for a geometry-only diagnostic and `--max-frames` only for
-smoke tests.
+The command performs:
 
-The full side-by-side output contains the source-derived left eye followed by the generated right
-eye. Each eye is an ordinary rectangular pinhole view with matching dimensions, so the packed
-output is twice the per-eye width. Select the player's `3D SBS`, `SBS`, or `left/right` projection
-mode if it does not recognize the `stereo_mode=left_right` stream metadata automatically.
+```text
+decode and shot detection
+→ Depth Pro
+→ bidirectional correspondence
+→ RGB-D temporal depth stabilization
+→ shot-stable rectilinear stereo rendering
+→ renderer-derived edit mask and depth-bound metadata
+→ depth-conditioned M2SVid completion
+→ exact trusted-pixel composition
+→ [ LEFT | RIGHT ] full-SBS encoding
+```
 
-This is the primary and only VR playback workflow supported by this repository.
+Omit `--right-output` when only SBS is needed. Use `--skip-inpaint` only for geometry diagnostics
+and `--max-frames` only for smoke tests.
 
-## 13. Repository checks
-
-Documentation-only changes do not alter Python behavior, but the standard repository checks are:
+## 15. Repository checks
 
 ```bash
 ruff check .
-pytest
+pytest -q
 ```
 
-Run targeted geometry, state, and model tests before expensive corpus precompute or training.
+Before expensive training, run the targeted temporal correspondence, stabilizer, geometry,
+inpainting, and end-to-end smoke suites. Documentation and implementation changes are incomplete
+until both Ruff and Pytest pass.

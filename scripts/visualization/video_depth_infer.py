@@ -11,8 +11,8 @@ import numpy as np
 import pycuda.driver as cuda
 import PyNvVideoCodec as nvc
 import torch
-from confidence.config_io import load_config
 from matplotlib import colormaps
+from temporal_depth.config import load_config
 from torch.utils import dlpack as torch_dlpack
 
 
