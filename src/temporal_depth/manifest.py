@@ -8,7 +8,7 @@ import os
 import tempfile
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 from .contracts import ProviderIdentity
 
@@ -234,6 +234,7 @@ def discover_prepared_sequence(
     source_group: str | None = None,
     fps: float = 10.0,
     shot_boundaries: Sequence[int] | None = None,
+    file_hashed: Callable[[Path], None] | None = None,
 ) -> SequenceManifestEntry:
     root = Path(root).resolve()
     rgb_files = sorted(
@@ -245,14 +246,24 @@ def discover_prepared_sequence(
     if not rgb_files or len(rgb_files) != len(ground_truth_files):
         raise ValueError(f"Prepared sequence has mismatched RGB/depth frames: {root}.")
     boundaries = tuple(shot_boundaries or (0, len(rgb_files)))
+    rgb_sha256 = []
+    for path in rgb_files:
+        rgb_sha256.append(_sha256_file(path))
+        if file_hashed is not None:
+            file_hashed(path)
+    ground_truth_sha256 = []
+    for path in ground_truth_files:
+        ground_truth_sha256.append(_sha256_file(path))
+        if file_hashed is not None:
+            file_hashed(path)
     return SequenceManifestEntry(
         sequence_id=sequence_id or root.name,
         source_group=source_group or root.name,
         root=str(root),
         rgb_files=tuple(str(path.relative_to(root)) for path in rgb_files),
-        rgb_sha256=tuple(_sha256_file(path) for path in rgb_files),
+        rgb_sha256=tuple(rgb_sha256),
         ground_truth_files=tuple(str(path.relative_to(root)) for path in ground_truth_files),
-        ground_truth_sha256=tuple(_sha256_file(path) for path in ground_truth_files),
+        ground_truth_sha256=tuple(ground_truth_sha256),
         shot_boundaries=boundaries,
         fps=fps,
     )

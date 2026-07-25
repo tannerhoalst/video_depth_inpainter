@@ -94,6 +94,13 @@ def _manifest(root: Path) -> TrainingManifest:
 def test_manifest_round_trip_and_source_group_leakage(tmp_path: Path) -> None:
     sequence = tmp_path / "sequence"
     _prepared_sequence(sequence)
+    hashed_files: list[Path] = []
+    discover_prepared_sequence(
+        sequence,
+        sequence_id="progress-check",
+        source_group="progress-check",
+        file_hashed=hashed_files.append,
+    )
     manifest = _manifest(sequence)
     path = tmp_path / "manifest.json"
 
@@ -102,6 +109,8 @@ def test_manifest_round_trip_and_source_group_leakage(tmp_path: Path) -> None:
 
     assert loaded.entries("train")[0].rgb_files == manifest.entries("train")[0].rgb_files
     assert loaded.entries("train")[0].rgb_sha256 == manifest.entries("train")[0].rgb_sha256
+    assert len(hashed_files) == 14
+    assert len(set(hashed_files)) == 14
     leaked = discover_prepared_sequence(
         sequence,
         sequence_id="other",
@@ -137,30 +146,36 @@ def test_resumable_precompute_and_five_frame_loading(tmp_path: Path) -> None:
         ),
         estimator=estimator,
     )
+    depth_events: list[str] = []
+    flow_events: list[str] = []
 
     depth_first = precompute_depth_sequence(
         entry,
         depth,
         manifest.depth_provider,
         device="cpu",
+        progress=depth_events.append,
     )
     flow_first = precompute_flow_sequence(
         entry,
         flow,
         manifest.flow_provider,
         device="cpu",
+        progress=flow_events.append,
     )
     depth_second = precompute_depth_sequence(
         entry,
         depth,
         manifest.depth_provider,
         device="cpu",
+        progress=depth_events.append,
     )
     flow_second = precompute_flow_sequence(
         entry,
         flow,
         manifest.flow_provider,
         device="cpu",
+        progress=flow_events.append,
     )
 
     assert depth_first["computed"] == 7
@@ -169,6 +184,8 @@ def test_resumable_precompute_and_five_frame_loading(tmp_path: Path) -> None:
     assert flow_first["computed_pairs"] == 11
     assert flow_second["reused_pairs"] == 11
     assert estimator.calls == 11
+    assert depth_events == ["computed"] * 7 + ["reused"] * 7
+    assert flow_events == ["computed"] * 11 + ["reused"] * 11
 
     dataset = TemporalWindowDataset(
         manifest,

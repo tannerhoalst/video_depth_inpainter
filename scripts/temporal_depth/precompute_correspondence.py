@@ -13,9 +13,19 @@ from tqdm import tqdm
 from temporal_depth import (
     FrozenBidirectionalRAFT,
     FrozenRAFTConfig,
+    SequenceManifestEntry,
     load_training_manifest,
     precompute_flow_sequence,
 )
+
+
+def _required_pair_count(entry: SequenceManifestEntry, radius: int) -> int:
+    boundaries = entry.shot_boundaries
+    return sum(
+        min(radius, stop - low - 1)
+        for start, stop in zip(boundaries[:-1], boundaries[1:], strict=True)
+        for low in range(start, stop)
+    )
 
 
 def _parse_args() -> argparse.Namespace:
@@ -49,34 +59,63 @@ def main() -> None:
     if device.type == "cuda" and not torch.cuda.is_available():
         raise RuntimeError("CUDA correspondence preprocessing requested without CUDA.")
     manifest = load_training_manifest(args.manifest)
-    provider = FrozenBidirectionalRAFT(
-        FrozenRAFTConfig(weights=args.weights)
-    )
-    actual_checkpoint_sha256 = provider.checkpoint_sha256(device)
-    if actual_checkpoint_sha256 != manifest.flow_provider.checkpoint_sha256:
-        raise ValueError(
-            "RAFT checkpoint identity does not match the training manifest: "
-            f"expected {manifest.flow_provider.checkpoint_sha256}, "
-            f"got {actual_checkpoint_sha256}."
-        )
-    actual_config_sha256 = provider.config_sha256()
-    if actual_config_sha256 != manifest.flow_provider.config_sha256:
-        raise ValueError(
-            "RAFT configuration identity does not match the training manifest: "
-            f"expected {manifest.flow_provider.config_sha256}, "
-            f"got {actual_config_sha256}."
-        )
+    provider = FrozenBidirectionalRAFT(FrozenRAFTConfig(weights=args.weights))
+    with tqdm(
+        total=2,
+        desc="RAFT provider setup",
+        unit="check",
+        dynamic_ncols=True,
+    ) as setup_progress:
+        actual_checkpoint_sha256 = provider.checkpoint_sha256(device)
+        if actual_checkpoint_sha256 != manifest.flow_provider.checkpoint_sha256:
+            raise ValueError(
+                "RAFT checkpoint identity does not match the training manifest: "
+                f"expected {manifest.flow_provider.checkpoint_sha256}, "
+                f"got {actual_checkpoint_sha256}."
+            )
+        setup_progress.update()
+        actual_config_sha256 = provider.config_sha256()
+        if actual_config_sha256 != manifest.flow_provider.config_sha256:
+            raise ValueError(
+                "RAFT configuration identity does not match the training manifest: "
+                f"expected {manifest.flow_provider.config_sha256}, "
+                f"got {actual_config_sha256}."
+            )
+        setup_progress.update()
     splits = args.splits or ["train", "calibration", "validation", "test"]
     entries = [entry for split in splits for entry in manifest.entries(split)]
-    for entry in tqdm(entries, desc="Flow sequences", unit="sequence"):
-        precompute_flow_sequence(
-            entry,
-            provider,
-            manifest.flow_provider,
-            device=device,
-            radius=args.radius,
-            resume=args.resume,
-        )
+    counts = {"computed": 0, "reused": 0}
+    with tqdm(
+        total=sum(_required_pair_count(entry, args.radius) for entry in entries),
+        desc="Bidirectional flow corpus",
+        unit="pair",
+        dynamic_ncols=True,
+        mininterval=0.2,
+    ) as progress:
+        for entry in entries:
+            def update(status: str) -> None:
+                counts[status] += 1
+                progress.set_postfix(
+                    sequence=entry.sequence_id,
+                    computed=counts["computed"],
+                    reused=counts["reused"],
+                    refresh=False,
+                )
+                progress.update()
+
+            precompute_flow_sequence(
+                entry,
+                provider,
+                manifest.flow_provider,
+                device=device,
+                radius=args.radius,
+                resume=args.resume,
+                progress=update,
+            )
+    print(
+        "Bidirectional flow corpus complete: "
+        f"{counts['computed']} computed, {counts['reused']} reused."
+    )
 
 
 if __name__ == "__main__":

@@ -10,6 +10,7 @@ from typing import Any, Mapping
 import torch
 from torch import Tensor
 from torch.utils.data import DataLoader
+from tqdm import tqdm
 
 from .correspondence import sample_with_flow
 from .dataset import (
@@ -174,6 +175,8 @@ def evaluate_depth_methods(
     *,
     device: torch.device | str,
     batch_size: int = 1,
+    description: str = "Temporal-depth evaluation",
+    show_progress: bool = True,
 ) -> dict[str, Any]:
     model = model.to(device).eval()
     loader = DataLoader(
@@ -191,7 +194,15 @@ def evaluate_depth_methods(
     confidence_values = []
     improvement_values = []
     target = model.config.target_index
-    for raw_batch in loader:
+    for raw_batch in tqdm(
+        loader,
+        total=len(loader),
+        desc=description,
+        unit="batch",
+        dynamic_ncols=True,
+        mininterval=0.2,
+        disable=not show_progress,
+    ):
         batch = raw_batch.to(device)
         with torch.inference_mode():
             output = model(batch.model)

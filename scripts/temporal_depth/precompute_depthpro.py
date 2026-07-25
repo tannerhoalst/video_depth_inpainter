@@ -733,13 +733,20 @@ def main() -> None:
     else:
         autocast_dtype = prec_map[args.precision]
 
-    model, _ = depth_pro.create_model_and_transforms(
-        device=device,
-        precision=None,
-        autocast_dtype=autocast_dtype,
-        compile_model=args.compile and device.type == "cuda",
-    )
-    model = model.to(device).eval()
+    with tqdm(
+        total=1,
+        desc="Depth Pro model setup",
+        unit="stage",
+        dynamic_ncols=True,
+    ) as setup_progress:
+        model, _ = depth_pro.create_model_and_transforms(
+            device=device,
+            precision=None,
+            autocast_dtype=autocast_dtype,
+            compile_model=args.compile and device.type == "cuda",
+        )
+        model = model.to(device).eval()
+        setup_progress.update()
 
     if args.manifest is not None:
         if not args.auto_focal:
@@ -769,14 +776,37 @@ def main() -> None:
                 f"expected {manifest.depth_provider.config_sha256}, "
                 f"got {provider.config_sha256()}."
             )
-        for entry in tqdm(entries, desc="Depth Pro sequences", unit="sequence"):
-            precompute_depth_sequence(
-                entry,
-                provider,
-                manifest.depth_provider,
-                device=device,
-                resume=args.resume,
-            )
+        counts = {"computed": 0, "reused": 0}
+        with tqdm(
+            total=sum(entry.frame_count for entry in entries),
+            desc="Depth Pro corpus",
+            unit="frame",
+            dynamic_ncols=True,
+            mininterval=0.2,
+        ) as progress:
+            for entry in entries:
+                def update(status: str) -> None:
+                    counts[status] += 1
+                    progress.set_postfix(
+                        sequence=entry.sequence_id,
+                        computed=counts["computed"],
+                        reused=counts["reused"],
+                        refresh=False,
+                    )
+                    progress.update()
+
+                precompute_depth_sequence(
+                    entry,
+                    provider,
+                    manifest.depth_provider,
+                    device=device,
+                    resume=args.resume,
+                    progress=update,
+                )
+        print(
+            "Depth Pro corpus complete: "
+            f"{counts['computed']} computed, {counts['reused']} reused."
+        )
         return
 
     # Prepared dataset mode

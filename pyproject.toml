@@ -42,7 +42,7 @@ dependencies = [
 dev = [
     "pyright==1.1.411",
     "pytest==9.1.1",
-    "ruff==0.15.22",
+    "ruff==0.16.0",
 ]
 inpainter = [
     "av==18.0.0",

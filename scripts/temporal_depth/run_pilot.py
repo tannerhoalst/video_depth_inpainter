@@ -10,6 +10,7 @@ from pathlib import Path
 
 import torch
 from temporal_depth.config import load_config
+from tqdm import tqdm
 
 from temporal_depth import (
     AnalyticOverfitConfig,
@@ -66,13 +67,26 @@ def main() -> None:
         analytic_payload["model"] = TemporalDepthStabilizerConfig(**model_values)
     analytic_payload.setdefault("device", training.device)
     analytic_payload.setdefault("amp_dtype", training.amp_dtype)
+    workflow = tqdm(
+        total=7,
+        desc="Pilot workflow",
+        unit="stage",
+        dynamic_ncols=True,
+    )
+    workflow.set_postfix(stage="analytic-overfit", refresh=False)
     analytic = run_analytic_overfit(AnalyticOverfitConfig(**analytic_payload))
+    workflow.update()
+    workflow.set_postfix(stage="resume-smoke", refresh=False)
     smoke = run_one_batch_resume_smoke(training)
     _write(report_dir / "analytic.json", analytic)
     _write(report_dir / "one_batch_smoke.json", smoke)
+    workflow.update()
 
+    workflow.set_postfix(stage="pilot-training", refresh=False)
     training_report = train_stabilizer(training, resume=args.resume)
     _write(report_dir / "training.json", training_report)
+    workflow.update()
+    workflow.set_postfix(stage="calibration-evaluation", refresh=False)
     checkpoint = Path(training_report["inference_checkpoint"])
     model, _ = load_stabilizer_checkpoint(
         checkpoint,
@@ -101,22 +115,30 @@ def main() -> None:
         calibration_dataset,
         device=torch.device(training.device),
         batch_size=1,
+        description="Calibration baseline matrix",
     )
+    workflow.update()
+    workflow.set_postfix(stage="validation-evaluation", refresh=False)
     validation_evaluation = evaluate_depth_methods(
         model,
         validation_dataset,
         device=torch.device(training.device),
         batch_size=1,
+        description="Validation baseline matrix",
     )
+    workflow.update()
     for evaluation in (calibration_evaluation, validation_evaluation):
         evaluation["checkpoint_sha256"] = training_report[
             "inference_checkpoint_sha256"
         ]
     rows = calibration_evaluation["calibration_rows"]
+    workflow.set_postfix(stage="confidence-calibration", refresh=False)
     calibration = fit_confidence_calibration(
         torch.tensor(rows["confidence"]),
         torch.tensor(rows["improved"]),
     )
+    workflow.update()
+    workflow.set_postfix(stage="promotion-decision", refresh=False)
     thresholds = PromotionThresholds(**dict(payload.get("promotion_thresholds", {})))
     promotion = check_checkpoint_promotion(
         validation_evaluation,
@@ -129,6 +151,8 @@ def main() -> None:
     _write(report_dir / "validation_evaluation.json", validation_evaluation)
     _write(report_dir / "calibration.json", asdict(calibration))
     _write(report_dir / "promotion.json", promotion)
+    workflow.update()
+    workflow.close()
     print(f"Pilot promotion decision: {promotion['decision']}")
 
 

@@ -7,7 +7,7 @@ import os
 import tempfile
 from dataclasses import asdict
 from pathlib import Path
-from typing import Any, Mapping, Protocol
+from typing import Any, Callable, Mapping, Protocol
 
 import torch
 from torch import Tensor
@@ -19,6 +19,7 @@ from .flow_provider import BidirectionalFlowEvidence
 from .manifest import SequenceManifestEntry
 
 CORPUS_INDEX_SCHEMA_VERSION = "temporal-depth-corpus-index-v1"
+ProgressCallback = Callable[[str], None]
 
 
 class MetricDepthProvider(Protocol):
@@ -132,6 +133,7 @@ def precompute_depth_sequence(
     *,
     device: torch.device | str,
     resume: bool = True,
+    progress: ProgressCallback | None = None,
 ) -> dict[str, Any]:
     root = Path(entry.root)
     output_dir = root / entry.depthpro_dir
@@ -151,6 +153,8 @@ def precompute_depth_sequence(
             target_rgb_sha256=entry.rgb_sha256[frame_index],
         ):
             reused += 1
+            if progress is not None:
+                progress("reused")
             continue
         rgb = load_rgb_frame(root / relative_path).unsqueeze(0).to(device)
         with torch.inference_mode():
@@ -175,6 +179,8 @@ def precompute_depth_sequence(
             tensors={"depth_m": depth, "valid": valid},
         )
         computed += 1
+        if progress is not None:
+            progress("computed")
     report = {
         "schema_version": CORPUS_INDEX_SCHEMA_VERSION,
         "kind": "raw-depth",
@@ -231,6 +237,7 @@ def precompute_flow_sequence(
     device: torch.device | str,
     radius: int = 2,
     resume: bool = True,
+    progress: ProgressCallback | None = None,
 ) -> dict[str, Any]:
     if radius < 1:
         raise ValueError("radius must be positive.")
@@ -277,6 +284,8 @@ def precompute_flow_sequence(
                     )
                 ):
                     reused_pairs += 1
+                    if progress is not None:
+                        progress("reused")
                     continue
                 low_rgb = load_rgb_frame(root / entry.rgb_files[low]).unsqueeze(0).to(device)
                 high_rgb = load_rgb_frame(root / entry.rgb_files[high]).unsqueeze(0).to(device)
@@ -301,6 +310,8 @@ def precompute_flow_sequence(
                     evidence=evidence.neighbor_to_target,
                 )
                 computed_pairs += 1
+                if progress is not None:
+                    progress("computed")
     report = {
         "schema_version": CORPUS_INDEX_SCHEMA_VERSION,
         "kind": "correspondence",
@@ -320,6 +331,7 @@ __all__ = [
     "CORPUS_INDEX_SCHEMA_VERSION",
     "FlowEvidenceProvider",
     "MetricDepthProvider",
+    "ProgressCallback",
     "precompute_depth_sequence",
     "precompute_flow_sequence",
 ]

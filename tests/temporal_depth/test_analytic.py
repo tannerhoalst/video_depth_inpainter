@@ -21,8 +21,8 @@ def test_analytic_gate_is_deterministic_and_reports_finite_metrics() -> None:
         amp_dtype="float32",
     )
 
-    first = run_analytic_overfit(config, enforce=False)
-    second = run_analytic_overfit(config, enforce=False)
+    first = run_analytic_overfit(config, enforce=False, show_progress=False)
+    second = run_analytic_overfit(config, enforce=False, show_progress=False)
 
     assert first == second
     assert first["raw_flicker"] > 0

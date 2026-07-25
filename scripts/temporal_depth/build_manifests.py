@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any, Mapping
 
 from temporal_depth.config import load_config
+from tqdm import tqdm
 
 from temporal_depth import (
     ProviderIdentity,
@@ -69,6 +70,7 @@ def main() -> None:
     }
     group_mode = str(raw.get("source_group_mode", "prefix"))
     fps = float(raw.get("fps", 10.0))
+    sequence_specs: list[tuple[str, str]] = []
     for source_name, names in raw_splits.items():
         destination = aliases.get(str(source_name))
         if destination is None:
@@ -76,11 +78,37 @@ def main() -> None:
         if not isinstance(names, list):
             raise ValueError(f"Split {source_name!r} must contain a list.")
         for sequence_name in names:
-            sequence_id = str(sequence_name)
+            sequence_specs.append((destination, str(sequence_name)))
+
+    source_file_total = 0
+    for _, sequence_id in sequence_specs:
+        sequence_root = root / sequence_id
+        source_file_total += sum(
+            path.suffix.lower() in {".png", ".jpg", ".jpeg"}
+            for path in (sequence_root / "image").iterdir()
+        )
+        source_file_total += sum(1 for _ in (sequence_root / "depth").glob("*.npy"))
+
+    with tqdm(
+        total=source_file_total,
+        desc="Manifest source hashing",
+        unit="file",
+        dynamic_ncols=True,
+        mininterval=0.2,
+    ) as progress:
+        for sequence_number, (destination, sequence_id) in enumerate(
+            sequence_specs,
+            start=1,
+        ):
             group = (
                 sequence_id.split("_", 1)[0]
                 if group_mode == "prefix"
                 else sequence_id
+            )
+            progress.set_postfix(
+                split=destination,
+                sequence=f"{sequence_number}/{len(sequence_specs)}:{sequence_id}",
+                refresh=False,
             )
             splits[destination].append(
                 discover_prepared_sequence(
@@ -88,6 +116,7 @@ def main() -> None:
                     sequence_id=sequence_id,
                     source_group=group,
                     fps=fps,
+                    file_hashed=lambda _: progress.update(),
                 )
             )
     calibration_count = int(raw.get("calibration_from_validation_count", 0))

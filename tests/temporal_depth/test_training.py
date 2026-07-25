@@ -147,7 +147,12 @@ def test_interrupted_training_resumes_bit_exactly(tmp_path: Path) -> None:
         "train",
         TemporalWindowDatasetConfig(crop_height=32, crop_width=32),
     )
-    evaluation = evaluate_depth_methods(model, dataset, device="cpu")
+    evaluation = evaluate_depth_methods(
+        model,
+        dataset,
+        device="cpu",
+        show_progress=False,
+    )
 
     assert set(evaluation["methods"]) == {
         "raw_depth_pro",

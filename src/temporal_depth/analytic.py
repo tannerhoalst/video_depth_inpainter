@@ -10,6 +10,7 @@ from typing import Any
 
 import torch
 from torch import Tensor
+from tqdm import tqdm
 
 from .losses import TemporalDepthLossConfig, supervised_stabilizer_losses
 from .model import (
@@ -126,6 +127,7 @@ def run_analytic_overfit(
     config: AnalyticOverfitConfig,
     *,
     enforce: bool = True,
+    show_progress: bool = True,
 ) -> dict[str, Any]:
     device = torch.device(config.device)
     if device.type == "cuda" and not torch.cuda.is_available():
@@ -148,7 +150,16 @@ def run_analytic_overfit(
         "float32": torch.float32,
     }[config.amp_dtype]
     autocast_enabled = device.type == "cuda" and config.amp_dtype != "float32"
-    for _ in range(config.steps):
+    progress = tqdm(
+        range(config.steps),
+        desc="Analytic flicker overfit",
+        unit="step",
+        dynamic_ncols=True,
+        mininterval=0.2,
+        disable=not show_progress,
+    )
+    metric_interval = max(config.steps // 100, 1)
+    for step in progress:
         optimizer.zero_grad(set_to_none=True)
         with torch.autocast(
             device_type=device.type,
@@ -166,6 +177,11 @@ def run_analytic_overfit(
         losses["total"].backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
         optimizer.step()
+        if (step + 1) % metric_interval == 0 or step + 1 == config.steps:
+            progress.set_postfix(
+                loss=f"{float(losses['total'].detach()):.5f}",
+                refresh=False,
+            )
     model.eval()
     with torch.inference_mode():
         output = model(batch)
