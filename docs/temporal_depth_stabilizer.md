@@ -34,11 +34,11 @@ Pinhole intrinsics and camera poses are optional runtime metadata. They improve 
 static-scene validation but are not required model inputs. Ground-truth depth, flow, segmentation,
 pose, and scene flow are training or evaluation fields only.
 
-For every input frame \(I_t\) and raw depth \(Z_t^{DP}\), the stage emits:
+For every input frame $I_t$ and raw depth $Z_t^{DP}$, the stage emits:
 
-- stabilized depth \(Z_t^{S}\) at the same resolution and timestamp;
-- bounded log-inverse-depth correction \(\Delta\ell_t\);
-- calibrated correction confidence \(g_t\in[0,1]\);
+- stabilized depth $Z_t^{S}$ at the same resolution and timestamp;
+- bounded log-inverse-depth correction $\Delta\ell_t$;
+- calibrated correction confidence $g_t\in[0,1]$;
 - temporal-support and invalidity diagnostics;
 - the checkpoint, flow, window, and shot identifiers needed for reproducibility.
 
@@ -96,22 +96,22 @@ The target feature supplies queries. Neighbor features supply keys and values. B
 optical flow predicts the center of a small target-to-neighbor search region; local deformable
 cross-attention then samples a bounded number of positions around that center.
 
-For target location \(x\), neighbor \(s\), and feature level \(k\):
+For target location $x$, neighbor $s$, and feature level $k$:
 
-\[
+$$
 q_{t,k}(x)=W_qF_{t,k}(x),
-\]
+$$
 
-\[
+$$
 c_{s\to t,k}(x)=
 \operatorname{Attn}\!\left(
 q_{t,k}(x),
 \{W_kF_{s,k}(x+f_{t\to s}(x)+\delta_i)\}_{i=1}^{N},
 \{W_vF_{s,k}(x+f_{t\to s}(x)+\delta_i)\}_{i=1}^{N}
 \right).
-\]
+$$
 
-The learned offsets \(\delta_i\) are bounded. The default sample count should remain small, such as
+The learned offsets $\delta_i$ are bounded. The default sample count should remain small, such as
 four to eight samples per neighbor and level. Attention is performed only at reduced resolution;
 global full-frame attention and full-resolution attention are prohibited by the memory contract.
 
@@ -158,17 +158,17 @@ trustworthy enough to alter the current Depth Pro estimate. It should approach z
 
 The model predicts a bounded residual in log inverse depth:
 
-\[
+$$
 \ell_t^{DP}=\log(\rho_t^{DP}+\varepsilon),\qquad
 \widehat{\Delta\ell}_t=
 \Delta_{\max}\tanh(h_\theta),
-\]
+$$
 
-\[
+$$
 \ell_t^S=\ell_t^{DP}+g_t\widehat{\Delta\ell}_t,\qquad
 \rho_t^S=\exp(\ell_t^S),\qquad
 Z_t^S=(\rho_t^S+\varepsilon)^{-1}.
-\]
+$$
 
 This parameterization:
 
@@ -253,11 +253,11 @@ but never replace, actual Depth Pro predictions. Synthetic hard cuts reset windo
 
 Use robust metric log-depth supervision:
 
-\[
+$$
 L_{\mathrm{metric}}=
 \operatorname{mean}_{m_{gt}}
 \psi(\log Z_t^S-\log Z_t^*).
-\]
+$$
 
 Retain an absolute metric term. A purely scale-and-shift-invariant objective is insufficient for
 stereo disparity.
@@ -267,7 +267,7 @@ stereo disparity.
 Corresponding pixels may change camera-space depth. Supervise the predicted change against the
 ground-truth change:
 
-\[
+$$
 L_{\mathrm{tgrad}}=
 \operatorname{mean}_{w}
 \psi\left[
@@ -275,9 +275,9 @@ L_{\mathrm{tgrad}}=
 -
 (\rho_t^*-\mathcal C_{s\to t}\rho_s^*)
 \right].
-\]
+$$
 
-\(\mathcal C\) follows validated ground-truth correspondence during supervised training. This loss
+$\mathcal C$ follows validated ground-truth correspondence during supervised training. This loss
 removes prediction flicker without flattening real motion.
 
 ### 8.3 Static consistency
@@ -290,10 +290,10 @@ out-of-frame, or unsupported pixels receive zero static-equality weight.
 
 Penalize unnecessary correction:
 
-\[
+$$
 L_{\mathrm{anchor}}=
 \operatorname{mean}w_{\mathrm{anchor}}|\widehat{\Delta\ell}_t|.
-\]
+$$
 
 The weight is strongest at reliable raw boundaries and where temporal evidence is weak. A
 nonzero safety floor keeps the learned output close to the single-frame prior under distribution
@@ -319,7 +319,7 @@ deterministic.
 
 ### 8.8 Total objective
 
-\[
+$$
 L=
 \lambda_mL_{\mathrm{metric}}
 +\lambda_tL_{\mathrm{tgrad}}
@@ -328,7 +328,7 @@ L=
 +\lambda_eL_{\mathrm{edge}}
 +\lambda_gL_{\mathrm{gate}}
 +\lambda_wL_{\mathrm{window}}.
-\]
+$$
 
 Every temporal term has a valid numerator and denominator. Empty masks skip the term and increment
 a diagnostic counter.
@@ -422,4 +422,3 @@ The design adopts the most relevant demonstrated principles rather than reproduc
   temporal attention trained from a strong single-image prior and validated flow consistency.
 - [Video Depth Anything](https://openaccess.thecvf.com/content/CVPR2025/html/Chen_Video_Depth_Anything_Consistent_Depth_Estimation_for_Super-Long_Videos_CVPR_2025_paper.html):
   explicit temporal-depth-gradient supervision and long-video execution.
-

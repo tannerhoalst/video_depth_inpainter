@@ -23,11 +23,11 @@ reprojection into the generated right eye.
 
 ## 2. Direction convention
 
-For target frame \(t\) and neighbor \(s\), \(f_{t\to s}(x)\) maps target pixel \(x\) to:
+For target frame $t$ and neighbor $s$, $f_{t\to s}(x)$ maps target pixel $x$ to:
 
-\[
+$$
 x_s=x+f_{t\to s}(x).
-\]
+$$
 
 Every stored flow tensor records:
 
@@ -46,14 +46,14 @@ magnitudes. Horizontal flips negate and reorder horizontal flow consistently.
 
 For a target-to-neighbor match:
 
-\[
+$$
 e_{\mathrm{cycle}}(x)=
 \left\|
 f_{t\to s}(x)
 +
 f_{s\to t}(x+f_{t\to s}(x))
 \right\|_2.
-\]
+$$
 
 The directional match is valid only when:
 
@@ -144,4 +144,3 @@ error is not promoted if it worsens depth stability, boundaries, or throughput.
 8. cached and freshly computed flow agree;
 9. rejected pairs cannot masquerade as zero motion;
 10. flow-guided sampling remains inside its declared local search bound.
-
