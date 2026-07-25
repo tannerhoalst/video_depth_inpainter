@@ -1,8 +1,32 @@
-so should we now delete:
-src/geometry_engine
-src/refiner_ssm
+  This is safer than predicting an entirely new depth map. Depth Pro remains the spatial foundation, while the temporal model makes limited corrections where neighboring frames provide trustworthy
+  evidence.
 
-im not sure if were still using this but if not we can also delete this: src/confidence
+  The attention is not global transformer attention. It is constrained local attention:
 
-(since we now have)  : src/temporal_depth
-which is much better
+  1. Optical flow estimates where a target pixel appears in neighboring frames.
+  2. The model searches a small region around that location.
+  3. It compares RGB and depth features from the neighboring frames.
+  4. Invalid, occluded, out-of-frame, or low-confidence matches are masked out.
+  5. It predicts whether the raw target depth is flickering and how it should be corrected.
+
+  That lets it remove artificial frame-to-frame depth changes without simply averaging everything. Real depth changes caused by camera movement or moving objects should remain.
+
+  After processing the entire video:
+
+  left RGB video
+      +
+  temporally stabilized metric depth
+                ↓
+  calibrated pinhole stereo renderer
+                ↓
+  rectangular warped right eye
+                ↓
+  disocclusion and narrow uncertainty mask
+                ↓
+  M2SVid fills only masked right-eye regions
+                ↓
+  preserve trustworthy warped pixels exactly
+                ↓
+  [ LEFT | RIGHT ] side-by-side stereo video
+
+
