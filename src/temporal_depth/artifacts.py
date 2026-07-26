@@ -18,6 +18,7 @@ from torch import Tensor
 from .contracts import TEMPORAL_DEPTH_SCHEMA_VERSION
 
 _METADATA_KEY = "__metadata_utf8__"
+CORRESPONDENCE_PAIR_KIND = "correspondence-pair"
 
 
 @dataclass(frozen=True, slots=True)
@@ -66,7 +67,9 @@ class ArtifactMetadata:
             )
         ):
             raise ValueError("neighbor_rgb_sha256 must be a lowercase SHA-256 digest.")
-        if self.kind == "correspondence" and self.neighbor_rgb_sha256 is None:
+        if self.kind in {"correspondence", CORRESPONDENCE_PAIR_KIND} and (
+            self.neighbor_rgb_sha256 is None
+        ):
             raise ValueError("Correspondence artifacts require neighbor_rgb_sha256.")
 
 

@@ -11,10 +11,16 @@ import numpy as np
 import torch
 from PIL import Image
 from torch import Tensor
+from torch.nn import functional as F
 from torch.utils.data import Dataset
 
-from .artifacts import LoadedArtifact, load_tensor_artifact
+from .artifacts import (
+    CORRESPONDENCE_PAIR_KIND,
+    LoadedArtifact,
+    load_tensor_artifact,
+)
 from .contracts import ProviderIdentity
+from .correspondence import resize_flow
 from .manifest import SequenceManifestEntry, TrainingManifest
 from .model import TemporalDepthBatch
 
@@ -114,6 +120,71 @@ def _assert_source_identity(
             or int(stored_neighbor) != neighbor_frame_index
         ):
             raise ValueError("Artifact neighbor index does not match the manifest.")
+
+
+def _assert_pair_source_identity(
+    artifact: LoadedArtifact,
+    entry: SequenceManifestEntry,
+    *,
+    low_index: int,
+    high_index: int,
+) -> None:
+    metadata = artifact.metadata
+    if (
+        metadata.sequence_id != entry.sequence_id
+        or metadata.frame_index != low_index
+        or metadata.target_rgb_sha256 != entry.rgb_sha256[low_index]
+        or metadata.neighbor_rgb_sha256 != entry.rgb_sha256[high_index]
+    ):
+        raise ValueError("Correspondence-pair source identity does not match the manifest.")
+    for name, expected in (
+        ("low_frame_index", low_index),
+        ("high_frame_index", high_index),
+    ):
+        value = artifact.tensors.get(name)
+        if value is None or value.numel() != 1 or int(value.item()) != expected:
+            raise ValueError(f"Correspondence-pair {name} does not match the manifest.")
+
+
+def _load_pair_direction(
+    artifact: LoadedArtifact,
+    *,
+    target_index: int,
+    low_index: int,
+    full_size: tuple[int, int],
+) -> tuple[Tensor, Tensor, Tensor]:
+    stored_full_size = []
+    for name in ("full_height", "full_width"):
+        value = artifact.tensors.get(name)
+        if value is None or value.numel() != 1:
+            raise ValueError(f"Correspondence pair is missing scalar {name}.")
+        stored_full_size.append(int(value.item()))
+    if tuple(stored_full_size) != full_size:
+        raise ValueError(
+            "Correspondence-pair source resolution does not match the RGB frame."
+        )
+    direction = "low_to_high" if target_index == low_index else "high_to_low"
+    try:
+        stored_flow = artifact.tensors[f"flow_{direction}"].float()
+        stored_confidence = artifact.tensors[f"confidence_{direction}"].float()
+        stored_valid = artifact.tensors[f"valid_{direction}"].bool()
+    except KeyError as error:
+        raise ValueError(
+            f"Correspondence pair is missing directional tensor {error.args[0]!r}."
+        ) from error
+    flow = resize_flow(stored_flow, full_size)
+    confidence = F.interpolate(
+        stored_confidence[None, None],
+        size=full_size,
+        mode="bilinear",
+        align_corners=False,
+    )[0, 0].clamp_(0, 1)
+    valid = F.interpolate(
+        stored_valid[None, None].float(),
+        size=full_size,
+        mode="nearest",
+    )[0, 0].bool()
+    return flow, confidence, valid
 
 
 def load_rgb_frame(path: Path) -> Tensor:
@@ -221,24 +292,34 @@ class TemporalWindowDataset(Dataset[dict[str, Any]]):
                 flow_valid.append(torch.zeros((height, width), dtype=torch.bool))
                 flow_confidence.append(torch.zeros((height, width)))
                 continue
+            low_index = min(target, frame_index)
+            high_index = max(target, frame_index)
             artifact = load_tensor_artifact(
                 root
                 / entry.correspondence_dir
-                / f"{target:06d}_{frame_index:06d}.npz",
-                expected_kind="correspondence",
+                / f"{low_index:06d}_{high_index:06d}.npz",
+                expected_kind=CORRESPONDENCE_PAIR_KIND,
             )
             _assert_provider(artifact, self.manifest.flow_provider)
-            _assert_source_identity(
+            _assert_pair_source_identity(
                 artifact,
                 entry,
-                frame_index=target,
-                neighbor_frame_index=frame_index,
+                low_index=low_index,
+                high_index=high_index,
             )
             if artifact.metadata.shot_id != shot_id:
                 raise ValueError("Correspondence artifact has an incompatible shot identity.")
-            flow.append(artifact.tensors["flow_target_to_neighbor"].float())
-            flow_valid.append(artifact.tensors["valid"].bool())
-            flow_confidence.append(artifact.tensors["confidence"].float())
+            directional_flow, directional_confidence, directional_valid = (
+                _load_pair_direction(
+                    artifact,
+                    target_index=target,
+                    low_index=low_index,
+                    full_size=tuple(gt.shape),
+                )
+            )
+            flow.append(directional_flow)
+            flow_valid.append(directional_valid)
+            flow_confidence.append(directional_confidence)
 
         values = self._crop(
             {

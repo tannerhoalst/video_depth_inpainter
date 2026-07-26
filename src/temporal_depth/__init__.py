@@ -85,6 +85,7 @@ from .preprocessing import (
     CORPUS_INDEX_SCHEMA_VERSION,
     FlowEvidenceProvider,
     MetricDepthProvider,
+    normalize_single_depth_map,
     precompute_depth_sequence,
     precompute_flow_sequence,
 )
@@ -174,6 +175,7 @@ __all__ = [
     "masked_mean",
     "masked_mean_with_count",
     "motion_compensated_temporal_gradient_loss",
+    "normalize_single_depth_map",
     "load_config",
     "load_calibration",
     "load_stabilizer_checkpoint",

@@ -19,7 +19,9 @@ from temporal_depth import (
     TrainingManifest,
     collate_temporal_windows,
     discover_prepared_sequence,
+    load_tensor_artifact,
     load_training_manifest,
+    normalize_single_depth_map,
     precompute_depth_sequence,
     precompute_flow_sequence,
     save_training_manifest,
@@ -91,6 +93,20 @@ def _manifest(root: Path) -> TrainingManifest:
     )
 
 
+def test_single_depth_output_normalization_preserves_spatial_axes() -> None:
+    expected = torch.arange(20, dtype=torch.float32).reshape(4, 5)
+
+    for value in (expected, expected[None], expected[None, None]):
+        normalized = normalize_single_depth_map(value, (4, 5))
+        assert normalized.shape == (4, 5)
+        assert torch.equal(normalized, expected)
+
+    with pytest.raises(ValueError, match="exactly one map"):
+        normalize_single_depth_map(expected.repeat(2, 1, 1), (4, 5))
+    with pytest.raises(ValueError, match="spatial dimensions"):
+        normalize_single_depth_map(expected, (5, 4))
+
+
 def test_manifest_round_trip_and_source_group_leakage(tmp_path: Path) -> None:
     sequence = tmp_path / "sequence"
     _prepared_sequence(sequence)
@@ -126,6 +142,29 @@ def test_manifest_round_trip_and_source_group_leakage(tmp_path: Path) -> None:
             },
             depth_provider=manifest.depth_provider,
             flow_provider=manifest.flow_provider,
+        )
+
+
+def test_discovery_can_bound_a_pilot_sequence_before_hashing(tmp_path: Path) -> None:
+    sequence = tmp_path / "sequence"
+    _prepared_sequence(sequence, frame_count=9)
+    hashed_files: list[Path] = []
+
+    entry = discover_prepared_sequence(
+        sequence,
+        maximum_frames=5,
+        file_hashed=hashed_files.append,
+    )
+
+    assert entry.frame_count == 5
+    assert entry.shot_boundaries == (0, 5)
+    assert len(hashed_files) == 10
+    assert entry.rgb_files[-1] == "image/000004.png"
+    with pytest.raises(ValueError, match="cannot be combined"):
+        discover_prepared_sequence(
+            sequence,
+            maximum_frames=5,
+            shot_boundaries=(0, 5),
         )
 
 
@@ -186,6 +225,29 @@ def test_resumable_precompute_and_five_frame_loading(tmp_path: Path) -> None:
     assert estimator.calls == 11
     assert depth_events == ["computed"] * 7 + ["reused"] * 7
     assert flow_events == ["computed"] * 11 + ["reused"] * 11
+    pair_paths = sorted((sequence / entry.correspondence_dir).glob("*.npz"))
+    assert len(pair_paths) == 11
+    pair = load_tensor_artifact(
+        pair_paths[0],
+        expected_kind="correspondence-pair",
+    )
+    assert set(pair.tensors) == {
+        "low_frame_index",
+        "high_frame_index",
+        "full_height",
+        "full_width",
+        "storage_downsample",
+        "flow_low_to_high",
+        "confidence_low_to_high",
+        "valid_low_to_high",
+        "flow_high_to_low",
+        "confidence_high_to_low",
+        "valid_high_to_low",
+    }
+    assert pair.tensors["flow_low_to_high"].shape == (2, 9, 10)
+    assert pair.tensors["flow_low_to_high"].dtype == torch.float16
+    assert pair.tensors["confidence_low_to_high"].dtype == torch.float16
+    assert pair.tensors["valid_low_to_high"].dtype == torch.bool
 
     dataset = TemporalWindowDataset(
         manifest,

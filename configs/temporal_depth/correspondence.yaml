@@ -1,5 +1,6 @@
 manifest: manifests/temporal_depth/tartanairv2_pilot.json
 device: cuda:0
 radius: 2
+storage_downsample: 4
 weights: C_T_SKHT_V2
 resume: true

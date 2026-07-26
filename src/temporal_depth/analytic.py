@@ -226,13 +226,22 @@ def run_one_batch_resume_smoke(
             checkpoint_every_steps=1,
         )
         smoke_device = torch.device(smoke.device)
-        if smoke_device.type == "cuda" and torch.cuda.is_available():
-            torch.cuda.reset_peak_memory_stats(smoke_device)
+        measure_accelerator_memory = (
+            smoke_device.type == "cuda" and torch.cuda.is_available()
+        )
+        device_index = 0
+        if measure_accelerator_memory:
+            device_index = (
+                smoke_device.index
+                if smoke_device.index is not None
+                else torch.cuda.current_device()
+            )
+            torch.accelerator.memory.reset_peak_memory_stats(device_index)
         first = train_stabilizer(smoke, resume=False, stop_after_steps=1)
         second = train_stabilizer(smoke, resume=True)
         peak_memory = (
-            torch.cuda.max_memory_allocated(smoke_device)
-            if smoke_device.type == "cuda"
+            torch.accelerator.memory.max_memory_allocated(device_index)
+            if measure_accelerator_memory
             else 0
         )
         if first["global_step"] != 1 or second["global_step"] != 2:

@@ -234,8 +234,11 @@ def discover_prepared_sequence(
     source_group: str | None = None,
     fps: float = 10.0,
     shot_boundaries: Sequence[int] | None = None,
+    maximum_frames: int | None = None,
     file_hashed: Callable[[Path], None] | None = None,
 ) -> SequenceManifestEntry:
+    if maximum_frames is not None and maximum_frames < 1:
+        raise ValueError("maximum_frames must be positive when provided.")
     root = Path(root).resolve()
     rgb_files = sorted(
         path
@@ -245,6 +248,13 @@ def discover_prepared_sequence(
     ground_truth_files = sorted((root / "depth").glob("*.npy"))
     if not rgb_files or len(rgb_files) != len(ground_truth_files):
         raise ValueError(f"Prepared sequence has mismatched RGB/depth frames: {root}.")
+    if maximum_frames is not None:
+        rgb_files = rgb_files[:maximum_frames]
+        ground_truth_files = ground_truth_files[:maximum_frames]
+    if shot_boundaries is not None and maximum_frames is not None:
+        raise ValueError(
+            "Explicit shot_boundaries cannot be combined with maximum_frames."
+        )
     boundaries = tuple(shot_boundaries or (0, len(rgb_files)))
     rgb_sha256 = []
     for path in rgb_files:

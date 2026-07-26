@@ -5,6 +5,12 @@ output: ../../manifests/temporal_depth/tartanairv2_pilot.json
 source_group_mode: prefix
 fps: 10.0
 calibration_from_validation_count: 1
+maximum_frames_per_sequence: 128
+sequence_limits:
+  train: 6
+  calibration: 2
+  validation: 2
+  test: 2
 
 depth_provider:
   name: apple-depth-pro

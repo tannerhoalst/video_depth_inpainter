@@ -38,6 +38,7 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--split", action="append", dest="splits")
     parser.add_argument("--device", default="cuda:0")
     parser.add_argument("--radius", type=int, default=2)
+    parser.add_argument("--storage-downsample", type=int, default=4)
     parser.add_argument("--weights", default="C_T_SKHT_V2")
     parser.add_argument("--resume", action="store_true")
     defaults = load_config(preliminary_args.config)
@@ -99,6 +100,7 @@ def main() -> None:
                     sequence=entry.sequence_id,
                     computed=counts["computed"],
                     reused=counts["reused"],
+                    storage=f"1/{args.storage_downsample}",
                     refresh=False,
                 )
                 progress.update()
@@ -109,6 +111,7 @@ def main() -> None:
                 manifest.flow_provider,
                 device=device,
                 radius=args.radius,
+                storage_downsample=args.storage_downsample,
                 resume=args.resume,
                 progress=update,
             )

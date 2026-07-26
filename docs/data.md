@@ -42,8 +42,8 @@ sequence/
 ├── sequence.json                  geometry, timing, provenance, and shot metadata
 ├── depthpro_artifacts/            per-frame raw-depth `.npz` artifacts + `index.json`
 ├── correspondence/
-│   ├── TTTTTT_NNNNNN.npz         ordered target-to-neighbor correspondence artifacts
-│   └── index.json                 provider identity, pair counts, and completion state
+│   ├── LLLLLL_HHHHHH.npz         one compact bidirectional artifact per unordered pair
+│   └── index.json                 provider, storage, pair-count, and completion identity
 ├── stabilizer/
 │   ├── targets/                   training-only metric and temporal targets
 │   ├── features/                  optional resumable feature cache
@@ -154,17 +154,23 @@ and the frozen correspondence provider.
 
 ## 6. Correspondence artifacts
 
-Temporal correspondence for a target-frame pixel stores:
+One persistent correspondence record stores both directions for an unordered frame pair:
 
-- target-to-neighbor and neighbor-to-target flow;
-- cycle error and in-bounds validity;
-- calibrated flow confidence;
-- directional occlusion evidence;
-- optional ground-truth flow, segmentation, or scene flow as label-only fields.
+- low-to-high and high-to-low flow;
+- calibrated directional confidence;
+- conservative directional validity.
 
-Direction is target-to-neighbor. Every artifact records source and target frame identity,
-resolution, pixel units, resize/crop history, temporal offset, and provider version. Stereo
-correspondence is stored separately and includes source-eye and target-eye labels.
+The precompute stage uses full-resolution bidirectional flow, cycle error, in-bounds tests, and
+directional occlusion evidence to derive those final confidence and validity fields. Intermediate
+diagnostics are not duplicated in the persistent training cache. The six consumed arrays are
+stored at the temporal model's quarter-resolution grid: flow and confidence use float16 and
+validity uses boolean storage. Flow remains measured in pixels of the stored grid.
+
+The loader validates both source-frame checksums, selects the requested direction, and reconstructs
+full-resolution flow with displacement scaling before crop and batching. Every artifact records
+the low/high frame IDs, original resolution, storage downsample factor, temporal offset, provider
+identity, and shot identity. Stereo correspondence is stored separately and includes source-eye
+and target-eye labels.
 
 ## 7. Stabilized-depth artifacts
 
@@ -209,6 +215,9 @@ Never compute a new percentile independently for each inference clip.
 
 - Geometry labels and transforms are generated in float32 or float64 as numerically appropriate.
 - Model feature caches may use float16/bfloat16 after an error-bound test.
+- Frozen temporal correspondence uses one compact pair record, quarter-resolution float16
+  flow/confidence, and conservative boolean validity. Do not persist duplicate ordered records or
+  full-resolution validation intermediates.
 - Depth stored in float16 must pass near/far quantization analysis; float32 is the safe default.
 - Masks are boolean or uint8.
 - Large arrays may be memory-mapped, but writes are atomic at the artifact level.
@@ -233,18 +242,20 @@ but it may not enter an inference conditioning artifact.
 
 ## 12. Temporal correspondence schema
 
-The persistent schema from `temporal_correspondence.md` is keyed by shot and ordered frame pair. At
-minimum it contains:
+The persistent schema from `temporal_correspondence.md` is keyed by shot and unordered frame pair,
+with frame IDs stored in ascending order. At minimum it contains:
 
-- source and target frame IDs, timestamps, and temporal offset;
-- forward and backward flow in source-resolution pixels;
-- cycle error, confidence, in-bounds validity, and directional occlusion evidence;
+- low and high frame IDs, timestamps, and temporal offset;
+- low-to-high and high-to-low flow in stored-grid pixels;
+- directional confidence and conservative validity;
+- original resolution, storage-grid resolution, downsample factor, and flow-vector scaling rule;
 - crop, resize, padding, and flow-vector scaling metadata;
 - provider checkpoint, preprocessing, precision, software/configuration hashes, and schema version;
 - explicit completion or failure state.
 
-Rejected pairs still produce a complete metadata record, an explicit failure code, and zero
-validity. Consumers must never infer rejection from a missing file.
+Cycle, bounds, and occlusion diagnostics are transient producer inputs unless an evaluation corpus
+explicitly requests them. Rejected pairs still produce a complete metadata record, an explicit
+failure code, and zero validity. Consumers must never infer rejection from a missing file.
 
 ## 13. Validation
 

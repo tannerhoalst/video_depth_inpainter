@@ -98,6 +98,7 @@ reviewed cleanup command. They must never be removed as an incidental code migra
 - [x] Keep flow direction explicit at every canonical correspondence API boundary.
 - [x] Reset correspondence and feature caches at shot boundaries.
 - [x] Precompute correspondence deterministically with resumable, versioned artifacts.
+- [x] Store one compact bidirectional artifact per unordered pair at the temporal feature grid.
 - [x] Support feature-space flow resizing with correct pixel-unit scaling.
 - [x] Add analytic translation, resize, direction, cycle, occlusion, and shot-reset tests.
 - [ ] Evaluate correspondence independently before allowing depth training.

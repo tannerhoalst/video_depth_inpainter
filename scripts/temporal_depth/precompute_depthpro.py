@@ -426,7 +426,7 @@ class _DepthProCorpusProvider:
             ),
         ):
             prediction = self.model.infer(model_input, f_px=None)
-        return prediction["depth"][0].float()
+        return prediction["depth"].float()
 
     def config_sha256(self) -> str:
         payload = {

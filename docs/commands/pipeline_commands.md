@@ -30,6 +30,8 @@ python scripts/temporal_depth/validate_manifests.py \
   --manifest manifests/temporal_depth/tartanairv2_pilot.json
 ```
 
+The first pilot is deliberately bounded to 6 training, 2 calibration, 2 validation, and 2 test
+sequences, capped at 128 available frames per sequence. Selection remains source-group-disjoint.
 The manifest records ordered RGB and metric-ground-truth paths, per-file SHA-256 digests, shot
 boundaries, source groups, frame rate, artifact directories, and exact Depth Pro/RAFT provider
 identities. The loader rejects duplicate sequences and any source group crossing split boundaries.
@@ -59,9 +61,11 @@ python scripts/temporal_depth/precompute_correspondence.py \
   --resume
 ```
 
-The stage writes flow, cycle error, confidence, in-bounds validity, and directional occlusion
-evidence. It does not write corrected depth. After both precomputes, require complete compatible
-artifacts:
+The stage computes full-resolution bidirectional flow and its validation evidence, then writes one
+compact artifact per unordered pair. Each artifact contains both flow directions, calibrated
+confidence, and conservative validity at quarter resolution. This avoids duplicate ordered files
+and excludes unused full-resolution diagnostics from the training cache. It does not write
+corrected depth. After both precomputes, require complete compatible artifacts:
 
 ```bash
 python scripts/temporal_depth/validate_manifests.py \

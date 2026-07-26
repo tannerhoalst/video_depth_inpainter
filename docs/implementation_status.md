@@ -105,6 +105,8 @@ development baseline rather than a release-complete inpainter.
 - explicit rejection across shot boundaries;
 - lazy frozen bidirectional RAFT using the pinned `C_T_SKHT_V2` weights;
 - cycle- and photometric-derived directional confidence and occlusion evidence;
+- one atomic compact cache record per unordered pair, with both directions stored at the
+  quarter-resolution temporal grid;
 - a target-centered five-frame RGB-D stabilizer;
 - three-scale flow-guided local deformable cross-attention;
 - target-self fallback when temporal evidence is invalid;

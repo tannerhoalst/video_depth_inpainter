@@ -11,11 +11,18 @@ from typing import Any, Callable, Mapping, Protocol
 
 import torch
 from torch import Tensor
+from torch.nn import functional as F
 
-from .artifacts import ArtifactMetadata, load_tensor_artifact, write_tensor_artifact
+from .artifacts import (
+    CORRESPONDENCE_PAIR_KIND,
+    ArtifactMetadata,
+    load_tensor_artifact,
+    write_tensor_artifact,
+)
 from .contracts import ProviderIdentity
+from .correspondence import resize_flow
 from .dataset import load_rgb_frame
-from .flow_provider import BidirectionalFlowEvidence
+from .flow_provider import BidirectionalFlowEvidence, DirectionalFlowEvidence
 from .manifest import SequenceManifestEntry
 
 CORPUS_INDEX_SCHEMA_VERSION = "temporal-depth-corpus-index-v1"
@@ -34,6 +41,26 @@ class FlowEvidenceProvider(Protocol):
         *,
         same_shot: bool = True,
     ) -> BidirectionalFlowEvidence: ...
+
+
+def normalize_single_depth_map(
+    depth: Tensor,
+    expected_shape: tuple[int, int],
+) -> Tensor:
+    """Normalize a single-image provider output without changing its spatial resolution."""
+
+    if depth.ndim < 2 or tuple(depth.shape[-2:]) != expected_shape:
+        raise ValueError(
+            "Metric-depth provider output has incompatible spatial dimensions: "
+            f"expected {expected_shape}, got {tuple(depth.shape)}."
+        )
+    leading_elements = depth.numel() // (expected_shape[0] * expected_shape[1])
+    if leading_elements != 1:
+        raise ValueError(
+            "Metric-depth provider must return exactly one map per requested frame: "
+            f"got {tuple(depth.shape)}."
+        )
+    return depth.reshape(expected_shape)
 
 
 def _atomic_json(path: Path, payload: Mapping[str, Any]) -> None:
@@ -159,10 +186,7 @@ def precompute_depth_sequence(
         rgb = load_rgb_frame(root / relative_path).unsqueeze(0).to(device)
         with torch.inference_mode():
             depth = provider(rgb)
-        if depth.ndim == 3 and depth.shape[0] == 1:
-            depth = depth[0]
-        if depth.shape != rgb.shape[-2:]:
-            raise ValueError("Metric-depth provider output does not match RGB resolution.")
+        depth = normalize_single_depth_map(depth, tuple(rgb.shape[-2:]))
         depth = depth.detach().float().cpu()
         valid = torch.isfinite(depth) & (depth > 0)
         depth = torch.where(valid, depth, torch.zeros_like(depth))
@@ -195,37 +219,154 @@ def precompute_depth_sequence(
     return report
 
 
-def _write_direction(
+def _storage_size(
+    full_size: tuple[int, int],
+    storage_downsample: int,
+) -> tuple[int, int]:
+    height, width = full_size
+    return (
+        max(1, (height + storage_downsample - 1) // storage_downsample),
+        max(1, (width + storage_downsample - 1) // storage_downsample),
+    )
+
+
+def _compact_direction(
+    evidence: DirectionalFlowEvidence,
+    *,
+    storage_size: tuple[int, int],
+) -> tuple[Tensor, Tensor, Tensor]:
+    flow = resize_flow(
+        evidence.flow_target_to_neighbor.float(),
+        storage_size,
+    )[0].to(dtype=torch.float16, device="cpu")
+    confidence = F.interpolate(
+        evidence.confidence.unsqueeze(1).float(),
+        size=storage_size,
+        mode="area",
+    )[0, 0].clamp_(0, 1).to(dtype=torch.float16, device="cpu")
+    invalid = F.adaptive_max_pool2d(
+        (~evidence.valid).unsqueeze(1).float(),
+        output_size=storage_size,
+    )
+    valid = (invalid[0, 0] == 0).cpu()
+    return flow, confidence, valid
+
+
+def _write_pair(
     path: Path,
     *,
     entry: SequenceManifestEntry,
     shot_id: str,
-    target_index: int,
-    neighbor_index: int,
+    low_index: int,
+    high_index: int,
     provider: ProviderIdentity,
-    evidence: Any,
+    evidence: BidirectionalFlowEvidence,
+    full_size: tuple[int, int],
+    storage_downsample: int,
 ) -> None:
+    storage_size = _storage_size(full_size, storage_downsample)
+    low_to_high = _compact_direction(
+        evidence.target_to_neighbor,
+        storage_size=storage_size,
+    )
+    high_to_low = _compact_direction(
+        evidence.neighbor_to_target,
+        storage_size=storage_size,
+    )
     write_tensor_artifact(
         path,
         metadata=_metadata(
-            kind="correspondence",
+            kind=CORRESPONDENCE_PAIR_KIND,
             entry=entry,
             shot_id=shot_id,
-            frame_index=target_index,
+            frame_index=low_index,
             provider=provider,
-            target_rgb_sha256=entry.rgb_sha256[target_index],
-            neighbor_rgb_sha256=entry.rgb_sha256[neighbor_index],
+            target_rgb_sha256=entry.rgb_sha256[low_index],
+            neighbor_rgb_sha256=entry.rgb_sha256[high_index],
         ),
         tensors={
-            "neighbor_frame_index": torch.tensor(neighbor_index, dtype=torch.int64),
-            "flow_target_to_neighbor": evidence.flow_target_to_neighbor[0].float().cpu(),
-            "flow_neighbor_to_target": evidence.flow_neighbor_to_target[0].float().cpu(),
-            "cycle_error_px": evidence.cycle_error_px[0].float().cpu(),
-            "confidence": evidence.confidence[0].float().cpu(),
-            "occlusion_probability": evidence.occlusion_probability[0].float().cpu(),
-            "in_bounds": evidence.in_bounds[0].bool().cpu(),
-            "valid": evidence.valid[0].bool().cpu(),
+            "low_frame_index": torch.tensor(low_index, dtype=torch.int64),
+            "high_frame_index": torch.tensor(high_index, dtype=torch.int64),
+            "full_height": torch.tensor(full_size[0], dtype=torch.int64),
+            "full_width": torch.tensor(full_size[1], dtype=torch.int64),
+            "storage_downsample": torch.tensor(storage_downsample, dtype=torch.int64),
+            "flow_low_to_high": low_to_high[0],
+            "confidence_low_to_high": low_to_high[1],
+            "valid_low_to_high": low_to_high[2],
+            "flow_high_to_low": high_to_low[0],
+            "confidence_high_to_low": high_to_low[1],
+            "valid_high_to_low": high_to_low[2],
         },
+    )
+
+
+def _compatible_pair(
+    path: Path,
+    *,
+    provider: ProviderIdentity,
+    entry: SequenceManifestEntry,
+    shot_id: str,
+    low_index: int,
+    high_index: int,
+    storage_downsample: int,
+) -> bool:
+    if not path.is_file():
+        return False
+    try:
+        artifact = load_tensor_artifact(
+            path,
+            expected_kind=CORRESPONDENCE_PAIR_KIND,
+        )
+    except (OSError, KeyError, TypeError, ValueError):
+        return False
+    metadata = artifact.metadata
+    if (
+        metadata.sequence_id != entry.sequence_id
+        or metadata.shot_id != shot_id
+        or metadata.frame_index != low_index
+        or metadata.provider_name != provider.name
+        or metadata.provider_version != provider.version
+        or metadata.provider_checkpoint_sha256 != provider.checkpoint_sha256
+        or metadata.provider_config_sha256 != provider.config_sha256
+        or metadata.target_rgb_sha256 != entry.rgb_sha256[low_index]
+        or metadata.neighbor_rgb_sha256 != entry.rgb_sha256[high_index]
+    ):
+        return False
+    expected_scalars = {
+        "low_frame_index": low_index,
+        "high_frame_index": high_index,
+        "storage_downsample": storage_downsample,
+    }
+    for name, expected in expected_scalars.items():
+        tensor = artifact.tensors.get(name)
+        if tensor is None or tensor.numel() != 1 or int(tensor.item()) != expected:
+            return False
+    full_height = artifact.tensors.get("full_height")
+    full_width = artifact.tensors.get("full_width")
+    if (
+        full_height is None
+        or full_width is None
+        or full_height.numel() != 1
+        or full_width.numel() != 1
+    ):
+        return False
+    full_size = (int(full_height.item()), int(full_width.item()))
+    if min(full_size) < 1:
+        return False
+    storage_size = _storage_size(full_size, storage_downsample)
+    expected_tensors = {
+        "flow_low_to_high": (torch.float16, (2, *storage_size)),
+        "confidence_low_to_high": (torch.float16, storage_size),
+        "valid_low_to_high": (torch.bool, storage_size),
+        "flow_high_to_low": (torch.float16, (2, *storage_size)),
+        "confidence_high_to_low": (torch.float16, storage_size),
+        "valid_high_to_low": (torch.bool, storage_size),
+    }
+    return all(
+        (tensor := artifact.tensors.get(name)) is not None
+        and tensor.dtype == dtype
+        and tuple(tensor.shape) == shape
+        for name, (dtype, shape) in expected_tensors.items()
     )
 
 
@@ -236,11 +377,14 @@ def precompute_flow_sequence(
     *,
     device: torch.device | str,
     radius: int = 2,
+    storage_downsample: int = 4,
     resume: bool = True,
     progress: ProgressCallback | None = None,
 ) -> dict[str, Any]:
     if radius < 1:
         raise ValueError("radius must be positive.")
+    if storage_downsample < 1:
+        raise ValueError("storage_downsample must be positive.")
     root = Path(entry.root)
     output_dir = root / entry.correspondence_dir
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -256,32 +400,15 @@ def precompute_flow_sequence(
         for low in range(start, stop):
             for high in range(low + 1, min(stop, low + radius + 1)):
                 required_pairs += 1
-                forward_path = output_dir / f"{low:06d}_{high:06d}.npz"
-                backward_path = output_dir / f"{high:06d}_{low:06d}.npz"
-                if (
-                    resume
-                    and _compatible(
-                        forward_path,
-                        kind="correspondence",
-                        provider=provider_identity,
-                        entry=entry,
-                        shot_id=shot_id,
-                        frame_index=low,
-                        target_rgb_sha256=entry.rgb_sha256[low],
-                        neighbor_frame_index=high,
-                        neighbor_rgb_sha256=entry.rgb_sha256[high],
-                    )
-                    and _compatible(
-                        backward_path,
-                        kind="correspondence",
-                        provider=provider_identity,
-                        entry=entry,
-                        shot_id=shot_id,
-                        frame_index=high,
-                        target_rgb_sha256=entry.rgb_sha256[high],
-                        neighbor_frame_index=low,
-                        neighbor_rgb_sha256=entry.rgb_sha256[low],
-                    )
+                pair_path = output_dir / f"{low:06d}_{high:06d}.npz"
+                if resume and _compatible_pair(
+                    pair_path,
+                    provider=provider_identity,
+                    entry=entry,
+                    shot_id=shot_id,
+                    low_index=low,
+                    high_index=high,
+                    storage_downsample=storage_downsample,
                 ):
                     reused_pairs += 1
                     if progress is not None:
@@ -291,32 +418,29 @@ def precompute_flow_sequence(
                 high_rgb = load_rgb_frame(root / entry.rgb_files[high]).unsqueeze(0).to(device)
                 with torch.inference_mode():
                     evidence = provider(low_rgb, high_rgb, same_shot=True)
-                _write_direction(
-                    forward_path,
+                if low_rgb.shape[-2:] != high_rgb.shape[-2:]:
+                    raise ValueError("Correspondence frame resolutions must match.")
+                _write_pair(
+                    pair_path,
                     entry=entry,
                     shot_id=shot_id,
-                    target_index=low,
-                    neighbor_index=high,
+                    low_index=low,
+                    high_index=high,
                     provider=provider_identity,
-                    evidence=evidence.target_to_neighbor,
-                )
-                _write_direction(
-                    backward_path,
-                    entry=entry,
-                    shot_id=shot_id,
-                    target_index=high,
-                    neighbor_index=low,
-                    provider=provider_identity,
-                    evidence=evidence.neighbor_to_target,
+                    evidence=evidence,
+                    full_size=tuple(low_rgb.shape[-2:]),
+                    storage_downsample=storage_downsample,
                 )
                 computed_pairs += 1
                 if progress is not None:
                     progress("computed")
     report = {
         "schema_version": CORPUS_INDEX_SCHEMA_VERSION,
-        "kind": "correspondence",
+        "kind": CORRESPONDENCE_PAIR_KIND,
         "sequence_id": entry.sequence_id,
         "radius": radius,
+        "storage_downsample": storage_downsample,
+        "storage_precision": "flow/confidence=float16,masks=bool",
         "provider": asdict(provider_identity),
         "required_pairs": required_pairs,
         "computed_pairs": computed_pairs,
@@ -329,9 +453,11 @@ def precompute_flow_sequence(
 
 __all__ = [
     "CORPUS_INDEX_SCHEMA_VERSION",
+    "CORRESPONDENCE_PAIR_KIND",
     "FlowEvidenceProvider",
     "MetricDepthProvider",
     "ProgressCallback",
+    "normalize_single_depth_map",
     "precompute_depth_sequence",
     "precompute_flow_sequence",
 ]

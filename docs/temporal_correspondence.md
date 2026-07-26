@@ -29,12 +29,12 @@ $$
 x_s=x+f_{t\to s}(x).
 $$
 
-Every stored flow tensor records:
+Every stored pair records:
 
 - source and target frame IDs;
 - direction;
-- source resolution;
-- displacement units in pixels;
+- original and storage-grid resolution;
+- displacement units in storage-grid pixels;
 - crop and resize history;
 - estimator checkpoint and configuration;
 - dtype and validity schema.
@@ -94,10 +94,18 @@ memory, and throughput gates.
 
 ## 6. Caching
 
-Flow is cached per ordered frame pair within a shot. The default five-frame stabilizer needs
-target-to-neighbor correspondence for offsets one and two. Implementations may compose adjacent
-flows only if composed-flow error passes an ablation against directly estimated longer-offset
-flow.
+Flow is cached once per unordered frame pair within a shot. One record contains explicit
+low-to-high and high-to-low fields, so direction is never inferred from tensor order. The default
+five-frame stabilizer needs target-to-neighbor correspondence for offsets one and two.
+Implementations may compose adjacent flows only if composed-flow error passes an ablation against
+directly estimated longer-offset flow.
+
+The production storage format keeps only what training consumes: two directional flows, two
+directional confidence maps, and two conservative validity masks. These are stored at the model's
+quarter-resolution temporal grid using float16 flow/confidence and boolean masks. Cycle,
+in-bounds, and occlusion diagnostics are computed at production time to form confidence and
+validity but are not redundantly persisted in every training record. The dataset loader selects a
+direction, restores the requested resolution, and scales flow displacements exactly.
 
 Cache records are atomic and resumable. Rejected pairs still emit metadata with an explicit
 failure reason and zero validity. Missing files are never interpreted as valid zero motion.
