@@ -77,17 +77,17 @@ RGB + framewise Depth Pro
         ↓
 frozen bidirectional optical flow and validity
         ↓
-flow-guided local cross-attention over a five-frame window
+flow-aligned robust log-inverse-depth median
         ↓
-confidence-gated bounded residual in log inverse depth
+calibration-locked raw/temporal blend
         ↓
 stable metric depth
 ```
 
-The model is target-centered and bidirectional. Neighboring RGB-D features provide evidence through
-local attention around flow-proposed correspondence; neighboring depth values are not blindly
-averaged or copied. The raw Depth Pro estimate remains an explicit high-resolution skip so the
-model corrects temporal error without relearning all spatial detail.
+The stage is target-centered and bidirectional. Neighboring depth contributes only after validated
+flow alignment into target coordinates. Unsupported pixels preserve raw Depth Pro exactly. The
+blend ratio is selected on calibration only under locked temporal, metric, and boundary
+constraints; no temporal-depth model checkpoint is required.
 
 The minimum contract for this stage is:
 
@@ -96,8 +96,8 @@ The minimum contract for this stage is:
 - stable metric scale and boundaries within each shot;
 - real camera-space depth changes remain present;
 - invalid, occluded, or ambiguous correspondence cannot force a correction;
-- no feature cache or temporal evidence crosses a shot boundary;
-- training and inference fit one 32 GB RTX 5090 under the declared resource budget.
+- no frame, flow-pair cache, or temporal evidence crosses a shot boundary;
+- inference fits one 32 GB RTX 5090 under the declared resource budget.
 
 The normative design is [Temporal depth stabilizer](temporal_depth_stabilizer.md). Flow direction,
 validity, caching, and confidence follow [Temporal correspondence](temporal_correspondence.md).

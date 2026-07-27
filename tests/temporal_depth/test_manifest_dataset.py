@@ -17,6 +17,7 @@ from temporal_depth import (
     TemporalWindowDataset,
     TemporalWindowDatasetConfig,
     TrainingManifest,
+    collate_paired_temporal_windows,
     collate_temporal_windows,
     discover_prepared_sequence,
     load_tensor_artifact,
@@ -31,9 +32,16 @@ from temporal_depth import (
 class _MetricDepth:
     def __init__(self) -> None:
         self.calls = 0
+        self.focal_lengths: list[float | None] = []
 
-    def __call__(self, rgb: torch.Tensor) -> torch.Tensor:
+    def __call__(
+        self,
+        rgb: torch.Tensor,
+        *,
+        focal_length_px: float | None = None,
+    ) -> torch.Tensor:
         self.calls += 1
+        self.focal_lengths.append(focal_length_px)
         return torch.full(rgb.shape[-2:], 2.0, device=rgb.device)
 
 
@@ -65,7 +73,12 @@ def _prepared_sequence(root: Path, frame_count: int = 7) -> None:
     (root / "image").mkdir(parents=True)
     (root / "depth").mkdir()
     for index in range(frame_count):
-        rgb = np.full((36, 40, 3), 32 + index, dtype=np.uint8)
+        horizontal = np.arange(40, dtype=np.uint8)[None, :, None]
+        vertical = np.arange(36, dtype=np.uint8)[:, None, None]
+        rgb = np.broadcast_to(
+            32 + index + horizontal + vertical,
+            (36, 40, 3),
+        ).copy()
         Image.fromarray(rgb).save(root / "image" / f"{index:06d}.png")
         np.save(
             root / "depth" / f"{index:06d}.npy",
@@ -255,6 +268,7 @@ def test_resumable_precompute_and_five_frame_loading(tmp_path: Path) -> None:
         TemporalWindowDatasetConfig(crop_height=32, crop_width=32),
     )
     sample = dataset[0]
+    following_sample = dataset[1]
     batch = collate_temporal_windows([sample, sample])
 
     assert len(dataset) == 3
@@ -262,6 +276,29 @@ def test_resumable_precompute_and_five_frame_loading(tmp_path: Path) -> None:
     assert batch.model.flow_target_to_frame.shape == (2, 5, 2, 32, 32)
     assert batch.ground_truth_depth_m.shape == (2, 5, 32, 32)
     assert not batch.model.correspondence_valid[:, 2].any()
+    torch.testing.assert_close(sample["rgb"][1:], following_sample["rgb"][:-1])
+
+    paired_dataset = TemporalWindowDataset(
+        manifest,
+        "train",
+        TemporalWindowDatasetConfig(
+            crop_height=32,
+            crop_width=32,
+            paired_targets=True,
+        ),
+    )
+    paired = collate_paired_temporal_windows(
+        [paired_dataset[0], paired_dataset[0]]
+    )
+    first = paired.window(0)
+    second = paired.window(1)
+
+    assert len(paired_dataset) == 2
+    assert paired.rgb.shape == (2, 6, 3, 32, 32)
+    assert paired.flow_target_to_frame.shape == (2, 2, 5, 2, 32, 32)
+    assert first.target_frame_indices.tolist() == [2, 2]
+    assert second.target_frame_indices.tolist() == [3, 3]
+    torch.testing.assert_close(first.model.rgb[:, 1:], second.model.rgb[:, :-1])
 
 
 def test_changed_rgb_invalidates_only_dependent_depth_and_flow_artifacts(
@@ -307,3 +344,43 @@ def test_changed_rgb_invalidates_only_dependent_depth_and_flow_artifacts(
     assert depth_report["reused"] == 6
     assert flow_report["computed_pairs"] == 4
     assert flow_report["reused_pairs"] == 7
+
+
+def test_known_focal_is_recorded_and_invalidates_depth_only(tmp_path: Path) -> None:
+    sequence = tmp_path / "sequence"
+    _prepared_sequence(sequence)
+    manifest = _manifest(sequence)
+    entry = manifest.entries("train")[0]
+    depth = _MetricDepth()
+
+    first = precompute_depth_sequence(
+        entry,
+        depth,
+        manifest.depth_provider,
+        device="cpu",
+        focal_length_px=320.0,
+    )
+    second = precompute_depth_sequence(
+        entry,
+        depth,
+        manifest.depth_provider,
+        device="cpu",
+        focal_length_px=320.0,
+    )
+    changed = precompute_depth_sequence(
+        entry,
+        depth,
+        manifest.depth_provider,
+        device="cpu",
+        focal_length_px=321.0,
+    )
+    artifact = load_tensor_artifact(
+        sequence / entry.depthpro_dir / "000000.npz",
+        expected_kind="raw-depth",
+    )
+
+    assert first["computed"] == 7
+    assert second["reused"] == 7
+    assert changed["computed"] == 7
+    assert depth.focal_lengths == [320.0] * 7 + [321.0] * 7
+    assert float(artifact.tensors["focal_length_px"]) == 321.0

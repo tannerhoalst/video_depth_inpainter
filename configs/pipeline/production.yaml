@@ -1,7 +1,10 @@
-# Immutable production release bundle. Replace the temporal-depth path and digest only with a
-# checkpoint that has passed the documented promotion gate.
-temporal_depth_checkpoint: ../../checkpoints/temporal_depth/stabilizer_promoted.pt
-temporal_depth_checkpoint_sha256: 0000000000000000000000000000000000000000000000000000000000000000
+# Immutable production release bundle. The calibrated prior is the pilot-qualified temporal-depth
+# method. A learned checkpoint may replace it only after beating this prior under the locked gate.
+temporal_depth_mode: calibrated-prior
+temporal_depth_blend_ratio: 0.8
+temporal_depth_window_size: 5
+temporal_depth_minimum_depth_m: 0.05
+temporal_depth_maximum_depth_m: 500.0
 flow_weights: C_T_SKHT_V2
 shot_cut_threshold: 0.35
 inpainter_checkpoint: ../../checkpoints/m2svid/m2svid_weights.pt

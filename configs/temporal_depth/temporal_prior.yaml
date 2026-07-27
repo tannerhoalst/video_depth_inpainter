@@ -1,0 +1,39 @@
+manifest: ../../manifests/temporal_depth/tartanairv2_pilot.json
+output_dir: ../../artifacts/temporal_depth/temporal_prior
+device: cuda:0
+batch_size: 1
+window_size: 5
+crop_height: 256
+crop_width: 384
+minimum_depth_m: 0.05
+maximum_depth_m: 500.0
+seed: 17
+
+selection:
+  blend_ratios:
+    - 0.00
+    - 0.05
+    - 0.10
+    - 0.15
+    - 0.20
+    - 0.25
+    - 0.30
+    - 0.35
+    - 0.40
+    - 0.45
+    - 0.50
+    - 0.55
+    - 0.60
+    - 0.65
+    - 0.70
+    - 0.75
+    - 0.80
+    - 0.85
+    - 0.90
+    - 0.95
+    - 1.00
+  maximum_metric_log_regression: 0.01
+  maximum_boundary_regression: 0.01
+  temporal_selection_relative_tolerance: 0.01
+  minimum_calibration_temporal_improvement: 0.0
+  minimum_validation_temporal_improvement: 0.05

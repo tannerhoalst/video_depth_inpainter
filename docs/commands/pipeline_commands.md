@@ -39,7 +39,9 @@ Virtual KITTI 2, Dynamic Replica, and real-video adapters are not implemented ye
 
 ## 3. Precompute the exact raw-depth input
 
-Run the pinned Depth Pro checkpoint on every RGB frame:
+Run the pinned Depth Pro checkpoint on every RGB frame. For the prepared TartanAir corpus, the
+preprocessor reads `K.npy` from each sequence and passes its known `fx` to Depth Pro. It does not
+estimate focal length independently per frame:
 
 ```bash
 python scripts/temporal_depth/precompute_depthpro.py \
@@ -48,8 +50,9 @@ python scripts/temporal_depth/precompute_depthpro.py \
 ```
 
 Ground-truth depth is never used as model input. Every output records the RGB frame checksum,
-Depth Pro checkpoint, preprocessing, optical-axis convention, metres unit, resolution, and finite
-validity.
+known focal length, Depth Pro checkpoint, preprocessing, optical-axis convention, metres unit,
+resolution, and finite validity. A changed focal length invalidates the affected Depth Pro
+artifacts. It does not invalidate RGB-only RAFT correspondence.
 
 ## 4. Precompute temporal correspondence
 
@@ -77,6 +80,9 @@ Manifest validation fails on split leakage, changed/missing source files, stale 
 source-frame identities, missing windows, and incomplete artifacts. Independent RAFT quality
 evaluation and complete non-finite corpus scanning remain release work.
 
+After changing only the Depth Pro focal policy, rerun this correspondence command with `--resume`.
+Every compatible RAFT pair should be reported as reused rather than recomputed.
+
 ## 5. Analytic overfit gate
 
 Before corpus training, overfit a deterministic sequence containing known camera-space depth
@@ -90,6 +96,7 @@ python scripts/temporal_depth/run_analytic_overfit.py \
 
 The gate requires:
 
+- direct refined-frame `t` to refined-frame `t+1` temporal supervision;
 - substantial motion-compensated flicker reduction;
 - correct changing camera-space depth;
 - retained thin-boundary detail;
@@ -97,7 +104,9 @@ The gate requires:
 
 Failure blocks larger training.
 
-Then prove an actual training checkpoint can resume exactly after one optimizer step:
+The pilot proves an actual training checkpoint can resume exactly after one optimizer step after
+the temporal prior has passed its locked validation gate. To rerun that smoke independently after a
+successful pilot:
 
 ```bash
 python scripts/temporal_depth/run_training_smoke.py \
@@ -117,19 +126,36 @@ python scripts/temporal_depth/run_pilot.py \
 
 The runner performs:
 
-1. deterministic analytic overfit;
-2. exact one-batch forward/backward/checkpoint/resume smoke;
-3. bounded BF16 pilot training;
-4. calibration-split evaluation;
-5. validation evaluation under the same baseline matrix and masks;
-6. correction-confidence calibration;
-7. fail-closed promotion decision.
+1. calibration-only raw/flow-robust log-depth blend sweep;
+2. one locked validation evaluation of the selected ratio;
+3. deterministic analytic overfit of the prior-conditioned model;
+4. exact one-batch forward/backward/checkpoint/resume smoke;
+5. bounded BF16 pilot training on paired overlapping target windows;
+6. calibration-split learned-model evaluation;
+7. validation evaluation under the same baseline matrix and masks;
+8. correction-confidence calibration;
+9. fail-closed promotion decision.
+
+Prior selection rejects calibration candidates outside the metric and boundary limits, then chooses
+the smallest blend ratio within 1% of the best eligible calibration temporal score. This
+conservative plateau rule is fixed in configuration and favors retaining raw Depth Pro when several
+ratios are effectively tied.
+
+The runner also evaluates the learned residual candidate. A learned checkpoint qualifies only
+when it improves the fixed prior by at least 5% while satisfying the same metric and boundary
+constraints. The qualified pilot selected blend ratio `0.8`; the fixed prior passed locked
+validation, while the learned candidate did not improve on it.
+
+`deployment.json` therefore records a passing deployment gate with
+`selected_method: calibrated-temporal-prior`. The production temporal-depth runtime applies this
+ratio directly and loads no attention checkpoint. A zero-residual checkpoint remains only as an
+evaluation fixture for comparing the learned interface with the fixed prior.
 
 The smoke report records peak CUDA allocation. A separate production-resolution throughput gate
-is still required. The pilot proves learnability and infrastructure health; it cannot approve a
-production release.
+is still required. The pilot qualifies the temporal-depth method on its development corpus; it
+cannot approve the complete stereo product.
 
-## 7. Production training
+## 7. Optional learned temporal-depth research
 
 ```bash
 python scripts/temporal_depth/run_training.py \
@@ -137,20 +163,18 @@ python scripts/temporal_depth/run_training.py \
   --resume
 ```
 
-Training uses BF16, 384- or 512-pixel crops, gradient accumulation, precomputed Depth Pro and flow,
-and peak-memory guards for one 32 GB RTX 5090. It writes per-epoch validation, loss-mask coverage,
-gradient health, correction statistics, confidence coverage, memory, throughput, and checkpoint
-identity.
+This command is not required for the current production path. Use it only for a locked experiment
+whose candidate must beat the calibrated prior. Training uses BF16, 384- or 512-pixel crops,
+gradient accumulation, precomputed Depth Pro and flow, and peak-memory guards for one 32 GB RTX
+5090.
 
 No stage may silently restart from an incompatible checkpoint or accept a partial cache.
 
-## 8. Future real-video temporal adaptation
+## 8. Broader temporal-depth qualification
 
-Real-video adaptation is approved future work, but its command is not implemented. Its intended
-scope is to freeze the flow provider and most spatial encoder weights, then adapt temporal
-attention, fusion, gate, and decoder using raw Depth Pro anchoring, validated flow consistency,
-cross-window consistency, and do-no-harm validation. It cannot replace supervised metric
-evaluation.
+Before changing the method, evaluate the locked calibrated prior on diverse real videos and
+additional sequence-disjoint synthetic data. A more complex learned candidate is justified only
+by a measured failure and must beat the prior under identical masks and constraints.
 
 ## 9. Calibration and locked evaluation
 
@@ -180,9 +204,14 @@ python scripts/temporal_depth/check_promotion.py \
   --output reports/temporal_depth/promotion_validation.json
 ```
 
-The evaluator compares raw Depth Pro, EMA, geometry-aware robust filtering, and the RGB-D temporal
-stabilizer under identical frames and masks. Promotion fails closed unless every quality,
-calibration, memory, determinism, and throughput gate in `docs/evaluation.md` passes.
+The evaluator compares raw Depth Pro, EMA, geometry-aware robust filtering, the locked temporal
+prior, and the RGB-D temporal stabilizer under identical frames and masks. Promotion fails closed
+unless every quality,
+calibration, memory, determinism, and throughput gate in `docs/evaluation.md` passes. Evaluation
+uses the model's declared metric-depth range consistently and stores a deterministic bounded
+calibration sample instead of serializing every valid pixel into JSON. Memory-bounded pilot
+evaluation uses the same center crop for every target in a shot so adjacent predictions remain in
+one coordinate system; random crops are training-only.
 
 ## 10. Stabilize a video
 
@@ -192,12 +221,31 @@ implemented inference path in `scripts/run_stereo_pipeline.py`:
 1. decodes RGB and detects shots;
 2. loads or computes framewise Depth Pro;
 3. loads or computes frozen bidirectional flow;
-4. encodes each RGB-D frame once;
-5. predicts one target at a time from a cached five-frame window;
+4. computes one calibrated robust-prior target at a time from a cached five-frame window;
+5. loads no temporal-depth model checkpoint;
 6. writes stabilized depth, correction, confidence, and provenance;
 7. verifies constant-memory and shot-reset behavior.
 
 It supports `--max-frames` for smoke tests and fails clearly on incompatible assets.
+
+### Export viewable diagnostics
+
+After a conversion run retained with `--keep-work-dir`, export ordinary H.264 MP4 diagnostics
+without rerunning Depth Pro or temporal stabilization:
+
+```bash
+python scripts/export_stereo_diagnostics.py \
+  --work-dir artifacts/stereo_smoke/people_walking_work \
+  --report artifacts/stereo_smoke/people_walking_sbs.report.json \
+  --output-dir artifacts/stereo_smoke/people_walking_diagnostics \
+  --device cuda:0 \
+  --batch-size 8
+```
+
+The exporter writes raw Depth Pro, stabilized depth, warped-right RGB, warped-right target depth,
+the renderer-derived inpainting mask, and a labeled six-panel overview as broadly playable H.264
+MP4 files. Raw and stabilized depth use one locked inverse-depth color range for the complete clip,
+so frame-to-frame color changes represent depth changes rather than per-frame normalization.
 
 ## 11. Rectilinear stereo rendering
 

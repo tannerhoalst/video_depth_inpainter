@@ -16,7 +16,7 @@ depth_provider:
   name: apple-depth-pro
   version: depth-pro-v1
   checkpoint_sha256: 3eb35ca68168ad3d14cb150f8947a4edf85589941661fdb2686259c80685c0ce
-  config_sha256: c6af8aea62d6a8913365657c1540cd5c2c0768816e2ac30c9a6f11f69439da3e
+  config_sha256: 422e5c04890dca6b1e0d56a230fb69ce6a4a99cd7e3e4cf370364df8a6f85f9e
 
 flow_provider:
   name: torchvision-raft-large

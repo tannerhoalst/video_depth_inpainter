@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import hashlib
+from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
 import torch
 from PIL import Image
+from temporal_depth.training import _checkpoint_selection_measurements
 from torch import nn
 
 from temporal_depth import (
@@ -124,6 +126,12 @@ def test_interrupted_training_resumes_bit_exactly(tmp_path: Path) -> None:
     assert uninterrupted_report["global_step"] == 3
     assert partial_report["global_step"] == 1
     assert resumed_report["global_step"] == 3
+    assert resumed_report["checkpoint_selection"] == (
+        "calibrated-temporal-prior-fallback-no-qualifying-learned-checkpoint"
+    )
+    assert resumed_report["inference_checkpoint"] == resumed_report[
+        "prior_fallback_checkpoint"
+    ]
     uninterrupted = torch.load(
         continuous.output_dir / "training_latest.pt",
         map_location="cpu",
@@ -158,6 +166,59 @@ def test_interrupted_training_resumes_bit_exactly(tmp_path: Path) -> None:
         "raw_depth_pro",
         "ema",
         "flow_robust",
+        "temporal_prior",
         "stabilizer",
     }
     assert evaluation["sample_count"] == len(dataset)
+
+
+def test_training_completes_every_epoch_with_partial_accumulation(
+    tmp_path: Path,
+) -> None:
+    manifest = _training_manifest(tmp_path)
+    config = replace(
+        _config(manifest, tmp_path / "complete-epochs"),
+        epochs=2,
+        maximum_steps=None,
+        gradient_accumulation_steps=2,
+    )
+
+    report = train_stabilizer(config)
+
+    assert report["global_step"] == 4
+    assert report["epoch"] == 2
+
+
+def test_checkpoint_selection_requires_improvement_over_temporal_prior(
+    tmp_path: Path,
+) -> None:
+    config = _config(tmp_path / "manifest.json", tmp_path / "output")
+    methods = {
+        "raw_depth_pro": {
+            "metric_log_mae": 1.0,
+            "boundary_gradient_mae": 0.1,
+        },
+        "temporal_prior": {
+            "motion_compensated_temporal_gradient_mae": 0.08,
+        },
+        "stabilizer": {
+            "motion_compensated_temporal_gradient_mae": 0.09,
+            "metric_log_mae": 0.9,
+            "boundary_gradient_mae": 0.1,
+        },
+    }
+
+    rejected = _checkpoint_selection_measurements(
+        {"methods": methods},
+        config,
+    )
+    methods["stabilizer"]["motion_compensated_temporal_gradient_mae"] = 0.07
+    accepted = _checkpoint_selection_measurements(
+        {"methods": methods},
+        config,
+    )
+
+    assert not rejected["eligible"]
+    assert rejected["prior_temporal_improvement"] < 0
+    assert accepted["eligible"]
+    assert accepted["prior_temporal_improvement"] > 0.05

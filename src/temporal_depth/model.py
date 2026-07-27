@@ -10,6 +10,7 @@ from torch import Tensor, nn
 from torch.nn import functional as F
 
 from .correspondence import resize_flow, sample_with_flow
+from .prior import build_temporal_depth_prior
 
 
 @dataclass(frozen=True, slots=True)
@@ -19,6 +20,7 @@ class TemporalDepthStabilizerConfig:
     attention_samples: int = 5
     maximum_deform_offset_px: float = 1.5
     maximum_log_inverse_depth_correction: float = 0.35
+    temporal_prior_blend_ratio: float = 0.0
     minimum_depth_m: float = 0.05
     maximum_depth_m: float = 500.0
 
@@ -33,6 +35,8 @@ class TemporalDepthStabilizerConfig:
             raise ValueError("maximum_deform_offset_px must be non-negative.")
         if self.maximum_log_inverse_depth_correction <= 0:
             raise ValueError("maximum_log_inverse_depth_correction must be positive.")
+        if not 0 <= self.temporal_prior_blend_ratio <= 1:
+            raise ValueError("temporal_prior_blend_ratio must lie in [0,1].")
         if not 0 < self.minimum_depth_m < self.maximum_depth_m:
             raise ValueError("Expected 0 < minimum_depth_m < maximum_depth_m.")
 
@@ -101,7 +105,10 @@ class TemporalDepthBatch:
 class TemporalDepthOutput:
     depth_m: Tensor
     valid: Tensor
+    prior_depth_m: Tensor
+    prior_blend_weight: Tensor
     log_inverse_depth_correction: Tensor
+    learned_log_inverse_depth_residual: Tensor
     correction_confidence: Tensor
     temporal_support: Tensor
 
@@ -126,6 +133,18 @@ class EncodedRGBDFeatures:
     @property
     def time(self) -> int:
         return self.rgbd_input.shape[1]
+
+    def time_slice(self, start: int, stop: int) -> EncodedRGBDFeatures:
+        if not 0 <= start < stop <= self.time:
+            raise ValueError(
+                f"Invalid encoded feature time slice [{start}:{stop}] for {self.time} frames."
+            )
+        return EncodedRGBDFeatures(
+            rgbd_input=self.rgbd_input[:, start:stop],
+            quarter=self.quarter[:, start:stop],
+            eighth=self.eighth[:, start:stop],
+            sixteenth=self.sixteenth[:, start:stop],
+        )
 
     @classmethod
     def concatenate(cls, frames: list[EncodedRGBDFeatures]) -> EncodedRGBDFeatures:
@@ -354,7 +373,7 @@ class TemporalDepthStabilizer(nn.Module):
             _ResidualBlock(quarter),
         )
         self.detail = nn.Sequential(
-            nn.Conv2d(quarter + 7, quarter, 3, padding=1),
+            nn.Conv2d(quarter + 10, quarter, 3, padding=1),
             _ResidualBlock(quarter),
         )
         self.correction_head = nn.Conv2d(quarter, 1, 3, padding=1)
@@ -517,8 +536,30 @@ class TemporalDepthStabilizer(nn.Module):
             mode="bilinear",
             align_corners=False,
         )
+        prior = build_temporal_depth_prior(
+            raw_depth_m=batch.raw_depth_m,
+            raw_depth_valid=batch.raw_depth_valid,
+            flow_target_to_frame=batch.flow_target_to_frame,
+            correspondence_valid=batch.correspondence_valid,
+            context_frame_valid=batch.context_frame_valid,
+            target_index=target_index,
+            blend_ratio=self.config.temporal_prior_blend_ratio,
+            minimum_depth_m=self.config.minimum_depth_m,
+            maximum_depth_m=self.config.maximum_depth_m,
+        )
         target_input = encoded.rgbd_input[:, target_index]
-        decoded = self.detail(torch.cat((decoded, target_input), dim=1))
+        raw_log_inverse = target_input[:, 3]
+        prior_features = torch.stack(
+            (
+                prior.log_inverse_depth,
+                prior.log_inverse_depth - raw_log_inverse,
+                prior.blend_weight,
+            ),
+            dim=1,
+        )
+        decoded = self.detail(
+            torch.cat((decoded, target_input, prior_features), dim=1)
+        )
 
         support = (
             F.interpolate(
@@ -540,7 +581,11 @@ class TemporalDepthStabilizer(nn.Module):
                 align_corners=False,
             )[:, 0]
         ) / 3
-        temporal_support = validity.any(dim=1) & (support > 1e-6)
+        temporal_support = (
+            validity.any(dim=1)
+            & (support > 1e-6)
+            & prior.temporal_support
+        )
         gate = torch.sigmoid(self.gate_head(decoded)[:, 0])
         gate = gate * support.clamp(0, 1) * temporal_support.to(gate.dtype)
         proposed_correction = self.config.maximum_log_inverse_depth_correction * torch.tanh(
@@ -550,12 +595,13 @@ class TemporalDepthStabilizer(nn.Module):
         raw_depth = batch.raw_depth_m[:, target_index]
         raw_valid = batch.raw_depth_valid[:, target_index]
         gate = gate * raw_valid.to(gate.dtype)
-        applied_correction = gate * proposed_correction
+        learned_residual = gate * proposed_correction
         safe_raw_depth = raw_depth.clamp(
             self.config.minimum_depth_m,
             self.config.maximum_depth_m,
         )
-        log_inverse = -safe_raw_depth.log() + applied_correction
+        raw_log_inverse = -safe_raw_depth.log()
+        log_inverse = prior.log_inverse_depth + learned_residual
         stabilized = torch.exp(-log_inverse).clamp(
             self.config.minimum_depth_m,
             self.config.maximum_depth_m,
@@ -564,7 +610,10 @@ class TemporalDepthStabilizer(nn.Module):
         return TemporalDepthOutput(
             depth_m=stabilized,
             valid=raw_valid,
-            log_inverse_depth_correction=applied_correction,
+            prior_depth_m=prior.depth_m,
+            prior_blend_weight=prior.blend_weight,
+            log_inverse_depth_correction=log_inverse - raw_log_inverse,
+            learned_log_inverse_depth_residual=learned_residual,
             correction_confidence=gate,
             temporal_support=temporal_support & raw_valid,
         )

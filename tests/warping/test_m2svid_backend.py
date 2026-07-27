@@ -57,6 +57,23 @@ def test_tiles_without_holes_bypass_the_generator() -> None:
     torch.testing.assert_close(output, conditioning.warped_right, atol=0.0, rtol=0.0)
 
 
+def test_spatial_tile_progress_reports_generated_and_copied_tiles() -> None:
+    events: list[tuple[str, int, int, bool]] = []
+    inpainter = _FakeM2SVideoInpainter(
+        M2SVideoConfig(tile_size=64, tile_overlap=16),
+        progress_callback=lambda *event: events.append(event),
+    )
+
+    inpainter(_conditioning(time=3, height=96, width=96, masked=False))
+
+    assert inpainter.spatial_tile_count(96, 96) == 9
+    assert events == [
+        (phase, tile_index, 9, False)
+        for tile_index in range(1, 10)
+        for phase in ("start", "complete")
+    ]
+
+
 def test_missing_runtime_assets_fail_explicitly(tmp_path: Path) -> None:
     inpainter = M2SVideoInpainter(
         M2SVideoConfig(

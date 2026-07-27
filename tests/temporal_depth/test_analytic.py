@@ -1,8 +1,15 @@
 from __future__ import annotations
 
+import json
+from dataclasses import asdict, replace
+
+import pytest
+
 from temporal_depth import (
+    ANALYTIC_REPORT_SCHEMA_VERSION,
     AnalyticOverfitConfig,
     TemporalDepthStabilizerConfig,
+    load_compatible_analytic_report,
     run_analytic_overfit,
 )
 
@@ -27,3 +34,26 @@ def test_analytic_gate_is_deterministic_and_reports_finite_metrics() -> None:
     assert first == second
     assert first["raw_flicker"] > 0
     assert first["refined_flicker"] >= 0
+
+
+def test_reusable_analytic_report_requires_exact_passed_identity(tmp_path) -> None:
+    config = AnalyticOverfitConfig(device="cpu", amp_dtype="float32")
+    path = tmp_path / "analytic.json"
+    payload = {
+        "schema_version": ANALYTIC_REPORT_SCHEMA_VERSION,
+        "config": json.loads(json.dumps(asdict(config))),
+        "passed": True,
+    }
+    path.write_text(json.dumps(payload), encoding="utf-8")
+
+    assert load_compatible_analytic_report(path, config) == payload
+    with pytest.raises(ValueError, match="configuration"):
+        load_compatible_analytic_report(
+            path,
+            replace(config, steps=config.steps + 1),
+        )
+
+    payload["passed"] = False
+    path.write_text(json.dumps(payload), encoding="utf-8")
+    with pytest.raises(ValueError, match="did not pass"):
+        load_compatible_analytic_report(path, config)

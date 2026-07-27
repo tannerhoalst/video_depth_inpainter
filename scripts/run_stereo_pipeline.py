@@ -30,9 +30,12 @@ from PIL import Image
 from tqdm import tqdm
 
 from temporal_depth import (
+    CALIBRATED_PRIOR_RUNTIME_SCHEMA_VERSION,
+    CalibratedTemporalDepthPriorConfig,
     FrameKey,
     FrozenBidirectionalRAFT,
     FrozenRAFTConfig,
+    FullShotTemporalDepthPriorRuntime,
     FullShotTemporalDepthRuntime,
     HardCutDetectorConfig,
     ProviderIdentity,
@@ -50,10 +53,15 @@ from warping import (
 
 @dataclass(frozen=True)
 class ReleaseConfig:
-    temporal_depth_checkpoint: Path
-    temporal_depth_checkpoint_sha256: str
     inpainter_checkpoint: Path
     open_clip_checkpoint: Path
+    temporal_depth_mode: str = "calibrated-prior"
+    temporal_depth_blend_ratio: float = 0.8
+    temporal_depth_window_size: int = 5
+    temporal_depth_minimum_depth_m: float = 0.05
+    temporal_depth_maximum_depth_m: float = 500.0
+    temporal_depth_checkpoint: Path | None = None
+    temporal_depth_checkpoint_sha256: str | None = None
     flow_weights: str = "C_T_SKHT_V2"
     shot_cut_threshold: float = 0.35
     baseline_m: float = 0.065
@@ -87,15 +95,50 @@ class ReleaseConfig:
         }
         values = dict(raw)
         for name in path_fields:
-            value = Path(str(values[name]))
-            values[name] = value if value.is_absolute() else (path.parent / value).resolve()
+            if values.get(name) is not None:
+                value = Path(str(values[name]))
+                values[name] = (
+                    value if value.is_absolute() else (path.parent / value).resolve()
+                )
         config = cls(**values)
+        if config.temporal_depth_mode not in {
+            "calibrated-prior",
+            "learned-stabilizer",
+        }:
+            raise ValueError(
+                "temporal_depth_mode must be 'calibrated-prior' or "
+                "'learned-stabilizer'."
+            )
+        CalibratedTemporalDepthPriorConfig(
+            window_size=config.temporal_depth_window_size,
+            blend_ratio=config.temporal_depth_blend_ratio,
+            minimum_depth_m=config.temporal_depth_minimum_depth_m,
+            maximum_depth_m=config.temporal_depth_maximum_depth_m,
+        )
+        if config.temporal_depth_mode == "calibrated-prior":
+            if (
+                config.temporal_depth_checkpoint is not None
+                or config.temporal_depth_checkpoint_sha256 is not None
+            ):
+                raise ValueError(
+                    "Calibrated-prior releases must not declare a learned checkpoint."
+                )
+        elif (
+            config.temporal_depth_checkpoint is None
+            or config.temporal_depth_checkpoint_sha256 is None
+        ):
+            raise ValueError(
+                "Learned-stabilizer releases require a checkpoint and SHA-256."
+            )
         if config.baseline_m <= 0:
             raise ValueError("baseline_m must be positive.")
         if not 0 < config.maximum_angular_parallax_deg < 180:
             raise ValueError("maximum_angular_parallax_deg must lie in (0,180).")
         digest = config.temporal_depth_checkpoint_sha256
-        if len(digest) != 64 or any(character not in "0123456789abcdef" for character in digest):
+        if digest is not None and (
+            len(digest) != 64
+            or any(character not in "0123456789abcdef" for character in digest)
+        ):
             raise ValueError(
                 "temporal_depth_checkpoint_sha256 must be a lowercase SHA-256 digest."
             )
@@ -108,11 +151,15 @@ class ReleaseConfig:
         return config
 
     def validate_assets(self, *, require_inpainter: bool) -> None:
-        names = ["temporal_depth_checkpoint"]
+        names: list[str] = []
+        if self.temporal_depth_mode == "learned-stabilizer":
+            names.append("temporal_depth_checkpoint")
         if require_inpainter:
             names.extend(("inpainter_checkpoint", "open_clip_checkpoint"))
         for name in names:
             path = getattr(self, name)
+            if path is None:
+                raise ValueError(f"Release asset {name} is not configured.")
             if not path.exists():
                 raise FileNotFoundError(f"Release asset {name} does not exist: {path}")
 
@@ -384,20 +431,64 @@ def _stabilize_depth(
         path.mkdir(parents=True, exist_ok=True)
     frame_count = len(image_paths)
 
-    model, metadata = load_stabilizer_checkpoint(
-        release.temporal_depth_checkpoint,
-        device=device,
-        expected_sha256=release.temporal_depth_checkpoint_sha256,
+    prior_config = CalibratedTemporalDepthPriorConfig(
+        window_size=release.temporal_depth_window_size,
+        blend_ratio=release.temporal_depth_blend_ratio,
+        minimum_depth_m=release.temporal_depth_minimum_depth_m,
+        maximum_depth_m=release.temporal_depth_maximum_depth_m,
     )
+    model = None
+    if release.temporal_depth_mode == "learned-stabilizer":
+        if (
+            release.temporal_depth_checkpoint is None
+            or release.temporal_depth_checkpoint_sha256 is None
+        ):
+            raise RuntimeError("Validated learned-stabilizer assets are missing.")
+        model, metadata = load_stabilizer_checkpoint(
+            release.temporal_depth_checkpoint,
+            device=device,
+            expected_sha256=release.temporal_depth_checkpoint_sha256,
+        )
+        minimum_depth_m = model.config.minimum_depth_m
+        maximum_depth_m = model.config.maximum_depth_m
+        config_digest = _model_config_digest(metadata.model_config)
+        provider = ProviderIdentity(
+            name="rgbd-temporal-depth-stabilizer",
+            version=metadata.schema_version,
+            checkpoint_sha256=metadata.sha256,
+            config_sha256=config_digest,
+        )
+        method_identity: dict[str, Any] = {
+            "checkpoint_sha256": metadata.sha256,
+            "checkpoint_epoch": metadata.epoch,
+            "checkpoint_global_step": metadata.global_step,
+            "model_config_sha256": config_digest,
+        }
+    else:
+        minimum_depth_m = prior_config.minimum_depth_m
+        maximum_depth_m = prior_config.maximum_depth_m
+        config_digest = _model_config_digest(prior_config)
+        algorithm_digest = hashlib.sha256(
+            CALIBRATED_PRIOR_RUNTIME_SCHEMA_VERSION.encode("utf-8")
+        ).hexdigest()
+        provider = ProviderIdentity(
+            name="calibrated-flow-robust-temporal-depth-prior",
+            version=CALIBRATED_PRIOR_RUNTIME_SCHEMA_VERSION,
+            checkpoint_sha256=algorithm_digest,
+            config_sha256=config_digest,
+        )
+        method_identity = {
+            "prior_runtime_schema": CALIBRATED_PRIOR_RUNTIME_SCHEMA_VERSION,
+            "prior_config": asdict(prior_config),
+            "prior_config_sha256": config_digest,
+        }
     expected_identity = {
-        "schema_version": "stabilized-depth-run-v1",
+        "schema_version": "stabilized-depth-run-v2",
+        "method": release.temporal_depth_mode,
         "frame_count": frame_count,
         "shot_boundaries": list(boundaries),
-        "checkpoint_sha256": metadata.sha256,
-        "checkpoint_epoch": metadata.epoch,
-        "checkpoint_global_step": metadata.global_step,
-        "model_config_sha256": _model_config_digest(metadata.model_config),
         "flow_weights": release.flow_weights,
+        **method_identity,
     }
     if resume and manifest_path.is_file():
         completed = json.loads(manifest_path.read_text(encoding="utf-8"))
@@ -420,13 +511,7 @@ def _stabilize_depth(
     flow_provider = FrozenBidirectionalRAFT(
         FrozenRAFTConfig(weights=release.flow_weights)
     )
-    provider = ProviderIdentity(
-        name="rgbd-temporal-depth-stabilizer",
-        version=metadata.schema_version,
-        checkpoint_sha256=metadata.sha256,
-        config_sha256=_model_config_digest(metadata.model_config),
-    )
-    shot_reports: list[dict[str, int]] = []
+    shot_reports: list[dict[str, Any]] = []
     progress = tqdm(total=frame_count, desc="Stabilizing metric depth", unit="frame")
     try:
         for shot_number, (start, stop) in enumerate(
@@ -439,14 +524,22 @@ def _stabilize_depth(
                 shot_id=f"shot-{shot_number:04d}",
                 global_start=start,
                 fps=fps,
-                minimum_depth_m=model.config.minimum_depth_m,
-                maximum_depth_m=model.config.maximum_depth_m,
+                minimum_depth_m=minimum_depth_m,
+                maximum_depth_m=maximum_depth_m,
             )
-            runtime = FullShotTemporalDepthRuntime(
-                model,
-                flow_provider,
-                output_provider=provider,
-            )
+            if model is None:
+                runtime = FullShotTemporalDepthPriorRuntime(
+                    flow_provider,
+                    output_provider=provider,
+                    device=device,
+                    prior_config=prior_config,
+                )
+            else:
+                runtime = FullShotTemporalDepthRuntime(
+                    model,
+                    flow_provider,
+                    output_provider=provider,
+                )
             for output in runtime.stabilize(source):
                 index = output.frame.frame_index
                 np.save(
@@ -531,6 +624,47 @@ def _tile_boundaries(length: int, tile_size: int, overlap: int) -> list[int]:
     )
 
 
+def _asset_stat_identity(path: Path) -> dict[str, Any]:
+    stat = path.stat()
+    return {
+        "path": str(path.resolve()),
+        "size_bytes": stat.st_size,
+        "mtime_ns": stat.st_mtime_ns,
+    }
+
+
+def _render_stage_identity(
+    release: ReleaseConfig,
+    *,
+    frame_count: int,
+    boundaries: Sequence[int],
+    stabilized_depth_dir: Path,
+    skip_inpaint: bool,
+) -> dict[str, Any]:
+    completion_mode = "warp-only" if skip_inpaint else "M2SVid"
+    identity: dict[str, Any] = {
+        "schema_version": "stereo-render-stage-v1",
+        "frame_count": frame_count,
+        "shot_boundaries": list(boundaries),
+        "stabilized_depth_dir": str(stabilized_depth_dir.resolve()),
+        "completion_mode": completion_mode,
+        "baseline_m": release.baseline_m,
+        "maximum_angular_parallax_deg": release.maximum_angular_parallax_deg,
+        "renderer_confidence_threshold": release.renderer_confidence_threshold,
+        "inpainter_tile_size": release.inpainter_tile_size,
+        "inpainter_tile_overlap": release.inpainter_tile_overlap,
+        "inpainter_temporal_overlap": release.inpainter_temporal_overlap,
+    }
+    if not skip_inpaint:
+        identity["inpainter_checkpoint"] = _asset_stat_identity(
+            release.inpainter_checkpoint
+        )
+        identity["open_clip_checkpoint"] = _asset_stat_identity(
+            release.open_clip_checkpoint
+        )
+    return identity
+
+
 def _render_and_inpaint(
     sequence: Path,
     release: ReleaseConfig,
@@ -543,10 +677,26 @@ def _render_and_inpaint(
 ) -> tuple[Path, dict[str, Any]]:
     image_paths = _frame_paths(sequence / "image")
     output_dir = sequence / "stereo_frames"
+    stage_report_path = sequence / "stereo_render_report.json"
     output_dir.mkdir(parents=True, exist_ok=True)
-    if resume and len(list(output_dir.glob("*.png"))) == len(image_paths):
-        return output_dir, {"resumed": True}
+    stage_identity = _render_stage_identity(
+        release,
+        frame_count=len(image_paths),
+        boundaries=boundaries,
+        stabilized_depth_dir=stabilized_depth_dir,
+        skip_inpaint=skip_inpaint,
+    )
+    if (
+        resume
+        and len(list(output_dir.glob("*.png"))) == len(image_paths)
+        and stage_report_path.is_file()
+    ):
+        completed = json.loads(stage_report_path.read_text(encoding="utf-8"))
+        if completed.get("stage_identity") == stage_identity:
+            return output_dir, {**completed, "resumed": True}
     renderer = RectilinearStereoRenderer(RectilinearStereoRendererConfig()).to(device)
+    completion_progress: Any | None = None
+    progress_context: dict[str, str] = {}
     if skip_inpaint:
 
         class _WarpOnly:
@@ -555,17 +705,37 @@ def _render_and_inpaint(
 
         inpainter = _WarpOnly()
     else:
-        inpainter = M2SVideoInpainter(
-            M2SVideoConfig(
-                checkpoint=release.inpainter_checkpoint,
-                open_clip_checkpoint=release.open_clip_checkpoint,
-                device=str(device),
-                tile_size=release.inpainter_tile_size,
-                tile_overlap=release.inpainter_tile_overlap,
-                temporal_overlap=release.inpainter_temporal_overlap,
-            ),
-            eager=True,
-        )
+        def update_completion_progress(
+            event: str,
+            tile_index: int,
+            tile_count: int,
+            requires_generation: bool,
+        ) -> None:
+            if completion_progress is None:
+                return
+            completion_progress.set_postfix(
+                progress_context,
+                tile=f"{tile_index}/{tile_count}",
+                work="generate" if requires_generation else "copy",
+                refresh=event == "start",
+            )
+            if event == "complete":
+                completion_progress.update()
+
+        with tqdm(total=1, desc="M2SVid model setup", unit="stage") as setup_progress:
+            inpainter = M2SVideoInpainter(
+                M2SVideoConfig(
+                    checkpoint=release.inpainter_checkpoint,
+                    open_clip_checkpoint=release.open_clip_checkpoint,
+                    device=str(device),
+                    tile_size=release.inpainter_tile_size,
+                    tile_overlap=release.inpainter_tile_overlap,
+                    temporal_overlap=release.inpainter_temporal_overlap,
+                ),
+                eager=True,
+                progress_callback=update_completion_progress,
+            )
+            setup_progress.update()
     pipeline = StereoVideoPipeline(
         renderer,
         inpainter,
@@ -585,7 +755,32 @@ def _render_and_inpaint(
     temporal_left: list[float] = []
     seam_gradients: list[float] = []
     image_gradients: list[float] = []
-    for shot_start, shot_stop in zip(boundaries[:-1], boundaries[1:]):
+    shot_ranges = list(zip(boundaries[:-1], boundaries[1:]))
+    if skip_inpaint:
+        completion_progress = tqdm(
+            total=len(image_paths),
+            desc="Rendering right eye",
+            unit="frame",
+        )
+    else:
+        with Image.open(image_paths[0]) as first_image:
+            frame_width, frame_height = first_image.size
+        window_count = sum(
+            len(
+                temporal_window_starts(
+                    shot_stop - shot_start,
+                    25,
+                    release.inpainter_temporal_overlap,
+                )
+            )
+            for shot_start, shot_stop in shot_ranges
+        )
+        completion_progress = tqdm(
+            total=window_count * inpainter.spatial_tile_count(frame_height, frame_width),
+            desc="M2SVid completion",
+            unit="tile",
+        )
+    for shot_index, (shot_start, shot_stop) in enumerate(shot_ranges):
         shot_length = shot_stop - shot_start
         frame_stride = max(1, (shot_length + 31) // 32)
         sample_indices = list(range(shot_start, shot_stop, frame_stride))
@@ -627,6 +822,15 @@ def _render_and_inpaint(
         pending_start: int | None = None
         for window_index, start in enumerate(starts):
             stop = min(start + 25, shot_stop)
+            progress_context.clear()
+            progress_context.update(
+                {
+                    "shot": f"{shot_index + 1}/{len(shot_ranges)}",
+                    "window": f"{window_index + 1}/{len(starts)}",
+                    "frames": f"{start}-{stop - 1}",
+                }
+            )
+            completion_progress.set_postfix(progress_context, refresh=True)
             indices = list(range(start, stop))
             left = _load_video_chunk(image_paths[start:stop], device)
             depth = _load_depth_chunk(stabilized_depth_dir, indices, device)
@@ -689,11 +893,15 @@ def _render_and_inpaint(
             pending_right = right[:, emit_count:].detach().clone()
             pending_mask = output.inpaint_mask[:, emit_count:].detach().clone()
             pending_start = next_start
+            if skip_inpaint:
+                completion_progress.update(emit_count)
             del left, depth, K, output, right
             torch.cuda.empty_cache()
         if pending_right is None or pending_right.shape[1] != 0:
             raise RuntimeError("Temporal overlap left un-emitted frames.")
+    completion_progress.close()
     report = {
+        "stage_identity": stage_identity,
         "known_pixel_max_absolute_error": known_max_error,
         "mean_inpaint_mask_fraction": float(np.mean(mask_fractions)),
         "temporal_l1_right": float(np.mean(temporal_right)) if temporal_right else 0.0,
@@ -716,6 +924,7 @@ def _render_and_inpaint(
     }
     if known_max_error != 0.0:
         raise RuntimeError("Known-pixel preservation invariant was violated.")
+    _write_json_atomic(stage_report_path, report)
     return output_dir, report
 
 
@@ -730,9 +939,13 @@ def _encode_video(
     stereo_mode: str,
 ) -> None:
     output.parent.mkdir(parents=True, exist_ok=True)
+    frame_count = len(_frame_paths(frames))
+    duration_s = frame_count / metadata.fps
     command = [
         str(ffmpeg),
         "-y",
+        "-thread_queue_size",
+        "512",
         "-framerate",
         metadata.frame_rate,
         "-start_number",
@@ -752,6 +965,10 @@ def _encode_video(
         command.extend(("-vf", video_filter))
     command.extend(
         (
+            "-frames:v",
+            str(frame_count),
+            "-t",
+            f"{duration_s:.9f}",
             "-c:v",
             "hevc_nvenc",
             "-preset",
@@ -763,7 +980,7 @@ def _encode_video(
             "-cq",
             "18",
             "-pix_fmt",
-            "yuv420p10le",
+            "p010le",
             "-c:a",
             "copy",
             "-metadata:s:v:0",

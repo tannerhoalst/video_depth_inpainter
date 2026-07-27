@@ -11,8 +11,9 @@ from typing import Any, Mapping
 import torch
 
 from .artifacts import sha256_file
-from .contracts import TEMPORAL_DEPTH_SCHEMA_VERSION
 from .model import TemporalDepthStabilizer, TemporalDepthStabilizerConfig
+
+STABILIZER_CHECKPOINT_SCHEMA_VERSION = "temporal-depth-stabilizer-checkpoint-v3"
 
 
 @dataclass(frozen=True, slots=True)
@@ -36,7 +37,7 @@ def save_stabilizer_checkpoint(
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     payload = {
-        "schema_version": TEMPORAL_DEPTH_SCHEMA_VERSION,
+        "schema_version": STABILIZER_CHECKPOINT_SCHEMA_VERSION,
         "epoch": epoch,
         "global_step": global_step,
         "model_config": asdict(model.config),
@@ -91,10 +92,10 @@ def load_stabilizer_checkpoint(
         "root",
     )
     schema = payload.get("schema_version")
-    if schema != TEMPORAL_DEPTH_SCHEMA_VERSION:
+    if schema != STABILIZER_CHECKPOINT_SCHEMA_VERSION:
         raise ValueError(
             f"Incompatible temporal-depth checkpoint schema {schema!r}; "
-            f"expected {TEMPORAL_DEPTH_SCHEMA_VERSION!r}."
+            f"expected {STABILIZER_CHECKPOINT_SCHEMA_VERSION!r}."
         )
     config_payload = dict(_mapping(payload.get("model_config"), "model_config"))
     known_config = set(TemporalDepthStabilizerConfig.__dataclass_fields__)
@@ -113,7 +114,7 @@ def load_stabilizer_checkpoint(
     if not isinstance(global_step, int) or global_step < 0:
         raise ValueError("Checkpoint global_step must be a non-negative integer.")
     return model, StabilizerCheckpointMetadata(
-        schema_version=TEMPORAL_DEPTH_SCHEMA_VERSION,
+        schema_version=STABILIZER_CHECKPOINT_SCHEMA_VERSION,
         epoch=epoch,
         global_step=global_step,
         model_config=config,
@@ -122,6 +123,7 @@ def load_stabilizer_checkpoint(
 
 
 __all__ = [
+    "STABILIZER_CHECKPOINT_SCHEMA_VERSION",
     "StabilizerCheckpointMetadata",
     "load_stabilizer_checkpoint",
     "save_stabilizer_checkpoint",

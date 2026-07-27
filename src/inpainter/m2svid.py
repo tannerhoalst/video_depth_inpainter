@@ -5,7 +5,7 @@ import sys
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator, Literal
 
 import torch
 from torch import Tensor, nn
@@ -14,6 +14,7 @@ from torch.nn import functional as F
 from .pipeline import InpaintConditioning
 
 _BUNDLED_RUNTIME = Path(__file__).resolve().parent / "_vendor" / "m2svid_runtime"
+M2SVideoProgressCallback = Callable[[Literal["start", "complete"], int, int, bool], None]
 
 
 def temporal_window_starts(length: int, window: int, overlap: int) -> list[int]:
@@ -115,10 +116,17 @@ def _temporary_import_paths(*paths: Path) -> Iterator[None]:
 class M2SVideoInpainter(nn.Module):
     """Adapter for the released one-step, mask-aware M2SVid stereo model."""
 
-    def __init__(self, config: M2SVideoConfig | None = None, *, eager: bool = False) -> None:
+    def __init__(
+        self,
+        config: M2SVideoConfig | None = None,
+        *,
+        eager: bool = False,
+        progress_callback: M2SVideoProgressCallback | None = None,
+    ) -> None:
         super().__init__()
         self.config = config or M2SVideoConfig()
         self._model: Any | None = None
+        self._progress_callback = progress_callback
         if eager:
             self._ensure_model()
 
@@ -279,6 +287,7 @@ class M2SVideoInpainter(nn.Module):
         padded_height, padded_width = left_pad.shape[-2:]
         y_starts = self._axis_starts(padded_height, tile, self.config.tile_overlap)
         x_starts = self._axis_starts(padded_width, tile, self.config.tile_overlap)
+        positions = [(top, left_index) for top in y_starts for left_index in x_starts]
         output = torch.zeros_like(left_pad)
         weights = torch.zeros_like(left_pad[:, :, :1])
         blend = self._blend_weight(
@@ -288,12 +297,18 @@ class M2SVideoInpainter(nn.Module):
             device=left.device,
             dtype=left.dtype,
         )
-        for tile_index, (top, left_index) in enumerate(
-            (position for y in y_starts for position in ((y, x) for x in x_starts))
-        ):
+        for tile_index, (top, left_index) in enumerate(positions):
             region = (..., slice(top, top + tile), slice(left_index, left_index + tile))
             tile_mask = mask_pad[region]
-            if tile_mask.any():
+            requires_generation = bool(tile_mask.any())
+            if self._progress_callback is not None:
+                self._progress_callback(
+                    "start",
+                    tile_index + 1,
+                    len(positions),
+                    requires_generation,
+                )
+            if requires_generation:
                 generated = self._generate_window(
                     left_pad[region], warped_pad[region], tile_mask, seed + tile_index
                 )
@@ -301,7 +316,26 @@ class M2SVideoInpainter(nn.Module):
                 generated = warped_pad[region]
             output[region] += generated * blend
             weights[region] += blend
+            if self._progress_callback is not None:
+                self._progress_callback(
+                    "complete",
+                    tile_index + 1,
+                    len(positions),
+                    requires_generation,
+                )
         return (output / weights.clamp_min(1e-6))[..., :height, :width]
+
+    def spatial_tile_count(self, height: int, width: int) -> int:
+        """Return the number of spatial tiles used for one temporal window."""
+        if height <= 0 or width <= 0:
+            raise ValueError("height and width must be positive.")
+        tile = min(self.config.tile_size, height, width)
+        tile = max(64, tile - tile % 64)
+        padded_height = height + max(tile - height, (-height) % 64)
+        padded_width = width + max(tile - width, (-width) % 64)
+        return len(
+            self._axis_starts(padded_height, tile, self.config.tile_overlap)
+        ) * len(self._axis_starts(padded_width, tile, self.config.tile_overlap))
 
     def forward(self, conditioning: InpaintConditioning) -> Tensor:
         left = conditioning.left_video

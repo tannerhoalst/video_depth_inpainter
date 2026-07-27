@@ -1,6 +1,13 @@
 from __future__ import annotations
 
 import torch
+from temporal_depth.evaluation import (
+    _blend_temporal_metrics,
+    _BlendPredictionRecord,
+    _PredictionRecord,
+    _select_temporal_plateau_candidate,
+    _temporal_metric,
+)
 
 from temporal_depth import (
     ConfidenceCalibration,
@@ -77,3 +84,89 @@ def test_promotion_is_fail_closed_on_any_required_gate() -> None:
     )
     assert identity_rejected["decision"] == "reject"
     assert not identity_rejected["checks"]["checkpoint_identity"]
+
+
+def test_temporal_prior_selection_prefers_raw_preserving_plateau_candidate() -> None:
+    candidates = [
+        (
+            0.8,
+            {"motion_compensated_temporal_gradient_mae": 0.07534},
+        ),
+        (
+            0.85,
+            {"motion_compensated_temporal_gradient_mae": 0.07488},
+        ),
+        (
+            0.9,
+            {"motion_compensated_temporal_gradient_mae": 0.07469},
+        ),
+        (
+            0.95,
+            {"motion_compensated_temporal_gradient_mae": 0.07481},
+        ),
+    ]
+
+    selected_ratio, _, best_ratio, _, plateau_limit = (
+        _select_temporal_plateau_candidate(
+            candidates,
+            relative_tolerance=0.01,
+        )
+    )
+
+    assert best_ratio == 0.9
+    assert selected_ratio == 0.8
+    assert plateau_limit > candidates[0][1][
+        "motion_compensated_temporal_gradient_mae"
+    ]
+
+
+def test_blend_and_model_temporal_metrics_use_identical_validity() -> None:
+    height, width = 3, 5
+    current_depth = torch.full((height, width), 2.0)
+    following_depth = torch.full((height, width), 2.5)
+    ground_truth = torch.full((height, width), 2.0)
+    valid = torch.ones((height, width), dtype=torch.bool)
+    valid[:, 0] = False
+    flow = torch.zeros((2, height, width))
+    correspondence = torch.ones_like(valid)
+    key_current = ("sequence", 4)
+    key_following = ("sequence", 5)
+    blend_records = {
+        key_current: _BlendPredictionRecord(
+            current_depth,
+            current_depth,
+            ground_truth,
+            valid,
+            flow,
+            correspondence,
+        ),
+        key_following: _BlendPredictionRecord(
+            following_depth,
+            following_depth,
+            ground_truth,
+            valid,
+            flow,
+            correspondence,
+        ),
+    }
+    model_records = {
+        key_current: _PredictionRecord(
+            current_depth,
+            ground_truth,
+            valid,
+            flow,
+            correspondence,
+        ),
+        key_following: _PredictionRecord(
+            following_depth,
+            ground_truth,
+            valid,
+            flow,
+            correspondence,
+        ),
+    }
+
+    blend_metric = _blend_temporal_metrics(blend_records, (0.0,))[0]
+    model_metric = _temporal_metric(model_records)
+
+    assert blend_metric == model_metric

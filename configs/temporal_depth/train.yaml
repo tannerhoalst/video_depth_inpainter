@@ -1,12 +1,13 @@
 manifest: ../../manifests/temporal_depth/tartanairv2_pilot.json
-output_dir: ../../artifacts/temporal_depth/production
+output_dir: ../../artifacts/temporal_depth/production_v5_noharm
+temporal_prior_calibration: ../../artifacts/temporal_depth/pilot_v5_noharm/reports/temporal_prior_calibration.json
 
 model:
   window_size: 5
   channels: [32, 48, 64]
   attention_samples: 5
   maximum_deform_offset_px: 1.5
-  maximum_log_inverse_depth_correction: 0.35
+  maximum_log_inverse_depth_correction: 0.20
   minimum_depth_m: 0.05
   maximum_depth_m: 500.0
 
@@ -21,7 +22,8 @@ losses:
   correction_regularization_weight: 0.01
   correction_bound_weight: 0.01
   confidence_brier_weight: 0.05
-  maximum_log_inverse_depth_correction: 0.35
+  temporal_confidence_brier_weight: 0.50
+  maximum_log_inverse_depth_correction: 0.20
 
 epochs: 20
 batch_size: 1
@@ -34,7 +36,9 @@ validation_every_epochs: 1
 crop_height: 384
 crop_width: 512
 cross_window_weight: 0.1
-temporal_gradient_weight: 0.25
+temporal_gradient_weight: 4.0
+temporal_prior_improvement_weight: 8.0
+minimum_temporal_prior_improvement: 0.05
 gradient_clip_norm: 1.0
 seed: 17
 device: cuda:0

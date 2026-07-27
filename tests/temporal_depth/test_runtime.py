@@ -7,11 +7,13 @@ import torch
 from torch import nn
 
 from temporal_depth import (
+    CalibratedTemporalDepthPriorConfig,
     CorrespondenceValidationConfig,
     FrameKey,
     FrozenBidirectionalRAFT,
     FrozenRAFTConfig,
     FullShotRuntimeConfig,
+    FullShotTemporalDepthPriorRuntime,
     FullShotTemporalDepthRuntime,
     ProviderIdentity,
     RawRGBDFrame,
@@ -120,6 +122,48 @@ def test_endpoint_context_is_explicitly_unsupported() -> None:
     assert not output.temporal_support.any()
     assert runtime.stats.encoded_frames == 1
     assert runtime.stats.flow_pairs == 0
+
+
+def test_prior_runtime_removes_flicker_without_encoding_features() -> None:
+    source = _shot(5)
+    source.frames[2] = RawRGBDFrame(
+        frame=source.frames[2].frame,
+        rgb=source.frames[2].rgb,
+        depth_m=torch.full_like(source.frames[2].depth_m, 4.0),
+        valid=source.frames[2].valid,
+    )
+    flow = FrozenBidirectionalRAFT(
+        FrozenRAFTConfig(
+            autocast_dtype=None,
+            photometric_confidence_scale=1.0,
+            validity=CorrespondenceValidationConfig(
+                minimum_confidence=0,
+                maximum_occlusion_probability=1,
+            ),
+        ),
+        estimator=_ZeroFlowEstimator(),
+    )
+    runtime = FullShotTemporalDepthPriorRuntime(
+        flow,
+        output_provider=_identity(),
+        device="cpu",
+        prior_config=CalibratedTemporalDepthPriorConfig(blend_ratio=1.0),
+        config=FullShotRuntimeConfig(autocast_dtype=None),
+    )
+
+    outputs = list(runtime.stabilize(source))
+
+    assert len(outputs) == len(source)
+    assert runtime.stats.encoded_frames == 0
+    assert runtime.stats.maximum_feature_cache_frames == 0
+    assert runtime.stats.maximum_flow_cache_pairs <= 7
+    assert source.load_counts == [1] * len(source)
+    torch.testing.assert_close(
+        outputs[2].depth_m,
+        torch.full_like(outputs[2].depth_m, 2.03),
+    )
+    assert outputs[2].temporal_support.all()
+    assert (outputs[2].correction_confidence == 1).all()
 
 
 def test_runtime_rejects_a_cross_shot_source() -> None:

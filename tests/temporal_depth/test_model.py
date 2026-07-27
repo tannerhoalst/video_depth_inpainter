@@ -83,7 +83,9 @@ def test_applied_correction_is_bounded_and_gradients_are_finite() -> None:
     loss.backward()
 
     maximum = model.config.maximum_log_inverse_depth_correction
-    assert torch.all(output.log_inverse_depth_correction.abs() <= maximum + 1e-6)
+    assert torch.all(
+        output.learned_log_inverse_depth_residual.abs() <= maximum + 1e-6
+    )
     gradients = [parameter.grad for parameter in model.parameters() if parameter.grad is not None]
     assert gradients
     assert all(torch.isfinite(gradient).all() for gradient in gradients)
@@ -111,3 +113,28 @@ def test_cached_encoded_frames_match_direct_forward() -> None:
         cached.log_inverse_depth_correction,
         direct.log_inverse_depth_correction,
     )
+
+
+def test_identity_initialization_outputs_calibrated_flow_robust_prior() -> None:
+    batch = _batch()
+    batch.raw_depth_m[:, 2].fill_(2.0)
+    batch.raw_depth_m[:, 0].fill_(1.0)
+    batch.raw_depth_m[:, 1].fill_(1.0)
+    batch.raw_depth_m[:, 3].fill_(1.0)
+    batch.raw_depth_m[:, 4].fill_(1.0)
+    model = TemporalDepthStabilizer(
+        TemporalDepthStabilizerConfig(
+            channels=(8, 12, 16),
+            attention_samples=1,
+            temporal_prior_blend_ratio=0.5,
+        )
+    ).eval()
+
+    with torch.inference_mode():
+        output = model(batch)
+
+    expected = torch.full_like(output.depth_m, 2**0.5)
+    torch.testing.assert_close(output.prior_depth_m, expected)
+    torch.testing.assert_close(output.depth_m, output.prior_depth_m)
+    assert torch.all(output.prior_blend_weight == 0.5)
+    assert not output.learned_log_inverse_depth_residual.any()

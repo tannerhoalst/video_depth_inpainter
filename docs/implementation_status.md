@@ -24,25 +24,26 @@ The normative depth stage is [Temporal depth stabilizer](temporal_depth_stabiliz
 ```text
 RGB + framewise Depth Pro
 → frozen bidirectional flow and validity
-→ five-frame target-centered local cross-attention
-→ confidence-gated bounded log-inverse-depth residual
+→ five-frame flow-aligned robust log-inverse-depth estimate
+→ calibration-locked raw/temporal blend
 → stabilized metric depth
 ```
 
 Required production properties include:
 
 - RGB and raw Depth Pro are the only visual runtime inputs;
-- neighboring evidence is associated through flow-guided local feature attention;
-- raw high-resolution Depth Pro remains an explicit detail-preserving skip;
-- corrections are bounded and confidence gated;
-- inference caches frame features and uses constant memory with video duration;
-- one 32 GB RTX 5090 supports training and inference;
+- neighboring evidence is associated through validated flow before robust aggregation;
+- unsupported pixels preserve raw high-resolution Depth Pro exactly;
+- the blend ratio is calibration selected under metric and boundary constraints;
+- inference caches only local frames and flow pairs and uses constant memory with video duration;
+- one 32 GB RTX 5090 supports inference;
 - 1080p inference achieves at least 3 output frames/s and targets 6 output frames/s including flow.
 
-The canonical stabilizer model, runtime contracts, safe checkpoint format, bounded full-shot
-inference, corpus preprocessing, training, calibration, locked baseline evaluation, promotion
-tooling, and end-to-end integration are implemented. The real pilot has not yet been run with
-these tools, and no temporal-depth checkpoint in the repository is approved for release.
+The calibrated prior, runtime contracts, bounded checkpoint-free full-shot inference, corpus
+preprocessing, calibration, locked baseline evaluation, and end-to-end integration are
+implemented. The sequence-disjoint TartanAir pilot selected blend ratio `0.8` and passed locked
+temporal, metric, and boundary validation. The learned residual candidate did not beat that prior
+and is not part of deployment.
 
 ## Implemented product components
 
@@ -107,20 +108,19 @@ development baseline rather than a release-complete inpainter.
 - cycle- and photometric-derived directional confidence and occlusion evidence;
 - one atomic compact cache record per unordered pair, with both directions stored at the
   quarter-resolution temporal grid;
-- a target-centered five-frame RGB-D stabilizer;
-- three-scale flow-guided local deformable cross-attention;
-- target-self fallback when temporal evidence is invalid;
-- confidence-gated bounded correction in log inverse depth;
-- conservative identity initialization and positive finite metric output;
+- a target-centered five-frame calibrated temporal prior;
+- flow-aligned robust log-inverse-depth aggregation;
+- exact raw Depth Pro fallback when temporal evidence is invalid;
+- positive finite metric output over one unchanged target grid;
 - supervised metric, inverse-depth, scale-invariant, boundary, correction, and confidence losses;
 - motion-compensated temporal-gradient supervision that preserves real camera-space depth change.
 - raw-depth anchoring weighted toward thin/raw boundaries and weak temporal support;
 - bounded-correction and near-bound regularization;
 - alternate-context cross-window consistency;
 - denominator, coverage, and empty-mask diagnostics for every stabilizer objective;
-- reusable per-frame RGB-D feature encoding;
-- bounded five-frame feature and pair-flow caches;
-- one encode per frame and one flow estimate per unique local pair;
+- a checkpoint-free calibrated-prior runtime;
+- bounded five-frame and pair-flow caches;
+- one frame load and one flow estimate per unique local pair;
 - explicit cache reset and invalid endpoint context at every shot boundary;
 - BF16 model execution with FP32 depth output;
 - atomic schema-checked checkpoints loaded with `weights_only=True`, strict state matching, and
@@ -133,14 +133,15 @@ development baseline rather than a release-complete inpainter.
 - deterministic BF16/FP16/FP32 training with exact optimizer, scaler, scheduler, sampler, and RNG
   resume;
 - a deterministic injected-flicker analytic overfit gate and exact one-batch resume smoke gate;
-- locked raw Depth Pro, EMA, flow-robust, and learned-stabilizer evaluation;
+- calibration-only raw/flow-robust log-depth blend selection with one locked validation check;
+- an explicit calibrated temporal prior selected on calibration and locked on validation;
+- direct prior deployment without an attention checkpoint;
+- locked raw Depth Pro, EMA, flow-robust, temporal-prior, and learned-stabilizer evaluation;
 - held-out correction-confidence calibration and fail-closed checkpoint promotion.
 
 The first canonical manifest builder targets the prepared TartanAir v2 layout. Virtual KITTI 2,
-Dynamic Replica, and real-video adaptation adapters remain future data work. The analytic and
-one-batch gates are implemented and unit-tested on compact fixtures, but must still be executed on
-the RTX 5090 before an expensive real pilot. No trained or promoted stabilizer checkpoint is
-shipped.
+Dynamic Replica, and diverse real-video evaluation remain future data work. Full-resolution
+quality, memory, throughput, and downstream stereo gates remain before release.
 
 ### Export
 
@@ -164,14 +165,13 @@ Code completeness is not model-quality validation. Before calling the system pro
 1. run canonical manifest creation and checksum validation on the prepared TartanAir v2 pilot;
 2. materialize and validate the exact pinned Depth Pro and RAFT caches;
 3. pass the analytic overfit and one-batch exact-resume gates on the RTX 5090;
-4. train the TartanAir pilot and pass the locked raw/EMA/flow-robust/stabilizer matrix;
+4. archive the passing TartanAir calibrated-prior result and reproduce it from a clean checkout;
 5. add non-finite corpus scanning, flow-provider quality evaluation, full-resolution validation,
    and RTX 5090 memory/throughput gates;
 6. add Virtual KITTI 2, Dynamic Replica, and diverse real-video adapters before full production
    training;
-7. train on the complete sequence-disjoint corpus and pass automatic promotion gates;
-8. calibrate a downstream depth-safety signal before using learned confidence to widen the stereo
-   edit mask;
+7. qualify the locked prior on broader sequence-disjoint synthetic and real-video evaluation;
+8. keep temporal support diagnostic-only until a downstream mask policy passes stereo evaluation;
 9. evaluate same-frame renderer masks and depth bounds against calibrated real stereo;
 10. fine-tune and calibrate the M2SVid geometry-conditioning adapter;
 11. benchmark base and depth-conditioned M2SVid on calibrated rectangular stereo;
@@ -183,5 +183,5 @@ If M2SVid fails a locked quality gate, first tune masks, depth, warping, overlap
 Consider multi-view recovery, LDI, scene flow, or another generator only after a focused ablation
 shows that the simpler fixes are insufficient.
 
-The production command must fail closed until a promoted temporal-depth checkpoint and compatible
-correspondence, normalization, confidence-calibration, renderer, and M2SVid assets are present.
+The production command must fail closed until the calibrated-prior configuration, compatible
+correspondence provider, renderer, and M2SVid assets are present.

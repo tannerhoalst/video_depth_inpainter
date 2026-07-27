@@ -1,6 +1,6 @@
 manifest: manifests/temporal_depth/tartanairv2_pilot.json
 format: npy
-auto_focal: true
+auto_focal: false
 precision: auto
 gpu_id: 0
 resume: true

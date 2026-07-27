@@ -121,7 +121,20 @@ reviewed cleanup command. They must never be removed as an incidental code migra
 - [ ] Build a small deterministic analytic corpus containing injected depth flicker, camera
   motion, object motion, occlusion, thin structures, and shot cuts.
 
-## 6. RGB-D temporal depth stabilizer
+## 6. Temporal depth stabilizer
+
+### Canonical calibrated prior
+
+- [x] Implement a target-centered five-frame window.
+- [x] Mask invalid, occluded, out-of-bounds, and low-confidence temporal evidence.
+- [x] Compute a robust flow-aligned log-inverse-depth estimate.
+- [x] Select a raw/robust blend using calibration only and evaluate it once on locked validation.
+- [x] Preserve raw Depth Pro exactly wherever no validated temporal support exists.
+- [x] Implement bounded full-shot prior inference with no attention checkpoint.
+- [x] Keep runtime memory constant with video duration and reset all state at shot boundaries.
+- [x] Qualify blend ratio `0.8` on the sequence-disjoint pilot.
+
+### Experimental learned candidate
 
 - [x] Implement the shared RGB-D spatial encoder.
 - [x] Preserve raw high-resolution Depth Pro through an explicit detail-preserving skip path.
@@ -130,8 +143,13 @@ reviewed cleanup command. They must never be removed as an incidental code migra
 - [x] Mask invalid, occluded, out-of-bounds, and low-confidence temporal evidence before fusion.
 - [x] Implement target-frame self features so the model remains valid when every neighbor is
   rejected.
+- [x] Select a raw/flow-robust log-depth blend using calibration only and evaluate it once on
+  locked validation.
+- [x] Use the selected blend as the explicit temporal prior for attention training and inference.
 - [x] Predict a bounded residual in log inverse depth rather than unconstrained absolute depth.
-- [x] Predict correction confidence and use it to gate the residual.
+- [x] Predict correction confidence and use it to gate refinement of the temporal prior.
+- [x] Penalize learned refinements that fail to improve the prior's correspondence-aligned
+  temporal error.
 - [x] Guarantee finite positive metric depth after conversion back from inverse depth.
 - [x] Prevent model evidence from crossing declared shot boundaries.
 - [x] Cache each frame's encoded features once during inference.
@@ -169,6 +187,7 @@ reviewed cleanup command. They must never be removed as an incidental code migra
 - [x] Evaluate raw Depth Pro.
 - [x] Evaluate simple EMA.
 - [x] Evaluate the flow-guided robust non-learned filter.
+- [x] Evaluate the calibration-selected temporal prior.
 - [x] Evaluate the RGB-D temporal stabilizer.
 - [x] Measure motion-compensated inverse-depth stability.
 - [x] Measure metric/inverse-depth accuracy.
@@ -182,10 +201,13 @@ reviewed cleanup command. They must never be removed as an incidental code migra
 - [ ] Add dynamic-motion, memory, and throughput thresholds to automatic promotion.
 - [x] Require analytic, resume-smoke, calibration, and locked held-out gates before a stabilizer
   checkpoint can be promoted.
+- [x] Require learned checkpoints to beat the fixed prior temporally and fall back to an exact
+  zero-residual prior checkpoint when none qualifies.
+- [x] Deploy the calibrated prior directly when no learned checkpoint qualifies.
 
-### Ready to train the temporal stabilizer
+### Learned-model research gate
 
-Temporal-depth pilot training may begin only when:
+A new learned temporal-depth experiment may begin only when:
 
 - [ ] Sections 2 through 6 pass their unit and analytic tests.
 - [ ] Train/calibration/validation/test splits are leakage-free.
@@ -312,8 +334,8 @@ Adapter training may begin only when:
 
 The project is ready for real conversion runs only when all of the following are true:
 
-- [ ] A promoted temporal-depth checkpoint exists.
-- [ ] A compatible frozen flow provider and calibrated correction-confidence asset exist.
+- [x] A locked, validated calibrated-prior temporal-depth configuration exists.
+- [ ] A compatible frozen flow provider passes full-resolution quality and throughput gates.
 - [ ] Renderer masks and occluder-relative bounds pass calibrated stereo evaluation.
 - [ ] A promoted M2SVid geometry-adapter checkpoint exists.
 - [ ] Exact trusted-pixel composition passes before encoding.

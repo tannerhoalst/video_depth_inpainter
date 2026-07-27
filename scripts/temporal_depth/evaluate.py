@@ -43,6 +43,9 @@ def main() -> None:
             window_size=model.config.window_size,
             crop_height=args.crop_height,
             crop_width=args.crop_width,
+            minimum_depth_m=model.config.minimum_depth_m,
+            maximum_depth_m=model.config.maximum_depth_m,
+            crop_mode="center",
         ),
     )
     report = evaluate_depth_methods(

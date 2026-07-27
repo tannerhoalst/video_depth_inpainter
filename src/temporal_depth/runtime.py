@@ -11,6 +11,9 @@ from torch import Tensor
 from .contracts import FrameKey, ProviderIdentity, StabilizedDepthFrame
 from .flow_provider import BidirectionalFlowEvidence, DirectionalFlowEvidence
 from .model import EncodedRGBDFeatures, TemporalDepthBatch, TemporalDepthStabilizer
+from .prior import CalibratedTemporalDepthPriorConfig, build_temporal_depth_prior
+
+CALIBRATED_PRIOR_RUNTIME_SCHEMA_VERSION = "calibrated-temporal-depth-prior-v1"
 
 
 @dataclass(frozen=True, slots=True)
@@ -273,10 +276,189 @@ class FullShotTemporalDepthRuntime:
                     del flow_cache[pair]
 
 
+class FullShotTemporalDepthPriorRuntime:
+    """Apply a calibrated flow-robust prior without running a learned network.
+
+    This is the canonical deployment runtime when the learned refiner does not improve on the
+    locked prior. It preserves the same shot-boundary and bounded-memory guarantees as the learned
+    runtime while avoiding feature extraction and checkpoint loading entirely.
+    """
+
+    def __init__(
+        self,
+        flow_provider: BidirectionalFlowProvider,
+        *,
+        output_provider: ProviderIdentity,
+        device: torch.device | str,
+        prior_config: CalibratedTemporalDepthPriorConfig | None = None,
+        config: FullShotRuntimeConfig | None = None,
+    ) -> None:
+        self.flow_provider = flow_provider
+        self.output_provider = output_provider
+        self.device = torch.device(device)
+        self.prior_config = prior_config or CalibratedTemporalDepthPriorConfig()
+        self.config = config or FullShotRuntimeConfig()
+        self.stats = FullShotRuntimeStats()
+
+    def stabilize(self, source: ShotFrameSource) -> Iterator[StabilizedDepthFrame]:
+        frame_count = len(source)
+        if frame_count < 1:
+            raise ValueError("A shot must contain at least one frame.")
+
+        self.stats = FullShotRuntimeStats()
+        radius = self.prior_config.target_index
+        frame_cache: dict[int, RawRGBDFrame] = {}
+        flow_cache: dict[tuple[int, int], BidirectionalFlowEvidence] = {}
+        shot_identity: tuple[str, str] | None = None
+        image_shape: tuple[int, int] | None = None
+
+        def load(index: int) -> RawRGBDFrame:
+            nonlocal shot_identity, image_shape
+            if index not in frame_cache:
+                value = source.load(index)
+                identity = (value.frame.sequence_id, value.frame.shot_id)
+                if shot_identity is None:
+                    shot_identity = identity
+                    image_shape = value.frame.image_shape
+                if identity != shot_identity:
+                    raise ValueError("Full-shot runtime input crossed a shot boundary.")
+                if value.frame.image_shape != image_shape:
+                    raise ValueError("Frame resolution changed within a shot.")
+                frame_cache[index] = value
+            return frame_cache[index]
+
+        def pair_evidence(first: int, second: int) -> BidirectionalFlowEvidence:
+            low, high = sorted((first, second))
+            key = (low, high)
+            if key not in flow_cache:
+                low_frame = load(low)
+                high_frame = load(high)
+                with torch.inference_mode():
+                    flow_cache[key] = self.flow_provider(
+                        low_frame.rgb[None].to(self.device),
+                        high_frame.rgb[None].to(self.device),
+                        same_shot=True,
+                    )
+                self.stats.flow_pairs += 1
+                self.stats.maximum_flow_cache_pairs = max(
+                    self.stats.maximum_flow_cache_pairs,
+                    len(flow_cache),
+                )
+            return flow_cache[key]
+
+        for target_index in range(frame_count):
+            target = load(target_index)
+            slot_indices = [
+                target_index + offset
+                for offset in range(-radius, radius + 1)
+            ]
+            context_valid = [0 <= index < frame_count for index in slot_indices]
+            resolved_indices = [
+                index if valid else target_index
+                for index, valid in zip(slot_indices, context_valid, strict=True)
+            ]
+            frames = [load(index) for index in resolved_indices]
+
+            height, width = target.frame.image_shape
+            flow_slots: list[Tensor] = []
+            valid_slots: list[Tensor] = []
+            confidence_slots: list[Tensor] = []
+            for slot_index, valid_context in zip(
+                slot_indices,
+                context_valid,
+                strict=True,
+            ):
+                if not valid_context or slot_index == target_index:
+                    flow_slots.append(
+                        torch.zeros((1, 2, height, width), device=self.device)
+                    )
+                    valid_slots.append(
+                        torch.zeros(
+                            (1, height, width),
+                            dtype=torch.bool,
+                            device=self.device,
+                        )
+                    )
+                    confidence_slots.append(
+                        torch.zeros((1, height, width), device=self.device)
+                    )
+                    continue
+                evidence = pair_evidence(target_index, slot_index)
+                directional: DirectionalFlowEvidence
+                if target_index < slot_index:
+                    directional = evidence.target_to_neighbor
+                else:
+                    directional = evidence.neighbor_to_target
+                flow_slots.append(directional.flow_target_to_neighbor)
+                valid_slots.append(directional.valid)
+                confidence_slots.append(directional.confidence)
+
+            batch = TemporalDepthBatch(
+                rgb=torch.stack([frame.rgb for frame in frames], dim=0)[None].to(
+                    self.device
+                ),
+                raw_depth_m=torch.stack(
+                    [frame.depth_m for frame in frames],
+                    dim=0,
+                )[None].to(self.device),
+                raw_depth_valid=torch.stack(
+                    [frame.valid for frame in frames],
+                    dim=0,
+                )[None].to(self.device),
+                flow_target_to_frame=torch.stack(flow_slots, dim=1),
+                correspondence_valid=torch.stack(valid_slots, dim=1),
+                correspondence_confidence=torch.stack(confidence_slots, dim=1),
+                context_frame_valid=torch.tensor(
+                    context_valid,
+                    dtype=torch.bool,
+                    device=self.device,
+                )[None],
+            )
+            with torch.inference_mode():
+                prior = build_temporal_depth_prior(
+                    raw_depth_m=batch.raw_depth_m,
+                    raw_depth_valid=batch.raw_depth_valid,
+                    flow_target_to_frame=batch.flow_target_to_frame,
+                    correspondence_valid=batch.correspondence_valid,
+                    context_frame_valid=batch.context_frame_valid,
+                    target_index=self.prior_config.target_index,
+                    blend_ratio=self.prior_config.blend_ratio,
+                    minimum_depth_m=self.prior_config.minimum_depth_m,
+                    maximum_depth_m=self.prior_config.maximum_depth_m,
+                )
+                raw_depth = batch.raw_depth_m[:, self.prior_config.target_index]
+                raw_log_inverse = -raw_depth.clamp(
+                    self.prior_config.minimum_depth_m,
+                    self.prior_config.maximum_depth_m,
+                ).log()
+
+            yield StabilizedDepthFrame(
+                frame=target.frame,
+                provider=self.output_provider,
+                depth_m=prior.depth_m[0].float().cpu(),
+                valid=prior.valid[0].cpu(),
+                log_inverse_depth_correction=(
+                    prior.log_inverse_depth - raw_log_inverse
+                )[0].float().cpu(),
+                correction_confidence=prior.blend_weight[0].float().cpu(),
+                temporal_support=prior.temporal_support[0].cpu(),
+            )
+
+            oldest_future_index = target_index + 1 - radius
+            for index in list(frame_cache):
+                if index < oldest_future_index:
+                    del frame_cache[index]
+            for pair in list(flow_cache):
+                if pair[1] <= target_index:
+                    del flow_cache[pair]
+
+
 __all__ = [
     "BidirectionalFlowProvider",
+    "CALIBRATED_PRIOR_RUNTIME_SCHEMA_VERSION",
     "FullShotRuntimeConfig",
     "FullShotRuntimeStats",
+    "FullShotTemporalDepthPriorRuntime",
     "FullShotTemporalDepthRuntime",
     "RawRGBDFrame",
     "ShotFrameSource",

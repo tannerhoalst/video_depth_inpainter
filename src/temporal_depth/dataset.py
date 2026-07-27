@@ -30,6 +30,10 @@ class TemporalWindowDatasetConfig:
     window_size: int = 5
     crop_height: int | None = None
     crop_width: int | None = None
+    paired_targets: bool = False
+    minimum_depth_m: float = 0.05
+    maximum_depth_m: float = 500.0
+    crop_mode: str = "center"
     seed: int = 0
 
     def __post_init__(self) -> None:
@@ -41,6 +45,10 @@ class TemporalWindowDatasetConfig:
             self.crop_height < 32 or self.crop_width is None or self.crop_width < 32
         ):
             raise ValueError("Training crops must be at least 32x32.")
+        if not 0 < self.minimum_depth_m < self.maximum_depth_m:
+            raise ValueError("Expected 0 < minimum_depth_m < maximum_depth_m.")
+        if self.crop_mode not in {"center", "random"}:
+            raise ValueError("crop_mode must be center or random.")
 
 
 @dataclass(frozen=True, slots=True)
@@ -67,6 +75,59 @@ class TemporalTrainingBatch:
             ground_truth_valid=self.ground_truth_valid.to(device),
             sequence_ids=self.sequence_ids,
             target_frame_indices=self.target_frame_indices.to(device),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class PairedTemporalTrainingBatch:
+    """Two adjacent target windows backed by one shared frame sequence."""
+
+    rgb: Tensor
+    raw_depth_m: Tensor
+    raw_depth_valid: Tensor
+    flow_target_to_frame: Tensor
+    correspondence_valid: Tensor
+    correspondence_confidence: Tensor
+    context_frame_valid: Tensor
+    ground_truth_depth_m: Tensor
+    ground_truth_valid: Tensor
+    sequence_ids: tuple[str, ...]
+    first_target_frame_indices: Tensor
+
+    def to(self, device: torch.device | str) -> PairedTemporalTrainingBatch:
+        return PairedTemporalTrainingBatch(
+            rgb=self.rgb.to(device),
+            raw_depth_m=self.raw_depth_m.to(device),
+            raw_depth_valid=self.raw_depth_valid.to(device),
+            flow_target_to_frame=self.flow_target_to_frame.to(device),
+            correspondence_valid=self.correspondence_valid.to(device),
+            correspondence_confidence=self.correspondence_confidence.to(device),
+            context_frame_valid=self.context_frame_valid.to(device),
+            ground_truth_depth_m=self.ground_truth_depth_m.to(device),
+            ground_truth_valid=self.ground_truth_valid.to(device),
+            sequence_ids=self.sequence_ids,
+            first_target_frame_indices=self.first_target_frame_indices.to(device),
+        )
+
+    def window(self, offset: int) -> TemporalTrainingBatch:
+        if offset not in (0, 1):
+            raise ValueError("Paired temporal window offset must be zero or one.")
+        window_size = self.flow_target_to_frame.shape[2]
+        stop = offset + window_size
+        return TemporalTrainingBatch(
+            model=TemporalDepthBatch(
+                rgb=self.rgb[:, offset:stop],
+                raw_depth_m=self.raw_depth_m[:, offset:stop],
+                raw_depth_valid=self.raw_depth_valid[:, offset:stop],
+                flow_target_to_frame=self.flow_target_to_frame[:, offset],
+                correspondence_valid=self.correspondence_valid[:, offset],
+                correspondence_confidence=self.correspondence_confidence[:, offset],
+                context_frame_valid=self.context_frame_valid[:, offset],
+            ),
+            ground_truth_depth_m=self.ground_truth_depth_m[:, offset:stop],
+            ground_truth_valid=self.ground_truth_valid[:, offset:stop],
+            sequence_ids=self.sequence_ids,
+            target_frame_indices=self.first_target_frame_indices + offset,
         )
 
 
@@ -193,9 +254,18 @@ def load_rgb_frame(path: Path) -> Tensor:
     return torch.from_numpy(array).permute(2, 0, 1).float().div_(255)
 
 
-def _load_ground_truth(path: Path) -> tuple[Tensor, Tensor]:
+def _load_ground_truth(
+    path: Path,
+    *,
+    minimum_depth_m: float,
+    maximum_depth_m: float,
+) -> tuple[Tensor, Tensor]:
     depth = torch.from_numpy(np.array(np.load(path), dtype=np.float32, copy=True))
-    valid = torch.isfinite(depth) & (depth > 0)
+    valid = (
+        torch.isfinite(depth)
+        & (depth >= minimum_depth_m)
+        & (depth <= maximum_depth_m)
+    )
     return torch.where(valid, depth, torch.zeros_like(depth)), valid
 
 
@@ -218,9 +288,10 @@ class TemporalWindowDataset(Dataset[dict[str, Any]]):
                 entry.shot_boundaries[1:],
                 strict=True,
             ):
+                target_stop = stop - radius - int(self.config.paired_targets)
                 self.samples.extend(
                     (entry, target)
-                    for target in range(start + radius, stop - radius)
+                    for target in range(start + radius, target_stop)
                 )
         if not self.samples:
             raise ValueError(f"Split {split!r} contains no complete temporal windows.")
@@ -243,11 +314,15 @@ class TemporalWindowDataset(Dataset[dict[str, Any]]):
             raise ValueError(
                 f"Crop {(crop_height, crop_width)} exceeds frame {(height, width)}."
             )
-        rng = random.Random(
-            self.config.seed + 1_000_003 * self.epoch + 97_409 * sample_index
-        )
-        top = rng.randint(0, height - crop_height)
-        left = rng.randint(0, width - crop_width)
+        if self.config.crop_mode == "center":
+            top = (height - crop_height) // 2
+            left = (width - crop_width) // 2
+        else:
+            rng = random.Random(
+                self.config.seed + 1_000_003 * self.epoch + 97_409 * sample_index
+            )
+            top = rng.randint(0, height - crop_height)
+            left = rng.randint(0, width - crop_width)
         return {
             name: value[..., top : top + crop_height, left : left + crop_width]
             for name, value in tensors.items()
@@ -256,16 +331,14 @@ class TemporalWindowDataset(Dataset[dict[str, Any]]):
     def __getitem__(self, sample_index: int) -> dict[str, Any]:
         entry, target = self.samples[sample_index]
         radius = self.config.window_size // 2
-        indices = list(range(target - radius, target + radius + 1))
+        source_stop = target + radius + 1 + int(self.config.paired_targets)
+        indices = list(range(target - radius, source_stop))
         root = Path(entry.root)
         rgb = []
         raw_depth = []
         raw_valid = []
         ground_truth = []
         ground_truth_valid = []
-        flow = []
-        flow_valid = []
-        flow_confidence = []
         shot_id, _, _ = entry.shot_for_frame(target)
         for frame_index in indices:
             rgb.append(load_rgb_frame(root / entry.rgb_files[frame_index]))
@@ -281,45 +354,76 @@ class TemporalWindowDataset(Dataset[dict[str, Any]]):
             )
             if depth_artifact.metadata.shot_id != shot_id:
                 raise ValueError("Raw-depth artifact has an incompatible shot identity.")
-            raw_depth.append(depth_artifact.tensors["depth_m"].float())
-            raw_valid.append(depth_artifact.tensors["valid"].bool())
-            gt, gt_valid = _load_ground_truth(root / entry.ground_truth_files[frame_index])
+            depth = depth_artifact.tensors["depth_m"].float()
+            depth_valid = (
+                depth_artifact.tensors["valid"].bool()
+                & torch.isfinite(depth)
+                & (depth >= self.config.minimum_depth_m)
+                & (depth <= self.config.maximum_depth_m)
+            )
+            raw_depth.append(torch.where(depth_valid, depth, torch.zeros_like(depth)))
+            raw_valid.append(depth_valid)
+            gt, gt_valid = _load_ground_truth(
+                root / entry.ground_truth_files[frame_index],
+                minimum_depth_m=self.config.minimum_depth_m,
+                maximum_depth_m=self.config.maximum_depth_m,
+            )
             ground_truth.append(gt)
             ground_truth_valid.append(gt_valid)
-            if frame_index == target:
-                height, width = gt.shape
-                flow.append(torch.zeros((2, height, width)))
-                flow_valid.append(torch.zeros((height, width), dtype=torch.bool))
-                flow_confidence.append(torch.zeros((height, width)))
-                continue
-            low_index = min(target, frame_index)
-            high_index = max(target, frame_index)
-            artifact = load_tensor_artifact(
-                root
-                / entry.correspondence_dir
-                / f"{low_index:06d}_{high_index:06d}.npz",
-                expected_kind=CORRESPONDENCE_PAIR_KIND,
+
+        def load_evidence(evidence_target: int) -> tuple[Tensor, Tensor, Tensor]:
+            flow = []
+            flow_valid = []
+            flow_confidence = []
+            height, width = ground_truth[indices.index(evidence_target)].shape
+            window_indices = range(
+                evidence_target - radius,
+                evidence_target + radius + 1,
             )
-            _assert_provider(artifact, self.manifest.flow_provider)
-            _assert_pair_source_identity(
-                artifact,
-                entry,
-                low_index=low_index,
-                high_index=high_index,
-            )
-            if artifact.metadata.shot_id != shot_id:
-                raise ValueError("Correspondence artifact has an incompatible shot identity.")
-            directional_flow, directional_confidence, directional_valid = (
-                _load_pair_direction(
-                    artifact,
-                    target_index=target,
-                    low_index=low_index,
-                    full_size=tuple(gt.shape),
+            for frame_index in window_indices:
+                if frame_index == evidence_target:
+                    flow.append(torch.zeros((2, height, width)))
+                    flow_valid.append(torch.zeros((height, width), dtype=torch.bool))
+                    flow_confidence.append(torch.zeros((height, width)))
+                    continue
+                low_index = min(evidence_target, frame_index)
+                high_index = max(evidence_target, frame_index)
+                artifact = load_tensor_artifact(
+                    root
+                    / entry.correspondence_dir
+                    / f"{low_index:06d}_{high_index:06d}.npz",
+                    expected_kind=CORRESPONDENCE_PAIR_KIND,
                 )
+                _assert_provider(artifact, self.manifest.flow_provider)
+                _assert_pair_source_identity(
+                    artifact,
+                    entry,
+                    low_index=low_index,
+                    high_index=high_index,
+                )
+                if artifact.metadata.shot_id != shot_id:
+                    raise ValueError(
+                        "Correspondence artifact has an incompatible shot identity."
+                    )
+                directional_flow, directional_confidence, directional_valid = (
+                    _load_pair_direction(
+                        artifact,
+                        target_index=evidence_target,
+                        low_index=low_index,
+                        full_size=(height, width),
+                    )
+                )
+                flow.append(directional_flow)
+                flow_valid.append(directional_valid)
+                flow_confidence.append(directional_confidence)
+            return (
+                torch.stack(flow),
+                torch.stack(flow_valid),
+                torch.stack(flow_confidence),
             )
-            flow.append(directional_flow)
-            flow_valid.append(directional_valid)
-            flow_confidence.append(directional_confidence)
+
+        targets = (target, target + 1) if self.config.paired_targets else (target,)
+        evidence = [load_evidence(evidence_target) for evidence_target in targets]
 
         values = self._crop(
             {
@@ -328,20 +432,21 @@ class TemporalWindowDataset(Dataset[dict[str, Any]]):
                 "raw_depth_valid": torch.stack(raw_valid),
                 "ground_truth_depth_m": torch.stack(ground_truth),
                 "ground_truth_valid": torch.stack(ground_truth_valid),
-                "flow_target_to_frame": torch.stack(flow),
-                "correspondence_valid": torch.stack(flow_valid),
-                "correspondence_confidence": torch.stack(flow_confidence),
+                "flow_target_to_frame": torch.stack([item[0] for item in evidence]),
+                "correspondence_valid": torch.stack([item[1] for item in evidence]),
+                "correspondence_confidence": torch.stack([item[2] for item in evidence]),
             },
             sample_index,
         )
         return {
             **values,
             "context_frame_valid": torch.ones(
-                self.config.window_size,
+                (len(targets), self.config.window_size),
                 dtype=torch.bool,
             ),
             "sequence_id": entry.sequence_id,
             "target_frame_index": target,
+            "paired_targets": self.config.paired_targets,
         }
 
 
@@ -359,10 +464,10 @@ def collate_temporal_windows(
             rgb=stack("rgb"),
             raw_depth_m=stack("raw_depth_m"),
             raw_depth_valid=stack("raw_depth_valid"),
-            flow_target_to_frame=stack("flow_target_to_frame"),
-            correspondence_valid=stack("correspondence_valid"),
-            correspondence_confidence=stack("correspondence_confidence"),
-            context_frame_valid=stack("context_frame_valid"),
+            flow_target_to_frame=stack("flow_target_to_frame")[:, 0],
+            correspondence_valid=stack("correspondence_valid")[:, 0],
+            correspondence_confidence=stack("correspondence_confidence")[:, 0],
+            context_frame_valid=stack("context_frame_valid")[:, 0],
         ),
         ground_truth_depth_m=stack("ground_truth_depth_m"),
         ground_truth_valid=stack("ground_truth_valid"),
@@ -374,10 +479,41 @@ def collate_temporal_windows(
     )
 
 
+def collate_paired_temporal_windows(
+    samples: Sequence[Mapping[str, Any]],
+) -> PairedTemporalTrainingBatch:
+    if not samples:
+        raise ValueError("Cannot collate an empty batch.")
+    if not all(bool(sample.get("paired_targets")) for sample in samples):
+        raise ValueError("Paired collation requires paired-target dataset samples.")
+
+    def stack(name: str) -> Tensor:
+        return torch.stack([sample[name] for sample in samples])
+
+    return PairedTemporalTrainingBatch(
+        rgb=stack("rgb"),
+        raw_depth_m=stack("raw_depth_m"),
+        raw_depth_valid=stack("raw_depth_valid"),
+        flow_target_to_frame=stack("flow_target_to_frame"),
+        correspondence_valid=stack("correspondence_valid"),
+        correspondence_confidence=stack("correspondence_confidence"),
+        context_frame_valid=stack("context_frame_valid"),
+        ground_truth_depth_m=stack("ground_truth_depth_m"),
+        ground_truth_valid=stack("ground_truth_valid"),
+        sequence_ids=tuple(str(sample["sequence_id"]) for sample in samples),
+        first_target_frame_indices=torch.tensor(
+            [int(sample["target_frame_index"]) for sample in samples],
+            dtype=torch.long,
+        ),
+    )
+
+
 __all__ = [
+    "PairedTemporalTrainingBatch",
     "TemporalTrainingBatch",
     "TemporalWindowDataset",
     "TemporalWindowDatasetConfig",
+    "collate_paired_temporal_windows",
     "collate_temporal_windows",
     "load_rgb_frame",
 ]

@@ -12,13 +12,22 @@ import torch
 from torch import Tensor
 from tqdm import tqdm
 
-from .losses import TemporalDepthLossConfig, supervised_stabilizer_losses
+from .losses import (
+    TemporalDepthLossConfig,
+    motion_compensated_temporal_gradient_loss,
+    supervised_stabilizer_losses,
+    temporal_improvement_confidence_terms,
+    temporal_prior_improvement_terms,
+)
 from .model import (
     TemporalDepthBatch,
+    TemporalDepthOutput,
     TemporalDepthStabilizer,
     TemporalDepthStabilizerConfig,
 )
 from .training import StabilizerTrainingConfig, train_stabilizer
+
+ANALYTIC_REPORT_SCHEMA_VERSION = "temporal-depth-analytic-overfit-v5"
 
 
 @dataclass(frozen=True, slots=True)
@@ -35,6 +44,7 @@ class AnalyticOverfitConfig:
     flicker_amplitude_log: float = 0.12
     true_motion_m_per_frame: float = 0.025
     minimum_flicker_reduction: float = 0.5
+    minimum_prior_temporal_improvement: float = 0.05
     maximum_log_depth_mae: float = 0.03
     seed: int = 7
     device: str = "cuda:0"
@@ -47,6 +57,10 @@ class AnalyticOverfitConfig:
             raise ValueError("Analytic frames must be at least 32x32.")
         if not 0 < self.minimum_flicker_reduction < 1:
             raise ValueError("minimum_flicker_reduction must lie in (0,1).")
+        if not 0 <= self.minimum_prior_temporal_improvement < 1:
+            raise ValueError(
+                "minimum_prior_temporal_improvement must lie in [0,1)."
+            )
 
 
 def _analytic_batch(config: AnalyticOverfitConfig, device: torch.device) -> tuple[
@@ -123,11 +137,48 @@ def _analytic_batch(config: AnalyticOverfitConfig, device: torch.device) -> tupl
     )
 
 
+def _slice_output(
+    output: TemporalDepthOutput,
+    frame_slice: slice,
+) -> TemporalDepthOutput:
+    return TemporalDepthOutput(
+        depth_m=output.depth_m[frame_slice],
+        valid=output.valid[frame_slice],
+        prior_depth_m=output.prior_depth_m[frame_slice],
+        prior_blend_weight=output.prior_blend_weight[frame_slice],
+        log_inverse_depth_correction=output.log_inverse_depth_correction[frame_slice],
+        learned_log_inverse_depth_residual=(
+            output.learned_log_inverse_depth_residual[frame_slice]
+        ),
+        correction_confidence=output.correction_confidence[frame_slice],
+        temporal_support=output.temporal_support[frame_slice],
+    )
+
+
+def load_compatible_analytic_report(
+    path: Path,
+    config: AnalyticOverfitConfig,
+) -> dict[str, Any]:
+    """Load a passed analytic gate only when its complete configuration matches."""
+
+    report = json.loads(Path(path).read_text(encoding="utf-8"))
+    if report.get("schema_version") != ANALYTIC_REPORT_SCHEMA_VERSION:
+        raise ValueError("Reusable analytic report has an incompatible schema.")
+    expected_config = json.loads(json.dumps(asdict(config), default=str))
+    if report.get("config") != expected_config:
+        raise ValueError("Reusable analytic report configuration does not match.")
+    if report.get("passed") is not True:
+        raise ValueError("Reusable analytic report did not pass.")
+    return report
+
+
 def run_analytic_overfit(
     config: AnalyticOverfitConfig,
     *,
     enforce: bool = True,
     show_progress: bool = True,
+    progress_position: int = 0,
+    leave_progress: bool = True,
 ) -> dict[str, Any]:
     device = torch.device(config.device)
     if device.type == "cuda" and not torch.cuda.is_available():
@@ -157,6 +208,8 @@ def run_analytic_overfit(
         dynamic_ncols=True,
         mininterval=0.2,
         disable=not show_progress,
+        position=progress_position,
+        leave=leave_progress,
     )
     metric_interval = max(config.steps // 100, 1)
     for step in progress:
@@ -174,6 +227,83 @@ def run_analytic_overfit(
                 ground_truth_valid=ground_truth_valid[:, target],
                 config=loss_config,
             )
+            temporal = motion_compensated_temporal_gradient_loss(
+                target_depth_m=output.depth_m[:-1],
+                neighbor_depth_m=output.depth_m[1:],
+                target_ground_truth_m=ground_truth[:-1, target],
+                neighbor_ground_truth_m=ground_truth[1:, target],
+                flow_target_to_neighbor=batch.flow_target_to_frame[
+                    :-1,
+                    target + 1,
+                ],
+                correspondence_valid=batch.correspondence_valid[
+                    :-1,
+                    target + 1,
+                ],
+                correspondence_confidence=batch.correspondence_confidence[
+                    :-1,
+                    target + 1,
+                ],
+                target_valid=output.valid[:-1],
+                neighbor_valid=output.valid[1:],
+                target_ground_truth_valid=ground_truth_valid[:-1, target],
+                neighbor_ground_truth_valid=ground_truth_valid[1:, target],
+            )
+            temporal_confidence = temporal_improvement_confidence_terms(
+                target_output=_slice_output(output, slice(None, -1)),
+                neighbor_output=_slice_output(output, slice(1, None)),
+                target_reference_depth_m=output.prior_depth_m[:-1],
+                neighbor_reference_depth_m=output.prior_depth_m[1:],
+                target_ground_truth_m=ground_truth[:-1, target],
+                neighbor_ground_truth_m=ground_truth[1:, target],
+                flow_target_to_neighbor=batch.flow_target_to_frame[
+                    :-1,
+                    target + 1,
+                ],
+                correspondence_valid=batch.correspondence_valid[
+                    :-1,
+                    target + 1,
+                ],
+                correspondence_confidence=batch.correspondence_confidence[
+                    :-1,
+                    target + 1,
+                ],
+                target_reference_valid=output.valid[:-1],
+                neighbor_reference_valid=output.valid[1:],
+                target_ground_truth_valid=ground_truth_valid[:-1, target],
+                neighbor_ground_truth_valid=ground_truth_valid[1:, target],
+                improvement_temperature=(
+                    loss_config.confidence_improvement_temperature
+                ),
+            )
+            prior_improvement = temporal_prior_improvement_terms(
+                target_output=_slice_output(output, slice(None, -1)),
+                neighbor_output=_slice_output(output, slice(1, None)),
+                target_ground_truth_m=ground_truth[:-1, target],
+                neighbor_ground_truth_m=ground_truth[1:, target],
+                flow_target_to_neighbor=batch.flow_target_to_frame[
+                    :-1,
+                    target + 1,
+                ],
+                correspondence_valid=batch.correspondence_valid[
+                    :-1,
+                    target + 1,
+                ],
+                correspondence_confidence=batch.correspondence_confidence[
+                    :-1,
+                    target + 1,
+                ],
+                target_ground_truth_valid=ground_truth_valid[:-1, target],
+                neighbor_ground_truth_valid=ground_truth_valid[1:, target],
+                minimum_relative_improvement=0.05,
+            )
+            losses["total"] = (
+                losses["total"]
+                + temporal
+                + 8 * prior_improvement["temporal_prior_improvement"]
+                + loss_config.temporal_confidence_brier_weight
+                * temporal_confidence["temporal_confidence_brier"]
+            )
         losses["total"].backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
         optimizer.step()
@@ -188,19 +318,55 @@ def run_analytic_overfit(
     gt_target = ground_truth[:, target]
     raw_residual = batch.raw_depth_m[:, target].log() - gt_target.log()
     refined_residual = output.depth_m.log() - gt_target.log()
+    refined_temporal_objective = motion_compensated_temporal_gradient_loss(
+        target_depth_m=output.depth_m[:-1],
+        neighbor_depth_m=output.depth_m[1:],
+        target_ground_truth_m=ground_truth[:-1, target],
+        neighbor_ground_truth_m=ground_truth[1:, target],
+        flow_target_to_neighbor=batch.flow_target_to_frame[:-1, target + 1],
+        correspondence_valid=batch.correspondence_valid[:-1, target + 1],
+        correspondence_confidence=batch.correspondence_confidence[:-1, target + 1],
+        target_valid=output.valid[:-1],
+        neighbor_valid=output.valid[1:],
+        target_ground_truth_valid=ground_truth_valid[:-1, target],
+        neighbor_ground_truth_valid=ground_truth_valid[1:, target],
+    )
+    prior_temporal_objective = motion_compensated_temporal_gradient_loss(
+        target_depth_m=output.prior_depth_m[:-1],
+        neighbor_depth_m=output.prior_depth_m[1:],
+        target_ground_truth_m=ground_truth[:-1, target],
+        neighbor_ground_truth_m=ground_truth[1:, target],
+        flow_target_to_neighbor=batch.flow_target_to_frame[:-1, target + 1],
+        correspondence_valid=batch.correspondence_valid[:-1, target + 1],
+        correspondence_confidence=batch.correspondence_confidence[:-1, target + 1],
+        target_valid=output.valid[:-1],
+        neighbor_valid=output.valid[1:],
+        target_ground_truth_valid=ground_truth_valid[:-1, target],
+        neighbor_ground_truth_valid=ground_truth_valid[1:, target],
+    )
+    prior_temporal_improvement = 1 - float(
+        refined_temporal_objective
+    ) / max(float(prior_temporal_objective), 1e-8)
     raw_flicker = float(raw_residual.std(dim=0).mean())
     refined_flicker = float(refined_residual.std(dim=0).mean())
     log_depth_mae = float(refined_residual.abs().mean())
     flicker_reduction = 1 - refined_flicker / max(raw_flicker, 1e-8)
     passed = (
         flicker_reduction >= config.minimum_flicker_reduction
+        and prior_temporal_improvement
+        >= config.minimum_prior_temporal_improvement
         and log_depth_mae <= config.maximum_log_depth_mae
     )
     report = {
-        "schema_version": "temporal-depth-analytic-overfit-v1",
+        "schema_version": ANALYTIC_REPORT_SCHEMA_VERSION,
         "config": asdict(config),
         "raw_flicker": raw_flicker,
         "refined_flicker": refined_flicker,
+        "refined_to_refined_temporal_objective": float(
+            refined_temporal_objective
+        ),
+        "prior_temporal_objective": float(prior_temporal_objective),
+        "prior_temporal_improvement": prior_temporal_improvement,
         "flicker_reduction": flicker_reduction,
         "log_depth_mae": log_depth_mae,
         "passed": passed,
@@ -212,6 +378,9 @@ def run_analytic_overfit(
 
 def run_one_batch_resume_smoke(
     config: StabilizerTrainingConfig,
+    *,
+    progress_position: int = 0,
+    leave_progress: bool = True,
 ) -> dict[str, Any]:
     config.output_dir.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(
@@ -237,8 +406,19 @@ def run_one_batch_resume_smoke(
                 else torch.cuda.current_device()
             )
             torch.accelerator.memory.reset_peak_memory_stats(device_index)
-        first = train_stabilizer(smoke, resume=False, stop_after_steps=1)
-        second = train_stabilizer(smoke, resume=True)
+        first = train_stabilizer(
+            smoke,
+            resume=False,
+            stop_after_steps=1,
+            progress_position=progress_position,
+            leave_progress=leave_progress,
+        )
+        second = train_stabilizer(
+            smoke,
+            resume=True,
+            progress_position=progress_position,
+            leave_progress=leave_progress,
+        )
         peak_memory = (
             torch.accelerator.memory.max_memory_allocated(device_index)
             if measure_accelerator_memory
@@ -247,7 +427,7 @@ def run_one_batch_resume_smoke(
         if first["global_step"] != 1 or second["global_step"] != 2:
             raise RuntimeError("One-batch resume smoke did not advance exactly one resumed step.")
         return {
-            "schema_version": "temporal-depth-one-batch-smoke-v1",
+            "schema_version": "temporal-depth-one-batch-smoke-v2",
             "first_step": first["global_step"],
             "resumed_step": second["global_step"],
             "peak_memory_bytes": peak_memory,
@@ -256,7 +436,9 @@ def run_one_batch_resume_smoke(
 
 
 __all__ = [
+    "ANALYTIC_REPORT_SCHEMA_VERSION",
     "AnalyticOverfitConfig",
+    "load_compatible_analytic_report",
     "run_analytic_overfit",
     "run_one_batch_resume_smoke",
 ]

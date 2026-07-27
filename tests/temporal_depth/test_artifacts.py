@@ -40,6 +40,20 @@ def test_tensor_artifact_round_trip_is_atomic_and_pickle_free(tmp_path) -> None:
     assert not list(tmp_path.glob("*.tmp"))
 
 
+def test_v2_corpus_artifacts_remain_compatible_with_prior_model_code(tmp_path) -> None:
+    path = tmp_path / "cached-depth.npz"
+    metadata = replace(_metadata(), schema_version="temporal-depth-v2")
+    write_tensor_artifact(
+        path,
+        metadata=metadata,
+        tensors={"depth_m": torch.ones((2, 2))},
+    )
+
+    loaded = load_tensor_artifact(path, expected_kind="depth-pro")
+
+    assert loaded.metadata.schema_version == "temporal-depth-v2"
+
+
 def test_tensor_artifact_rejects_incompatible_schema(tmp_path) -> None:
     path = tmp_path / "frame.npz"
     write_tensor_artifact(

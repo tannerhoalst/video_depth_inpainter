@@ -1,14 +1,43 @@
-report_dir: ../../artifacts/temporal_depth/pilot/reports
+report_dir: ../../artifacts/temporal_depth/pilot_v5_noharm/reports
+
+temporal_prior:
+  blend_ratios:
+    - 0.00
+    - 0.05
+    - 0.10
+    - 0.15
+    - 0.20
+    - 0.25
+    - 0.30
+    - 0.35
+    - 0.40
+    - 0.45
+    - 0.50
+    - 0.55
+    - 0.60
+    - 0.65
+    - 0.70
+    - 0.75
+    - 0.80
+    - 0.85
+    - 0.90
+    - 0.95
+    - 1.00
+  maximum_metric_log_regression: 0.01
+  maximum_boundary_regression: 0.01
+  temporal_selection_relative_tolerance: 0.01
+  minimum_calibration_temporal_improvement: 0.0
+  minimum_validation_temporal_improvement: 0.05
 
 training:
   manifest: ../../manifests/temporal_depth/tartanairv2_pilot.json
-  output_dir: ../../artifacts/temporal_depth/pilot
+  output_dir: ../../artifacts/temporal_depth/pilot_v5_noharm
   model:
     window_size: 5
     channels: [16, 24, 32]
     attention_samples: 3
     maximum_deform_offset_px: 1.5
-    maximum_log_inverse_depth_correction: 0.35
+    maximum_log_inverse_depth_correction: 0.20
     minimum_depth_m: 0.05
     maximum_depth_m: 500.0
   epochs: 4
@@ -17,12 +46,18 @@ training:
   learning_rate: 0.0003
   weight_decay: 0.0001
   warmup_steps: 50
-  maximum_steps: 500
   checkpoint_every_steps: 50
   crop_height: 256
   crop_width: 384
+  losses:
+    maximum_log_inverse_depth_correction: 0.20
+    temporal_confidence_brier_weight: 0.50
   cross_window_weight: 0.1
-  temporal_gradient_weight: 0.25
+  temporal_gradient_weight: 4.0
+  temporal_prior_improvement_weight: 8.0
+  minimum_temporal_prior_improvement: 0.05
+  maximum_validation_metric_regression: 0.01
+  maximum_validation_boundary_regression: 0.01
   seed: 17
   device: cuda:0
   amp_dtype: bfloat16

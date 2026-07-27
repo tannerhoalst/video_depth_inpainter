@@ -413,9 +413,18 @@ class _DepthProCorpusProvider:
         self.device = device
         self.compiled = compiled
 
-    def __call__(self, rgb: torch.Tensor) -> torch.Tensor:
+    def __call__(
+        self,
+        rgb: torch.Tensor,
+        *,
+        focal_length_px: float | None = None,
+    ) -> torch.Tensor:
         if rgb.shape[0] != 1:
             raise ValueError("Depth Pro corpus preprocessing expects one frame at a time.")
+        if focal_length_px is None or focal_length_px <= 0:
+            raise ValueError(
+                "Canonical Depth Pro corpus preprocessing requires a known positive focal length."
+            )
         model_input = rgb.mul(2).sub(1)
         with (
             torch.inference_mode(),
@@ -425,15 +434,15 @@ class _DepthProCorpusProvider:
                 enabled=self.device.type == "cuda" and self.autocast_dtype != torch.float32,
             ),
         ):
-            prediction = self.model.infer(model_input, f_px=None)
+            prediction = self.model.infer(model_input, f_px=float(focal_length_px))
         return prediction["depth"].float()
 
     def config_sha256(self) -> str:
         payload = {
             "autocast_dtype": str(self.autocast_dtype),
-            "auto_focal": True,
             "compiled": self.compiled,
             "depth_convention": "metric-optical-axis",
+            "focal_policy": "dataset-intrinsics-fx",
             "input_normalization": "rgb-[0,1]-to-[-1,1]",
             "model": "depth-pro-v1",
         }
@@ -749,9 +758,10 @@ def main() -> None:
         setup_progress.update()
 
     if args.manifest is not None:
-        if not args.auto_focal:
+        if args.auto_focal:
             raise ValueError(
-                "Canonical manifest preprocessing requires auto_focal=true."
+                "Canonical manifest preprocessing uses each sequence's known K.npy; "
+                "auto_focal must be false."
             )
         manifest = load_training_manifest(args.manifest)
         checkpoint = Path("checkpoints/depth_pro.pt").resolve()
@@ -785,6 +795,13 @@ def main() -> None:
             mininterval=0.2,
         ) as progress:
             for entry in entries:
+                intrinsics_path = Path(entry.root) / "K.npy"
+                if not intrinsics_path.is_file():
+                    raise FileNotFoundError(
+                        f"Canonical sequence has no known intrinsics: {intrinsics_path}."
+                    )
+                focal_length_px = _resolve_f_px(intrinsics_path, args.f_px)
+
                 def update(status: str) -> None:
                     counts[status] += 1
                     progress.set_postfix(
@@ -800,6 +817,7 @@ def main() -> None:
                     provider,
                     manifest.depth_provider,
                     device=device,
+                    focal_length_px=focal_length_px,
                     resume=args.resume,
                     progress=update,
                 )

@@ -30,7 +30,12 @@ ProgressCallback = Callable[[str], None]
 
 
 class MetricDepthProvider(Protocol):
-    def __call__(self, rgb: Tensor) -> Tensor: ...
+    def __call__(
+        self,
+        rgb: Tensor,
+        *,
+        focal_length_px: float | None = None,
+    ) -> Tensor: ...
 
 
 class FlowEvidenceProvider(Protocol):
@@ -159,9 +164,12 @@ def precompute_depth_sequence(
     provider_identity: ProviderIdentity,
     *,
     device: torch.device | str,
+    focal_length_px: float | None = None,
     resume: bool = True,
     progress: ProgressCallback | None = None,
 ) -> dict[str, Any]:
+    if focal_length_px is not None and focal_length_px <= 0:
+        raise ValueError("focal_length_px must be positive when provided.")
     root = Path(entry.root)
     output_dir = root / entry.depthpro_dir
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -179,17 +187,38 @@ def precompute_depth_sequence(
             frame_index=frame_index,
             target_rgb_sha256=entry.rgb_sha256[frame_index],
         ):
-            reused += 1
-            if progress is not None:
-                progress("reused")
-            continue
+            artifact = load_tensor_artifact(output_path, expected_kind="raw-depth")
+            stored_focal = artifact.tensors.get("focal_length_px")
+            focal_matches = (
+                focal_length_px is None
+                and stored_focal is None
+                or focal_length_px is not None
+                and stored_focal is not None
+                and stored_focal.numel() == 1
+                and abs(float(stored_focal.item()) - focal_length_px) <= 1e-4
+            )
+            if focal_matches:
+                reused += 1
+                if progress is not None:
+                    progress("reused")
+                continue
         rgb = load_rgb_frame(root / relative_path).unsqueeze(0).to(device)
         with torch.inference_mode():
-            depth = provider(rgb)
+            depth = (
+                provider(rgb)
+                if focal_length_px is None
+                else provider(rgb, focal_length_px=focal_length_px)
+            )
         depth = normalize_single_depth_map(depth, tuple(rgb.shape[-2:]))
         depth = depth.detach().float().cpu()
         valid = torch.isfinite(depth) & (depth > 0)
         depth = torch.where(valid, depth, torch.zeros_like(depth))
+        tensors = {"depth_m": depth, "valid": valid}
+        if focal_length_px is not None:
+            tensors["focal_length_px"] = torch.tensor(
+                focal_length_px,
+                dtype=torch.float32,
+            )
         write_tensor_artifact(
             output_path,
             metadata=_metadata(
@@ -200,7 +229,7 @@ def precompute_depth_sequence(
                 provider=provider_identity,
                 target_rgb_sha256=entry.rgb_sha256[frame_index],
             ),
-            tensors={"depth_m": depth, "valid": valid},
+            tensors=tensors,
         )
         computed += 1
         if progress is not None:
@@ -210,6 +239,7 @@ def precompute_depth_sequence(
         "kind": "raw-depth",
         "sequence_id": entry.sequence_id,
         "frame_count": entry.frame_count,
+        "focal_length_px": focal_length_px,
         "provider": asdict(provider_identity),
         "computed": computed,
         "reused": reused,

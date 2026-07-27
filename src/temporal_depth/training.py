@@ -21,18 +21,21 @@ from torch.utils.data import DataLoader, Sampler
 from tqdm import tqdm
 
 from .artifacts import sha256_file
-from .checkpoint import save_stabilizer_checkpoint
+from .checkpoint import load_stabilizer_checkpoint, save_stabilizer_checkpoint
 from .dataset import (
-    TemporalTrainingBatch,
+    PairedTemporalTrainingBatch,
     TemporalWindowDataset,
     TemporalWindowDatasetConfig,
-    collate_temporal_windows,
+    collate_paired_temporal_windows,
 )
+from .evaluation import PRIOR_CALIBRATION_SCHEMA_VERSION
 from .losses import (
     TemporalDepthLossConfig,
     cross_window_consistency_loss,
-    motion_compensated_temporal_gradient_loss,
+    motion_compensated_temporal_gradient_terms,
     supervised_stabilizer_losses,
+    temporal_improvement_confidence_terms,
+    temporal_prior_improvement_terms,
 )
 from .manifest import load_training_manifest
 from .model import (
@@ -41,13 +44,14 @@ from .model import (
     TemporalDepthStabilizerConfig,
 )
 
-TRAINING_CHECKPOINT_SCHEMA_VERSION = "temporal-depth-training-checkpoint-v1"
+TRAINING_CHECKPOINT_SCHEMA_VERSION = "temporal-depth-training-checkpoint-v5"
 
 
 @dataclass(frozen=True, slots=True)
 class StabilizerTrainingConfig:
     manifest: Path
     output_dir: Path
+    temporal_prior_calibration: Path | None = None
     model: TemporalDepthStabilizerConfig = TemporalDepthStabilizerConfig()
     losses: TemporalDepthLossConfig = TemporalDepthLossConfig()
     epochs: int = 10
@@ -59,10 +63,14 @@ class StabilizerTrainingConfig:
     maximum_steps: int | None = None
     checkpoint_every_steps: int = 250
     validation_every_epochs: int = 1
+    maximum_validation_metric_regression: float = 0.01
+    maximum_validation_boundary_regression: float = 0.01
     crop_height: int | None = 384
     crop_width: int | None = 512
     cross_window_weight: float = 0.1
     temporal_gradient_weight: float = 0.25
+    temporal_prior_improvement_weight: float = 8.0
+    minimum_temporal_prior_improvement: float = 0.05
     gradient_clip_norm: float = 1.0
     seed: int = 0
     device: str = "cuda:0"
@@ -86,16 +94,32 @@ class StabilizerTrainingConfig:
             "weight_decay",
             "cross_window_weight",
             "temporal_gradient_weight",
+            "temporal_prior_improvement_weight",
             "gradient_clip_norm",
+            "maximum_validation_metric_regression",
+            "maximum_validation_boundary_regression",
         ):
             if getattr(self, name) < 0:
                 raise ValueError(f"{name} must be non-negative.")
+        if not 0 <= self.minimum_temporal_prior_improvement < 1:
+            raise ValueError(
+                "minimum_temporal_prior_improvement must lie in [0,1)."
+            )
         if self.amp_dtype not in {"bfloat16", "float16", "float32"}:
             raise ValueError("amp_dtype must be bfloat16, float16, or float32.")
         if self.num_workers != 0:
             raise ValueError(
                 "Exact mid-epoch resume currently requires num_workers=0; "
                 "prefetch would advance sampler state."
+            )
+        if not math.isclose(
+            self.losses.maximum_log_inverse_depth_correction,
+            self.model.maximum_log_inverse_depth_correction,
+            rel_tol=0,
+            abs_tol=1e-12,
+        ):
+            raise ValueError(
+                "Loss and model maximum log inverse-depth corrections must match."
             )
 
     @classmethod
@@ -115,11 +139,62 @@ class StabilizerTrainingConfig:
                 raise ValueError(f"Missing training configuration key: {name}.")
             path = Path(str(values[name]))
             values[name] = path if path.is_absolute() else (base_dir / path).resolve()
+        calibration_path: Path | None = None
+        if values.get("temporal_prior_calibration") is not None:
+            raw_path = Path(str(values["temporal_prior_calibration"]))
+            calibration_path = (
+                raw_path
+                if raw_path.is_absolute()
+                else (base_dir / raw_path).resolve()
+            )
+            values["temporal_prior_calibration"] = calibration_path
         if "model" in values:
             model_payload = dict(values["model"])
             if "channels" in model_payload:
                 model_payload["channels"] = tuple(model_payload["channels"])
+            if calibration_path is not None:
+                calibration = json.loads(
+                    calibration_path.read_text(encoding="utf-8")
+                )
+                if (
+                    calibration.get("schema_version")
+                    != PRIOR_CALIBRATION_SCHEMA_VERSION
+                    or calibration.get("decision") != "pass"
+                ):
+                    raise ValueError(
+                        "Training requires a passed temporal-prior calibration report."
+                    )
+                calibrated_ratio = float(calibration["selected_blend_ratio"])
+                configured_ratio = model_payload.get("temporal_prior_blend_ratio")
+                if (
+                    configured_ratio is not None
+                    and not math.isclose(
+                        float(configured_ratio),
+                        calibrated_ratio,
+                        rel_tol=0,
+                        abs_tol=1e-12,
+                    )
+                ):
+                    raise ValueError(
+                        "Configured temporal-prior ratio disagrees with calibration."
+                    )
+                model_payload["temporal_prior_blend_ratio"] = calibrated_ratio
             values["model"] = TemporalDepthStabilizerConfig(**model_payload)
+        elif calibration_path is not None:
+            calibration = json.loads(calibration_path.read_text(encoding="utf-8"))
+            if (
+                calibration.get("schema_version")
+                != PRIOR_CALIBRATION_SCHEMA_VERSION
+                or calibration.get("decision") != "pass"
+            ):
+                raise ValueError(
+                    "Training requires a passed temporal-prior calibration report."
+                )
+            values["model"] = TemporalDepthStabilizerConfig(
+                temporal_prior_blend_ratio=float(
+                    calibration["selected_blend_ratio"]
+                )
+            )
         if "losses" in values:
             values["losses"] = TemporalDepthLossConfig(**dict(values["losses"]))
         return cls(**values)
@@ -182,6 +257,13 @@ def _config_payload(config: StabilizerTrainingConfig) -> dict[str, Any]:
     payload["manifest"] = str(config.manifest.resolve())
     payload["manifest_sha256"] = sha256_file(config.manifest)
     payload["output_dir"] = str(config.output_dir.resolve())
+    if config.temporal_prior_calibration is not None:
+        payload["temporal_prior_calibration"] = str(
+            config.temporal_prior_calibration.resolve()
+        )
+        payload["temporal_prior_calibration_sha256"] = sha256_file(
+            config.temporal_prior_calibration
+        )
     return payload
 
 
@@ -375,53 +457,106 @@ def _alternate_context(batch: TemporalDepthBatch, global_step: int) -> TemporalD
 
 def compute_training_losses(
     model: TemporalDepthStabilizer,
-    batch: TemporalTrainingBatch,
+    batch: PairedTemporalTrainingBatch,
     config: StabilizerTrainingConfig,
     *,
     global_step: int,
 ) -> dict[str, Tensor]:
-    output = model(batch.model)
+    first = batch.window(0)
+    second = batch.window(1)
     target = model.config.target_index
-    losses = supervised_stabilizer_losses(
-        output,
-        raw_depth_m=batch.model.raw_depth_m[:, target],
-        ground_truth_depth_m=batch.ground_truth_depth_m[:, target],
-        ground_truth_valid=batch.ground_truth_valid[:, target],
+    encoded = model.encode(batch.rgb, batch.raw_depth_m, batch.raw_depth_valid)
+    first_output = model.forward_encoded(
+        first.model,
+        encoded.time_slice(0, model.config.window_size),
+    )
+    second_output = model.forward_encoded(
+        second.model,
+        encoded.time_slice(1, model.config.window_size + 1),
+    )
+    first_supervised = supervised_stabilizer_losses(
+        first_output,
+        raw_depth_m=first.model.raw_depth_m[:, target],
+        ground_truth_depth_m=first.ground_truth_depth_m[:, target],
+        ground_truth_valid=first.ground_truth_valid[:, target],
         config=config.losses,
     )
-    alternate = model(_alternate_context(batch.model, global_step))
-    cross = cross_window_consistency_loss(output, alternate)
-    temporal_terms = []
-    temporal_denominator = torch.zeros((), device=output.depth_m.device)
-    for neighbor in (target - 1, target + 1):
-        temporal_terms.append(
-            motion_compensated_temporal_gradient_loss(
-                target_depth_m=output.depth_m,
-                neighbor_depth_m=batch.model.raw_depth_m[:, neighbor],
-                target_ground_truth_m=batch.ground_truth_depth_m[:, target],
-                neighbor_ground_truth_m=batch.ground_truth_depth_m[:, neighbor],
-                flow_target_to_neighbor=batch.model.flow_target_to_frame[:, neighbor],
-                correspondence_valid=batch.model.correspondence_valid[:, neighbor],
-                target_valid=output.valid,
-                neighbor_valid=batch.model.raw_depth_valid[:, neighbor],
-            )
-        )
-        temporal_denominator += batch.model.correspondence_valid[:, neighbor].sum()
-    temporal = torch.stack(temporal_terms).mean()
-    losses.update(cross)
-    losses["temporal_gradient"] = temporal
-    losses["denominator/temporal_gradient"] = temporal_denominator
-    losses["coverage/temporal_gradient"] = temporal_denominator / max(
-        sum(
-            batch.model.correspondence_valid[:, neighbor].numel()
-            for neighbor in (target - 1, target + 1)
-        ),
-        1,
+    second_supervised = supervised_stabilizer_losses(
+        second_output,
+        raw_depth_m=second.model.raw_depth_m[:, target],
+        ground_truth_depth_m=second.ground_truth_depth_m[:, target],
+        ground_truth_valid=second.ground_truth_valid[:, target],
+        config=config.losses,
     )
+    losses = {
+        name: (first_supervised[name] + second_supervised[name]) / 2
+        for name in first_supervised
+    }
+    alternate = model.forward_encoded(
+        _alternate_context(first.model, global_step),
+        encoded.time_slice(0, model.config.window_size),
+    )
+    cross = cross_window_consistency_loss(first_output, alternate)
+    temporal_terms = motion_compensated_temporal_gradient_terms(
+        target_depth_m=first_output.depth_m,
+        neighbor_depth_m=second_output.depth_m,
+        target_ground_truth_m=first.ground_truth_depth_m[:, target],
+        neighbor_ground_truth_m=second.ground_truth_depth_m[:, target],
+        flow_target_to_neighbor=first.model.flow_target_to_frame[:, target + 1],
+        correspondence_valid=first.model.correspondence_valid[:, target + 1],
+        correspondence_confidence=first.model.correspondence_confidence[:, target + 1],
+        target_valid=first_output.valid,
+        neighbor_valid=second_output.valid,
+        target_ground_truth_valid=first.ground_truth_valid[:, target],
+        neighbor_ground_truth_valid=second.ground_truth_valid[:, target],
+    )
+    temporal_confidence_terms = temporal_improvement_confidence_terms(
+        target_output=first_output,
+        neighbor_output=second_output,
+        target_reference_depth_m=first_output.prior_depth_m,
+        neighbor_reference_depth_m=second_output.prior_depth_m,
+        target_ground_truth_m=first.ground_truth_depth_m[:, target],
+        neighbor_ground_truth_m=second.ground_truth_depth_m[:, target],
+        flow_target_to_neighbor=first.model.flow_target_to_frame[:, target + 1],
+        correspondence_valid=first.model.correspondence_valid[:, target + 1],
+        correspondence_confidence=first.model.correspondence_confidence[:, target + 1],
+        target_reference_valid=first_output.valid,
+        neighbor_reference_valid=second_output.valid,
+        target_ground_truth_valid=first.ground_truth_valid[:, target],
+        neighbor_ground_truth_valid=second.ground_truth_valid[:, target],
+        improvement_temperature=(
+            config.losses.confidence_improvement_temperature
+        ),
+    )
+    prior_improvement_terms = temporal_prior_improvement_terms(
+        target_output=first_output,
+        neighbor_output=second_output,
+        target_ground_truth_m=first.ground_truth_depth_m[:, target],
+        neighbor_ground_truth_m=second.ground_truth_depth_m[:, target],
+        flow_target_to_neighbor=first.model.flow_target_to_frame[:, target + 1],
+        correspondence_valid=first.model.correspondence_valid[:, target + 1],
+        correspondence_confidence=first.model.correspondence_confidence[
+            :,
+            target + 1,
+        ],
+        target_ground_truth_valid=first.ground_truth_valid[:, target],
+        neighbor_ground_truth_valid=second.ground_truth_valid[:, target],
+        minimum_relative_improvement=(
+            config.minimum_temporal_prior_improvement
+        ),
+    )
+    losses.update(cross)
+    losses.update(temporal_terms)
+    losses.update(temporal_confidence_terms)
+    losses.update(prior_improvement_terms)
     losses["total"] = (
         losses["total"]
         + config.cross_window_weight * cross["cross_window"]
-        + config.temporal_gradient_weight * temporal
+        + config.temporal_gradient_weight * temporal_terms["temporal_gradient"]
+        + config.temporal_prior_improvement_weight
+        * prior_improvement_terms["temporal_prior_improvement"]
+        + config.losses.temporal_confidence_brier_weight
+        * temporal_confidence_terms["temporal_confidence_brier"]
     )
     return losses
 
@@ -442,11 +577,52 @@ def _amp_dtype(name: str) -> torch.dtype:
     }[name]
 
 
+def _checkpoint_selection_measurements(
+    validation: Mapping[str, Any],
+    config: StabilizerTrainingConfig,
+) -> dict[str, float | bool]:
+    raw = validation["methods"]["raw_depth_pro"]
+    prior = validation["methods"]["temporal_prior"]
+    stabilizer = validation["methods"]["stabilizer"]
+    metric_regression = float(stabilizer["metric_log_mae"]) - float(
+        raw["metric_log_mae"]
+    )
+    boundary_regression = float(stabilizer["boundary_gradient_mae"]) - float(
+        raw["boundary_gradient_mae"]
+    )
+    stabilizer_temporal = float(
+        stabilizer["motion_compensated_temporal_gradient_mae"]
+    )
+    prior_temporal = float(
+        prior["motion_compensated_temporal_gradient_mae"]
+    )
+    prior_temporal_improvement = 1 - stabilizer_temporal / max(
+        prior_temporal,
+        1e-8,
+    )
+    return {
+        "temporal_error": stabilizer_temporal,
+        "prior_temporal_error": prior_temporal,
+        "prior_temporal_improvement": prior_temporal_improvement,
+        "metric_regression": metric_regression,
+        "boundary_regression": boundary_regression,
+        "eligible": (
+            prior_temporal_improvement
+            >= config.minimum_temporal_prior_improvement
+            and
+            metric_regression <= config.maximum_validation_metric_regression
+            and boundary_regression <= config.maximum_validation_boundary_regression
+        ),
+    }
+
+
 def train_stabilizer(
     config: StabilizerTrainingConfig,
     *,
     resume: bool = True,
     stop_after_steps: int | None = None,
+    progress_position: int = 0,
+    leave_progress: bool = True,
 ) -> dict[str, Any]:
     _seed_everything(config.seed)
     device = torch.device(config.device)
@@ -460,6 +636,10 @@ def train_stabilizer(
             window_size=config.model.window_size,
             crop_height=config.crop_height,
             crop_width=config.crop_width,
+            paired_targets=True,
+            minimum_depth_m=config.model.minimum_depth_m,
+            maximum_depth_m=config.model.maximum_depth_m,
+            crop_mode="random",
             seed=config.seed,
         ),
     )
@@ -472,6 +652,9 @@ def train_stabilizer(
                 window_size=config.model.window_size,
                 crop_height=config.crop_height,
                 crop_width=config.crop_width,
+                minimum_depth_m=config.model.minimum_depth_m,
+                maximum_depth_m=config.model.maximum_depth_m,
+                crop_mode="center",
                 seed=config.seed,
             ),
         )
@@ -483,19 +666,40 @@ def train_stabilizer(
         batch_size=config.batch_size,
         sampler=sampler,
         num_workers=config.num_workers,
-        collate_fn=collate_temporal_windows,
+        collate_fn=collate_paired_temporal_windows,
         pin_memory=device.type == "cuda",
     )
+    config.output_dir.mkdir(parents=True, exist_ok=True)
     model = TemporalDepthStabilizer(config.model).to(device).train()
+    prior_fallback_path = config.output_dir / "stabilizer_prior_fallback.pt"
+    if prior_fallback_path.is_file():
+        fallback_model, fallback_metadata = load_stabilizer_checkpoint(
+            prior_fallback_path,
+        )
+        if fallback_metadata.model_config != config.model:
+            raise ValueError(
+                "Existing temporal-prior fallback checkpoint has an incompatible "
+                "model configuration."
+            )
+        prior_fallback_sha256 = fallback_metadata.sha256
+        del fallback_model
+    else:
+        prior_fallback_sha256 = save_stabilizer_checkpoint(
+            prior_fallback_path,
+            model,
+            epoch=0,
+            global_step=0,
+        )
     optimizer = AdamW(
         model.parameters(),
         lr=config.learning_rate,
         weight_decay=config.weight_decay,
     )
     batches_per_epoch = math.ceil(len(dataset) / config.batch_size)
-    total_steps = config.maximum_steps or math.ceil(
-        batches_per_epoch * config.epochs / config.gradient_accumulation_steps
+    steps_per_epoch = math.ceil(
+        batches_per_epoch / config.gradient_accumulation_steps
     )
+    total_steps = config.maximum_steps or steps_per_epoch * config.epochs
     scheduler = _scheduler(
         optimizer,
         warmup_steps=config.warmup_steps,
@@ -516,11 +720,16 @@ def train_stabilizer(
             sampler=sampler,
             device=device,
         )
-    config.output_dir.mkdir(parents=True, exist_ok=True)
     autocast_dtype = _amp_dtype(config.amp_dtype)
     autocast_enabled = device.type == "cuda" and config.amp_dtype != "float32"
     last_metrics: dict[str, float] = {}
     last_validation: dict[str, Any] = {}
+    best_selection: dict[str, Any] = {}
+    best_selection_path = config.output_dir / "validation_best.json"
+    if resume and best_selection_path.is_file():
+        loaded_selection = json.loads(best_selection_path.read_text(encoding="utf-8"))
+        if loaded_selection.get("config_sha256") == _config_sha256(config):
+            best_selection = loaded_selection
     optimizer.zero_grad(set_to_none=True)
     progress = tqdm(
         total=total_steps,
@@ -528,6 +737,8 @@ def train_stabilizer(
         desc="Temporal-depth training",
         unit="step",
         dynamic_ncols=True,
+        position=progress_position,
+        leave=leave_progress,
     )
     try:
         while sampler.epoch < config.epochs and global_step < total_steps:
@@ -556,6 +767,13 @@ def train_stabilizer(
                 ):
                     continue
                 scaler.unscale_(optimizer)
+                if accumulated < config.gradient_accumulation_steps:
+                    correction = (
+                        config.gradient_accumulation_steps / accumulated
+                    )
+                    for parameter in model.parameters():
+                        if parameter.grad is not None:
+                            parameter.grad.mul_(correction)
                 if config.gradient_clip_norm > 0:
                     torch.nn.utils.clip_grad_norm_(
                         model.parameters(),
@@ -620,6 +838,8 @@ def train_stabilizer(
                         validation_dataset,
                         device=device,
                         batch_size=1,
+                        progress_position=progress_position,
+                        leave_progress=leave_progress,
                     )
                     last_validation["epoch"] = completed_epoch + 1
                     last_validation["global_step"] = global_step
@@ -627,6 +847,34 @@ def train_stabilizer(
                         config.output_dir / "validation_latest.json",
                         last_validation,
                     )
+                    selection = _checkpoint_selection_measurements(
+                        last_validation,
+                        config,
+                    )
+                    current_best = float(
+                        best_selection.get("temporal_error", float("inf"))
+                    )
+                    if bool(selection["eligible"]) and float(
+                        selection["temporal_error"]
+                    ) < current_best:
+                        best_checkpoint = (
+                            config.output_dir / "stabilizer_best_constrained.pt"
+                        )
+                        best_sha256 = save_stabilizer_checkpoint(
+                            best_checkpoint,
+                            model,
+                            epoch=completed_epoch + 1,
+                            global_step=global_step,
+                        )
+                        best_selection = {
+                            **selection,
+                            "config_sha256": _config_sha256(config),
+                            "epoch": completed_epoch + 1,
+                            "global_step": global_step,
+                            "checkpoint": str(best_checkpoint),
+                            "checkpoint_sha256": best_sha256,
+                        }
+                        _atomic_json_save(best_selection_path, best_selection)
                     model.train()
                 sampler.next_epoch()
                 save_training_checkpoint(
@@ -643,13 +891,25 @@ def train_stabilizer(
                 break
     finally:
         progress.close()
-    inference_checkpoint = config.output_dir / "stabilizer_latest.pt"
-    inference_sha256 = save_stabilizer_checkpoint(
-        inference_checkpoint,
+    latest_checkpoint = config.output_dir / "stabilizer_latest.pt"
+    latest_sha256 = save_stabilizer_checkpoint(
+        latest_checkpoint,
         model,
         epoch=sampler.epoch,
         global_step=global_step,
     )
+    if best_selection:
+        inference_checkpoint = Path(str(best_selection["checkpoint"]))
+        inference_sha256 = str(best_selection["checkpoint_sha256"])
+        checkpoint_selection = (
+            "best-validation-temporal-improvement-over-prior-under-constraints"
+        )
+    else:
+        inference_checkpoint = prior_fallback_path
+        inference_sha256 = prior_fallback_sha256
+        checkpoint_selection = (
+            "calibrated-temporal-prior-fallback-no-qualifying-learned-checkpoint"
+        )
     return {
         "global_step": global_step,
         "epoch": sampler.epoch,
@@ -657,6 +917,12 @@ def train_stabilizer(
         "checkpoint": str(checkpoint_path),
         "inference_checkpoint": str(inference_checkpoint),
         "inference_checkpoint_sha256": inference_sha256,
+        "latest_checkpoint": str(latest_checkpoint),
+        "latest_checkpoint_sha256": latest_sha256,
+        "prior_fallback_checkpoint": str(prior_fallback_path),
+        "prior_fallback_checkpoint_sha256": prior_fallback_sha256,
+        "checkpoint_selection": checkpoint_selection,
+        "best_validation": best_selection,
         "metrics": last_metrics,
         "validation": last_validation,
     }
