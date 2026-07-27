@@ -66,10 +66,11 @@ class ReleaseConfig:
     shot_cut_threshold: float = 0.35
     baseline_m: float = 0.065
     maximum_angular_parallax_deg: float = 2.0
-    inpainter_tile_size: int = 512
+    inpainter_tile_size: int = 384
     inpainter_tile_overlap: int = 64
     inpainter_temporal_overlap: int = 5
     renderer_confidence_threshold: float = 0.0
+    renderer_uncertainty_band_px: int = 1
 
     @classmethod
     def load(cls, path: Path) -> "ReleaseConfig":
@@ -148,6 +149,8 @@ class ReleaseConfig:
             raise ValueError("inpainter_temporal_overlap must lie in [0,25).")
         if not 0 <= config.renderer_confidence_threshold <= 1:
             raise ValueError("renderer_confidence_threshold must lie in [0,1].")
+        if config.renderer_uncertainty_band_px < 0:
+            raise ValueError("renderer_uncertainty_band_px must be non-negative.")
         return config
 
     def validate_assets(self, *, require_inpainter: bool) -> None:
@@ -196,6 +199,19 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--skip-inpaint", action="store_true")
     parser.add_argument("--keep-work-dir", action="store_true")
+    parser.add_argument(
+        "--viewable-output",
+        type=Path,
+        help=(
+            "Optional H.264/AAC Full-SBS MP4 path. By default, a *_Full_SBS.mp4 "
+            "file is written beside --output."
+        ),
+    )
+    parser.add_argument(
+        "--no-viewable-mp4",
+        action="store_true",
+        help="Disable the automatic broadly compatible H.264/AAC Full-SBS MP4 export.",
+    )
     parser.add_argument("--ffmpeg", type=Path, default=Path("/usr/bin/ffmpeg"))
     parser.add_argument("--ffprobe", type=Path, default=Path("/usr/bin/ffprobe"))
     return parser.parse_args()
@@ -259,6 +275,52 @@ def _probe(path: Path, ffprobe: Path) -> VideoMetadata:
         fps,
         f"{numerator}/{denominator}",
     )
+
+
+def _work_identity(
+    source: Path,
+    metadata: VideoMetadata,
+    *,
+    working_width: int,
+    max_frames: int,
+) -> dict[str, Any]:
+    stat = source.stat()
+    return {
+        "schema_version": "stereo-work-identity-v1",
+        "source": {
+            "path": str(source.resolve()),
+            "size_bytes": stat.st_size,
+            "mtime_ns": stat.st_mtime_ns,
+        },
+        "source_video": asdict(metadata),
+        "decode": {
+            "working_width": working_width,
+            "max_frames": max_frames,
+        },
+    }
+
+
+def _claim_work_directory(work_dir: Path, identity: Mapping[str, Any]) -> None:
+    identity_path = work_dir / "work_identity.json"
+    sequence = work_dir / "sequence"
+    if identity_path.is_file():
+        existing = json.loads(identity_path.read_text(encoding="utf-8"))
+        if existing != identity:
+            existing_source = existing.get("source", {}).get("path", "unknown")
+            requested_source = identity.get("source", {}).get("path", "unknown")
+            raise RuntimeError(
+                f"Work directory {work_dir} belongs to {existing_source}, not "
+                f"{requested_source}. Use a distinct --work-dir so --resume cannot mix "
+                "frames, depth, flow, or inpainting artifacts from different videos."
+            )
+        return
+    if sequence.exists() and any(sequence.iterdir()):
+        raise RuntimeError(
+            f"Work directory {work_dir} contains legacy artifacts without a source "
+            "identity. Use a new --work-dir for this input; existing artifacts were "
+            "left untouched."
+        )
+    _write_json_atomic(identity_path, identity)
 
 
 def _decode(
@@ -643,7 +705,7 @@ def _render_stage_identity(
 ) -> dict[str, Any]:
     completion_mode = "warp-only" if skip_inpaint else "M2SVid"
     identity: dict[str, Any] = {
-        "schema_version": "stereo-render-stage-v1",
+        "schema_version": "stereo-render-stage-v2",
         "frame_count": frame_count,
         "shot_boundaries": list(boundaries),
         "stabilized_depth_dir": str(stabilized_depth_dir.resolve()),
@@ -651,6 +713,7 @@ def _render_stage_identity(
         "baseline_m": release.baseline_m,
         "maximum_angular_parallax_deg": release.maximum_angular_parallax_deg,
         "renderer_confidence_threshold": release.renderer_confidence_threshold,
+        "renderer_uncertainty_band_px": release.renderer_uncertainty_band_px,
         "inpainter_tile_size": release.inpainter_tile_size,
         "inpainter_tile_overlap": release.inpainter_tile_overlap,
         "inpainter_temporal_overlap": release.inpainter_temporal_overlap,
@@ -717,6 +780,11 @@ def _render_and_inpaint(
                 progress_context,
                 tile=f"{tile_index}/{tile_count}",
                 work="generate" if requires_generation else "copy",
+                peak_vram=(
+                    f"{torch.cuda.max_memory_allocated(device) / (1024**3):.1f} GiB"
+                    if device.type == "cuda"
+                    else "n/a"
+                ),
                 refresh=event == "start",
             )
             if event == "complete":
@@ -739,7 +807,10 @@ def _render_and_inpaint(
     pipeline = StereoVideoPipeline(
         renderer,
         inpainter,
-        InpaintMaskConfig(confidence_threshold=release.renderer_confidence_threshold),
+        InpaintMaskConfig(
+            confidence_threshold=release.renderer_confidence_threshold,
+            edge_uncertainty_radius_px=release.renderer_uncertainty_band_px,
+        ),
     ).to(device)
     intrinsics = np.load(sequence / "K.npy").astype(np.float32)
     baseline_selector = AngularParallaxBaselineSelector(
@@ -753,6 +824,10 @@ def _render_and_inpaint(
     mask_fractions: list[float] = []
     temporal_right: list[float] = []
     temporal_left: list[float] = []
+    disocclusion_fractions: list[float] = []
+    collision_fractions: list[float] = []
+    edge_uncertainty_fractions: list[float] = []
+    selected_edge_uncertainty_fractions: list[float] = []
     seam_gradients: list[float] = []
     image_gradients: list[float] = []
     shot_ranges = list(zip(boundaries[:-1], boundaries[1:]))
@@ -865,7 +940,29 @@ def _render_and_inpaint(
             if known.any():
                 error = (output.right - output.warped_right).abs().masked_select(known.unsqueeze(2))
                 known_max_error = max(known_max_error, float(error.max()))
-            mask_fractions.append(float(output.inpaint_mask.float().mean()))
+                mask_fractions.append(float(output.inpaint_mask.float().mean()))
+                disocclusion_fractions.append(
+                    float(output.render.disocclusion.float().mean())
+                )
+                collision_fractions.append(float(output.render.collision.float().mean()))
+                edge_uncertainty_fractions.append(
+                    float(output.render.edge_uncertainty.float().mean())
+                )
+                selected_edge_uncertainty_fractions.append(
+                    float(
+                        (
+                            output.inpaint_mask
+                            & output.render.edge_uncertainty.reshape_as(
+                                output.inpaint_mask
+                            )
+                            & ~output.render.disocclusion.reshape_as(
+                                output.inpaint_mask
+                            )
+                        )
+                        .float()
+                        .mean()
+                    )
+                )
             if right.shape[1] > 1:
                 temporal_right.append(float((right[:, 1:] - right[:, :-1]).abs().mean()))
                 temporal_left.append(float((output.left[:, 1:] - output.left[:, :-1]).abs().mean()))
@@ -904,6 +1001,12 @@ def _render_and_inpaint(
         "stage_identity": stage_identity,
         "known_pixel_max_absolute_error": known_max_error,
         "mean_inpaint_mask_fraction": float(np.mean(mask_fractions)),
+        "mean_disocclusion_fraction": float(np.mean(disocclusion_fractions)),
+        "mean_collision_fraction": float(np.mean(collision_fractions)),
+        "mean_edge_uncertainty_fraction": float(np.mean(edge_uncertainty_fractions)),
+        "mean_selected_edge_uncertainty_fraction": float(
+            np.mean(selected_edge_uncertainty_fractions)
+        ),
         "temporal_l1_right": float(np.mean(temporal_right)) if temporal_right else 0.0,
         "temporal_l1_left": float(np.mean(temporal_left)) if temporal_left else 0.0,
         "temporal_l1_right_to_left_ratio": (
@@ -921,6 +1024,7 @@ def _render_and_inpaint(
         "inpainter": "warp-only" if skip_inpaint else "M2SVid",
         "inpainter_temporal_overlap": release.inpainter_temporal_overlap,
         "renderer_confidence_threshold": release.renderer_confidence_threshold,
+        "renderer_uncertainty_band_px": release.renderer_uncertainty_band_px,
     }
     if known_max_error != 0.0:
         raise RuntimeError("Known-pixel preservation invariant was violated.")
@@ -985,7 +1089,6 @@ def _encode_video(
             "copy",
             "-metadata:s:v:0",
             f"stereo_mode={stereo_mode}",
-            "-shortest",
             str(output),
         )
     )
@@ -1020,6 +1123,69 @@ def _encode_outputs(
         )
 
 
+def _default_viewable_output(stereo_output: Path) -> Path:
+    stem = stereo_output.stem
+    if stem.lower().endswith("_sbs"):
+        stem = stem[:-4]
+    return stereo_output.with_name(f"{stem}_Full_SBS.mp4")
+
+
+def _encode_viewable_sbs(
+    frames: Path,
+    source: Path,
+    output: Path,
+    metadata: VideoMetadata,
+    ffmpeg: Path,
+) -> None:
+    """Encode a broadly playable Full-SBS MP4 from final composed frames."""
+    output.parent.mkdir(parents=True, exist_ok=True)
+    frame_count = len(_frame_paths(frames))
+    duration_s = frame_count / metadata.fps
+    _run(
+        [
+            str(ffmpeg),
+            "-y",
+            "-thread_queue_size",
+            "512",
+            "-framerate",
+            metadata.frame_rate,
+            "-start_number",
+            "0",
+            "-i",
+            str(frames / "%06d.png"),
+            "-i",
+            str(source),
+            "-map",
+            "0:v:0",
+            "-map",
+            "1:a?",
+            "-map_metadata",
+            "1",
+            "-frames:v",
+            str(frame_count),
+            "-t",
+            f"{duration_s:.9f}",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "medium",
+            "-crf",
+            "18",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "192k",
+            "-movflags",
+            "+faststart",
+            "-metadata:s:v:0",
+            "stereo_mode=left_right",
+            str(output),
+        ]
+    )
+
+
 def main() -> None:
     args = _parse_args()
     if not args.input.exists():
@@ -1028,6 +1194,21 @@ def main() -> None:
         raise ValueError("--max-frames and --working-width must be non-negative.")
     if args.right_output is not None and args.right_output.resolve() == args.output.resolve():
         raise ValueError("--right-output must differ from --output.")
+    viewable_output = (
+        None
+        if args.no_viewable_mp4
+        else (args.viewable_output or _default_viewable_output(args.output))
+    )
+    if args.no_viewable_mp4 and args.viewable_output is not None:
+        raise ValueError("--viewable-output and --no-viewable-mp4 cannot be used together.")
+    if viewable_output is not None:
+        reserved_outputs = {args.output.resolve()}
+        if args.right_output is not None:
+            reserved_outputs.add(args.right_output.resolve())
+        if viewable_output.resolve() in reserved_outputs:
+            raise ValueError(
+                "The viewable MP4 path must differ from --output and --right-output."
+            )
     if not args.ffmpeg.exists() or not args.ffprobe.exists():
         raise FileNotFoundError("The configured ffmpeg/ffprobe binaries do not exist.")
     release = ReleaseConfig.load(args.release.resolve())
@@ -1036,9 +1217,19 @@ def main() -> None:
         raise RuntimeError("The production stereo pipeline requires CUDA.")
     device = torch.device(f"cuda:{args.gpu_id}")
     work_dir = args.work_dir or args.output.parent / f".{args.output.stem}.work"
+    metadata = _probe(args.input, args.ffprobe)
+    work_dir.mkdir(parents=True, exist_ok=True)
+    _claim_work_directory(
+        work_dir,
+        _work_identity(
+            args.input,
+            metadata,
+            working_width=args.working_width,
+            max_frames=args.max_frames,
+        ),
+    )
     sequence = work_dir / "sequence"
     sequence.mkdir(parents=True, exist_ok=True)
-    metadata = _probe(args.input, args.ffprobe)
 
     _decode(
         args.input,
@@ -1104,11 +1295,22 @@ def main() -> None:
         metadata,
         args.ffmpeg,
     )
+    if viewable_output is not None:
+        _encode_viewable_sbs(
+            stereo_frames,
+            args.input,
+            viewable_output,
+            metadata,
+            args.ffmpeg,
+        )
     report.update(
         {
             "input": str(args.input),
             "output": str(args.output),
             "right_output": str(args.right_output) if args.right_output is not None else None,
+            "viewable_output": (
+                str(viewable_output) if viewable_output is not None else None
+            ),
             "frame_count": len(frames),
             "shot_boundaries": boundaries,
             "fps": metadata.fps,
@@ -1122,6 +1324,8 @@ def main() -> None:
     print(f"Stereo video: {args.output}")
     if args.right_output is not None:
         print(f"Right-eye video: {args.right_output}")
+    if viewable_output is not None:
+        print(f"Viewable Full-SBS MP4: {viewable_output}")
     print(f"Validation report: {report_path}")
 
 

@@ -3,7 +3,12 @@ from __future__ import annotations
 import math
 
 import torch
-from inpainter.pipeline import InpaintConditioning, InpaintMaskConfig, StereoVideoPipeline
+from inpainter.pipeline import (
+    InpaintConditioning,
+    InpaintMaskConfig,
+    StereoVideoPipeline,
+    build_inpaint_mask,
+)
 from warping.stereo_renderer import (
     RectilinearStereoRenderer,
     RectilinearStereoRendererConfig,
@@ -127,6 +132,32 @@ def test_yaw_rotation_matches_analytic_pinhole_projection() -> None:
 class _WhiteInpainter:
     def __call__(self, conditioning: InpaintConditioning) -> torch.Tensor:
         return torch.ones_like(conditioning.warped_right)
+
+
+def test_edit_mask_uses_only_edge_uncertainty_connected_to_holes() -> None:
+    shape = (1, 1, 7, 11)
+    disocclusion = torch.zeros(shape, dtype=torch.bool)
+    disocclusion[..., 3, 2] = True
+    edge = torch.zeros_like(disocclusion)
+    edge[..., 3, 4] = True
+    edge[..., 3, 9] = True
+    confidence = torch.ones(shape)
+
+    mask = build_inpaint_mask(
+        disocclusion,
+        confidence,
+        torch.zeros_like(disocclusion),
+        edge,
+        InpaintMaskConfig(
+            confidence_threshold=0.0,
+            edge_uncertainty_radius_px=2,
+            dilation_px=0,
+        ),
+    )
+
+    assert mask[..., 3, 2]
+    assert mask[..., 3, 4]
+    assert not mask[..., 3, 9]
 
 
 def test_pipeline_preserves_every_known_renderer_pixel_exactly() -> None:

@@ -102,6 +102,80 @@ def test_encode_video_caps_copied_audio_to_rendered_frame_duration(
     assert command[command.index("-frames:v") + 1] == "200"
     assert command[command.index("-t") + 1] == "8.000000000"
     assert command[command.index("-pix_fmt") + 1] == "p010le"
+    assert "-shortest" not in command
+
+
+def test_viewable_sbs_export_is_h264_mp4_with_exact_duration(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    frames = tmp_path / "frames"
+    frames.mkdir()
+    for index in range(200):
+        (frames / f"{index:06d}.png").touch()
+    commands: list[list[str]] = []
+    monkeypatch.setattr(run_stereo_pipeline, "_run", commands.append)
+    output = tmp_path / "clip_Full_SBS.mp4"
+
+    run_stereo_pipeline._encode_viewable_sbs(  # noqa: SLF001
+        frames,
+        tmp_path / "source.mp4",
+        output,
+        run_stereo_pipeline.VideoMetadata(960, 540, 25.0, "25/1"),
+        Path("/usr/bin/ffmpeg"),
+    )
+
+    [command] = commands
+    assert command[command.index("-frames:v") + 1] == "200"
+    assert command[command.index("-t") + 1] == "8.000000000"
+    assert command[command.index("-c:v") + 1] == "libx264"
+    assert command[command.index("-pix_fmt") + 1] == "yuv420p"
+    assert command[command.index("-c:a") + 1] == "aac"
+    assert "-shortest" not in command
+    assert command[-1] == str(output)
+
+
+def test_default_viewable_output_is_named_for_full_sbs_detection() -> None:
+    output = Path("artifacts/example_inpainted_sbs.mkv")
+
+    viewable = run_stereo_pipeline._default_viewable_output(output)  # noqa: SLF001
+
+    assert viewable == Path("artifacts/example_inpainted_Full_SBS.mp4")
+
+
+def test_work_directory_identity_prevents_cross_video_resume(tmp_path: Path) -> None:
+    work_dir = tmp_path / "work"
+    work_dir.mkdir()
+    first = {
+        "schema_version": "stereo-work-identity-v1",
+        "source": {"path": "/videos/first.mp4"},
+    }
+    second = {
+        "schema_version": "stereo-work-identity-v1",
+        "source": {"path": "/videos/second.mp4"},
+    }
+
+    run_stereo_pipeline._claim_work_directory(work_dir, first)  # noqa: SLF001
+    run_stereo_pipeline._claim_work_directory(work_dir, first)  # noqa: SLF001
+
+    with pytest.raises(RuntimeError, match="cannot mix frames"):
+        run_stereo_pipeline._claim_work_directory(work_dir, second)  # noqa: SLF001
+
+
+def test_legacy_work_directory_is_left_untouched(tmp_path: Path) -> None:
+    work_dir = tmp_path / "work"
+    sequence = work_dir / "sequence"
+    sequence.mkdir(parents=True)
+    legacy_frame = sequence / "000000.png"
+    legacy_frame.write_bytes(b"legacy")
+
+    with pytest.raises(RuntimeError, match="legacy artifacts"):
+        run_stereo_pipeline._claim_work_directory(  # noqa: SLF001
+            work_dir,
+            {"source": {"path": "/videos/new.mp4"}},
+        )
+
+    assert legacy_frame.read_bytes() == b"legacy"
 
 
 def test_render_resume_requires_and_preserves_stage_report(

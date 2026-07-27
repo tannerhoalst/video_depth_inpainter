@@ -17,13 +17,14 @@ class InpaintMaskConfig:
     confidence_threshold: float = 0.05
     include_collision: bool = False
     include_edge_uncertainty: bool = True
+    edge_uncertainty_radius_px: int = 1
     dilation_px: int = 1
 
     def __post_init__(self) -> None:
         if not 0 <= self.confidence_threshold <= 1:
             raise ValueError("confidence_threshold must lie in [0,1].")
-        if self.dilation_px < 0:
-            raise ValueError("dilation_px must be non-negative.")
+        if self.edge_uncertainty_radius_px < 0 or self.dilation_px < 0:
+            raise ValueError("Mask radii must be non-negative.")
 
 
 @dataclass(frozen=True)
@@ -72,6 +73,55 @@ class StereoVideoOutput:
     generated_right: Tensor
     inpaint_mask: Tensor
     render: RectilinearStereoRenderOutput
+
+
+def _dilate_binary_mask(mask: Tensor, radius_px: int) -> Tensor:
+    if radius_px <= 0:
+        return mask
+    flat = mask.reshape(-1, 1, *mask.shape[-2:])
+    kernel = 2 * radius_px + 1
+    return (
+        F.max_pool2d(
+            flat.to(torch.float32),
+            kernel,
+            stride=1,
+            padding=radius_px,
+        ).reshape_as(mask)
+        > 0
+    )
+
+
+def build_inpaint_mask(
+    disocclusion: Tensor,
+    renderer_confidence: Tensor,
+    collision: Tensor,
+    edge_uncertainty: Tensor,
+    config: InpaintMaskConfig,
+) -> Tensor:
+    """Build a narrow renderer-supported edit mask.
+
+    Independent depth edges are not missing content. Only edge uncertainty connected
+    to a true disocclusion is admitted, preventing broad foreground regeneration when
+    monocular depth contains high-frequency surface variation.
+    """
+    shapes = {
+        disocclusion.shape,
+        renderer_confidence.shape,
+        collision.shape,
+        edge_uncertainty.shape,
+    }
+    if len(shapes) != 1:
+        raise ValueError("Renderer mask inputs must have identical shapes.")
+    mask = disocclusion | (renderer_confidence < config.confidence_threshold)
+    if config.include_collision:
+        mask |= collision
+    if config.include_edge_uncertainty:
+        disocclusion_neighborhood = _dilate_binary_mask(
+            disocclusion,
+            config.edge_uncertainty_radius_px,
+        )
+        mask |= edge_uncertainty & disocclusion_neighborhood
+    return _dilate_binary_mask(mask, config.dilation_px)
 
 
 class StereoVideoPipeline(nn.Module):
@@ -131,22 +181,13 @@ class StereoVideoPipeline(nn.Module):
         collision = render.collision.reshape(batch, time, height, width)
         edge = render.edge_uncertainty.reshape(batch, time, height, width)
         renderer_confidence = render.confidence.reshape(batch, time, height, width)
-        mask = disocclusion | (renderer_confidence < self.mask_config.confidence_threshold)
-        if self.mask_config.include_collision:
-            mask |= collision
-        if self.mask_config.include_edge_uncertainty:
-            mask |= edge
-        if self.mask_config.dilation_px > 0:
-            kernel = 2 * self.mask_config.dilation_px + 1
-            mask = (
-                F.max_pool2d(
-                    mask.reshape(flat, 1, height, width).to(warped.dtype),
-                    kernel,
-                    stride=1,
-                    padding=self.mask_config.dilation_px,
-                ).reshape(batch, time, height, width)
-                > 0
-            )
+        mask = build_inpaint_mask(
+            disocclusion,
+            renderer_confidence,
+            collision,
+            edge,
+            self.mask_config,
+        )
         conditioning = InpaintConditioning(
             left_video=left_video,
             warped_right=warped,
@@ -192,4 +233,5 @@ __all__ = [
     "StereoVideoOutput",
     "StereoVideoPipeline",
     "VideoInpainter",
+    "build_inpaint_mask",
 ]

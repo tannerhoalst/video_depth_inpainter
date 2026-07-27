@@ -303,10 +303,40 @@ python scripts/run_stereo_pipeline.py \
   --input /path/to/input.mp4 \
   --output /path/to/output-sbs.mkv \
   --right-output /path/to/output-right.mkv \
+  --release configs/pipeline/production.yaml \
   --work-dir /path/to/resumable-work \
-  --config configs/pipeline/production.yaml \
+  --keep-work-dir \
   --resume
 ```
+
+The tested 200-frame RTX 5090 smoke conversion is:
+
+```bash
+python scripts/run_stereo_pipeline.py \
+  --input /home/thoalst/Downloads/savannah.mp4 \
+  --output artifacts/stereo_smoke/savannah_inpainted_sbs.mkv \
+  --right-output artifacts/stereo_smoke/savannah_inpainted_right.mkv \
+  --release configs/pipeline/production.yaml \
+  --work-dir artifacts/stereo_smoke/savannah_work \
+  --working-width 960 \
+  --keep-work-dir \
+  --resume
+```
+
+In addition to the archival MKV and optional right-eye video, this command automatically writes
+`artifacts/stereo_smoke/savannah_inpainted_Full_SBS.mp4`. This viewable adapter is encoded directly
+from the final composed frames as H.264/YUV420p with AAC audio, fast-start metadata, and
+`left_right` stereo signaling. Its `Full_SBS` filename also enables automatic full-SBS recognition
+in compatible headset players. Pass `--viewable-output /path/to/name_Full_SBS.mp4` to select a
+different path or `--no-viewable-mp4` to disable this adapter.
+
+Every work directory is bound to the canonical input path, source file identity, decode width, and
+frame limit. Never reuse a work directory for a different input video: the runner fails closed
+before decoding so `--resume` cannot mix RGB, depth, flow, or inpainting artifacts across videos.
+
+The production release uses 384-pixel M2SVid tiles with 64-pixel overlap to keep 25-frame
+completion windows within the 32 GiB RTX 5090 memory budget. Remove `--max-frames` to process the
+complete input video.
 
 The command performs:
 
@@ -320,6 +350,7 @@ decode and shot detection
 → depth-conditioned M2SVid completion
 → exact trusted-pixel composition
 → [ LEFT | RIGHT ] full-SBS encoding
+→ viewable H.264/AAC Full-SBS MP4 adapter
 ```
 
 Omit `--right-output` when only SBS is needed. Use `--skip-inpaint` only for geometry diagnostics

@@ -78,7 +78,7 @@ class M2SVideoConfig:
     fps_condition: int = 30
     frames_per_window: int = 25
     temporal_overlap: int = 5
-    tile_size: int = 512
+    tile_size: int = 384
     tile_overlap: int = 64
     mask_closing_kernel: int = 11
     mask_dilation_kernel: int = 3
@@ -201,8 +201,8 @@ class M2SVideoInpainter(nn.Module):
         x[-len(ramp_x) :] = ramp_x.flip(0)
         return (y[:, None] * x[None, :])[None, None]
 
-    def _prepare_mask(self, mask: Tensor) -> Tensor:
-        """Match the morphology used to train the released M2SVid checkpoint."""
+    def _prepare_masks(self, mask: Tensor) -> tuple[Tensor, Tensor]:
+        """Return upstream-compatible RGB-zeroing and model-attention masks."""
         batch, time, height, width = mask.shape
         flat = mask.reshape(batch * time, 1, height, width).float()
         close_kernel = self.config.mask_closing_kernel
@@ -219,15 +219,21 @@ class M2SVideoInpainter(nn.Module):
             padding=close_kernel // 2,
         )
         dilation_kernel = self.config.mask_dilation_kernel
-        return (
+        closed = closed.reshape(batch, time, height, width) > 0.5
+        attention = (
             F.max_pool2d(
-                closed,
+                closed.reshape(batch * time, 1, height, width).float(),
                 dilation_kernel,
                 stride=1,
                 padding=dilation_kernel // 2,
             ).reshape(batch, time, height, width)
             > 0.5
         )
+        return closed, attention
+
+    def _prepare_mask(self, mask: Tensor) -> Tensor:
+        """Return the attention mask used by the released M2SVid checkpoint."""
+        return self._prepare_masks(mask)[1]
 
     def _generate_window(self, left: Tensor, warped: Tensor, mask: Tensor, seed: int) -> Tensor:
         model = self._ensure_model()
@@ -240,10 +246,10 @@ class M2SVideoInpainter(nn.Module):
             left = torch.cat((left, left[:, -1:].expand(-1, pad, -1, -1, -1)), dim=1)
             warped = torch.cat((warped, warped[:, -1:].expand(-1, pad, -1, -1, -1)), dim=1)
             mask = torch.cat((mask, mask[:, -1:].expand(-1, pad, -1, -1)), dim=1)
-        mask = self._prepare_mask(mask)
-        masked_warped = warped.masked_fill(mask.unsqueeze(2), 0.0)
+        rgb_zeroing_mask, attention_mask = self._prepare_masks(mask)
+        masked_warped = warped.masked_fill(rgb_zeroing_mask.unsqueeze(2), 0.0)
         latent_mask = F.interpolate(
-            mask.reshape(batch * window, 1, height, width).float(),
+            attention_mask.reshape(batch * window, 1, height, width).float(),
             size=(height // 8, width // 8),
             mode="bilinear",
             align_corners=False,

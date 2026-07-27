@@ -11,7 +11,10 @@ inpainter_checkpoint: ../../checkpoints/m2svid/m2svid_weights.pt
 open_clip_checkpoint: ../../checkpoints/m2svid/open_clip_pytorch_model.bin
 baseline_m: 0.065
 maximum_angular_parallax_deg: 2.0
-inpainter_tile_size: 512
+# 384 keeps 25-frame M2SVid inference within a 32 GiB RTX 5090 memory budget. Larger tiles can
+# trigger multi-gigabyte convolution-workspace allocation failures even when PyTorch falls back.
+inpainter_tile_size: 384
 inpainter_tile_overlap: 64
 inpainter_temporal_overlap: 5
 renderer_confidence_threshold: 0.0
+renderer_uncertainty_band_px: 1

@@ -114,6 +114,25 @@ def test_released_checkpoint_mask_morphology_closes_small_known_islands() -> Non
     assert prepared.all()
 
 
+def test_rgb_zeroing_precedes_attention_mask_dilation() -> None:
+    inpainter = M2SVideoInpainter(
+        M2SVideoConfig(
+            tile_size=64,
+            tile_overlap=16,
+            mask_closing_kernel=1,
+            mask_dilation_kernel=3,
+        )
+    )
+    mask = torch.zeros((1, 1, 7, 7), dtype=torch.bool)
+    mask[..., 3, 3] = True
+
+    rgb_zeroing, attention = inpainter._prepare_masks(mask)  # noqa: SLF001
+
+    assert torch.equal(rgb_zeroing, mask)
+    assert attention[..., 2:5, 2:5].all()
+    assert int(attention.sum()) == 9
+
+
 def test_temporal_window_schedule_has_declared_overlap_and_covers_tail() -> None:
     assert temporal_window_starts(55, 25, 5) == [0, 20, 30]
 

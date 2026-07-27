@@ -23,7 +23,10 @@ M_{\mathrm{edit}}
 $$
 
 where the uncertainty region is a narrow, resolution-aware band around unreliable warp
-boundaries. The mask should not expand merely to make generation easier.
+boundaries. Production admits edge uncertainty only when it lies within one pixel of a genuine
+disocclusion, then applies one final pixel of edit-mask dilation. Independent monocular-depth
+edges are trustworthy warped content, not missing content, and must not trigger broad
+regeneration. The mask should not expand merely to make generation easier.
 
 M2SVid predicts $I^{R,\mathrm{pred}}$. Final output is:
 
@@ -189,6 +192,9 @@ model to generated RGB is acceptable only as a measured ablation.
 8. Validate stereo geometry, seams, temporal stability, and comfort.
 
 The original left eye is unchanged except for declared output color handling and encoding.
+The 32 GiB RTX 5090 release profile uses 384-pixel spatial tiles with 64-pixel overlap. This keeps
+the released 25-frame M2SVid window within the card's memory budget; 512-pixel tiles can request
+multi-gigabyte convolution workspaces and are not the production default.
 
 ## 9. Evaluation gates
 
