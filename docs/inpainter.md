@@ -28,6 +28,11 @@ disocclusion, then applies one final pixel of edit-mask dilation. Independent mo
 edges are trustworthy warped content, not missing content, and must not trigger broad
 regeneration. The mask should not expand merely to make generation easier.
 
+The final dilation is an explicit release parameter. A locked 1/2/3-pixel calibration may select
+the narrowest radius that removes renderer-contaminated antialiasing at the causative
+disocclusion boundary. Every variant must keep the edge-admission rule, renderer, depth, model,
+global noise, and all other settings fixed.
+
 M2SVid predicts $I^{R,\mathrm{pred}}$. Final output is:
 
 $$
@@ -105,10 +110,18 @@ warped-right RGB, and the edit mask. The adapter encodes:
 - optional signed distance to the causative disocclusion boundary.
 
 Zero initialization preserves the released model's behavior at the start of fine-tuning. The
-adapter injects residual features at declared denoiser blocks; it does not overload mask values or
-append untrained channels to an existing checkpoint. Production assets must identify both the base
-M2SVid checkpoint and a compatible geometry-adapter checkpoint. Execution fails closed when the
-configured adapter is missing or incompatible.
+implemented adapter injects residual features after M2SVid encoder blocks 2, 5, 8, and 11,
+corresponding to the four latent resolutions. It does not overload mask values or append untrained
+channels to an existing checkpoint. Its nine channels are normalized target depth, depth validity,
+renderer confidence, disocclusion, collision, edge uncertainty, normalized occluder lower bound,
+bound validity, and the edit mask. Production assets identify both the base M2SVid checkpoint and
+a compatible geometry-adapter checkpoint. Execution fails closed when a configured adapter is
+missing, has the wrong SHA-256, declares a different architecture, or was trained against another
+base checkpoint.
+
+The checked-in production bundle deliberately leaves the adapter disabled until a trained
+checkpoint beats frozen M2SVid. An untrained adapter is exactly neutral because every residual
+projection is initialized to zero.
 
 No target-right image, target-right depth, or evaluation-only label may enter runtime
 conditioning.
@@ -124,8 +137,12 @@ The released model uses 25-frame clips. Production inference:
 5. prefers a trusted result if either window marks a pixel as known;
 6. uses overlap tiling for frames larger than the model's practical resolution.
 
-Spatial tiles share deterministic blending. Tile boundaries and temporal-window boundaries must be
-included in release evaluation.
+Each global frame owns deterministic diffusion noise and separate deterministic conditioning
+augmentation noise. Spatial tiles crop those same latent fields, and temporal windows reuse them
+for repeated global frame indices. Tile positions are balanced across the image rather than
+leaving an oversized final overlap. Flat cores and complementary raised-cosine halos form a smooth
+partition of unity; temporal overlaps use the same complementary policy. Tile boundaries and
+temporal-window boundaries remain mandatory release measurements.
 
 ## 6. Training data
 
@@ -204,6 +221,9 @@ Measure:
 - boundary seam error;
 - exact known-region preservation;
 - temporal warping error in generated regions;
+- non-motion-compensated generated-region temporal L1 as a diagnostic, reported alongside the
+  same-pixel left-eye value and generated-pair coverage;
+- generated-region spatial-gradient retention and edit-boundary gradient ratios;
 - depth-order violation rate in attributable disocclusions;
 - left/right feature consistency on source-supported surfaces;
 - disparity and vertical alignment;

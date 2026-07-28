@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import hashlib
 import importlib
+import math
 import sys
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -11,6 +13,11 @@ import torch
 from torch import Tensor, nn
 from torch.nn import functional as F
 
+from .geometry_adapter import (
+    M2SVideoGeometryAdapter,
+    build_geometry_conditioning,
+    load_geometry_adapter_checkpoint,
+)
 from .pipeline import InpaintConditioning
 
 _BUNDLED_RUNTIME = Path(__file__).resolve().parent / "_vendor" / "m2svid_runtime"
@@ -49,13 +56,20 @@ def blend_temporal_overlap(
     overlap = previous_right.shape[1]
     if overlap <= 0:
         raise ValueError("Overlap videos must contain at least one frame.")
-    alpha = torch.linspace(
-        1 / (overlap + 1),
-        overlap / (overlap + 1),
-        overlap,
-        device=current_right.device,
-        dtype=current_right.dtype,
-    ).reshape(1, overlap, 1, 1, 1)
+    phase = (
+        torch.arange(overlap, device=current_right.device, dtype=current_right.dtype) + 0.5
+    ) / overlap
+    alpha = (
+        torch.sin(phase * (torch.pi / 2))
+        .square()
+        .reshape(
+            1,
+            overlap,
+            1,
+            1,
+            1,
+        )
+    )
     blended = previous_right * (1 - alpha) + current_right * alpha
     both_editable = previous_edit_mask & current_edit_mask
     previous_is_only_trusted = ~previous_edit_mask & current_edit_mask
@@ -73,6 +87,8 @@ class M2SVideoConfig:
     model_config: Path = _BUNDLED_RUNTIME / "m2svid.yaml"
     checkpoint: Path = Path("checkpoints/m2svid/m2svid_weights.pt")
     open_clip_checkpoint: Path = Path("checkpoints/m2svid/open_clip_pytorch_model.bin")
+    geometry_adapter_checkpoint: Path | None = None
+    geometry_adapter_checkpoint_sha256: str | None = None
     device: str = "cuda:0"
     dtype: torch.dtype = torch.float16
     fps_condition: int = 30
@@ -93,6 +109,19 @@ class M2SVideoConfig:
             raise ValueError("tile_size must be a positive multiple of 64.")
         if not 0 <= self.tile_overlap < self.tile_size:
             raise ValueError("tile_overlap must lie in [0, tile_size).")
+        if self.tile_overlap % 8:
+            raise ValueError("tile_overlap must align to the 8-pixel latent grid.")
+        adapter_fields = (
+            self.geometry_adapter_checkpoint,
+            self.geometry_adapter_checkpoint_sha256,
+        )
+        if (adapter_fields[0] is None) != (adapter_fields[1] is None):
+            raise ValueError("Geometry-adapter checkpoint and SHA-256 must be configured together.")
+        digest = self.geometry_adapter_checkpoint_sha256
+        if digest is not None and (
+            len(digest) != 64 or any(character not in "0123456789abcdef" for character in digest)
+        ):
+            raise ValueError("Geometry-adapter SHA-256 must be lowercase hexadecimal.")
         for name, value in (
             ("mask_closing_kernel", self.mask_closing_kernel),
             ("mask_dilation_kernel", self.mask_dilation_kernel),
@@ -126,6 +155,8 @@ class M2SVideoInpainter(nn.Module):
         super().__init__()
         self.config = config or M2SVideoConfig()
         self._model: Any | None = None
+        self.geometry_adapter: M2SVideoGeometryAdapter | None = None
+        self.geometry_adapter_metadata: dict[str, str] | None = None
         self._progress_callback = progress_callback
         if eager:
             self._ensure_model()
@@ -134,7 +165,9 @@ class M2SVideoInpainter(nn.Module):
         if self._model is not None:
             return self._model
         cfg = self.config
-        required = (cfg.runtime_root, cfg.model_config, cfg.checkpoint, cfg.open_clip_checkpoint)
+        required = [cfg.runtime_root, cfg.model_config, cfg.checkpoint, cfg.open_clip_checkpoint]
+        if cfg.geometry_adapter_checkpoint is not None:
+            required.append(cfg.geometry_adapter_checkpoint)
         missing = [str(path) for path in required if not path.exists()]
         if missing:
             raise FileNotFoundError("Missing M2SVid runtime assets: " + ", ".join(missing))
@@ -163,7 +196,25 @@ class M2SVideoInpainter(nn.Module):
         device = torch.device(cfg.device)
         if device.type != "cuda" or not torch.cuda.is_available():
             raise RuntimeError("M2SVid production inference requires CUDA.")
-        self._model = model.to(device=device, dtype=cfg.dtype).eval()
+        model = model.to(device=device, dtype=cfg.dtype).eval()
+        geometry_adapter = None
+        geometry_adapter_metadata = None
+        if cfg.geometry_adapter_checkpoint is not None:
+            if cfg.geometry_adapter_checkpoint_sha256 is None:
+                raise RuntimeError("Geometry-adapter identity is unexpectedly absent.")
+            (
+                geometry_adapter,
+                geometry_adapter_metadata,
+            ) = load_geometry_adapter_checkpoint(
+                cfg.geometry_adapter_checkpoint,
+                expected_checkpoint_sha256=cfg.geometry_adapter_checkpoint_sha256,
+                base_checkpoint=cfg.checkpoint,
+                device=device,
+                dtype=cfg.dtype,
+            )
+        self.geometry_adapter = geometry_adapter
+        self.geometry_adapter_metadata = geometry_adapter_metadata
+        self._model = model
         return self._model
 
     @staticmethod
@@ -175,31 +226,100 @@ class M2SVideoInpainter(nn.Module):
         if length <= tile:
             return [0]
         stride = tile - overlap
-        starts = list(range(0, length - tile + 1, stride))
-        if starts[-1] != length - tile:
-            starts.append(length - tile)
-        return starts
+        span = length - tile
+        segment_count = math.ceil(span / stride)
+        return [round(segment * span / segment_count) for segment in range(segment_count + 1)]
 
     @staticmethod
-    def _blend_weight(
-        height: int,
-        width: int,
-        overlap: int,
+    def _axis_blend_weight(
+        tile: int,
+        position: int,
+        starts: list[int],
         *,
         device: torch.device,
         dtype: torch.dtype,
     ) -> Tensor:
-        if overlap <= 0:
-            return torch.ones((1, 1, height, width), device=device, dtype=dtype)
-        y = torch.ones(height, device=device, dtype=dtype)
-        x = torch.ones(width, device=device, dtype=dtype)
-        ramp_y = torch.linspace(1e-3, 1.0, min(overlap, height // 2), device=device, dtype=dtype)
-        ramp_x = torch.linspace(1e-3, 1.0, min(overlap, width // 2), device=device, dtype=dtype)
-        y[: len(ramp_y)] = ramp_y
-        y[-len(ramp_y) :] = ramp_y.flip(0)
-        x[: len(ramp_x)] = ramp_x
-        x[-len(ramp_x) :] = ramp_x.flip(0)
+        """Return a flat-core, complementary raised-cosine halo weight."""
+
+        weight = torch.ones(tile, device=device, dtype=dtype)
+        if position > 0:
+            overlap = starts[position - 1] + tile - starts[position]
+            if overlap > 0:
+                phase = (torch.arange(overlap, device=device, dtype=dtype) + 0.5) / overlap
+                weight[:overlap] = torch.sin(phase * (torch.pi / 2)).square()
+        if position + 1 < len(starts):
+            overlap = starts[position] + tile - starts[position + 1]
+            if overlap > 0:
+                phase = (torch.arange(overlap, device=device, dtype=dtype) + 0.5) / overlap
+                weight[-overlap:] = torch.cos(phase * (torch.pi / 2)).square()
+        return weight
+
+    @classmethod
+    def _blend_weight(
+        cls,
+        tile: int,
+        y_position: int,
+        x_position: int,
+        y_starts: list[int],
+        x_starts: list[int],
+        *,
+        device: torch.device,
+        dtype: torch.dtype,
+    ) -> Tensor:
+        y = cls._axis_blend_weight(
+            tile,
+            y_position,
+            y_starts,
+            device=device,
+            dtype=dtype,
+        )
+        x = cls._axis_blend_weight(
+            tile,
+            x_position,
+            x_starts,
+            device=device,
+            dtype=dtype,
+        )
         return (y[:, None] * x[None, :])[None, None]
+
+    def _frame_noise_seed(
+        self,
+        frame_index: int,
+        batch_index: int,
+        stream: str,
+    ) -> int:
+        identity = f"{self.config.seed}:{stream}:{batch_index}:{frame_index}".encode()
+        digest = hashlib.blake2b(identity, digest_size=8).digest()
+        return int.from_bytes(digest, "little") & ((1 << 63) - 1)
+
+    def _initial_noise(
+        self,
+        frame_indices: Tensor,
+        latent_height: int,
+        latent_width: int,
+        *,
+        device: torch.device,
+        stream: str = "diffusion",
+    ) -> Tensor:
+        if frame_indices.ndim != 2:
+            raise ValueError("frame_indices must have shape [B,T].")
+        noise = torch.empty(
+            (*frame_indices.shape, 4, latent_height, latent_width),
+            device=device,
+            dtype=torch.float32,
+        )
+        for batch_index in range(frame_indices.shape[0]):
+            for time_index in range(frame_indices.shape[1]):
+                frame_index = int(frame_indices[batch_index, time_index])
+                generator = torch.Generator(device=device)
+                generator.manual_seed(self._frame_noise_seed(frame_index, batch_index, stream))
+                noise[batch_index, time_index] = torch.randn(
+                    (4, latent_height, latent_width),
+                    generator=generator,
+                    device=device,
+                    dtype=torch.float32,
+                )
+        return noise
 
     def _prepare_masks(self, mask: Tensor) -> tuple[Tensor, Tensor]:
         """Return upstream-compatible RGB-zeroing and model-attention masks."""
@@ -235,7 +355,15 @@ class M2SVideoInpainter(nn.Module):
         """Return the attention mask used by the released M2SVid checkpoint."""
         return self._prepare_masks(mask)[1]
 
-    def _generate_window(self, left: Tensor, warped: Tensor, mask: Tensor, seed: int) -> Tensor:
+    def _generate_window(
+        self,
+        left: Tensor,
+        warped: Tensor,
+        mask: Tensor,
+        initial_noise: Tensor,
+        conditioning_noise: Tensor,
+        geometry: Tensor | None,
+    ) -> Tensor:
         model = self._ensure_model()
         batch, time, _, height, width = left.shape
         window = self.config.frames_per_window
@@ -246,6 +374,28 @@ class M2SVideoInpainter(nn.Module):
             left = torch.cat((left, left[:, -1:].expand(-1, pad, -1, -1, -1)), dim=1)
             warped = torch.cat((warped, warped[:, -1:].expand(-1, pad, -1, -1, -1)), dim=1)
             mask = torch.cat((mask, mask[:, -1:].expand(-1, pad, -1, -1)), dim=1)
+            initial_noise = torch.cat(
+                (
+                    initial_noise,
+                    initial_noise[:, -1:].expand(-1, pad, -1, -1, -1),
+                ),
+                dim=1,
+            )
+            conditioning_noise = torch.cat(
+                (
+                    conditioning_noise,
+                    conditioning_noise[:, -1:].expand(-1, pad, -1, -1, -1),
+                ),
+                dim=1,
+            )
+            if geometry is not None:
+                geometry = torch.cat(
+                    (
+                        geometry,
+                        geometry[:, -1:].expand(-1, pad, -1, -1, -1),
+                    ),
+                    dim=1,
+                )
         rgb_zeroing_mask, attention_mask = self._prepare_masks(mask)
         masked_warped = warped.masked_fill(rgb_zeroing_mask.unsqueeze(2), 0.0)
         latent_mask = F.interpolate(
@@ -255,6 +405,21 @@ class M2SVideoInpainter(nn.Module):
             align_corners=False,
         ).reshape(batch, window, 1, height // 8, width // 8)
         device = torch.device(self.config.device)
+        flat_conditioning_noise = conditioning_noise.reshape(
+            batch * window,
+            4,
+            height // 8,
+            width // 8,
+        )
+        full_conditioning_noise = (
+            F.interpolate(
+                flat_conditioning_noise,
+                size=(height, width),
+                mode="nearest",
+            )
+            .reshape(batch, window, 4, height, width)
+            .to(dtype=self.config.dtype)
+        )
         model_input = {
             "video": (left.permute(0, 2, 1, 3, 4) * 2.0 - 1.0).to(device),
             "video_2nd_view": (left.permute(0, 2, 1, 3, 4) * 2.0 - 1.0).to(device),
@@ -263,16 +428,42 @@ class M2SVideoInpainter(nn.Module):
             "fps_id": torch.full((batch,), self.config.fps_condition, device=device),
             "motion_bucket_id": torch.full((batch,), 127, device=device),
             "caption": [""] * batch,
+            "reprojected_conditioning_noise": full_conditioning_noise[:, :, :3].permute(
+                0, 2, 1, 3, 4
+            ),
+            "second_view_conditioning_noise": full_conditioning_noise[:, :, 1:4].permute(
+                0, 2, 1, 3, 4
+            ),
         }
-        devices = [device.index or 0]
-        with torch.random.fork_rng(devices=devices), torch.inference_mode():
-            torch.manual_seed(seed)
-            generated = model.generate(model_input)["generated-video"]
+        if self.geometry_adapter is not None:
+            if geometry is None:
+                raise RuntimeError("Geometry conditioning is required by the loaded adapter.")
+            model_input["geometry_residuals"] = self.geometry_adapter(
+                geometry.to(device=device, dtype=self.config.dtype),
+                latent_height=height // 8,
+                latent_width=width // 8,
+            )
+        flattened_noise = initial_noise.reshape(
+            batch * window,
+            4,
+            height // 8,
+            width // 8,
+        )
+        with torch.inference_mode():
+            generated = model.generate(
+                model_input,
+                initial_noise=flattened_noise,
+            )["generated-video"]
         output = ((generated + 1.0) / 2.0).clamp(0.0, 1.0)
         return output[:, :, :time].permute(0, 2, 1, 3, 4).to(left.device, left.dtype)
 
     def _generate_spatial_tiles(
-        self, left: Tensor, warped: Tensor, mask: Tensor, seed: int
+        self,
+        left: Tensor,
+        warped: Tensor,
+        mask: Tensor,
+        frame_indices: Tensor,
+        geometry: Tensor | None,
     ) -> Tensor:
         _, _, _, height, width = left.shape
         tile = min(self.config.tile_size, height, width)
@@ -290,21 +481,37 @@ class M2SVideoInpainter(nn.Module):
         left_pad = pad_video(left)
         warped_pad = pad_video(warped)
         mask_pad = F.pad(mask.float(), padding, mode="replicate") > 0.5
+        geometry_pad = pad_video(geometry) if geometry is not None else None
         padded_height, padded_width = left_pad.shape[-2:]
+        initial_noise = self._initial_noise(
+            frame_indices,
+            padded_height // 8,
+            padded_width // 8,
+            device=left.device,
+        )
+        conditioning_noise = self._initial_noise(
+            frame_indices,
+            padded_height // 8,
+            padded_width // 8,
+            device=left.device,
+            stream="conditioning",
+        )
         y_starts = self._axis_starts(padded_height, tile, self.config.tile_overlap)
         x_starts = self._axis_starts(padded_width, tile, self.config.tile_overlap)
-        positions = [(top, left_index) for top in y_starts for left_index in x_starts]
+        positions = [
+            (y_position, x_position, top, left_index)
+            for y_position, top in enumerate(y_starts)
+            for x_position, left_index in enumerate(x_starts)
+        ]
         output = torch.zeros_like(left_pad)
         weights = torch.zeros_like(left_pad[:, :, :1])
-        blend = self._blend_weight(
-            tile,
-            tile,
-            self.config.tile_overlap,
-            device=left.device,
-            dtype=left.dtype,
-        )
-        for tile_index, (top, left_index) in enumerate(positions):
+        for tile_index, (y_position, x_position, top, left_index) in enumerate(positions):
             region = (..., slice(top, top + tile), slice(left_index, left_index + tile))
+            latent_region = (
+                ...,
+                slice(top // 8, (top + tile) // 8),
+                slice(left_index // 8, (left_index + tile) // 8),
+            )
             tile_mask = mask_pad[region]
             requires_generation = bool(tile_mask.any())
             if self._progress_callback is not None:
@@ -316,10 +523,24 @@ class M2SVideoInpainter(nn.Module):
                 )
             if requires_generation:
                 generated = self._generate_window(
-                    left_pad[region], warped_pad[region], tile_mask, seed + tile_index
+                    left_pad[region],
+                    warped_pad[region],
+                    tile_mask,
+                    initial_noise[latent_region],
+                    conditioning_noise[latent_region],
+                    geometry_pad[region] if geometry_pad is not None else None,
                 )
             else:
                 generated = warped_pad[region]
+            blend = self._blend_weight(
+                tile,
+                y_position,
+                x_position,
+                y_starts,
+                x_starts,
+                device=left.device,
+                dtype=left.dtype,
+            )
             output[region] += generated * blend
             weights[region] += blend
             if self._progress_callback is not None:
@@ -339,18 +560,38 @@ class M2SVideoInpainter(nn.Module):
         tile = max(64, tile - tile % 64)
         padded_height = height + max(tile - height, (-height) % 64)
         padded_width = width + max(tile - width, (-width) % 64)
-        return len(
-            self._axis_starts(padded_height, tile, self.config.tile_overlap)
-        ) * len(self._axis_starts(padded_width, tile, self.config.tile_overlap))
+        return len(self._axis_starts(padded_height, tile, self.config.tile_overlap)) * len(
+            self._axis_starts(padded_width, tile, self.config.tile_overlap)
+        )
 
     def forward(self, conditioning: InpaintConditioning) -> Tensor:
+        if self.config.geometry_adapter_checkpoint is not None and self.geometry_adapter is None:
+            self._ensure_model()
         left = conditioning.left_video
         warped = conditioning.warped_right
         mask = conditioning.mask.bool()
         expected_mask_shape = left.shape[:2] + left.shape[-2:]
         if left.ndim != 5 or warped.shape != left.shape or mask.shape != expected_mask_shape:
             raise ValueError("M2SVid conditioning tensors have inconsistent shapes.")
-        time = left.shape[1]
+        batch, time = left.shape[:2]
+        frame_indices = conditioning.frame_indices
+        if frame_indices is None:
+            frame_indices = (
+                torch.arange(
+                    time,
+                    device=left.device,
+                    dtype=torch.int64,
+                )
+                .unsqueeze(0)
+                .expand(batch, -1)
+            )
+        elif frame_indices.shape != (batch, time):
+            raise ValueError("M2SVid frame_indices must have shape [B,T].")
+        geometry = (
+            build_geometry_conditioning(conditioning, self.geometry_adapter.config)
+            if self.geometry_adapter is not None
+            else None
+        )
         starts = self._window_starts(
             time, self.config.frames_per_window, self.config.temporal_overlap
         )
@@ -362,14 +603,18 @@ class M2SVideoInpainter(nn.Module):
                 left[:, start:stop],
                 warped[:, start:stop],
                 mask[:, start:stop],
-                self.config.seed + index * 1009,
+                frame_indices[:, start:stop],
+                geometry[:, start:stop] if geometry is not None else None,
             )
             temporal_weight = torch.ones(
                 (1, stop - start, 1, 1, 1), device=left.device, dtype=left.dtype
             )
             overlap = min(self.config.temporal_overlap, (stop - start) // 2)
             if overlap and len(starts) > 1:
-                ramp = torch.linspace(1e-3, 1.0, overlap, device=left.device, dtype=left.dtype)
+                phase = (
+                    torch.arange(overlap, device=left.device, dtype=left.dtype) + 0.5
+                ) / overlap
+                ramp = torch.sin(phase * (torch.pi / 2)).square()
                 if index > 0:
                     temporal_weight[:, :overlap, 0, 0, 0] = ramp
                 if index + 1 < len(starts):

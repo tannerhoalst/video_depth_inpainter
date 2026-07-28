@@ -297,3 +297,66 @@ def test_learned_release_requires_checkpoint_identity(tmp_path: Path) -> None:
 
     with pytest.raises(ValueError, match="require a checkpoint"):
         run_stereo_pipeline.ReleaseConfig.load(config)
+
+
+def test_geometry_adapter_release_requires_checkpoint_and_identity(
+    tmp_path: Path,
+) -> None:
+    config = tmp_path / "release.yaml"
+    _write_release_config(
+        config,
+        "geometry_adapter_checkpoint: adapter.pt",
+    )
+
+    with pytest.raises(ValueError, match="configured together"):
+        run_stereo_pipeline.ReleaseConfig.load(config)
+
+
+def test_render_stage_identity_records_stitching_and_geometry_adapter(
+    tmp_path: Path,
+) -> None:
+    adapter = tmp_path / "adapter.pt"
+    m2svid = tmp_path / "m2svid.pt"
+    open_clip = tmp_path / "open_clip.bin"
+    adapter.write_bytes(b"adapter")
+    m2svid.write_bytes(b"m2svid")
+    open_clip.write_bytes(b"clip")
+    release = run_stereo_pipeline.ReleaseConfig(
+        inpainter_checkpoint=m2svid,
+        open_clip_checkpoint=open_clip,
+        geometry_adapter_checkpoint=adapter,
+        geometry_adapter_checkpoint_sha256="a" * 64,
+    )
+
+    identity = run_stereo_pipeline._render_stage_identity(  # noqa: SLF001
+        release,
+        frame_count=1,
+        boundaries=[0, 1],
+        stabilized_depth_dir=tmp_path / "depth",
+        skip_inpaint=False,
+    )
+
+    assert identity["schema_version"] == "stereo-render-stage-v4"
+    assert identity["inpainter_noise_policy"] == "global-frame-spatial-v1"
+    assert identity["inpainter_blend_policy"] == "raised-cosine-halo-v1"
+    assert identity["renderer_mask_dilation_px"] == 1
+    assert identity["geometry_adapter_checkpoint"]["size_bytes"] == len(b"adapter")
+
+
+def test_release_config_rejects_negative_mask_dilation(tmp_path: Path) -> None:
+    config = tmp_path / "release.yaml"
+    _write_release_config(config, "renderer_mask_dilation_px: -1")
+
+    with pytest.raises(ValueError, match="mask_dilation"):
+        run_stereo_pipeline.ReleaseConfig.load(config)
+
+
+def test_masked_metric_accumulator_weights_selected_pixels_exactly() -> None:
+    metric = run_stereo_pipeline._MaskedMean()  # noqa: SLF001
+    values = torch.tensor([[[[[1.0, 3.0], [5.0, 7.0]], [[3.0, 5.0], [7.0, 9.0]]]]])
+    mask = torch.tensor([[[[True, False], [False, True]]]])
+
+    metric.add(values, mask)
+
+    assert metric.count == 4
+    assert metric.mean == pytest.approx(5.0)

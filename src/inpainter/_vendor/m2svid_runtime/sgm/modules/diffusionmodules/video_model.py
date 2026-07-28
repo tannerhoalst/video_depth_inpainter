@@ -451,7 +451,8 @@ class VideoUNet(nn.Module):
         time_context: Optional[th.Tensor] = None,
         num_video_frames: Optional[int] = None,
         image_only_indicator: Optional[th.Tensor] = None,
-        inpainting_mask = None, 
+        inpainting_mask = None,
+        geometry_residuals = None,
     ):
         # modified: getting inpainting_mask to enable full-attention for inpainting tokens
         assert (y is not None) == (
@@ -474,7 +475,7 @@ class VideoUNet(nn.Module):
             emb = emb + self.label_emb(y)
 
         h = x
-        for module in self.input_blocks:
+        for block_index, module in enumerate(self.input_blocks):
             h = module(
                 h,
                 emb,
@@ -484,6 +485,14 @@ class VideoUNet(nn.Module):
                 num_video_frames=num_video_frames,
                 inpainting_mask=inpainting_mask,
             )
+            if geometry_residuals is not None and block_index in geometry_residuals:
+                residual = geometry_residuals[block_index]
+                if residual.shape != h.shape:
+                    raise ValueError(
+                        f"Geometry residual for block {block_index} has shape "
+                        f"{tuple(residual.shape)}; expected {tuple(h.shape)}."
+                    )
+                h = h + residual.to(device=h.device, dtype=h.dtype)
             hs.append(h)
         h = self.middle_block(
             h,

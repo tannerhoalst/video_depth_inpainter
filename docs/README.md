@@ -84,7 +84,7 @@ navigable 3D scene.
 | Renderer-derived edit mask | Implemented |
 | Occluder-relative disocclusion depth bounds | Implemented and unit-tested |
 | Released M2SVid adapter | Implemented |
-| M2SVid geometry-conditioning adapter | Approved blueprint; implementation and fine-tuning pending |
+| M2SVid geometry-conditioning adapter | Runtime architecture and strict checkpoint contract implemented; calibrated-stereo training and promotion pending |
 | Temporal/spatial overlap for M2SVid | Implemented |
 | Exact trusted-pixel composition | Implemented |
 | Full-SBS and standalone right-eye export | Implemented |

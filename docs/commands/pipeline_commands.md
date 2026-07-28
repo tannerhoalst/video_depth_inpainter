@@ -247,6 +247,30 @@ the renderer-derived inpainting mask, and a labeled six-panel overview as broadl
 MP4 files. Raw and stabilized depth use one locked inverse-depth color range for the complete clip,
 so frame-to-frame color changes represent depth changes rather than per-frame normalization.
 
+### Locked boundary-cleanup ablation
+
+When the diagnostic warped right eye contains a thin contaminated contour immediately outside the
+edit mask, compare final mask dilations without changing depth, baseline, M2SVid weights, global
+noise, tiling, or any other release setting:
+
+```bash
+python scripts/inpainter/run_mask_radius_ablation.py \
+  --input /home/thoalst/Downloads/savannah.mp4 \
+  --release configs/pipeline/production.yaml \
+  --work-dir artifacts/stereo_smoke/savannah_work \
+  --output-dir artifacts/stereo_smoke/savannah_mask_ablation \
+  --working-width 960 \
+  --radii 1 2 3 \
+  --resume
+```
+
+Each variant produces an ordinary `mask_radius_<N>_Full_SBS.mp4`, right-eye video, immutable
+release snapshot, and report. `mask_radius_ablation.json` compares generated-region temporal
+change, generated-region sharpness, edit-boundary gradients, mask coverage, tile seams, and exact
+known-pixel preservation. Select the narrowest radius that removes the visible warped contour
+without a material temporal or boundary regression. This is a renderer-mask calibration, not
+permission to expand masks around unrelated depth edges.
+
 ## 11. Rectilinear stereo rendering
 
 `warping.RectilinearStereoRenderer` consumes stabilized metric depth and calibrated pinhole

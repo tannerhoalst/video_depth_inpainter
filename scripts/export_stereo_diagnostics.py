@@ -127,9 +127,7 @@ class _FFmpegRGBWriter:
         )
         return_code = self.process.wait()
         if return_code:
-            raise RuntimeError(
-                f"Diagnostic encoder failed for {self.path}: {stderr.strip()}"
-            )
+            raise RuntimeError(f"Diagnostic encoder failed for {self.path}: {stderr.strip()}")
 
 
 def _parse_args() -> argparse.Namespace:
@@ -216,9 +214,7 @@ def _depth_to_rgb(
     safe = np.where(validity, depth_m, far_m)
     near_inverse = 1.0 / near_m
     far_inverse = 1.0 / far_m
-    normalized = (1.0 / np.clip(safe, near_m, far_m) - far_inverse) / (
-        near_inverse - far_inverse
-    )
+    normalized = (1.0 / np.clip(safe, near_m, far_m) - far_inverse) / (near_inverse - far_inverse)
     indices = np.rint(np.clip(normalized, 0, 1) * 255).astype(np.uint8)
     rgb = _DEPTH_LUT[indices]
     rgb[~validity] = 0
@@ -332,9 +328,9 @@ def main() -> None:
         renderer,
         _WarpOnly(),
         InpaintMaskConfig(
-            confidence_threshold=float(
-                report.get("renderer_confidence_threshold", 0.0)
-            )
+            confidence_threshold=float(report.get("renderer_confidence_threshold", 0.0)),
+            edge_uncertainty_radius_px=int(report.get("renderer_uncertainty_band_px", 1)),
+            dilation_px=int(report.get("renderer_mask_dilation_px", 1)),
         ),
     ).to(device)
     progress = tqdm(total=frame_count, desc="Stereo diagnostics", unit="frame")
@@ -389,13 +385,9 @@ def main() -> None:
                     .cpu()
                     .numpy()
                 )
-                warped_depth = (
-                    output.render.target_depth.reshape(-1, height, width).cpu().numpy()
-                )
+                warped_depth = output.render.target_depth.reshape(-1, height, width).cpu().numpy()
                 warped_valid = (
-                    output.render.target_depth_valid.reshape(-1, height, width)
-                    .cpu()
-                    .numpy()
+                    output.render.target_depth_valid.reshape(-1, height, width).cpu().numpy()
                 )
                 masks = output.inpaint_mask[0].cpu().numpy()
 
@@ -461,8 +453,7 @@ def main() -> None:
         "depth_visualization_near_m": near_m,
         "depth_visualization_far_m": far_m,
         "outputs": {
-            name: str((args.output_dir / f"{name}.mp4").resolve())
-            for name in output_shapes
+            name: str((args.output_dir / f"{name}.mp4").resolve()) for name in output_shapes
         },
     }
     args.output_dir.mkdir(parents=True, exist_ok=True)

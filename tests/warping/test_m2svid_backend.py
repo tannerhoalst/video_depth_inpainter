@@ -5,12 +5,18 @@ from pathlib import Path
 import pytest
 import torch
 from inpainter import (
+    GeometryAdapterConfig,
     InpaintConditioning,
     M2SVideoConfig,
+    M2SVideoGeometryAdapter,
     M2SVideoInpainter,
     blend_temporal_overlap,
+    build_geometry_conditioning,
+    geometry_adapter_checkpoint_payload,
+    load_geometry_adapter_checkpoint,
     temporal_window_starts,
 )
+from inpainter.geometry_adapter import sha256_file
 
 
 def _conditioning(*, time: int, height: int, width: int, masked: bool) -> InpaintConditioning:
@@ -36,9 +42,15 @@ def _conditioning(*, time: int, height: int, width: int, masked: bool) -> Inpain
 
 class _FakeM2SVideoInpainter(M2SVideoInpainter):
     def _generate_window(
-        self, left: torch.Tensor, warped: torch.Tensor, mask: torch.Tensor, seed: int
+        self,
+        left: torch.Tensor,
+        warped: torch.Tensor,
+        mask: torch.Tensor,
+        initial_noise: torch.Tensor,
+        conditioning_noise: torch.Tensor,
+        geometry: torch.Tensor | None,
     ) -> torch.Tensor:
-        del warped, mask, seed
+        del warped, mask, initial_noise, conditioning_noise, geometry
         return torch.ones_like(left)
 
 
@@ -156,6 +168,135 @@ def test_temporal_overlap_blends_only_editable_pixels() -> None:
     assert torch.equal(blended[..., 1, 1], current[..., 1, 1])
     torch.testing.assert_close(
         blended[0, :, 0, 0, 0],
-        torch.tensor([0.25, 0.5, 0.75]),
+        torch.sin((torch.arange(3) + 0.5) / 3 * (torch.pi / 2)).square(),
     )
     assert torch.equal(blended[..., 0, 1], previous[..., 0, 1])
+
+
+def test_global_frame_noise_is_identical_across_overlapping_windows() -> None:
+    inpainter = M2SVideoInpainter(M2SVideoConfig(tile_size=64, tile_overlap=16))
+    first = inpainter._initial_noise(  # noqa: SLF001
+        torch.arange(20, 25).unsqueeze(0),
+        8,
+        12,
+        device=torch.device("cpu"),
+    )
+    second = inpainter._initial_noise(  # noqa: SLF001
+        torch.arange(23, 28).unsqueeze(0),
+        8,
+        12,
+        device=torch.device("cpu"),
+    )
+
+    torch.testing.assert_close(first[:, 3:], second[:, :2], atol=0.0, rtol=0.0)
+
+
+class _NoiseCaptureInpainter(M2SVideoInpainter):
+    def __init__(self) -> None:
+        super().__init__(M2SVideoConfig(tile_size=64, tile_overlap=16))
+        self.noise_tiles: list[torch.Tensor] = []
+        self.conditioning_noise_tiles: list[torch.Tensor] = []
+
+    def _generate_window(
+        self,
+        left: torch.Tensor,
+        warped: torch.Tensor,
+        mask: torch.Tensor,
+        initial_noise: torch.Tensor,
+        conditioning_noise: torch.Tensor,
+        geometry: torch.Tensor | None,
+    ) -> torch.Tensor:
+        del warped, mask, geometry
+        self.noise_tiles.append(initial_noise.clone())
+        self.conditioning_noise_tiles.append(conditioning_noise.clone())
+        return torch.ones_like(left)
+
+
+def test_spatial_tiles_crop_one_global_latent_field() -> None:
+    inpainter = _NoiseCaptureInpainter()
+    conditioning = _conditioning(time=1, height=96, width=96, masked=True)
+
+    inpainter(conditioning)
+
+    first = inpainter.noise_tiles[0]
+    second = inpainter.noise_tiles[1]
+    starts = inpainter._axis_starts(128, 64, 16)  # noqa: SLF001
+    latent_overlap = (starts[0] + 64 - starts[1]) // 8
+    torch.testing.assert_close(
+        first[..., -latent_overlap:],
+        second[..., :latent_overlap],
+        atol=0.0,
+        rtol=0.0,
+    )
+    conditioning_first = inpainter.conditioning_noise_tiles[0]
+    conditioning_second = inpainter.conditioning_noise_tiles[1]
+    torch.testing.assert_close(
+        conditioning_first[..., -latent_overlap:],
+        conditioning_second[..., :latent_overlap],
+        atol=0.0,
+        rtol=0.0,
+    )
+    assert not torch.equal(first, conditioning_first)
+
+
+def test_zero_initialized_geometry_adapter_is_exactly_neutral() -> None:
+    adapter = M2SVideoGeometryAdapter()
+    geometry = torch.randn((1, 2, 9, 64, 64))
+
+    residuals = adapter(geometry, latent_height=8, latent_width=8)
+
+    assert tuple(residuals) == adapter.config.injection_blocks
+    assert all(torch.count_nonzero(residual) == 0 for residual in residuals.values())
+
+
+def test_geometry_conditioning_has_bounded_declared_channels() -> None:
+    conditioning = _conditioning(time=2, height=8, width=8, masked=True)
+    conditioning.target_depth.fill_(2.0)
+    conditioning.target_depth_valid.fill_(True)
+    conditioning.occluder_depth_lower_bound.fill_(3.0)
+    conditioning.occluder_bound_valid.fill_(True)
+
+    geometry = build_geometry_conditioning(
+        conditioning,
+        GeometryAdapterConfig(),
+    )
+
+    assert geometry.shape == (1, 2, 9, 8, 8)
+    assert torch.isfinite(geometry).all()
+    assert float(geometry[:, :, 0].abs().max()) <= 1.0
+    assert float(geometry[:, :, 6].abs().max()) <= 1.0
+
+
+def test_geometry_adapter_checkpoint_pins_exact_base_model(tmp_path: Path) -> None:
+    base = tmp_path / "m2svid.pt"
+    base.write_bytes(b"pinned-base")
+    adapter = M2SVideoGeometryAdapter()
+    checkpoint = tmp_path / "adapter.pt"
+    torch.save(
+        geometry_adapter_checkpoint_payload(
+            adapter,
+            base_checkpoint_sha256=sha256_file(base),
+        ),
+        checkpoint,
+    )
+
+    loaded, metadata = load_geometry_adapter_checkpoint(
+        checkpoint,
+        expected_checkpoint_sha256=sha256_file(checkpoint),
+        base_checkpoint=base,
+        device=torch.device("cpu"),
+        dtype=torch.float32,
+    )
+
+    assert loaded.config == adapter.config
+    assert metadata["base_checkpoint_sha256"] == sha256_file(base)
+
+    base.write_bytes(b"different-base")
+    with pytest.raises(ValueError, match="different M2SVid"):
+        load_geometry_adapter_checkpoint(
+            checkpoint,
+            expected_checkpoint_sha256=sha256_file(checkpoint),
+            base_checkpoint=base,
+            device=torch.device("cpu"),
+            dtype=torch.float32,
+        )

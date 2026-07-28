@@ -9,6 +9,10 @@ flow_weights: C_T_SKHT_V2
 shot_cut_threshold: 0.35
 inpainter_checkpoint: ../../checkpoints/m2svid/m2svid_weights.pt
 open_clip_checkpoint: ../../checkpoints/m2svid/open_clip_pytorch_model.bin
+# Optional until a calibrated-stereo-trained adapter passes promotion. Both fields must be set
+# together; the adapter checkpoint itself pins the exact compatible base-M2SVid SHA-256.
+geometry_adapter_checkpoint: null
+geometry_adapter_checkpoint_sha256: null
 baseline_m: 0.065
 maximum_angular_parallax_deg: 2.0
 # 384 keeps 25-frame M2SVid inference within a 32 GiB RTX 5090 memory budget. Larger tiles can
@@ -18,3 +22,4 @@ inpainter_tile_overlap: 64
 inpainter_temporal_overlap: 5
 renderer_confidence_threshold: 0.0
 renderer_uncertainty_band_px: 1
+renderer_mask_dilation_px: 1

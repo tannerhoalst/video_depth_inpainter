@@ -40,6 +40,7 @@ class InpaintConditioning:
     occluder_depth_lower_bound: Tensor
     occluder_bound_valid: Tensor
     mask: Tensor
+    frame_indices: Tensor | None = None
 
     @property
     def context(self) -> Tensor:
@@ -146,12 +147,20 @@ class StereoVideoPipeline(nn.Module):
         intrinsics_right: Tensor,
         transform_right_from_left: Tensor,
         confidence_left: Tensor | None = None,
+        frame_indices: Tensor | None = None,
     ) -> StereoVideoOutput:
         if left_video.ndim != 5:
             raise ValueError("left_video must have shape [B,T,C,H,W].")
         batch, time, channels, height, width = left_video.shape
         if depth_left.shape != (batch, time, height, width):
             raise ValueError("depth_left must have shape [B,T,H,W].")
+        if frame_indices is not None:
+            if frame_indices.shape == (time,):
+                frame_indices = frame_indices.unsqueeze(0).expand(batch, -1)
+            if frame_indices.shape != (batch, time):
+                raise ValueError("frame_indices must broadcast to shape [B,T].")
+            if frame_indices.is_floating_point() or frame_indices.is_complex():
+                raise ValueError("frame_indices must use an integer dtype.")
         flat = batch * time
 
         def flatten_matrix(value: Tensor, size: int) -> Tensor:
@@ -210,6 +219,7 @@ class StereoVideoPipeline(nn.Module):
                 width,
             ),
             mask=mask,
+            frame_indices=frame_indices,
         )
         generated = self.inpainter(conditioning)
         if generated.shape != left_video.shape:

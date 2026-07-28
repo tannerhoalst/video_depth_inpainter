@@ -167,13 +167,24 @@ class VideoLDM(DiffusionEngine):
             cond_aug = torch.full((N, ), 0.02).cuda().half()
         batch['cond_aug'] = cond_aug
 
-        def preprocess_cond(cond_aug, video):
-            video = (video + rearrange(cond_aug, 'b -> b 1 1 1 1') * torch.randn_like(video)).half()
+        def preprocess_cond(cond_aug, video, noise=None):
+            if noise is None:
+                noise = torch.randn_like(video)
+            elif noise.shape != video.shape:
+                raise ValueError(
+                    f"Conditioning noise has shape {tuple(noise.shape)}; "
+                    f"expected {tuple(video.shape)}."
+                )
+            video = (video + rearrange(cond_aug, 'b -> b 1 1 1 1') * noise).half()
             video = rearrange(video, "b c t h w -> (b t) c h w", t=num_samples)
             return video
 
         if self.cond_reprojected_video:
-            batch['cond_reprojected_video'] = preprocess_cond(cond_aug, batch['reprojected_video'])
+            batch['cond_reprojected_video'] = preprocess_cond(
+                cond_aug,
+                batch['reprojected_video'],
+                batch.get('reprojected_conditioning_noise'),
+            )
             inpainting_mask = batch["reprojected_mask"]
             inpainting_mask = einops.rearrange(inpainting_mask, 'b 1 t h w -> (b t) h w')
             batch['inpainting_mask'] = inpainting_mask
@@ -209,7 +220,11 @@ class VideoLDM(DiffusionEngine):
                     batch['inpainting_mask'][frame_id] = -1
 
         if self.cond_video_2nd_view:
-            batch['cond_video_2nd_view'] = preprocess_cond(cond_aug, batch['video_2nd_view'])
+            batch['cond_video_2nd_view'] = preprocess_cond(
+                cond_aug,
+                batch['video_2nd_view'],
+                batch.get('second_view_conditioning_noise'),
+            )
 
         # for dataset without indicator
         if not 'image_only_indicator' in batch:
@@ -260,6 +275,7 @@ class VideoLDM(DiffusionEngine):
         batch: Dict,
         ucg_keys: List[str] = None,
         do_not_decode = False,
+        initial_noise = None,
         **kwargs,
     ) -> Dict:
         conditioner_input_keys = [e.input_key for e in self.conditioner.embedders]
@@ -302,6 +318,12 @@ class VideoLDM(DiffusionEngine):
             inpainting_mask = batch["inpainting_mask"]
             inpainting_mask = torch.concat([inpainting_mask, inpainting_mask], dim=0)
             additional_model_inputs["inpainting_mask"] = inpainting_mask
+        if "geometry_residuals" in batch:
+            geometry_residuals = batch["geometry_residuals"]
+            additional_model_inputs["geometry_residuals"] = {
+                block: torch.concat([residual, residual], dim=0)
+                for block, residual in geometry_residuals.items()
+            }
 
         def denoiser(input, sigma, c):
             return self.denoiser(self.model, input, sigma, c, **additional_model_inputs)
@@ -309,7 +331,15 @@ class VideoLDM(DiffusionEngine):
         with self.ema_scope("Plotting"):
             with torch.autocast(device_type='cuda', dtype=torch.float16):
                 shape = (x.shape[0], 4, int(x.shape[2] // 8), int(x.shape[3] // 8))
-                randn = torch.randn(shape, device=self.device)
+                if initial_noise is None:
+                    randn = torch.randn(shape, device=self.device)
+                else:
+                    if tuple(initial_noise.shape) != shape:
+                        raise ValueError(
+                            f"initial_noise must have shape {shape}, "
+                            f"got {tuple(initial_noise.shape)}"
+                        )
+                    randn = initial_noise.to(device=self.device)
                 samples = self.sampler(denoiser, randn, cond=c, uc=uc, num_video_frames=batch["num_video_frames"])
 
         if not do_not_decode:

@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 import shutil
 import subprocess
@@ -62,6 +63,8 @@ class ReleaseConfig:
     temporal_depth_maximum_depth_m: float = 500.0
     temporal_depth_checkpoint: Path | None = None
     temporal_depth_checkpoint_sha256: str | None = None
+    geometry_adapter_checkpoint: Path | None = None
+    geometry_adapter_checkpoint_sha256: str | None = None
     flow_weights: str = "C_T_SKHT_V2"
     shot_cut_threshold: float = 0.35
     baseline_m: float = 0.065
@@ -71,6 +74,7 @@ class ReleaseConfig:
     inpainter_temporal_overlap: int = 5
     renderer_confidence_threshold: float = 0.0
     renderer_uncertainty_band_px: int = 1
+    renderer_mask_dilation_px: int = 1
 
     @classmethod
     def load(cls, path: Path) -> "ReleaseConfig":
@@ -91,6 +95,7 @@ class ReleaseConfig:
             raise ValueError(f"Missing release config keys: {sorted(missing)}")
         path_fields = {
             "temporal_depth_checkpoint",
+            "geometry_adapter_checkpoint",
             "inpainter_checkpoint",
             "open_clip_checkpoint",
         }
@@ -98,17 +103,14 @@ class ReleaseConfig:
         for name in path_fields:
             if values.get(name) is not None:
                 value = Path(str(values[name]))
-                values[name] = (
-                    value if value.is_absolute() else (path.parent / value).resolve()
-                )
+                values[name] = value if value.is_absolute() else (path.parent / value).resolve()
         config = cls(**values)
         if config.temporal_depth_mode not in {
             "calibrated-prior",
             "learned-stabilizer",
         }:
             raise ValueError(
-                "temporal_depth_mode must be 'calibrated-prior' or "
-                "'learned-stabilizer'."
+                "temporal_depth_mode must be 'calibrated-prior' or 'learned-stabilizer'."
             )
         CalibratedTemporalDepthPriorConfig(
             window_size=config.temporal_depth_window_size,
@@ -121,27 +123,34 @@ class ReleaseConfig:
                 config.temporal_depth_checkpoint is not None
                 or config.temporal_depth_checkpoint_sha256 is not None
             ):
-                raise ValueError(
-                    "Calibrated-prior releases must not declare a learned checkpoint."
-                )
+                raise ValueError("Calibrated-prior releases must not declare a learned checkpoint.")
         elif (
             config.temporal_depth_checkpoint is None
             or config.temporal_depth_checkpoint_sha256 is None
         ):
-            raise ValueError(
-                "Learned-stabilizer releases require a checkpoint and SHA-256."
-            )
+            raise ValueError("Learned-stabilizer releases require a checkpoint and SHA-256.")
         if config.baseline_m <= 0:
             raise ValueError("baseline_m must be positive.")
         if not 0 < config.maximum_angular_parallax_deg < 180:
             raise ValueError("maximum_angular_parallax_deg must lie in (0,180).")
         digest = config.temporal_depth_checkpoint_sha256
         if digest is not None and (
-            len(digest) != 64
-            or any(character not in "0123456789abcdef" for character in digest)
+            len(digest) != 64 or any(character not in "0123456789abcdef" for character in digest)
+        ):
+            raise ValueError("temporal_depth_checkpoint_sha256 must be a lowercase SHA-256 digest.")
+        adapter_fields = (
+            config.geometry_adapter_checkpoint,
+            config.geometry_adapter_checkpoint_sha256,
+        )
+        if (adapter_fields[0] is None) != (adapter_fields[1] is None):
+            raise ValueError("Geometry-adapter checkpoint and SHA-256 must be configured together.")
+        adapter_digest = config.geometry_adapter_checkpoint_sha256
+        if adapter_digest is not None and (
+            len(adapter_digest) != 64
+            or any(character not in "0123456789abcdef" for character in adapter_digest)
         ):
             raise ValueError(
-                "temporal_depth_checkpoint_sha256 must be a lowercase SHA-256 digest."
+                "geometry_adapter_checkpoint_sha256 must be a lowercase SHA-256 digest."
             )
         if not 0 < config.shot_cut_threshold <= 1:
             raise ValueError("shot_cut_threshold must lie in (0,1].")
@@ -151,6 +160,8 @@ class ReleaseConfig:
             raise ValueError("renderer_confidence_threshold must lie in [0,1].")
         if config.renderer_uncertainty_band_px < 0:
             raise ValueError("renderer_uncertainty_band_px must be non-negative.")
+        if config.renderer_mask_dilation_px < 0:
+            raise ValueError("renderer_mask_dilation_px must be non-negative.")
         return config
 
     def validate_assets(self, *, require_inpainter: bool) -> None:
@@ -159,6 +170,8 @@ class ReleaseConfig:
             names.append("temporal_depth_checkpoint")
         if require_inpainter:
             names.extend(("inpainter_checkpoint", "open_clip_checkpoint"))
+            if self.geometry_adapter_checkpoint is not None:
+                names.append("geometry_adapter_checkpoint")
         for name in names:
             path = getattr(self, name)
             if path is None:
@@ -555,8 +568,7 @@ def _stabilize_depth(
     if resume and manifest_path.is_file():
         completed = json.loads(manifest_path.read_text(encoding="utf-8"))
         identity_matches = all(
-            completed.get(name) == value
-            for name, value in expected_identity.items()
+            completed.get(name) == value for name, value in expected_identity.items()
         )
         file_counts_match = (
             len(list(output_dir.glob("*.npy"))) == frame_count
@@ -570,9 +582,7 @@ def _stabilize_depth(
                 "shots": completed.get("shots", []),
             }
 
-    flow_provider = FrozenBidirectionalRAFT(
-        FrozenRAFTConfig(weights=release.flow_weights)
-    )
+    flow_provider = FrozenBidirectionalRAFT(FrozenRAFTConfig(weights=release.flow_weights))
     shot_reports: list[dict[str, Any]] = []
     progress = tqdm(total=frame_count, desc="Stabilizing metric depth", unit="frame")
     try:
@@ -623,9 +633,7 @@ def _stabilize_depth(
                     "stop": stop,
                     "encoded_frames": runtime.stats.encoded_frames,
                     "flow_pairs": runtime.stats.flow_pairs,
-                    "maximum_feature_cache_frames": (
-                        runtime.stats.maximum_feature_cache_frames
-                    ),
+                    "maximum_feature_cache_frames": (runtime.stats.maximum_feature_cache_frames),
                     "maximum_flow_cache_pairs": runtime.stats.maximum_flow_cache_pairs,
                 }
             )
@@ -670,12 +678,14 @@ def _save_sbs(left: torch.Tensor, right: torch.Tensor, root: Path, start: int) -
 def _tile_boundaries(length: int, tile_size: int, overlap: int) -> list[int]:
     """Return the internal tile edges used by overlap-tile inference."""
     tile = min(tile_size, length)
-    if length <= tile:
+    tile = max(64, tile - tile % 64)
+    padded_length = length + max(tile - length, (-length) % 64)
+    if padded_length <= tile:
         return []
     stride = tile - overlap
-    starts = list(range(0, length - tile + 1, stride))
-    if starts[-1] != length - tile:
-        starts.append(length - tile)
+    span = padded_length - tile
+    segment_count = math.ceil(span / stride)
+    starts = [round(segment * span / segment_count) for segment in range(segment_count + 1)]
     return sorted(
         {
             boundary
@@ -684,6 +694,44 @@ def _tile_boundaries(length: int, tile_size: int, overlap: int) -> list[int]:
             if 0 < boundary < length
         }
     )
+
+
+@dataclass
+class _MaskedMean:
+    total: float = 0.0
+    count: int = 0
+
+    def add(self, values: torch.Tensor, mask: torch.Tensor) -> None:
+        if values.ndim == mask.ndim + 1:
+            mask = mask.unsqueeze(2).expand_as(values)
+        if values.shape != mask.shape:
+            raise ValueError("Metric values and mask must have matching shapes.")
+        selected = values.detach().masked_select(mask)
+        if selected.numel() == 0:
+            return
+        self.total += float(selected.float().sum())
+        self.count += selected.numel()
+
+    @property
+    def mean(self) -> float:
+        return self.total / self.count if self.count else 0.0
+
+
+def _accumulate_spatial_mask_metrics(
+    image: torch.Tensor,
+    mask: torch.Tensor,
+    generated: _MaskedMean,
+    boundary: _MaskedMean,
+) -> None:
+    values = (image[..., 1:] - image[..., :-1]).abs()
+    generated.add(values, mask[..., 1:] & mask[..., :-1])
+    boundary.add(values, mask[..., 1:] != mask[..., :-1])
+    del values
+
+    values = (image[..., 1:, :] - image[..., :-1, :]).abs()
+    generated.add(values, mask[..., 1:, :] & mask[..., :-1, :])
+    boundary.add(values, mask[..., 1:, :] != mask[..., :-1, :])
+    del values
 
 
 def _asset_stat_identity(path: Path) -> dict[str, Any]:
@@ -705,7 +753,7 @@ def _render_stage_identity(
 ) -> dict[str, Any]:
     completion_mode = "warp-only" if skip_inpaint else "M2SVid"
     identity: dict[str, Any] = {
-        "schema_version": "stereo-render-stage-v2",
+        "schema_version": "stereo-render-stage-v4",
         "frame_count": frame_count,
         "shot_boundaries": list(boundaries),
         "stabilized_depth_dir": str(stabilized_depth_dir.resolve()),
@@ -714,17 +762,23 @@ def _render_stage_identity(
         "maximum_angular_parallax_deg": release.maximum_angular_parallax_deg,
         "renderer_confidence_threshold": release.renderer_confidence_threshold,
         "renderer_uncertainty_band_px": release.renderer_uncertainty_band_px,
+        "renderer_mask_dilation_px": release.renderer_mask_dilation_px,
         "inpainter_tile_size": release.inpainter_tile_size,
         "inpainter_tile_overlap": release.inpainter_tile_overlap,
         "inpainter_temporal_overlap": release.inpainter_temporal_overlap,
+        "inpainter_noise_policy": "global-frame-spatial-v1",
+        "inpainter_blend_policy": "raised-cosine-halo-v1",
     }
     if not skip_inpaint:
-        identity["inpainter_checkpoint"] = _asset_stat_identity(
-            release.inpainter_checkpoint
-        )
-        identity["open_clip_checkpoint"] = _asset_stat_identity(
-            release.open_clip_checkpoint
-        )
+        identity["inpainter_checkpoint"] = _asset_stat_identity(release.inpainter_checkpoint)
+        identity["open_clip_checkpoint"] = _asset_stat_identity(release.open_clip_checkpoint)
+        if release.geometry_adapter_checkpoint is not None:
+            identity["geometry_adapter_checkpoint"] = _asset_stat_identity(
+                release.geometry_adapter_checkpoint
+            )
+            identity["geometry_adapter_checkpoint_sha256"] = (
+                release.geometry_adapter_checkpoint_sha256
+            )
     return identity
 
 
@@ -768,6 +822,7 @@ def _render_and_inpaint(
 
         inpainter = _WarpOnly()
     else:
+
         def update_completion_progress(
             event: str,
             tile_index: int,
@@ -795,6 +850,8 @@ def _render_and_inpaint(
                 M2SVideoConfig(
                     checkpoint=release.inpainter_checkpoint,
                     open_clip_checkpoint=release.open_clip_checkpoint,
+                    geometry_adapter_checkpoint=release.geometry_adapter_checkpoint,
+                    geometry_adapter_checkpoint_sha256=(release.geometry_adapter_checkpoint_sha256),
                     device=str(device),
                     tile_size=release.inpainter_tile_size,
                     tile_overlap=release.inpainter_tile_overlap,
@@ -810,6 +867,7 @@ def _render_and_inpaint(
         InpaintMaskConfig(
             confidence_threshold=release.renderer_confidence_threshold,
             edge_uncertainty_radius_px=release.renderer_uncertainty_band_px,
+            dilation_px=release.renderer_mask_dilation_px,
         ),
     ).to(device)
     intrinsics = np.load(sequence / "K.npy").astype(np.float32)
@@ -830,6 +888,14 @@ def _render_and_inpaint(
     selected_edge_uncertainty_fractions: list[float] = []
     seam_gradients: list[float] = []
     image_gradients: list[float] = []
+    generated_temporal_right = _MaskedMean()
+    generated_temporal_left = _MaskedMean()
+    generated_spatial_right = _MaskedMean()
+    generated_spatial_left = _MaskedMean()
+    edit_boundary_right = _MaskedMean()
+    edit_boundary_left = _MaskedMean()
+    generated_temporal_pair_pixels = 0
+    temporal_pair_pixels = 0
     shot_ranges = list(zip(boundaries[:-1], boundaries[1:]))
     if skip_inpaint:
         completion_progress = tqdm(
@@ -895,6 +961,9 @@ def _render_and_inpaint(
         pending_right: torch.Tensor | None = None
         pending_mask: torch.Tensor | None = None
         pending_start: int | None = None
+        previous_emitted_right: torch.Tensor | None = None
+        previous_emitted_left: torch.Tensor | None = None
+        previous_emitted_mask: torch.Tensor | None = None
         for window_index, start in enumerate(starts):
             stop = min(start + 25, shot_stop)
             progress_context.clear()
@@ -917,6 +986,11 @@ def _render_and_inpaint(
                     K.unsqueeze(0),
                     K.unsqueeze(0),
                     transform,
+                    frame_indices=torch.tensor(
+                        indices,
+                        device=device,
+                        dtype=torch.int64,
+                    ).unsqueeze(0),
                 )
             right = output.right
             if pending_right is not None:
@@ -941,9 +1015,7 @@ def _render_and_inpaint(
                 error = (output.right - output.warped_right).abs().masked_select(known.unsqueeze(2))
                 known_max_error = max(known_max_error, float(error.max()))
                 mask_fractions.append(float(output.inpaint_mask.float().mean()))
-                disocclusion_fractions.append(
-                    float(output.render.disocclusion.float().mean())
-                )
+                disocclusion_fractions.append(float(output.render.disocclusion.float().mean()))
                 collision_fractions.append(float(output.render.collision.float().mean()))
                 edge_uncertainty_fractions.append(
                     float(output.render.edge_uncertainty.float().mean())
@@ -952,38 +1024,82 @@ def _render_and_inpaint(
                     float(
                         (
                             output.inpaint_mask
-                            & output.render.edge_uncertainty.reshape_as(
-                                output.inpaint_mask
-                            )
-                            & ~output.render.disocclusion.reshape_as(
-                                output.inpaint_mask
-                            )
+                            & output.render.edge_uncertainty.reshape_as(output.inpaint_mask)
+                            & ~output.render.disocclusion.reshape_as(output.inpaint_mask)
                         )
                         .float()
                         .mean()
                     )
                 )
+                del error
+            del known
             if right.shape[1] > 1:
                 temporal_right.append(float((right[:, 1:] - right[:, :-1]).abs().mean()))
                 temporal_left.append(float((output.left[:, 1:] - output.left[:, :-1]).abs().mean()))
-            gradient_x = (right[..., 1:] - right[..., :-1]).abs()
-            gradient_y = (right[..., 1:, :] - right[..., :-1, :]).abs()
-            image_gradients.extend((float(gradient_x.mean()), float(gradient_y.mean())))
+            emitted_right = right[:, :emit_count]
+            emitted_left = output.left[:, :emit_count]
+            emitted_mask = output.inpaint_mask[:, :emit_count]
+            if previous_emitted_right is not None:
+                if previous_emitted_left is None or previous_emitted_mask is None:
+                    raise RuntimeError("Generated-region metric state is inconsistent.")
+                pair_mask = previous_emitted_mask & emitted_mask[:, :1]
+                metric_values = (emitted_right[:, :1] - previous_emitted_right).abs()
+                generated_temporal_right.add(metric_values, pair_mask)
+                del metric_values
+                metric_values = (emitted_left[:, :1] - previous_emitted_left).abs()
+                generated_temporal_left.add(metric_values, pair_mask)
+                del metric_values
+                generated_temporal_pair_pixels += int(pair_mask.sum())
+                temporal_pair_pixels += pair_mask.numel()
+                del pair_mask
+            if emit_count > 1:
+                pair_mask = emitted_mask[:, 1:] & emitted_mask[:, :-1]
+                metric_values = (emitted_right[:, 1:] - emitted_right[:, :-1]).abs()
+                generated_temporal_right.add(metric_values, pair_mask)
+                del metric_values
+                metric_values = (emitted_left[:, 1:] - emitted_left[:, :-1]).abs()
+                generated_temporal_left.add(metric_values, pair_mask)
+                del metric_values
+                generated_temporal_pair_pixels += int(pair_mask.sum())
+                temporal_pair_pixels += pair_mask.numel()
+                del pair_mask
+            previous_emitted_right = emitted_right[:, -1:].detach().clone()
+            previous_emitted_left = emitted_left[:, -1:].detach().clone()
+            previous_emitted_mask = emitted_mask[:, -1:].detach().clone()
+
+            _accumulate_spatial_mask_metrics(
+                emitted_right,
+                emitted_mask,
+                generated_spatial_right,
+                edit_boundary_right,
+            )
+            _accumulate_spatial_mask_metrics(
+                emitted_left,
+                emitted_mask,
+                generated_spatial_left,
+                edit_boundary_left,
+            )
+            gradient = (right[..., 1:] - right[..., :-1]).abs()
+            image_gradients.append(float(gradient.mean()))
             for boundary in _tile_boundaries(
                 right.shape[-1],
                 release.inpainter_tile_size,
                 release.inpainter_tile_overlap,
             ):
-                seam_gradients.append(float(gradient_x[..., boundary - 1].mean()))
+                seam_gradients.append(float(gradient[..., boundary - 1].mean()))
+            del gradient
+            gradient = (right[..., 1:, :] - right[..., :-1, :]).abs()
+            image_gradients.append(float(gradient.mean()))
             for boundary in _tile_boundaries(
                 right.shape[-2],
                 release.inpainter_tile_size,
                 release.inpainter_tile_overlap,
             ):
-                seam_gradients.append(float(gradient_y[..., boundary - 1, :].mean()))
+                seam_gradients.append(float(gradient[..., boundary - 1, :].mean()))
+            del gradient
             _save_sbs(
-                output.left[:, :emit_count],
-                right[:, :emit_count],
+                emitted_left,
+                emitted_right,
                 output_dir,
                 start,
             )
@@ -992,6 +1108,7 @@ def _render_and_inpaint(
             pending_start = next_start
             if skip_inpaint:
                 completion_progress.update(emit_count)
+            del emitted_left, emitted_mask, emitted_right
             del left, depth, K, output, right
             torch.cuda.empty_cache()
         if pending_right is None or pending_right.shape[1] != 0:
@@ -1014,6 +1131,30 @@ def _render_and_inpaint(
             if temporal_right
             else 0.0
         ),
+        "generated_region_temporal_l1_right": generated_temporal_right.mean,
+        "generated_region_temporal_l1_left": generated_temporal_left.mean,
+        "generated_region_temporal_l1_right_to_left_ratio": (
+            generated_temporal_right.mean / max(generated_temporal_left.mean, 1e-8)
+            if generated_temporal_right.count
+            else 0.0
+        ),
+        "generated_region_temporal_pair_fraction": (
+            generated_temporal_pair_pixels / temporal_pair_pixels if temporal_pair_pixels else 0.0
+        ),
+        "generated_region_spatial_gradient_l1_right": generated_spatial_right.mean,
+        "generated_region_spatial_gradient_l1_left": generated_spatial_left.mean,
+        "generated_region_spatial_gradient_right_to_left_ratio": (
+            generated_spatial_right.mean / max(generated_spatial_left.mean, 1e-8)
+            if generated_spatial_right.count
+            else 0.0
+        ),
+        "edit_boundary_gradient_l1_right": edit_boundary_right.mean,
+        "edit_boundary_gradient_l1_left": edit_boundary_left.mean,
+        "edit_boundary_gradient_right_to_left_ratio": (
+            edit_boundary_right.mean / max(edit_boundary_left.mean, 1e-8)
+            if edit_boundary_right.count
+            else 0.0
+        ),
         "tile_seam_gradient_ratio": (
             float(np.mean(seam_gradients)) / max(float(np.mean(image_gradients)), 1e-8)
             if seam_gradients
@@ -1023,8 +1164,16 @@ def _render_and_inpaint(
         "shot_baselines": baseline_reports,
         "inpainter": "warp-only" if skip_inpaint else "M2SVid",
         "inpainter_temporal_overlap": release.inpainter_temporal_overlap,
+        "inpainter_noise_policy": "global-frame-spatial-v1",
+        "inpainter_blend_policy": "raised-cosine-halo-v1",
+        "geometry_adapter": (
+            inpainter.geometry_adapter_metadata
+            if isinstance(inpainter, M2SVideoInpainter)
+            else None
+        ),
         "renderer_confidence_threshold": release.renderer_confidence_threshold,
         "renderer_uncertainty_band_px": release.renderer_uncertainty_band_px,
+        "renderer_mask_dilation_px": release.renderer_mask_dilation_px,
     }
     if known_max_error != 0.0:
         raise RuntimeError("Known-pixel preservation invariant was violated.")
@@ -1206,9 +1355,7 @@ def main() -> None:
         if args.right_output is not None:
             reserved_outputs.add(args.right_output.resolve())
         if viewable_output.resolve() in reserved_outputs:
-            raise ValueError(
-                "The viewable MP4 path must differ from --output and --right-output."
-            )
+            raise ValueError("The viewable MP4 path must differ from --output and --right-output.")
     if not args.ffmpeg.exists() or not args.ffprobe.exists():
         raise FileNotFoundError("The configured ffmpeg/ffprobe binaries do not exist.")
     release = ReleaseConfig.load(args.release.resolve())
@@ -1308,9 +1455,7 @@ def main() -> None:
             "input": str(args.input),
             "output": str(args.output),
             "right_output": str(args.right_output) if args.right_output is not None else None,
-            "viewable_output": (
-                str(viewable_output) if viewable_output is not None else None
-            ),
+            "viewable_output": (str(viewable_output) if viewable_output is not None else None),
             "frame_count": len(frames),
             "shot_boundaries": boundaries,
             "fps": metadata.fps,

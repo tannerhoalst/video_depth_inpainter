@@ -250,13 +250,13 @@ A new learned temporal-depth experiment may begin only when:
 
 ## 10. Depth-conditioned M2SVid
 
-- [ ] Preserve the pinned released M2SVid path as the frozen comparison baseline.
+- [x] Preserve the pinned released M2SVid path as the frozen comparison baseline.
 - [x] Extend `InpaintConditioning` with target-depth validity, renderer confidence, boundary
   uncertainty, occluder-relative depth bounds, and bound validity.
-- [ ] Implement a zero-initialized geometry-conditioning adapter.
-- [ ] Inject adapter residuals only at declared M2SVid blocks.
-- [ ] Do not overload the binary edit mask or silently append channels to incompatible weights.
-- [ ] Require exact base-M2SVid and geometry-adapter checkpoint compatibility.
+- [x] Implement a zero-initialized geometry-conditioning adapter.
+- [x] Inject adapter residuals only at declared M2SVid blocks.
+- [x] Do not overload the binary edit mask or silently append channels to incompatible weights.
+- [x] Require exact base-M2SVid and geometry-adapter checkpoint compatibility.
 - [ ] Prepare calibrated rectangular stereo training examples with production-renderer masks and
   bounds.
 - [ ] Keep real target-right RGB/depth label-only.
@@ -267,9 +267,9 @@ A new learned temporal-depth experiment may begin only when:
   the one-sided depth-order loss.
 - [ ] Apply depth-order loss only where `occluder_bound_valid` is true.
 - [ ] Implement `scripts/inpainter/train_m2svid_geometry_adapter.py`.
-- [ ] Preserve deterministic 25-frame temporal overlap and spatial overlap tiling.
-- [ ] Composite predicted RGB only under `M_edit`.
-- [ ] Prove trusted pixels remain exact across clips, temporal windows, and spatial tiles.
+- [x] Preserve deterministic 25-frame temporal overlap and spatial overlap tiling.
+- [x] Composite predicted RGB only under `M_edit`.
+- [x] Prove trusted pixels remain exact across clips, temporal windows, and spatial tiles.
 
 ### Ready to train the M2SVid adapter
 

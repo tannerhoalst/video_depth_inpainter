@@ -26,6 +26,12 @@ Local compatibility patches:
    kernel for the requested head width.
 3. The adapter disables training-only gradient checkpointing during inference.
 4. The Hi3D autocast helper uses the current `torch.amp.autocast` API.
+5. `VideoLDM.generate` accepts a caller-supplied initial latent so overlapping spatial tiles and
+   temporal windows can share one global deterministic noise field.
+6. Inference conditioning augmentation accepts caller-supplied deterministic noise instead of
+   drawing independently inside each tile invocation.
+7. `VideoUNet` accepts optional zero-initialized geometry residuals at explicitly indexed encoder
+   blocks. The argument is inert when residuals are absent.
 
 Do not update this snapshot by copying an arbitrary upstream checkout. Record a new commit, retain
 licenses, reapply the compatibility patches, and rerun the real-footage CUDA validation.

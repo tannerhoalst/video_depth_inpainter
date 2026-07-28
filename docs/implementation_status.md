@@ -78,18 +78,26 @@ shift.
 - loads the official M2SVid and OpenCLIP weights lazily;
 - accepts left video, warped right video, and edit mask;
 - pads short clips to the model's 25-frame contract;
-- processes long shots with deterministic temporal overlap;
-- processes large frames with spatial overlap tiles.
+- assigns diffusion and conditioning-augmentation noise from global frame and spatial coordinates,
+  so the same pixel receives identical stochastic conditioning in every overlapping invocation;
+- processes long shots with complementary raised-cosine temporal overlap;
+- balances spatial tile positions and uses flat-core, raised-cosine halo weights;
+- exposes final renderer-supported mask dilation as a release identity for locked boundary-cleanup
+  ablations;
+- reports generated-region temporal change and sharpness, edit-boundary gradients, generated-pair
+  coverage, tile seams, and exact trusted-pixel preservation.
 
 `inpainter.StereoVideoPipeline` derives the edit mask from the same-frame render, invokes the
 inpainter, and copies all pixels outside the mask exactly from the warped right eye. Ordinary SVD
 is rejected rather than silently substituted for a stereo-inpainting checkpoint.
 
-`InpaintConditioning` now carries target-depth validity and occluder-relative bounds. The released
-M2SVid backend does not yet consume those fields. The production blueprint requires a
-zero-initialized geometry-conditioning adapter fine-tuned with calibrated stereo. Until that
-compatible adapter is trained and validated, the existing RGB-plus-mask M2SVid path is a
-development baseline rather than a release-complete inpainter.
+`InpaintConditioning` carries target-depth validity and occluder-relative bounds. A
+zero-initialized geometry branch now encodes nine declared renderer channels on the latent grid and
+injects residuals after encoder blocks 2, 5, 8, and 11. Its zero projections reproduce the frozen
+base path exactly. Adapter checkpoints are weights-only-loaded, SHA-pinned, architecture checked, and
+bound to the exact base-M2SVid checkpoint. No adapter is enabled in the production bundle until a
+calibrated-stereo-trained checkpoint wins the locked promotion evaluation; the current deployed
+completion path therefore remains frozen base M2SVid.
 
 ### Temporal-depth implementation
 
