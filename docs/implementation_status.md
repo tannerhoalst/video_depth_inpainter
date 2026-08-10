@@ -83,7 +83,7 @@ shift.
 - processes long shots with complementary raised-cosine temporal overlap;
 - balances spatial tile positions and uses flat-core, raised-cosine halo weights;
 - exposes final renderer-supported mask dilation as a release identity for locked boundary-cleanup
-  ablations;
+  ablations; the current production release locks two pixels after the 1/2/3-pixel comparison;
 - reports generated-region temporal change and sharpness, edit-boundary gradients, generated-pair
   coverage, tile seams, and exact trusted-pixel preservation.
 

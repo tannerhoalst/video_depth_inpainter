@@ -226,6 +226,7 @@ A new learned temporal-depth experiment may begin only when:
 - [x] Derive the hard missing mask from same-frame visibility.
 - [x] Derive only a narrow, resolution-aware uncertainty expansion.
 - [x] Keep the mask-reason channels separate for diagnostics.
+- [x] Lock the final two-pixel mask dilation through a controlled 1/2/3-pixel M2SVid ablation.
 - [x] Select one comfort-bounded physical baseline per shot.
 - [x] Never use toe-in, per-pixel disparity clamping, spherical projection, or an unrelated
   post-render convergence shift.

@@ -271,6 +271,10 @@ known-pixel preservation. Select the narrowest radius that removes the visible w
 without a material temporal or boundary regression. This is a renderer-mask calibration, not
 permission to expand masks around unrelated depth edges.
 
+The current production release locks a two-pixel final dilation. In the recorded 1/2/3-pixel
+ablation it removed the residual contour, preserved all known pixels exactly, and used a narrower
+generated region with a better boundary metric than the three-pixel variant.
+
 ## 11. Rectilinear stereo rendering
 
 `warping.RectilinearStereoRenderer` consumes stabilized metric depth and calibrated pinhole

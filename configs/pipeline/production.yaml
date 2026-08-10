@@ -22,4 +22,4 @@ inpainter_tile_overlap: 64
 inpainter_temporal_overlap: 5
 renderer_confidence_threshold: 0.0
 renderer_uncertainty_band_px: 1
-renderer_mask_dilation_px: 1
+renderer_mask_dilation_px: 2

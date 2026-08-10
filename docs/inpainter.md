@@ -24,11 +24,15 @@ $$
 
 where the uncertainty region is a narrow, resolution-aware band around unreliable warp
 boundaries. Production admits edge uncertainty only when it lies within one pixel of a genuine
-disocclusion, then applies one final pixel of edit-mask dilation. Independent monocular-depth
+disocclusion, then applies the release-locked two-pixel final edit-mask dilation. Independent
+monocular-depth
 edges are trustworthy warped content, not missing content, and must not trigger broad
 regeneration. The mask should not expand merely to make generation easier.
 
-The final dilation is an explicit release parameter. A locked 1/2/3-pixel calibration may select
+The final dilation is an explicit release parameter. The locked 1/2/3-pixel calibration selected
+two pixels: it removed the residual renderer-contaminated contour while preserving exact known
+pixels and avoided the unnecessary generated-area expansion and boundary regression measured at
+three pixels. Future release calibration must likewise select
 the narrowest radius that removes renderer-contaminated antialiasing at the causative
 disocclusion boundary. Every variant must keep the edge-admission rule, renderer, depth, model,
 global noise, and all other settings fixed.
