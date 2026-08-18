@@ -78,7 +78,7 @@ navigable 3D scene.
 | Stage | Status |
 | --- | --- |
 | Depth Pro initialization | Implemented |
-| Temporal depth stabilizer | Calibrated flow-robust prior qualified on the pilot; checkpoint-free bounded full-shot runtime implemented |
+| Temporal depth stabilizer | Repaired conservative prior implemented but not yet requalified; production currently uses exact raw-depth fail-safe |
 | Bidirectional flow correspondence and caching | Frozen provider plus bounded runtime and resumable corpus caches implemented |
 | Rectilinear right-eye renderer | Implemented and unit-tested |
 | Renderer-derived edit mask | Implemented |

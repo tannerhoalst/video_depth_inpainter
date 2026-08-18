@@ -1,0 +1,25 @@
+manifest: ../../artifacts/stereo_data/clips_manifest.json
+segment_manifest: ../../reports/stereo_data/mfhmanniepierce_clip01_radial_segments.json
+output: ../../reports/stereo_data/mfhmanniepierce_clip01_radial_dense_segments.json
+
+validation:
+  sampling_interval_seconds: 2.0
+  edge_margin_seconds: 0.5
+  minimum_samples_per_segment: 12
+  motion_analysis_max_dimension: 480
+  motion_maximum_features: 1000
+  motion_minimum_tracks: 32
+  motion_maximum_lk_error: 30.0
+
+matching:
+  max_analysis_dimension: 1440
+  maximum_features: 8000
+  maximum_matches_per_sample: 1000
+  ratio_threshold: 0.75
+  local_ransac_threshold_px: 1.5
+  shared_ransac_threshold_px: 1.5
+  rectification_threshold_px: 5.0
+  maximum_p95_vertical_disparity_px: 2.0
+  minimum_validation_inliers: 100
+  minimum_validation_inlier_fraction: 0.50
+  crop_analysis_max_dimension: 1440

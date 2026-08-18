@@ -24,7 +24,7 @@ The normative depth stage is [Temporal depth stabilizer](temporal_depth_stabiliz
 ```text
 RGB + framewise Depth Pro
 → frozen bidirectional flow and validity
-→ five-frame flow-aligned robust log-inverse-depth estimate
+→ five-frame confidence-weighted bracketing log-inverse-depth estimate
 → calibration-locked raw/temporal blend
 → stabilized metric depth
 ```
@@ -32,18 +32,23 @@ RGB + framewise Depth Pro
 Required production properties include:
 
 - RGB and raw Depth Pro are the only visual runtime inputs;
-- neighboring evidence is associated through validated flow before robust aggregation;
+- neighboring evidence is associated through validated flow before temporal aggregation;
+- accepted evidence brackets the target in time and excludes detected depth boundaries;
+- corrections scale with continuous confidence and remain hard bounded;
 - unsupported pixels preserve raw high-resolution Depth Pro exactly;
 - the blend ratio is calibration selected under metric and boundary constraints;
 - inference caches only local frames and flow pairs and uses constant memory with video duration;
 - one 32 GB RTX 5090 supports inference;
 - 1080p inference achieves at least 3 output frames/s and targets 6 output frames/s including flow.
 
-The calibrated prior, runtime contracts, bounded checkpoint-free full-shot inference, corpus
+The conservative prior, runtime contracts, bounded checkpoint-free full-shot inference, corpus
 preprocessing, calibration, locked baseline evaluation, and end-to-end integration are
-implemented. The sequence-disjoint TartanAir pilot selected blend ratio `0.8` and passed locked
-temporal, metric, and boundary validation. The learned residual candidate did not beat that prior
-and is not part of deployment.
+implemented. The first-generation prior selected blend ratio `0.8` on the sequence-disjoint
+TartanAir pilot, but failed full-resolution downstream inspection on Savannah by introducing
+visible artifacts. Its calibration and deployment claim are retired. Production now uses exact
+raw Depth Pro until the repaired prior passes new calibration, locked validation, full-resolution
+diagnostics, and downstream stereo gates. The learned residual candidate is not part of
+deployment.
 
 ## Implemented product components
 
@@ -70,6 +75,30 @@ attribution precision and coverage is still required.
 `AngularParallaxBaselineSelector` chooses one comfort-bounded physical baseline per shot. The
 renderer does not use spherical projection, toe-in, disparity clamping, or a post-render texture
 shift.
+
+### Rectangular stereo calibration data
+
+The corpus manifest, recording-scoped segmentation, held-out rectification gates, locked focal
+policy, and effective-scale evaluator are implemented. The representative clip's bounded
+calibration ladder now supports separate per-eye principal points, small per-eye export scales
+around one shared physical focal, and one radial `k1` coefficient per eye. Radial artifacts apply
+the complete camera model to points and frames with cached single-pass remapping.
+
+The best sparse tier admits 15,574/72,030 frames (21.6%) through the held-out 2-pixel
+rectification gate, but all three admitted leaves fail the locked effective-scale error gates
+despite held-out R² of 0.94–0.98. The motion-rich synchronization audit confirms byte-identical
+packet timing and selects integer offset zero; its sub-frame/readout model is consistent with zero
+and does not improve unseen median error, so no correction is applied.
+
+Dense qualification now evaluates every fresh two-second sample inside those three leaves and
+reports low/medium/high monocular-motion strata. It evaluates 130 additional frames with no
+calibration/validation reuse. All three leaves fail: maximum per-frame vertical P95 is 2.22, 5.94,
+and 3.19 pixels, while feature-support gates remain strong. The middle leaf also fails positive
+horizontal-disparity support. The qualified manifest therefore admits zero frames and publishes
+no rectification reference. No new Depth Pro or effective-scale run is justified, so real-stereo
+warp/M2SVid evaluation and adapter fine-tuning remain blocked pending original calibration
+metadata or newly fitted shorter geometry-stable units. See
+[Stereo dataset audit](stereo_dataset_audit.md).
 
 ### M2SVid completion
 
@@ -116,8 +145,8 @@ completion path therefore remains frozen base M2SVid.
 - cycle- and photometric-derived directional confidence and occlusion evidence;
 - one atomic compact cache record per unordered pair, with both directions stored at the
   quarter-resolution temporal grid;
-- a target-centered five-frame calibrated temporal prior;
-- flow-aligned robust log-inverse-depth aggregation;
+- a target-centered five-frame conservative temporal-prior candidate;
+- confidence-weighted, bracketing flow-aligned log-inverse-depth aggregation;
 - exact raw Depth Pro fallback when temporal evidence is invalid;
 - positive finite metric output over one unchanged target grid;
 - supervised metric, inverse-depth, scale-invariant, boundary, correction, and confidence losses;
@@ -126,7 +155,7 @@ completion path therefore remains frozen base M2SVid.
 - bounded-correction and near-bound regularization;
 - alternate-context cross-window consistency;
 - denominator, coverage, and empty-mask diagnostics for every stabilizer objective;
-- a checkpoint-free calibrated-prior runtime;
+- a checkpoint-free conservative-prior runtime and exact raw-depth fail-safe;
 - bounded five-frame and pair-flow caches;
 - one frame load and one flow estimate per unique local pair;
 - explicit cache reset and invalid endpoint context at every shot boundary;
@@ -141,10 +170,11 @@ completion path therefore remains frozen base M2SVid.
 - deterministic BF16/FP16/FP32 training with exact optimizer, scaler, scheduler, sampler, and RNG
   resume;
 - a deterministic injected-flicker analytic overfit gate and exact one-batch resume smoke gate;
-- calibration-only raw/flow-robust log-depth blend selection with one locked validation check;
-- an explicit calibrated temporal prior selected on calibration and locked on validation;
-- direct prior deployment without an attention checkpoint;
-- locked raw Depth Pro, EMA, flow-robust, temporal-prior, and learned-stabilizer evaluation;
+- calibration-only raw/conservative-prior log-depth blend selection with one locked validation
+  check;
+- schema-pinned prior calibration and locked validation that must be rerun after algorithm changes;
+- checkpoint-free prior deployment support, gated pending requalification;
+- locked raw Depth Pro, EMA, conservative-prior, temporal-prior, and learned-stabilizer evaluation;
 - held-out correction-confidence calibration and fail-closed checkpoint promotion.
 
 The first canonical manifest builder targets the prepared TartanAir v2 layout. Virtual KITTI 2,
@@ -156,7 +186,7 @@ quality, memory, throughput, and downstream stereo gates remain before release.
 `scripts/run_stereo_pipeline.py` implements resumable:
 
 1. decode and shot detection;
-2. Depth Pro;
+2. calibration-prepass Depth Pro with one recording-locked focal;
 3. temporal depth stage integration point;
 4. shot-stable baseline selection;
 5. same-frame rectangular right-eye rendering;
@@ -173,7 +203,7 @@ Code completeness is not model-quality validation. Before calling the system pro
 1. run canonical manifest creation and checksum validation on the prepared TartanAir v2 pilot;
 2. materialize and validate the exact pinned Depth Pro and RAFT caches;
 3. pass the analytic overfit and one-batch exact-resume gates on the RTX 5090;
-4. archive the passing TartanAir calibrated-prior result and reproduce it from a clean checkout;
+4. recalibrate the repaired prior, archive its result, and reproduce it from a clean checkout;
 5. add non-finite corpus scanning, flow-provider quality evaluation, full-resolution validation,
    and RTX 5090 memory/throughput gates;
 6. add Virtual KITTI 2, Dynamic Replica, and diverse real-video adapters before full production
@@ -191,5 +221,6 @@ If M2SVid fails a locked quality gate, first tune masks, depth, warping, overlap
 Consider multi-view recovery, LDI, scene flow, or another generator only after a focused ablation
 shows that the simpler fixes are insufficient.
 
-The production command must fail closed until the calibrated-prior configuration, compatible
-correspondence provider, renderer, and M2SVid assets are present.
+The production command currently fails safe to raw depth. A calibrated-prior release must fail
+closed until a new compatible calibration, correspondence provider, renderer, and M2SVid assets
+are present.

@@ -1,16 +1,20 @@
 from __future__ import annotations
 
 import hashlib
-from dataclasses import replace
+import json
+from dataclasses import asdict, replace
 from pathlib import Path
 
 import numpy as np
+import pytest
 import torch
 from PIL import Image
 from temporal_depth.training import _checkpoint_selection_measurements
 from torch import nn
 
 from temporal_depth import (
+    PRIOR_CALIBRATION_SCHEMA_VERSION,
+    CalibratedTemporalDepthPriorConfig,
     CorrespondenceValidationConfig,
     FrozenBidirectionalRAFT,
     FrozenRAFTConfig,
@@ -129,9 +133,7 @@ def test_interrupted_training_resumes_bit_exactly(tmp_path: Path) -> None:
     assert resumed_report["checkpoint_selection"] == (
         "calibrated-temporal-prior-fallback-no-qualifying-learned-checkpoint"
     )
-    assert resumed_report["inference_checkpoint"] == resumed_report[
-        "prior_fallback_checkpoint"
-    ]
+    assert resumed_report["inference_checkpoint"] == resumed_report["prior_fallback_checkpoint"]
     uninterrupted = torch.load(
         continuous.output_dir / "training_latest.pt",
         map_location="cpu",
@@ -222,3 +224,33 @@ def test_checkpoint_selection_requires_improvement_over_temporal_prior(
     assert rejected["prior_temporal_improvement"] < 0
     assert accepted["eligible"]
     assert accepted["prior_temporal_improvement"] > 0.05
+
+
+def test_training_rejects_calibration_from_a_different_prior_algorithm(
+    tmp_path: Path,
+) -> None:
+    calibration_path = tmp_path / "calibration.json"
+    calibration = {
+        "schema_version": PRIOR_CALIBRATION_SCHEMA_VERSION,
+        "decision": "pass",
+        "selected_blend_ratio": 0.4,
+        "prior_config": asdict(
+            CalibratedTemporalDepthPriorConfig(
+                window_size=5,
+                blend_ratio=1.0,
+                maximum_log_inverse_depth_correction=0.2,
+            )
+        ),
+    }
+    calibration_path.write_text(json.dumps(calibration), encoding="utf-8")
+
+    with pytest.raises(ValueError, match="algorithm configuration"):
+        StabilizerTrainingConfig.from_mapping(
+            {
+                "manifest": "manifest.json",
+                "output_dir": "output",
+                "temporal_prior_calibration": calibration_path.name,
+                "model": {"window_size": 5},
+            },
+            base_dir=tmp_path,
+        )

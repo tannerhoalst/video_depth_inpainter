@@ -162,6 +162,30 @@ def test_work_directory_identity_prevents_cross_video_resume(tmp_path: Path) -> 
         run_stereo_pipeline._claim_work_directory(work_dir, second)  # noqa: SLF001
 
 
+def test_work_identity_locks_one_recording_level_focal(tmp_path: Path) -> None:
+    source = tmp_path / "source.mp4"
+    source.write_bytes(b"video")
+
+    identity = run_stereo_pipeline._work_identity(  # noqa: SLF001
+        source,
+        run_stereo_pipeline.VideoMetadata(2_880, 2_688, 60.0, "60/1"),
+        working_width=1_280,
+        max_frames=0,
+    )
+
+    assert identity["schema_version"] == "stereo-work-identity-v2"
+    assert identity["depth_focal_policy"] == {
+        "estimator": "depth-pro-fov",
+        "input_domain": "source-left-unrectified",
+        "scope": "recording",
+        "aggregation": "geometric-median",
+        "lock_mode": "median",
+        "calibration_samples": 32,
+        "minimum_focal_width_ratio": 0.25,
+        "maximum_focal_width_ratio": 3.0,
+    }
+
+
 def test_legacy_work_directory_is_left_untouched(tmp_path: Path) -> None:
     work_dir = tmp_path / "work"
     sequence = work_dir / "sequence"
@@ -197,6 +221,7 @@ def test_render_resume_requires_and_preserves_stage_report(
         frame_count=1,
         boundaries=[0, 1],
         stabilized_depth_dir=sequence / "stabilized_depth",
+        temporal_depth_report={"method": "calibrated-prior"},
         skip_inpaint=True,
     )
     report = {
@@ -214,6 +239,7 @@ def test_render_resume_requires_and_preserves_stage_report(
         release,
         [0, 1],
         sequence / "stabilized_depth",
+        temporal_depth_report={"method": "calibrated-prior"},
         device=torch.device("cpu"),
         skip_inpaint=True,
         resume=True,
@@ -236,6 +262,7 @@ def test_render_stage_identity_changes_with_completion_mode(tmp_path: Path) -> N
         "frame_count": 5,
         "boundaries": [0, 5],
         "stabilized_depth_dir": tmp_path / "depth",
+        "temporal_depth_report": {"method": "calibrated-prior"},
     }
 
     warp_only = run_stereo_pipeline._render_stage_identity(  # noqa: SLF001
@@ -253,6 +280,40 @@ def test_render_stage_identity_changes_with_completion_mode(tmp_path: Path) -> N
     assert completed["completion_mode"] == "M2SVid"
     assert "inpainter_checkpoint" not in warp_only
     assert completed["inpainter_checkpoint"]["size_bytes"] == len(b"m2svid")
+
+
+def test_render_stage_identity_invalidates_when_temporal_depth_changes(
+    tmp_path: Path,
+) -> None:
+    release = run_stereo_pipeline.ReleaseConfig(
+        inpainter_checkpoint=tmp_path / "m2svid.pt",
+        open_clip_checkpoint=tmp_path / "open_clip.bin",
+    )
+    common = {
+        "frame_count": 5,
+        "boundaries": [0, 5],
+        "stabilized_depth_dir": tmp_path / "depth",
+        "skip_inpaint": True,
+    }
+
+    raw = run_stereo_pipeline._render_stage_identity(  # noqa: SLF001
+        release,
+        temporal_depth_report={"method": "raw-depth", "resumed": True},
+        **common,
+    )
+    prior = run_stereo_pipeline._render_stage_identity(  # noqa: SLF001
+        release,
+        temporal_depth_report={
+            "method": "calibrated-prior",
+            "prior_config_sha256": "a" * 64,
+            "shots": [{"start": 0, "stop": 5}],
+        },
+        **common,
+    )
+
+    assert raw != prior
+    assert raw["temporal_depth"] == {"method": "raw-depth"}
+    assert "shots" not in prior["temporal_depth"]
 
 
 def test_release_config_rejects_out_of_scope_projection(tmp_path: Path) -> None:
@@ -289,6 +350,72 @@ def test_calibrated_prior_release_requires_no_attention_checkpoint(
     assert release.temporal_depth_mode == "calibrated-prior"
     assert release.temporal_depth_checkpoint is None
     release.validate_assets(require_inpainter=False)
+
+
+def test_raw_depth_release_requires_no_temporal_checkpoint(tmp_path: Path) -> None:
+    config = tmp_path / "release.yaml"
+    _write_release_config(
+        config,
+        "temporal_depth_mode: raw-depth",
+        "temporal_depth_blend_ratio: 0.0",
+    )
+
+    release = run_stereo_pipeline.ReleaseConfig.load(config)
+
+    assert release.temporal_depth_mode == "raw-depth"
+    release.validate_assets(require_inpainter=False)
+
+
+def test_checked_in_fail_safe_and_repaired_ablation_configs_are_distinct() -> None:
+    config_dir = Path(__file__).resolve().parents[1] / "configs" / "pipeline"
+
+    production = run_stereo_pipeline.ReleaseConfig.load(config_dir / "production.yaml")
+    candidate = run_stereo_pipeline.ReleaseConfig.load(
+        config_dir / "savannah_repaired_prior_ablation.yaml"
+    )
+
+    assert production.temporal_depth_mode == "raw-depth"
+    assert production.temporal_depth_blend_ratio == 0
+    assert candidate.temporal_depth_mode == "calibrated-prior"
+    assert candidate.temporal_depth_blend_ratio == 1
+    assert candidate.temporal_depth_maximum_correction_log == 0.12
+
+
+def test_raw_depth_mode_bypasses_temporal_processing(tmp_path: Path) -> None:
+    sequence = tmp_path / "sequence"
+    image_dir = sequence / "image"
+    depth_dir = sequence / "depthpro"
+    image_dir.mkdir(parents=True)
+    depth_dir.mkdir()
+    Image.new("RGB", (2, 2)).save(image_dir / "000000.png")
+    raw_depth = np.full((2, 2), 3.25, dtype=np.float32)
+    np.save(depth_dir / "mono_depth_000000.npy", raw_depth)
+    release = run_stereo_pipeline.ReleaseConfig(
+        inpainter_checkpoint=tmp_path / "m2svid.pt",
+        open_clip_checkpoint=tmp_path / "open_clip.bin",
+        temporal_depth_mode="raw-depth",
+        temporal_depth_blend_ratio=0.0,
+    )
+
+    render_depth_dir, report = run_stereo_pipeline._stabilize_depth(  # noqa: SLF001
+        sequence,
+        release,
+        [0, 1],
+        device=torch.device("cpu"),
+        fps=30.0,
+        resume=False,
+    )
+    loaded = run_stereo_pipeline._load_depth_chunk(  # noqa: SLF001
+        render_depth_dir,
+        [0],
+        torch.device("cpu"),
+        filename_pattern="mono_depth_{index:06d}.npy",
+    )
+
+    assert render_depth_dir == depth_dir
+    assert report["temporal_processing"] is False
+    assert report["flow_processing"] is False
+    np.testing.assert_array_equal(loaded.squeeze().numpy(), raw_depth)
 
 
 def test_learned_release_requires_checkpoint_identity(tmp_path: Path) -> None:
@@ -333,10 +460,11 @@ def test_render_stage_identity_records_stitching_and_geometry_adapter(
         frame_count=1,
         boundaries=[0, 1],
         stabilized_depth_dir=tmp_path / "depth",
+        temporal_depth_report={"method": "calibrated-prior"},
         skip_inpaint=False,
     )
 
-    assert identity["schema_version"] == "stereo-render-stage-v4"
+    assert identity["schema_version"] == "stereo-render-stage-v5"
     assert identity["inpainter_noise_policy"] == "global-frame-spatial-v1"
     assert identity["inpainter_blend_policy"] == "raised-cosine-halo-v1"
     assert identity["renderer_mask_dilation_px"] == 1

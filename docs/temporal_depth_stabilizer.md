@@ -2,8 +2,9 @@
 
 ## 1. Purpose
 
-Depth Pro estimates each video frame independently. The temporal-depth stage converts those
-framewise metric estimates into a motion-compensated, temporally stable metric-depth sequence:
+Depth Pro estimates each video frame independently. The temporal-depth stage is intended to
+convert those framewise metric estimates into a motion-compensated, temporally stable metric-depth
+sequence:
 
 ```text
 rectangular RGB + framewise metric Depth Pro
@@ -17,9 +18,9 @@ calibration-locked raw/temporal blend
 one stabilized metric-depth frame per input frame
 ```
 
-The stage removes prediction flicker, scale breathing, and boiling depth boundaries without
-same-pixel averaging. It does not render the right eye, synthesize RGB, construct a navigable 3D
-scene, or infer unseen background depth.
+The stage must reduce prediction flicker, scale breathing, and boiling depth boundaries without
+inventing cross-surface mixtures. It does not render the right eye, synthesize RGB, construct a
+navigable 3D scene, or infer unseen background depth.
 
 The source video is processed shot by shot. No correspondence, temporal window, or cache may cross
 a hard cut.
@@ -35,13 +36,16 @@ Required inputs are:
 - a frozen bidirectional optical-flow provider;
 - an immutable calibrated-prior configuration.
 
-The default configuration is:
+The repaired candidate configuration is:
 
 ```text
-window size:       5 frames
-blend ratio:       0.8
-valid depth range: 0.05 m to 500 m
-flow model:        pinned RAFT C_T_SKHT_V2
+window size:                   5 frames
+minimum supporting neighbors: 2, with past and future support
+maximum pair disagreement:    0.05 log inverse depth
+maximum correction:           0.12 log inverse depth
+boundary exclusion threshold: 0.05 log inverse depth, dilated by 1 pixel
+valid depth range:             0.05 m to 500 m
+flow model:                    pinned RAFT C_T_SKHT_V2
 ```
 
 For each input frame, the stage emits:
@@ -81,31 +85,32 @@ coordinates. A neighbor contributes only where all of the following hold:
 Invalid evidence receives zero weight. Flow proposes correspondence; it does not assert that
 camera-space depth must stay numerically constant when true motion changes it.
 
-### 3.3 Robust flow-aligned estimate
+### 3.3 Conservative flow-aligned estimate
 
 Let inverse depth be $\rho=1/Z$ and log inverse depth be $\ell=\log(\rho)$. Neighboring log-depth
-maps are sampled into target coordinates using validated target-to-neighbor flow. The robust
-estimate is the median of:
+maps are sampled into target coordinates using nearest-neighbor sampling and validated
+target-to-neighbor flow. Nearest sampling is deliberate: bilinear interpolation of depth can mix
+foreground and background surfaces.
 
-- the target frame's raw log inverse depth;
-- every valid flow-aligned neighboring log inverse depth.
-
-In compact form:
+Evidence must bracket the target in time. For each available symmetric offset $k$, one candidate
+is the midpoint of the aligned past and future values:
 
 $$
-\ell_t^R(x)=
-\operatorname{median}
-\left(
-\ell_t^{DP}(x),
-\left\{
-\mathcal{W}_{t\rightarrow s}\ell_s^{DP}(x)
-\mid V_{t\rightarrow s}(x)=1
-\right\}
+c_k(x)=\frac{1}{2}\left(
+\mathcal{W}_{t\rightarrow t-k}\ell_{t-k}^{DP}(x)+
+\mathcal{W}_{t\rightarrow t+k}\ell_{t+k}^{DP}(x)
 \right).
 $$
 
-The target estimate is always included. If no neighbor is valid, the robust estimate falls back
-exactly to raw Depth Pro.
+This interpolation preserves first-order camera-space depth change at time $t$ instead of
+assuming that a tracked point has constant depth. A candidate is rejected if either side is
+invalid, if the target or sampled neighbor touches a detected depth discontinuity, or if valid
+candidates disagree beyond the configured log-depth threshold. The remaining candidates are
+combined using their continuous correspondence confidence. A single one-sided observation can
+never modify the target.
+
+The correction relative to raw target depth is bounded. If bracketing support, consensus, or
+confidence is insufficient, the estimate falls back exactly to raw Depth Pro.
 
 ### 3.4 Calibration-locked raw/temporal blend
 
@@ -117,15 +122,9 @@ $$
 +\alpha_t(x)\ell_t^R(x),
 $$
 
-where:
-
-$$
-\alpha_t(x)=
-\begin{cases}
-\alpha, & \text{when validated temporal support exists},\\
-0, & \text{otherwise}.
-\end{cases}
-$$
+where $\alpha_t(x)=\alpha C_t(x)$ and $C_t(x)\in[0,1]$ combines correspondence confidence and
+cross-pair consensus. Thus marginal evidence makes only a marginal correction; support is no
+longer reduced to a boolean gate followed by a strong fixed blend.
 
 The scalar $\alpha$ is selected on the calibration split only:
 
@@ -147,13 +146,16 @@ $$
 then clamped to the declared valid metric range. Invalid target pixels remain invalid rather than
 borrowing unsupported depth from another frame.
 
-## 4. Why this is the canonical method
+## 4. Safety properties of the repaired candidate
 
 This method satisfies the actual product need with the smallest measured system:
 
 - it aligns surfaces before temporal aggregation;
-- it is robust to one-frame outliers;
+- it requires bracketing temporal evidence and rejects contradictory pairs;
+- it avoids interpolating depth across object boundaries;
 - it preserves raw Depth Pro exactly without validated support;
+- it scales corrections continuously with evidence confidence;
+- it places a hard bound on every accepted correction;
 - it has no learned residual that can reintroduce flicker;
 - its behavior is deterministic, inspectable, and calibration locked;
 - it uses bounded memory for videos of arbitrary duration;
@@ -189,7 +191,7 @@ The locked comparison matrix is:
 
 1. raw Depth Pro;
 2. same-pixel EMA;
-3. full flow-robust median;
+3. conservative bracketing flow prior;
 4. calibration-selected temporal prior.
 
 Required depth metrics include:
@@ -214,9 +216,10 @@ A candidate passes only when temporal improvement exceeds the locked minimum and
 boundary regressions remain below their limits. Aggregate temporal smoothness alone is
 insufficient.
 
-## 7. Qualified pilot result
+## 7. Qualification status
 
-The sequence-disjoint TartanAir pilot selected $\alpha=0.8$. On locked validation:
+The retired first-generation prior selected $\alpha=0.8$ on the sequence-disjoint TartanAir
+pilot. Its historical locked-validation measurements were:
 
 | Method | Motion-compensated temporal error |
 | --- | ---: |
@@ -225,13 +228,16 @@ The sequence-disjoint TartanAir pilot selected $\alpha=0.8$. On locked validatio
 | Flow-robust median | 0.080490 |
 | Calibrated temporal prior | 0.080065 |
 
-The calibrated prior improved temporal error by 26.2% over raw Depth Pro while remaining within
-the locked metric and boundary limits. It is therefore the current temporal-depth deployment
-method.
+Those aggregate pilot metrics did not predict the observed full-resolution Savannah result: the
+old prior introduced visible artifacts and did not produce a useful downstream stereo
+improvement. That result invalidates the old deployment claim and its `0.8` blend calibration for
+the repaired algorithm.
 
-The next qualification step is not more temporal-depth training. It is full-resolution inference
-and downstream stereo evaluation of disparity flicker, warp holes, boundaries, memory, and
-throughput.
+The production release therefore uses exact raw Depth Pro as a fail-safe while the repaired prior
+is recalibrated. Promotion requires a new schema-compatible calibration plus locked validation,
+full-resolution raw-versus-candidate diagnostics, and downstream stereo measurements of disparity
+flicker, masks, boundaries, inpainting behavior, memory, and throughput. Old calibration reports
+and cached stabilized frames fail closed by schema version.
 
 ## 8. Runtime and resource contract
 

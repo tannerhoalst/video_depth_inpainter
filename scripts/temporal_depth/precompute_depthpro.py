@@ -12,6 +12,7 @@ import hashlib
 import json
 import shutil
 import subprocess
+import time
 from pathlib import Path
 from typing import Any, List, Optional, Sequence, cast
 
@@ -109,13 +110,25 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--auto-focal",
         action="store_true",
-        help="Let DepthPro estimate per-frame focal length (passes f_px=None to model.infer).",
+        help=(
+            "Use Depth Pro's FOV head for focal calibration. With median locking, a bounded "
+            "source-frame prepass estimates one focal before fixed-focal depth inference."
+        ),
     )
     parser.add_argument(
         "--focal-lock-mode",
         choices=["none", "median", "piecewise"],
         default="none",
         help="Apply focal locking schedule to saved depth maps.",
+    )
+    parser.add_argument(
+        "--focal-calibration-samples",
+        type=int,
+        default=32,
+        help=(
+            "Maximum evenly distributed source frames used to estimate one focal before the "
+            "depth pass when --auto-focal --focal-lock-mode median is selected."
+        ),
     )
     parser.add_argument(
         "--zoom-window",
@@ -138,13 +151,13 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--focal-clip-min-ratio",
         type=float,
-        default=0.5,
+        default=0.25,
         help="Clamp locked focal to at least this ratio times image width.",
     )
     parser.add_argument(
         "--focal-clip-max-ratio",
         type=float,
-        default=2.0,
+        default=3.0,
         help="Clamp locked focal to at most this ratio times image width.",
     )
     parser.add_argument("--gpu-id", type=int, default=0, help="CUDA GPU id to use.")
@@ -352,6 +365,83 @@ def _compute_focal_lock(
     return locked, segments.astype(np.int32)
 
 
+def _calibration_frame_indices(frame_count: int, maximum_samples: int) -> np.ndarray:
+    if frame_count < 1:
+        raise ValueError("Focal calibration requires at least one frame.")
+    if maximum_samples < 1:
+        raise ValueError("focal_calibration_samples must be positive.")
+    sample_count = min(frame_count, maximum_samples)
+    return np.unique(np.rint(np.linspace(0, frame_count - 1, sample_count)).astype(np.int64))
+
+
+def _estimate_recording_focal(
+    rgb_paths: Sequence[Path],
+    *,
+    model: depth_pro.DepthPro,
+    autocast_dtype: torch.dtype,
+    device: torch.device,
+    maximum_samples: int,
+    focal_clip_min_ratio: float,
+    focal_clip_max_ratio: float,
+    progress: Optional[tqdm] = None,
+) -> tuple[float, dict[str, Any]]:
+    indices = _calibration_frame_indices(len(rgb_paths), maximum_samples)
+    if progress is not None:
+        progress.reset(total=len(indices))
+        progress.set_description_str("Focal calibration")
+        progress.refresh()
+    predictions: list[float] = []
+    frame_width: int | None = None
+    for index in indices:
+        frame_uint8 = load_rgb_image(rgb_paths[int(index)], device=device)
+        if frame_width is None:
+            frame_width = int(frame_uint8.shape[-1])
+        input_tensor = preprocess_frame(frame_uint8, precision=torch.float32)
+        with (
+            torch.no_grad(),
+            torch.autocast(
+                device_type=device.type,
+                dtype=autocast_dtype,
+                enabled=(autocast_dtype != torch.float32),
+            ),
+        ):
+            prediction = model.infer(input_tensor, f_px=None)
+        focal = prediction.get("focallength_px")
+        if focal is None:
+            raise RuntimeError("Depth Pro did not return focal length during calibration.")
+        value = (
+            float(focal.detach().float().cpu().reshape(-1)[0].item())
+            if torch.is_tensor(focal)
+            else float(focal)
+        )
+        if not np.isfinite(value) or value <= 0:
+            raise ValueError(f"Invalid focal prediction at frame {int(index)}: {value}.")
+        predictions.append(value)
+        if progress is not None:
+            progress.update()
+    assert frame_width is not None
+    locked, _ = _compute_focal_lock(
+        np.asarray(predictions, dtype=np.float32),
+        width=frame_width,
+        mode="median",
+        zoom_window=1,
+        zoom_threshold_log=0.0,
+        zoom_min_run=1,
+        clip_min_ratio=focal_clip_min_ratio,
+        clip_max_ratio=focal_clip_max_ratio,
+    )
+    focal_length_px = float(locked[0])
+    report = {
+        "policy": "recording-locked-geometric-median",
+        "input_domain": "source-left-unrectified",
+        "sample_frame_indices": indices.tolist(),
+        "sample_focal_predictions_px": predictions,
+        "locked_focal_length_px": focal_length_px,
+        "image_width": frame_width,
+    }
+    return focal_length_px, report
+
+
 def create_lut(device: torch.device) -> torch.Tensor:
     """Inferno colormap LUT as uint8 on the given device."""
     from matplotlib import colormaps
@@ -466,9 +556,7 @@ def tensor_from_decoded_frame(frame) -> torch.Tensor:
     raise ValueError(f"Cannot interpret decoded frame shape: {t.shape}")
 
 
-def encode_frame(
-    encoder: Any, frame_chw_uint8: torch.Tensor, pic_flags: int = 0
-) -> bytes:
+def encode_frame(encoder: Any, frame_chw_uint8: torch.Tensor, pic_flags: int = 0) -> bytes:
     """Encode a CHW uint8 tensor living on CUDA."""
     return encoder.Encode(frame_chw_uint8, pic_flags)
 
@@ -496,8 +584,10 @@ def process_dataset_dir(
     zoom_window: int = 31,
     zoom_threshold_log: float = 0.08,
     zoom_min_run: int = 6,
-    focal_clip_min_ratio: float = 0.5,
-    focal_clip_max_ratio: float = 2.0,
+    focal_clip_min_ratio: float = 0.25,
+    focal_clip_max_ratio: float = 3.0,
+    focal_calibration_samples: int = 32,
+    focal_progress: Optional[tqdm] = None,
     progress: Optional[tqdm] = None,
     progress_label: Optional[str] = None,
 ) -> None:
@@ -512,10 +602,25 @@ def process_dataset_dir(
     )
     if not rgb_paths:
         raise ValueError(f"No RGB frames found in {rgb_dir}")
+    lock_mode = str(focal_lock_mode).lower()
+    locked_inference_focal: float | None = None
+    focal_calibration: dict[str, Any] | None = None
+    if auto_focal and lock_mode == "median":
+        locked_inference_focal, focal_calibration = _estimate_recording_focal(
+            rgb_paths,
+            model=model,
+            autocast_dtype=autocast_dtype,
+            device=device,
+            maximum_samples=focal_calibration_samples,
+            focal_clip_min_ratio=focal_clip_min_ratio,
+            focal_clip_max_ratio=focal_clip_max_ratio,
+            progress=focal_progress,
+        )
     if progress is not None:
         progress.reset(total=len(rgb_paths))
+        progress.set_description_str("Depth estimation")
         if progress_label:
-            progress.set_description_str(progress_label)
+            progress.set_postfix_str(progress_label, refresh=False)
         progress.refresh()
 
     depth_dir = out_dir
@@ -545,7 +650,14 @@ def process_dataset_dir(
                 enabled=(autocast_dtype != torch.float32),
             ),
         ):
-            pred = model.infer(inp, f_px=None if auto_focal else float(cast(float, f_px)))
+            inference_focal = (
+                locked_inference_focal
+                if locked_inference_focal is not None
+                else None
+                if auto_focal
+                else float(cast(float, f_px))
+            )
+            pred = model.infer(inp, f_px=inference_focal)
         depth = pred["depth"].squeeze(0).detach().cpu().numpy()
         focal_pred_raw = pred.get("focallength_px")
         if focal_pred_raw is None:
@@ -601,7 +713,6 @@ def process_dataset_dir(
     focal_pred_np = np.asarray(focal_pred_series, dtype=np.float32)
     if frame_width is None:
         raise RuntimeError("No RGB frames were processed.")
-    lock_mode = str(focal_lock_mode).lower()
     focal_locked_np, segment_ids = _compute_focal_lock(
         focal_pred_np,
         width=int(frame_width),
@@ -645,6 +756,7 @@ def process_dataset_dir(
         "zoom_min_run": int(zoom_min_run),
         "clip_min_ratio": float(focal_clip_min_ratio),
         "clip_max_ratio": float(focal_clip_max_ratio),
+        "calibration": focal_calibration,
     }
     (depth_dir / f"{prefix}_focal_lock_meta.json").write_text(json.dumps(meta, indent=2) + "\n")
 
@@ -700,12 +812,7 @@ def remux_raw_to_mp4(raw_path: Path, mp4_path: Path, codec: str) -> bool:
 
 def main() -> None:
     args = parse_args()
-    if (
-        args.video is None
-        and args.rgb_dir is None
-        and args.roots is None
-        and args.manifest is None
-    ):
+    if args.video is None and args.rgb_dir is None and args.roots is None and args.manifest is None:
         raise SystemExit(
             "Provide --video, --rgb-dir, --roots, or --manifest (or set one in --config)."
         )
@@ -742,20 +849,19 @@ def main() -> None:
     else:
         autocast_dtype = prec_map[args.precision]
 
-    with tqdm(
-        total=1,
-        desc="Depth Pro model setup",
-        unit="stage",
-        dynamic_ncols=True,
-    ) as setup_progress:
-        model, _ = depth_pro.create_model_and_transforms(
-            device=device,
-            precision=None,
-            autocast_dtype=autocast_dtype,
-            compile_model=args.compile and device.type == "cuda",
-        )
-        model = model.to(device).eval()
-        setup_progress.update()
+    print("Initializing Depth Pro model...", flush=True)
+    setup_started_at = time.perf_counter()
+    model, _ = depth_pro.create_model_and_transforms(
+        device=device,
+        precision=None,
+        autocast_dtype=autocast_dtype,
+        compile_model=args.compile and device.type == "cuda",
+    )
+    model = model.to(device).eval()
+    print(
+        f"Depth Pro model initialized in {time.perf_counter() - setup_started_at:.2f}s.",
+        flush=True,
+    )
 
     if args.manifest is not None:
         if args.auto_focal:
@@ -822,8 +928,7 @@ def main() -> None:
                     progress=update,
                 )
         print(
-            "Depth Pro corpus complete: "
-            f"{counts['computed']} computed, {counts['reused']} reused."
+            f"Depth Pro corpus complete: {counts['computed']} computed, {counts['reused']} reused."
         )
         return
 
@@ -845,11 +950,22 @@ def main() -> None:
             ) as macro_bar,
             tqdm(
                 total=0,
-                desc="Frames",
+                desc="Focal calibration",
                 unit="frame",
                 position=1,
                 dynamic_ncols=True,
-                leave=False,
+                leave=True,
+                disable=not args.auto_focal,
+                mininterval=0.2,
+            ) as focal_bar,
+            tqdm(
+                total=0,
+                desc="Depth estimation",
+                unit="frame",
+                position=2 if args.auto_focal else 1,
+                dynamic_ncols=True,
+                leave=True,
+                mininterval=0.2,
             ) as micro_bar,
         ):
             for seq_dir in seq_dirs:
@@ -882,6 +998,8 @@ def main() -> None:
                     zoom_min_run=int(args.zoom_min_run),
                     focal_clip_min_ratio=float(args.focal_clip_min_ratio),
                     focal_clip_max_ratio=float(args.focal_clip_max_ratio),
+                    focal_calibration_samples=int(args.focal_calibration_samples),
+                    focal_progress=focal_bar if args.auto_focal else None,
                     progress=micro_bar,
                     progress_label=seq_dir.name,
                 )
@@ -904,11 +1022,22 @@ def main() -> None:
             ) as macro_bar,
             tqdm(
                 total=0,
-                desc="Frames",
+                desc="Focal calibration",
                 unit="frame",
                 position=1,
                 dynamic_ncols=True,
-                leave=False,
+                leave=True,
+                disable=not args.auto_focal,
+                mininterval=0.2,
+            ) as focal_bar,
+            tqdm(
+                total=0,
+                desc="Depth estimation",
+                unit="frame",
+                position=2 if args.auto_focal else 1,
+                dynamic_ncols=True,
+                leave=True,
+                mininterval=0.2,
             ) as micro_bar,
         ):
             process_dataset_dir(
@@ -930,6 +1059,8 @@ def main() -> None:
                 zoom_min_run=int(args.zoom_min_run),
                 focal_clip_min_ratio=float(args.focal_clip_min_ratio),
                 focal_clip_max_ratio=float(args.focal_clip_max_ratio),
+                focal_calibration_samples=int(args.focal_calibration_samples),
+                focal_progress=focal_bar if args.auto_focal else None,
                 progress=micro_bar,
                 progress_label=args.rgb_dir.name,
             )

@@ -61,7 +61,8 @@ Every continuous shot is processed independently:
 3. preserve frame timing;
 4. detect hard cuts and reset all temporal state at each cut;
 5. use trustworthy camera intrinsics when available;
-6. otherwise estimate focal length and stabilize it within the shot;
+6. otherwise estimate one recording-level focal from an evenly distributed source-frame prepass,
+   lock it for every Depth Pro depth inference, and record the calibration predictions;
 7. update intrinsics after every resize or crop.
 
 The renderer assumes a calibrated pinhole image. Distorted inputs should be undistorted first.
@@ -77,7 +78,7 @@ RGB + framewise Depth Pro
         ↓
 frozen bidirectional optical flow and validity
         ↓
-flow-aligned robust log-inverse-depth median
+confidence-weighted bracketing log-inverse-depth estimate
         ↓
 calibration-locked raw/temporal blend
         ↓
@@ -85,9 +86,11 @@ stable metric depth
 ```
 
 The stage is target-centered and bidirectional. Neighboring depth contributes only after validated
-flow alignment into target coordinates. Unsupported pixels preserve raw Depth Pro exactly. The
-blend ratio is selected on calibration only under locked temporal, metric, and boundary
-constraints; no temporal-depth model checkpoint is required.
+flow alignment into target coordinates, symmetric past/future support, confidence weighting, and
+depth-boundary exclusion. Every correction is bounded. Unsupported pixels preserve raw Depth Pro
+exactly. The blend ratio is selected on calibration only under locked temporal, metric, and
+boundary constraints; no temporal-depth model checkpoint is required. Until the repaired prior is
+requalified, the production release uses raw Depth Pro as its fail-safe.
 
 The minimum contract for this stage is:
 

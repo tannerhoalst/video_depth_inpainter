@@ -1,0 +1,25 @@
+manifest: ../../artifacts/stereo_data/clips_manifest.json
+rectification_unit_id: recording:mfhmanniepierce_8kvr265/mfhmanniepierce_8kvr265__EYE__flat_2880x2688_h265_clip01
+output: ../../artifacts/stereo_data/rectification/mfhmanniepierce_clip01.npz
+report: ../../reports/stereo_data/mfhmanniepierce_clip01_rectification.json
+
+# Calibration and validation use disjoint frames from the same recording-scoped geometry unit.
+calibration_pair_ids:
+  - mfhmanniepierce_8kvr265/mfhmanniepierce_8kvr265__EYE__flat_2880x2688_h265_clip01
+validation_pair_ids:
+  - mfhmanniepierce_8kvr265/mfhmanniepierce_8kvr265__EYE__flat_2880x2688_h265_clip01
+calibration_fractions: [0.15, 0.50, 0.85]
+validation_fractions: [0.25, 0.65]
+
+rectification:
+  max_analysis_dimension: 1440
+  maximum_features: 8000
+  maximum_matches_per_sample: 2000
+  ratio_threshold: 0.75
+  local_ransac_threshold_px: 1.5
+  shared_ransac_threshold_px: 1.5
+  rectification_threshold_px: 5.0
+  maximum_p95_vertical_disparity_px: 2.0
+  minimum_validation_inliers: 100
+  minimum_validation_inlier_fraction: 0.50
+  crop_analysis_max_dimension: 1440

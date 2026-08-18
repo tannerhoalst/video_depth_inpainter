@@ -83,9 +83,7 @@ def test_applied_correction_is_bounded_and_gradients_are_finite() -> None:
     loss.backward()
 
     maximum = model.config.maximum_log_inverse_depth_correction
-    assert torch.all(
-        output.learned_log_inverse_depth_residual.abs() <= maximum + 1e-6
-    )
+    assert torch.all(output.learned_log_inverse_depth_residual.abs() <= maximum + 1e-6)
     gradients = [parameter.grad for parameter in model.parameters() if parameter.grad is not None]
     assert gradients
     assert all(torch.isfinite(gradient).all() for gradient in gradients)
@@ -133,7 +131,7 @@ def test_identity_initialization_outputs_calibrated_flow_robust_prior() -> None:
     with torch.inference_mode():
         output = model(batch)
 
-    expected = torch.full_like(output.depth_m, 2**0.5)
+    expected = torch.full_like(output.depth_m, 2.0 * float(torch.exp(torch.tensor(-0.06))))
     torch.testing.assert_close(output.prior_depth_m, expected)
     torch.testing.assert_close(output.depth_m, output.prior_depth_m)
     assert torch.all(output.prior_blend_weight == 0.5)

@@ -296,32 +296,34 @@ class _FlowGuidedLocalAttention(nn.Module):
             )
             base = self.base_offsets.to(device=flow.device, dtype=flow.dtype)
             sample_flows = (
-                flow.unsqueeze(1)
-                + learned_offsets
-                + base.reshape(1, self.samples, 2, 1, 1)
+                flow.unsqueeze(1) + learned_offsets + base.reshape(1, self.samples, 2, 1, 1)
             )
             flat_flows = sample_flows.reshape(batch * self.samples, 2, height, width)
-            repeated_key = key.unsqueeze(1).expand(-1, self.samples, -1, -1, -1).reshape(
-                batch * self.samples,
-                channels,
-                height,
-                width,
+            repeated_key = (
+                key.unsqueeze(1)
+                .expand(-1, self.samples, -1, -1, -1)
+                .reshape(
+                    batch * self.samples,
+                    channels,
+                    height,
+                    width,
+                )
             )
-            repeated_value = value.unsqueeze(1).expand(
-                -1,
-                self.samples,
-                -1,
-                -1,
-                -1,
-            ).reshape(batch * self.samples, channels, height, width)
+            repeated_value = (
+                value.unsqueeze(1)
+                .expand(
+                    -1,
+                    self.samples,
+                    -1,
+                    -1,
+                    -1,
+                )
+                .reshape(batch * self.samples, channels, height, width)
+            )
             sampled_key, sample_in_bounds = sample_with_flow(repeated_key, flat_flows)
             sampled_value, _ = sample_with_flow(repeated_value, flat_flows)
-            keys.append(
-                sampled_key.reshape(batch, self.samples, channels, height, width)
-            )
-            values.append(
-                sampled_value.reshape(batch, self.samples, channels, height, width)
-            )
+            keys.append(sampled_key.reshape(batch, self.samples, channels, height, width))
+            values.append(sampled_value.reshape(batch, self.samples, channels, height, width))
             masks.append(
                 valid.unsqueeze(1)
                 & center_in_bounds.unsqueeze(1)
@@ -509,18 +511,14 @@ class TemporalDepthStabilizer(nn.Module):
             validity,
             confidence,
         )
-        decoded = self.fuse_sixteenth(
-            torch.cat((target_features[2], context_sixteenth), dim=1)
-        )
+        decoded = self.fuse_sixteenth(torch.cat((target_features[2], context_sixteenth), dim=1))
         decoded = F.interpolate(
             decoded,
             size=target_features[1].shape[-2:],
             mode="bilinear",
             align_corners=False,
         )
-        decoded = self.fuse_eighth(
-            torch.cat((decoded, target_features[1], context_eighth), dim=1)
-        )
+        decoded = self.fuse_eighth(torch.cat((decoded, target_features[1], context_eighth), dim=1))
         decoded = F.interpolate(
             decoded,
             size=target_features[0].shape[-2:],
@@ -541,6 +539,7 @@ class TemporalDepthStabilizer(nn.Module):
             raw_depth_valid=batch.raw_depth_valid,
             flow_target_to_frame=batch.flow_target_to_frame,
             correspondence_valid=batch.correspondence_valid,
+            correspondence_confidence=batch.correspondence_confidence,
             context_frame_valid=batch.context_frame_valid,
             target_index=target_index,
             blend_ratio=self.config.temporal_prior_blend_ratio,
@@ -557,9 +556,7 @@ class TemporalDepthStabilizer(nn.Module):
             ),
             dim=1,
         )
-        decoded = self.detail(
-            torch.cat((decoded, target_input, prior_features), dim=1)
-        )
+        decoded = self.detail(torch.cat((decoded, target_input, prior_features), dim=1))
 
         support = (
             F.interpolate(
@@ -581,11 +578,7 @@ class TemporalDepthStabilizer(nn.Module):
                 align_corners=False,
             )[:, 0]
         ) / 3
-        temporal_support = (
-            validity.any(dim=1)
-            & (support > 1e-6)
-            & prior.temporal_support
-        )
+        temporal_support = validity.any(dim=1) & (support > 1e-6) & prior.temporal_support
         gate = torch.sigmoid(self.gate_head(decoded)[:, 0])
         gate = gate * support.clamp(0, 1) * temporal_support.to(gate.dtype)
         proposed_correction = self.config.maximum_log_inverse_depth_correction * torch.tanh(

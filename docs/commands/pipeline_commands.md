@@ -126,7 +126,7 @@ python scripts/temporal_depth/run_pilot.py \
 
 The runner performs:
 
-1. calibration-only raw/flow-robust log-depth blend sweep;
+1. calibration-only raw/conservative-prior log-depth blend sweep;
 2. one locked validation evaluation of the selected ratio;
 3. deterministic analytic overfit of the prior-conditioned model;
 4. exact one-batch forward/backward/checkpoint/resume smoke;
@@ -143,13 +143,14 @@ ratios are effectively tied.
 
 The runner also evaluates the learned residual candidate. A learned checkpoint qualifies only
 when it improves the fixed prior by at least 5% while satisfying the same metric and boundary
-constraints. The qualified pilot selected blend ratio `0.8`; the fixed prior passed locked
-validation, while the learned candidate did not improve on it.
+constraints. The historical first-generation pilot selected blend ratio `0.8`; the fixed prior
+passed locked validation, while the learned candidate did not improve on it. That prior later
+failed full-resolution downstream inspection; its reports are schema-incompatible with the
+repaired algorithm and must not be reused.
 
-`deployment.json` therefore records a passing deployment gate with
-`selected_method: calibrated-temporal-prior`. The production temporal-depth runtime applies this
-ratio directly and loads no attention checkpoint. A zero-residual checkpoint remains only as an
-evaluation fixture for comparing the learned interface with the fixed prior.
+Until this workflow produces a new passing calibration and downstream qualification, the
+production release config uses `temporal_depth_mode: raw-depth`. A zero-residual checkpoint
+remains only as an evaluation fixture for comparing the learned interface with the fixed prior.
 
 The smoke report records peak CUDA allocation. A separate production-resolution throughput gate
 is still required. The pilot qualifies the temporal-depth method on its development corpus; it
@@ -172,9 +173,9 @@ No stage may silently restart from an incompatible checkpoint or accept a partia
 
 ## 8. Broader temporal-depth qualification
 
-Before changing the method, evaluate the locked calibrated prior on diverse real videos and
-additional sequence-disjoint synthetic data. A more complex learned candidate is justified only
-by a measured failure and must beat the prior under identical masks and constraints.
+Evaluate the repaired prior on diverse real videos and additional sequence-disjoint synthetic
+data before promotion. A more complex learned candidate is justified only by a measured failure
+and must beat both raw depth and the repaired prior under identical masks and constraints.
 
 ## 9. Calibration and locked evaluation
 
@@ -219,7 +220,8 @@ The standalone temporal-depth CLI remains to be extracted from the end-to-end ru
 implemented inference path in `scripts/run_stereo_pipeline.py`:
 
 1. decodes RGB and detects shots;
-2. loads or computes framewise Depth Pro;
+2. estimates one recording-level focal from at most 32 evenly distributed decoded source frames,
+   then loads or computes every Depth Pro map with that focal locked;
 3. loads or computes frozen bidirectional flow;
 4. computes one calibrated robust-prior target at a time from a cached five-frame window;
 5. loads no temporal-depth model checkpoint;
@@ -246,6 +248,48 @@ The exporter writes raw Depth Pro, stabilized depth, warped-right RGB, warped-ri
 the renderer-derived inpainting mask, and a labeled six-panel overview as broadly playable H.264
 MP4 files. Raw and stabilized depth use one locked inverse-depth color range for the complete clip,
 so frame-to-frame color changes represent depth changes rather than per-frame normalization.
+
+For a pipeline run configured with `temporal_depth_mode: raw-depth`, render diagnostics directly
+from the raw Depth Pro frames and omit stabilized depth from the outputs:
+
+```bash
+python scripts/export_stereo_diagnostics.py \
+  --work-dir artifacts/stereo_smoke/savannah_raw_depth_work_v1 \
+  --report artifacts/stereo_smoke/savannah_raw_depth_sbs.report.json \
+  --output-dir artifacts/stereo_smoke/savannah_raw_depth_comparison \
+  --depth-source raw \
+  --device cuda:0 \
+  --batch-size 8
+```
+
+In this mode, both bottom-row warped-right views and the inpainting mask are derived from raw depth.
+
+To A/B the repaired prior against that raw run while holding the renderer, mask, and inpainter
+settings fixed, run the diagnostic-only maximum-strength candidate:
+
+```bash
+python scripts/run_stereo_pipeline.py \
+  --input /home/thoalst/Downloads/savannah.mp4 \
+  --output artifacts/stereo_smoke/savannah_repaired_prior_sbs.mkv \
+  --right-output artifacts/stereo_smoke/savannah_repaired_prior_right.mkv \
+  --viewable-output artifacts/stereo_smoke/savannah_repaired_prior_Full_SBS.mp4 \
+  --release configs/pipeline/savannah_repaired_prior_ablation.yaml \
+  --work-dir artifacts/stereo_smoke/savannah_repaired_prior_work_v1 \
+  --working-width 960 \
+  --keep-work-dir \
+  --resume
+
+python scripts/export_stereo_diagnostics.py \
+  --work-dir artifacts/stereo_smoke/savannah_repaired_prior_work_v1 \
+  --report artifacts/stereo_smoke/savannah_repaired_prior_sbs.report.json \
+  --output-dir artifacts/stereo_smoke/savannah_repaired_prior_comparison \
+  --device cuda:0 \
+  --batch-size 8
+```
+
+This config uses blend ratio `1.0` to expose the repaired prior's full bounded effect; it is an
+ablation, not a calibrated release. Compare its `overview.mp4` with the raw overview before
+promoting any nonzero blend.
 
 ### Locked boundary-cleanup ablation
 
@@ -277,12 +321,12 @@ generated region with a better boundary metric than the three-pixel variant.
 
 ## 11. Rectilinear stereo rendering
 
-`warping.RectilinearStereoRenderer` consumes stabilized metric depth and calibrated pinhole
-intrinsics. It emits warped right RGB, target depth, coverage, disocclusion, collision, edge
-uncertainty, confidence, source coordinates, and valid occluder-relative depth bounds for
-attributable disocclusions.
+`warping.RectilinearStereoRenderer` consumes the selected raw or stabilized metric depth and
+calibrated pinhole intrinsics. It emits warped right RGB, target depth, coverage, disocclusion,
+collision, edge uncertainty, confidence, source coordinates, and valid occluder-relative depth
+bounds for attributable disocclusions.
 
-The right-eye stage uses only the current left frame and its stabilized depth. Temporal
+The right-eye stage uses only the current left frame and its selected depth. Temporal
 correspondence is not used to copy neighboring RGB or depth into the right eye.
 
 ## 12. Train the M2SVid geometry adapter
@@ -366,7 +410,7 @@ The production release uses 384-pixel M2SVid tiles with 64-pixel overlap to keep
 completion windows within the 32 GiB RTX 5090 memory budget. Remove `--max-frames` to process the
 complete input video.
 
-The command performs:
+With a qualified temporal-prior release, the command performs:
 
 ```text
 decode and shot detection
@@ -382,7 +426,9 @@ decode and shot detection
 ```
 
 Omit `--right-output` when only SBS is needed. Use `--skip-inpaint` only for geometry diagnostics
-and `--max-frames` only for smoke tests.
+and `--max-frames` only for smoke tests. The current fail-safe `production.yaml` skips
+bidirectional correspondence and temporal stabilization and routes raw Depth Pro directly into
+the same renderer and inpainter stages.
 
 ## 15. Repository checks
 

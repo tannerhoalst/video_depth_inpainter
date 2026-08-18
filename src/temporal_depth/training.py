@@ -43,8 +43,37 @@ from .model import (
     TemporalDepthStabilizer,
     TemporalDepthStabilizerConfig,
 )
+from .prior import CalibratedTemporalDepthPriorConfig
 
-TRAINING_CHECKPOINT_SCHEMA_VERSION = "temporal-depth-training-checkpoint-v5"
+TRAINING_CHECKPOINT_SCHEMA_VERSION = "temporal-depth-training-checkpoint-v6"
+
+
+def _load_temporal_prior_calibration(path: Path) -> Mapping[str, Any]:
+    calibration = json.loads(path.read_text(encoding="utf-8"))
+    if (
+        calibration.get("schema_version") != PRIOR_CALIBRATION_SCHEMA_VERSION
+        or calibration.get("decision") != "pass"
+    ):
+        raise ValueError("Training requires a passed temporal-prior calibration report.")
+    return calibration
+
+
+def _validate_temporal_prior_calibration(
+    calibration: Mapping[str, Any],
+    model: TemporalDepthStabilizerConfig,
+) -> None:
+    expected = asdict(
+        CalibratedTemporalDepthPriorConfig(
+            window_size=model.window_size,
+            blend_ratio=1.0,
+            minimum_depth_m=model.minimum_depth_m,
+            maximum_depth_m=model.maximum_depth_m,
+        )
+    )
+    if calibration.get("prior_config") != expected:
+        raise ValueError(
+            "Temporal-prior calibration algorithm configuration disagrees with training."
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -102,9 +131,7 @@ class StabilizerTrainingConfig:
             if getattr(self, name) < 0:
                 raise ValueError(f"{name} must be non-negative.")
         if not 0 <= self.minimum_temporal_prior_improvement < 1:
-            raise ValueError(
-                "minimum_temporal_prior_improvement must lie in [0,1)."
-            )
+            raise ValueError("minimum_temporal_prior_improvement must lie in [0,1).")
         if self.amp_dtype not in {"bfloat16", "float16", "float32"}:
             raise ValueError("amp_dtype must be bfloat16, float16, or float32.")
         if self.num_workers != 0:
@@ -118,9 +145,7 @@ class StabilizerTrainingConfig:
             rel_tol=0,
             abs_tol=1e-12,
         ):
-            raise ValueError(
-                "Loss and model maximum log inverse-depth corrections must match."
-            )
+            raise ValueError("Loss and model maximum log inverse-depth corrections must match.")
 
     @classmethod
     def from_mapping(
@@ -143,9 +168,7 @@ class StabilizerTrainingConfig:
         if values.get("temporal_prior_calibration") is not None:
             raw_path = Path(str(values["temporal_prior_calibration"]))
             calibration_path = (
-                raw_path
-                if raw_path.is_absolute()
-                else (base_dir / raw_path).resolve()
+                raw_path if raw_path.is_absolute() else (base_dir / raw_path).resolve()
             )
             values["temporal_prior_calibration"] = calibration_path
         if "model" in values:
@@ -153,48 +176,28 @@ class StabilizerTrainingConfig:
             if "channels" in model_payload:
                 model_payload["channels"] = tuple(model_payload["channels"])
             if calibration_path is not None:
-                calibration = json.loads(
-                    calibration_path.read_text(encoding="utf-8")
-                )
-                if (
-                    calibration.get("schema_version")
-                    != PRIOR_CALIBRATION_SCHEMA_VERSION
-                    or calibration.get("decision") != "pass"
-                ):
-                    raise ValueError(
-                        "Training requires a passed temporal-prior calibration report."
-                    )
+                calibration = _load_temporal_prior_calibration(calibration_path)
                 calibrated_ratio = float(calibration["selected_blend_ratio"])
                 configured_ratio = model_payload.get("temporal_prior_blend_ratio")
-                if (
-                    configured_ratio is not None
-                    and not math.isclose(
-                        float(configured_ratio),
-                        calibrated_ratio,
-                        rel_tol=0,
-                        abs_tol=1e-12,
-                    )
+                if configured_ratio is not None and not math.isclose(
+                    float(configured_ratio),
+                    calibrated_ratio,
+                    rel_tol=0,
+                    abs_tol=1e-12,
                 ):
-                    raise ValueError(
-                        "Configured temporal-prior ratio disagrees with calibration."
-                    )
+                    raise ValueError("Configured temporal-prior ratio disagrees with calibration.")
                 model_payload["temporal_prior_blend_ratio"] = calibrated_ratio
-            values["model"] = TemporalDepthStabilizerConfig(**model_payload)
+            model = TemporalDepthStabilizerConfig(**model_payload)
+            if calibration_path is not None:
+                _validate_temporal_prior_calibration(calibration, model)
+            values["model"] = model
         elif calibration_path is not None:
-            calibration = json.loads(calibration_path.read_text(encoding="utf-8"))
-            if (
-                calibration.get("schema_version")
-                != PRIOR_CALIBRATION_SCHEMA_VERSION
-                or calibration.get("decision") != "pass"
-            ):
-                raise ValueError(
-                    "Training requires a passed temporal-prior calibration report."
-                )
-            values["model"] = TemporalDepthStabilizerConfig(
-                temporal_prior_blend_ratio=float(
-                    calibration["selected_blend_ratio"]
-                )
+            calibration = _load_temporal_prior_calibration(calibration_path)
+            model = TemporalDepthStabilizerConfig(
+                temporal_prior_blend_ratio=float(calibration["selected_blend_ratio"])
             )
+            _validate_temporal_prior_calibration(calibration, model)
+            values["model"] = model
         if "losses" in values:
             values["losses"] = TemporalDepthLossConfig(**dict(values["losses"]))
         return cls(**values)
@@ -258,9 +261,7 @@ def _config_payload(config: StabilizerTrainingConfig) -> dict[str, Any]:
     payload["manifest_sha256"] = sha256_file(config.manifest)
     payload["output_dir"] = str(config.output_dir.resolve())
     if config.temporal_prior_calibration is not None:
-        payload["temporal_prior_calibration"] = str(
-            config.temporal_prior_calibration.resolve()
-        )
+        payload["temporal_prior_calibration"] = str(config.temporal_prior_calibration.resolve())
         payload["temporal_prior_calibration_sha256"] = sha256_file(
             config.temporal_prior_calibration
         )
@@ -385,8 +386,7 @@ def save_training_checkpoint(
             "schema_version": TRAINING_CHECKPOINT_SCHEMA_VERSION,
             "config_sha256": _config_sha256(config),
             "model_state": {
-                name: tensor.detach().cpu()
-                for name, tensor in model.state_dict().items()
+                name: tensor.detach().cpu() for name, tensor in model.state_dict().items()
             },
             "optimizer_state": optimizer.state_dict(),
             "scheduler_state": scheduler.state_dict(),
@@ -489,8 +489,7 @@ def compute_training_losses(
         config=config.losses,
     )
     losses = {
-        name: (first_supervised[name] + second_supervised[name]) / 2
-        for name in first_supervised
+        name: (first_supervised[name] + second_supervised[name]) / 2 for name in first_supervised
     }
     alternate = model.forward_encoded(
         _alternate_context(first.model, global_step),
@@ -524,9 +523,7 @@ def compute_training_losses(
         neighbor_reference_valid=second_output.valid,
         target_ground_truth_valid=first.ground_truth_valid[:, target],
         neighbor_ground_truth_valid=second.ground_truth_valid[:, target],
-        improvement_temperature=(
-            config.losses.confidence_improvement_temperature
-        ),
+        improvement_temperature=(config.losses.confidence_improvement_temperature),
     )
     prior_improvement_terms = temporal_prior_improvement_terms(
         target_output=first_output,
@@ -541,9 +538,7 @@ def compute_training_losses(
         ],
         target_ground_truth_valid=first.ground_truth_valid[:, target],
         neighbor_ground_truth_valid=second.ground_truth_valid[:, target],
-        minimum_relative_improvement=(
-            config.minimum_temporal_prior_improvement
-        ),
+        minimum_relative_improvement=(config.minimum_temporal_prior_improvement),
     )
     losses.update(cross)
     losses.update(temporal_terms)
@@ -584,18 +579,12 @@ def _checkpoint_selection_measurements(
     raw = validation["methods"]["raw_depth_pro"]
     prior = validation["methods"]["temporal_prior"]
     stabilizer = validation["methods"]["stabilizer"]
-    metric_regression = float(stabilizer["metric_log_mae"]) - float(
-        raw["metric_log_mae"]
-    )
+    metric_regression = float(stabilizer["metric_log_mae"]) - float(raw["metric_log_mae"])
     boundary_regression = float(stabilizer["boundary_gradient_mae"]) - float(
         raw["boundary_gradient_mae"]
     )
-    stabilizer_temporal = float(
-        stabilizer["motion_compensated_temporal_gradient_mae"]
-    )
-    prior_temporal = float(
-        prior["motion_compensated_temporal_gradient_mae"]
-    )
+    stabilizer_temporal = float(stabilizer["motion_compensated_temporal_gradient_mae"])
+    prior_temporal = float(prior["motion_compensated_temporal_gradient_mae"])
     prior_temporal_improvement = 1 - stabilizer_temporal / max(
         prior_temporal,
         1e-8,
@@ -607,10 +596,8 @@ def _checkpoint_selection_measurements(
         "metric_regression": metric_regression,
         "boundary_regression": boundary_regression,
         "eligible": (
-            prior_temporal_improvement
-            >= config.minimum_temporal_prior_improvement
-            and
-            metric_regression <= config.maximum_validation_metric_regression
+            prior_temporal_improvement >= config.minimum_temporal_prior_improvement
+            and metric_regression <= config.maximum_validation_metric_regression
             and boundary_regression <= config.maximum_validation_boundary_regression
         ),
     }
@@ -696,9 +683,7 @@ def train_stabilizer(
         weight_decay=config.weight_decay,
     )
     batches_per_epoch = math.ceil(len(dataset) / config.batch_size)
-    steps_per_epoch = math.ceil(
-        batches_per_epoch / config.gradient_accumulation_steps
-    )
+    steps_per_epoch = math.ceil(batches_per_epoch / config.gradient_accumulation_steps)
     total_steps = config.maximum_steps or steps_per_epoch * config.epochs
     scheduler = _scheduler(
         optimizer,
@@ -761,16 +746,11 @@ def train_stabilizer(
                 scaler.scale(scaled_loss).backward()
                 accumulated += 1
                 epoch_finished = sampler.cursor == sampler.length
-                if (
-                    accumulated < config.gradient_accumulation_steps
-                    and not epoch_finished
-                ):
+                if accumulated < config.gradient_accumulation_steps and not epoch_finished:
                     continue
                 scaler.unscale_(optimizer)
                 if accumulated < config.gradient_accumulation_steps:
-                    correction = (
-                        config.gradient_accumulation_steps / accumulated
-                    )
+                    correction = config.gradient_accumulation_steps / accumulated
                     for parameter in model.parameters():
                         if parameter.grad is not None:
                             parameter.grad.mul_(correction)
@@ -786,8 +766,7 @@ def train_stabilizer(
                 accumulated = 0
                 global_step += 1
                 last_metrics = {
-                    name: float(value.detach().float().cpu())
-                    for name, value in losses.items()
+                    name: float(value.detach().float().cpu()) for name, value in losses.items()
                 }
                 progress.set_postfix(
                     loss=f"{last_metrics['total']:.4f}",
@@ -798,10 +777,7 @@ def train_stabilizer(
                 if (
                     global_step % config.checkpoint_every_steps == 0
                     or global_step >= total_steps
-                    or (
-                        stop_after_steps is not None
-                        and global_step >= stop_after_steps
-                    )
+                    or (stop_after_steps is not None and global_step >= stop_after_steps)
                 ):
                     save_training_checkpoint(
                         checkpoint_path,
@@ -814,8 +790,7 @@ def train_stabilizer(
                         global_step=global_step,
                     )
                 if global_step >= total_steps or (
-                    stop_after_steps is not None
-                    and global_step >= stop_after_steps
+                    stop_after_steps is not None and global_step >= stop_after_steps
                 ):
                     break
             if sampler.cursor == sampler.length:
@@ -851,15 +826,12 @@ def train_stabilizer(
                         last_validation,
                         config,
                     )
-                    current_best = float(
-                        best_selection.get("temporal_error", float("inf"))
-                    )
-                    if bool(selection["eligible"]) and float(
-                        selection["temporal_error"]
-                    ) < current_best:
-                        best_checkpoint = (
-                            config.output_dir / "stabilizer_best_constrained.pt"
-                        )
+                    current_best = float(best_selection.get("temporal_error", float("inf")))
+                    if (
+                        bool(selection["eligible"])
+                        and float(selection["temporal_error"]) < current_best
+                    ):
+                        best_checkpoint = config.output_dir / "stabilizer_best_constrained.pt"
                         best_sha256 = save_stabilizer_checkpoint(
                             best_checkpoint,
                             model,
@@ -901,15 +873,11 @@ def train_stabilizer(
     if best_selection:
         inference_checkpoint = Path(str(best_selection["checkpoint"]))
         inference_sha256 = str(best_selection["checkpoint_sha256"])
-        checkpoint_selection = (
-            "best-validation-temporal-improvement-over-prior-under-constraints"
-        )
+        checkpoint_selection = "best-validation-temporal-improvement-over-prior-under-constraints"
     else:
         inference_checkpoint = prior_fallback_path
         inference_sha256 = prior_fallback_sha256
-        checkpoint_selection = (
-            "calibrated-temporal-prior-fallback-no-qualifying-learned-checkpoint"
-        )
+        checkpoint_selection = "calibrated-temporal-prior-fallback-no-qualifying-learned-checkpoint"
     return {
         "global_step": global_step,
         "epoch": sampler.epoch,

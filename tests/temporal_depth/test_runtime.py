@@ -75,9 +75,7 @@ def _shot(frame_count: int, *, shot_id: str = "shot-0") -> _TensorShot:
 
 
 def _runtime() -> FullShotTemporalDepthRuntime:
-    model = TemporalDepthStabilizer(
-        TemporalDepthStabilizerConfig(channels=(8, 8, 8))
-    )
+    model = TemporalDepthStabilizer(TemporalDepthStabilizerConfig(channels=(8, 8, 8)))
     flow = FrozenBidirectionalRAFT(
         FrozenRAFTConfig(
             autocast_dtype=None,
@@ -124,7 +122,7 @@ def test_endpoint_context_is_explicitly_unsupported() -> None:
     assert runtime.stats.flow_pairs == 0
 
 
-def test_prior_runtime_removes_flicker_without_encoding_features() -> None:
+def test_prior_runtime_applies_bounded_confidence_weighted_correction() -> None:
     source = _shot(5)
     source.frames[2] = RawRGBDFrame(
         frame=source.frames[2].frame,
@@ -158,12 +156,14 @@ def test_prior_runtime_removes_flicker_without_encoding_features() -> None:
     assert runtime.stats.maximum_feature_cache_frames == 0
     assert runtime.stats.maximum_flow_cache_pairs <= 7
     assert source.load_counts == [1] * len(source)
-    torch.testing.assert_close(
-        outputs[2].depth_m,
-        torch.full_like(outputs[2].depth_m, 2.03),
-    )
+    assert torch.all(outputs[2].depth_m < source.frames[2].depth_m)
+    correction = source.frames[2].depth_m.log() - outputs[2].depth_m.log()
+    assert torch.all(correction >= 0)
+    assert torch.all(correction <= 0.120001)
     assert outputs[2].temporal_support.all()
-    assert (outputs[2].correction_confidence == 1).all()
+    assert torch.all(
+        (outputs[2].correction_confidence > 0) & (outputs[2].correction_confidence < 1)
+    )
 
 
 def test_runtime_rejects_a_cross_shot_source() -> None:

@@ -148,6 +148,15 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--device", default="cuda:0")
     parser.add_argument("--batch-size", type=int, default=8)
     parser.add_argument("--ffmpeg", type=Path, default=Path("/usr/bin/ffmpeg"))
+    parser.add_argument(
+        "--depth-source",
+        choices=("stabilized", "raw"),
+        default="stabilized",
+        help=(
+            "Depth passed to right-eye rendering. 'raw' bypasses stabilized artifacts and "
+            "requires a report produced by temporal_depth_mode: raw-depth."
+        ),
+    )
     return parser.parse_args()
 
 
@@ -180,14 +189,14 @@ def _load_depths(root: Path, indices: Sequence[int], pattern: str) -> np.ndarray
     return result
 
 
-def _depth_range(stabilized_root: Path, frame_count: int) -> tuple[float, float]:
+def _depth_range(root: Path, frame_count: int, pattern: str) -> tuple[float, float]:
     sample_count = min(frame_count, 32)
     indices = np.linspace(0, frame_count - 1, sample_count, dtype=np.int64)
-    samples = _load_depths(stabilized_root, indices.tolist(), "{index:06d}.npy")
+    samples = _load_depths(root, indices.tolist(), pattern)
     values = samples[:, ::8, ::8]
     values = values[np.isfinite(values) & (values > 0)]
     if values.size == 0:
-        raise ValueError("Stabilized depth contains no valid values.")
+        raise ValueError("Depth source contains no valid values.")
     near_m, far_m = np.quantile(values, (0.02, 0.98)).tolist()
     if far_m <= near_m:
         near_m = float(values.min())
@@ -270,6 +279,17 @@ def _shot_for_frame(
     raise ValueError(f"No shot baseline covers frame {frame_index}.")
 
 
+def _depth_source(
+    sequence: Path,
+    mode: str,
+) -> tuple[Path, str]:
+    if mode == "raw":
+        return sequence / "depthpro", "mono_depth_{index:06d}.npy"
+    if mode == "stabilized":
+        return sequence / "stabilized_depth", "{index:06d}.npy"
+    raise ValueError(f"Unsupported diagnostic depth source: {mode!r}.")
+
+
 def main() -> None:
     args = _parse_args()
     if args.batch_size <= 0:
@@ -290,13 +310,18 @@ def main() -> None:
     boundaries = [int(value) for value in report["shot_boundaries"]]
     if boundaries[0] != 0 or boundaries[-1] != frame_count:
         raise ValueError("Report shot boundaries do not cover every frame.")
+    report_depth_method = str(report.get("temporal_depth", {}).get("method", ""))
+    if args.depth_source == "raw" and report_depth_method != "raw-depth":
+        raise ValueError(
+            "--depth-source raw requires a completed report from temporal_depth_mode: raw-depth."
+        )
 
     intrinsics = np.asarray(np.load(sequence / "K.npy"), dtype=np.float32)
     if intrinsics.shape != (frame_count, 3, 3):
         raise ValueError("K.npy does not match the frame count.")
     raw_root = sequence / "depthpro"
-    stabilized_root = sequence / "stabilized_depth"
-    near_m, far_m = _depth_range(stabilized_root, frame_count)
+    render_depth_root, render_depth_pattern = _depth_source(sequence, args.depth_source)
+    near_m, far_m = _depth_range(render_depth_root, frame_count, render_depth_pattern)
 
     with Image.open(image_paths[0]) as first:
         width, height = first.size
@@ -305,12 +330,13 @@ def main() -> None:
     output_shapes = {
         "left_rgb": (width, height),
         "raw_depth": (width, height),
-        "stabilized_depth": (width, height),
         "warped_right_rgb": (width, height),
         "warped_right_depth": (width, height),
         "inpaint_mask": (width, height),
         "overview": (3 * panel_width, 2 * panel_height),
     }
+    if args.depth_source == "stabilized":
+        output_shapes["stabilized_depth"] = (width, height)
     writers = {
         name: _FFmpegRGBWriter(
             args.output_dir / f"{name}.mp4",
@@ -352,10 +378,10 @@ def main() -> None:
                     indices,
                     "mono_depth_{index:06d}.npy",
                 )
-                stabilized_depth = _load_depths(
-                    stabilized_root,
-                    indices,
-                    "{index:06d}.npy",
+                render_depth = (
+                    raw_depth
+                    if args.depth_source == "raw"
+                    else _load_depths(render_depth_root, indices, render_depth_pattern)
                 )
                 left = (
                     torch.from_numpy(left_u8)
@@ -363,7 +389,7 @@ def main() -> None:
                     .to(device=device, dtype=torch.float32)
                     .div_(255)
                 )
-                depth = torch.from_numpy(stabilized_depth).to(
+                depth = torch.from_numpy(render_depth).to(
                     device=device,
                     dtype=torch.float32,
                 )
@@ -397,11 +423,6 @@ def main() -> None:
                         near_m=near_m,
                         far_m=far_m,
                     )
-                    stabilized_rgb = _depth_to_rgb(
-                        stabilized_depth[offset],
-                        near_m=near_m,
-                        far_m=far_m,
-                    )
                     warped_depth_rgb = _depth_to_rgb(
                         warped_depth[offset],
                         near_m=near_m,
@@ -412,23 +433,40 @@ def main() -> None:
                     frames = {
                         "left_rgb": left_u8[offset],
                         "raw_depth": raw_rgb,
-                        "stabilized_depth": stabilized_rgb,
                         "warped_right_rgb": warped_rgb[offset],
                         "warped_right_depth": warped_depth_rgb,
                         "inpaint_mask": mask_rgb,
                     }
+                    if args.depth_source == "stabilized":
+                        frames["stabilized_depth"] = _depth_to_rgb(
+                            render_depth[offset],
+                            near_m=near_m,
+                            far_m=far_m,
+                        )
                     for name, frame in frames.items():
                         writers[name].write(frame)
+                    if args.depth_source == "raw":
+                        title_panel = np.zeros_like(left_u8[offset])
+                        panels = (
+                            ("Left RGB", left_u8[offset]),
+                            ("Raw Depth Pro (Render Input)", raw_rgb),
+                            ("RAW DEPTH PIPELINE", title_panel),
+                            ("Raw-Warped Right RGB", warped_rgb[offset]),
+                            ("Raw-Warped Right Depth", warped_depth_rgb),
+                            ("Raw-Render Inpaint Mask", mask_rgb),
+                        )
+                    else:
+                        panels = (
+                            ("Left RGB", left_u8[offset]),
+                            ("Raw Depth Pro", raw_rgb),
+                            ("Stabilized Depth", frames["stabilized_depth"]),
+                            ("Warped Right RGB", warped_rgb[offset]),
+                            ("Warped Right Depth", warped_depth_rgb),
+                            ("Inpaint Mask", mask_rgb),
+                        )
                     writers["overview"].write(
                         _overview(
-                            (
-                                ("Left RGB", left_u8[offset]),
-                                ("Raw Depth Pro", raw_rgb),
-                                ("Stabilized Depth", stabilized_rgb),
-                                ("Warped Right RGB", warped_rgb[offset]),
-                                ("Warped Right Depth", warped_depth_rgb),
-                                ("Inpaint Mask", mask_rgb),
-                            ),
+                            panels,
                             panel_width=panel_width,
                             panel_height=panel_height,
                         )
@@ -446,8 +484,12 @@ def main() -> None:
             raise RuntimeError("\n".join(errors))
 
     manifest = {
-        "schema_version": "stereo-diagnostics-v1",
+        "schema_version": "stereo-diagnostics-v2",
         "source_report": str(args.report.resolve()),
+        "depth_source": args.depth_source,
+        "depth_method": report_depth_method,
+        "render_depth_root": str(render_depth_root.resolve()),
+        "render_depth_pattern": render_depth_pattern,
         "frame_count": frame_count,
         "fps": fps,
         "depth_visualization_near_m": near_m,

@@ -13,7 +13,7 @@ import torch
 from .artifacts import sha256_file
 from .model import TemporalDepthStabilizer, TemporalDepthStabilizerConfig
 
-STABILIZER_CHECKPOINT_SCHEMA_VERSION = "temporal-depth-stabilizer-checkpoint-v3"
+STABILIZER_CHECKPOINT_SCHEMA_VERSION = "temporal-depth-stabilizer-checkpoint-v4"
 
 
 @dataclass(frozen=True, slots=True)
@@ -42,8 +42,7 @@ def save_stabilizer_checkpoint(
         "global_step": global_step,
         "model_config": asdict(model.config),
         "model_state": {
-            name: tensor.detach().cpu().contiguous()
-            for name, tensor in model.state_dict().items()
+            name: tensor.detach().cpu().contiguous() for name, tensor in model.state_dict().items()
         },
     }
     temporary_path: Path | None = None

@@ -1,0 +1,36 @@
+manifest: ../../artifacts/stereo_data/clips_manifest.json
+pair_id: mfhmanniepierce_8kvr265/mfhmanniepierce_8kvr265__EYE__flat_2880x2688_h265_clip01
+focal_report: ../../reports/stereo_data/mfhmanniepierce_clip01_effective_scale.json
+artifact_directory: ../../artifacts/stereo_data/rectification/mfhmanniepierce_clip01_export_scale_segments_10s_balanced
+output: ../../reports/stereo_data/mfhmanniepierce_clip01_export_scale_segments.json
+
+segmentation:
+  sampling_interval_seconds: 10.0
+  edge_margin_seconds: 1.0
+  minimum_samples_per_segment: 5
+  minimum_split_fraction: 0.20
+  maximum_split_depth: 8
+
+rectification:
+  max_analysis_dimension: 1440
+  maximum_features: 8000
+  maximum_matches_per_sample: 1000
+  ratio_threshold: 0.75
+  local_ransac_threshold_px: 1.5
+  shared_ransac_threshold_px: 1.5
+  rectification_threshold_px: 5.0
+  maximum_p95_vertical_disparity_px: 2.0
+  minimum_validation_inliers: 100
+  minimum_validation_inlier_fraction: 0.50
+  crop_analysis_max_dimension: 1440
+
+calibrated_rectification:
+  minimum_cheirality_fraction: 0.50
+  minimum_validation_positive_horizontal_fraction: 0.50
+  zero_disparity: true
+  alpha: 0.0
+  principal_point_bound_fraction: 0.05
+  maximum_export_scale_deviation: 0.05
+  optimization_maximum_correspondences: 2000
+  optimization_maximum_evaluations: 80
+  intrinsics_prior_residual_px: 0.25

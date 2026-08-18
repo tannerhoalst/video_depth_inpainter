@@ -1,10 +1,15 @@
-# Immutable production release bundle. The calibrated prior is the pilot-qualified temporal-depth
-# method. A learned checkpoint may replace it only after beating this prior under the locked gate.
-temporal_depth_mode: calibrated-prior
-temporal_depth_blend_ratio: 0.8
+# Fail-safe production baseline. The former calibrated prior failed full-resolution downstream
+# inspection; raw Depth Pro remains active until the repaired prior is recalibrated and promoted.
+temporal_depth_mode: raw-depth
+temporal_depth_blend_ratio: 0.0
 temporal_depth_window_size: 5
 temporal_depth_minimum_depth_m: 0.05
 temporal_depth_maximum_depth_m: 500.0
+temporal_depth_minimum_supporting_neighbors: 2
+temporal_depth_maximum_pair_disagreement_log: 0.05
+temporal_depth_maximum_correction_log: 0.12
+temporal_depth_boundary_threshold_log: 0.05
+temporal_depth_boundary_dilation_px: 1
 flow_weights: C_T_SKHT_V2
 shot_cut_threshold: 0.35
 inpainter_checkpoint: ../../checkpoints/m2svid/m2svid_weights.pt
@@ -19,7 +24,7 @@ maximum_angular_parallax_deg: 2.0
 # trigger multi-gigabyte convolution-workspace allocation failures even when PyTorch falls back.
 inpainter_tile_size: 384
 inpainter_tile_overlap: 64
-inpainter_temporal_overlap: 5
+inpainter_temporal_overlap: 12
 renderer_confidence_threshold: 0.0
 renderer_uncertainty_band_px: 1
 renderer_mask_dilation_px: 2

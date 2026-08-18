@@ -13,7 +13,7 @@ from .flow_provider import BidirectionalFlowEvidence, DirectionalFlowEvidence
 from .model import EncodedRGBDFeatures, TemporalDepthBatch, TemporalDepthStabilizer
 from .prior import CalibratedTemporalDepthPriorConfig, build_temporal_depth_prior
 
-CALIBRATED_PRIOR_RUNTIME_SCHEMA_VERSION = "calibrated-temporal-depth-prior-v1"
+CALIBRATED_PRIOR_RUNTIME_SCHEMA_VERSION = "calibrated-temporal-depth-prior-v2"
 
 
 @dataclass(frozen=True, slots=True)
@@ -184,14 +184,8 @@ class FullShotTemporalDepthRuntime:
         for target_index in range(frame_count):
             target = load(target_index)
             target_encoded = encode(target_index)
-            slot_indices = [
-                target_index + offset
-                for offset in range(-radius, radius + 1)
-            ]
-            context_valid = [
-                0 <= index < frame_count
-                for index in slot_indices
-            ]
+            slot_indices = [target_index + offset for offset in range(-radius, radius + 1)]
+            context_valid = [0 <= index < frame_count for index in slot_indices]
             resolved_indices = [
                 index if valid else target_index
                 for index, valid in zip(slot_indices, context_valid, strict=True)
@@ -218,9 +212,7 @@ class FullShotTemporalDepthRuntime:
                     valid_slots.append(
                         torch.zeros((1, height, width), dtype=torch.bool, device=device)
                     )
-                    confidence_slots.append(
-                        torch.zeros((1, height, width), device=device)
-                    )
+                    confidence_slots.append(torch.zeros((1, height, width), device=device))
                     continue
                 evidence = pair_evidence(target_index, slot_index)
                 directional: DirectionalFlowEvidence
@@ -259,9 +251,7 @@ class FullShotTemporalDepthRuntime:
                 provider=self.output_provider,
                 depth_m=output.depth_m[0].float().cpu(),
                 valid=output.valid[0].cpu(),
-                log_inverse_depth_correction=output.log_inverse_depth_correction[
-                    0
-                ].float().cpu(),
+                log_inverse_depth_correction=output.log_inverse_depth_correction[0].float().cpu(),
                 correction_confidence=output.correction_confidence[0].float().cpu(),
                 temporal_support=output.temporal_support[0].cpu(),
             )
@@ -348,10 +338,7 @@ class FullShotTemporalDepthPriorRuntime:
 
         for target_index in range(frame_count):
             target = load(target_index)
-            slot_indices = [
-                target_index + offset
-                for offset in range(-radius, radius + 1)
-            ]
+            slot_indices = [target_index + offset for offset in range(-radius, radius + 1)]
             context_valid = [0 <= index < frame_count for index in slot_indices]
             resolved_indices = [
                 index if valid else target_index
@@ -369,9 +356,7 @@ class FullShotTemporalDepthPriorRuntime:
                 strict=True,
             ):
                 if not valid_context or slot_index == target_index:
-                    flow_slots.append(
-                        torch.zeros((1, 2, height, width), device=self.device)
-                    )
+                    flow_slots.append(torch.zeros((1, 2, height, width), device=self.device))
                     valid_slots.append(
                         torch.zeros(
                             (1, height, width),
@@ -379,9 +364,7 @@ class FullShotTemporalDepthPriorRuntime:
                             device=self.device,
                         )
                     )
-                    confidence_slots.append(
-                        torch.zeros((1, height, width), device=self.device)
-                    )
+                    confidence_slots.append(torch.zeros((1, height, width), device=self.device))
                     continue
                 evidence = pair_evidence(target_index, slot_index)
                 directional: DirectionalFlowEvidence
@@ -394,9 +377,7 @@ class FullShotTemporalDepthPriorRuntime:
                 confidence_slots.append(directional.confidence)
 
             batch = TemporalDepthBatch(
-                rgb=torch.stack([frame.rgb for frame in frames], dim=0)[None].to(
-                    self.device
-                ),
+                rgb=torch.stack([frame.rgb for frame in frames], dim=0)[None].to(self.device),
                 raw_depth_m=torch.stack(
                     [frame.depth_m for frame in frames],
                     dim=0,
@@ -420,11 +401,19 @@ class FullShotTemporalDepthPriorRuntime:
                     raw_depth_valid=batch.raw_depth_valid,
                     flow_target_to_frame=batch.flow_target_to_frame,
                     correspondence_valid=batch.correspondence_valid,
+                    correspondence_confidence=batch.correspondence_confidence,
                     context_frame_valid=batch.context_frame_valid,
                     target_index=self.prior_config.target_index,
                     blend_ratio=self.prior_config.blend_ratio,
                     minimum_depth_m=self.prior_config.minimum_depth_m,
                     maximum_depth_m=self.prior_config.maximum_depth_m,
+                    minimum_supporting_neighbors=(self.prior_config.minimum_supporting_neighbors),
+                    maximum_pair_disagreement_log=(self.prior_config.maximum_pair_disagreement_log),
+                    maximum_log_inverse_depth_correction=(
+                        self.prior_config.maximum_log_inverse_depth_correction
+                    ),
+                    boundary_threshold_log=self.prior_config.boundary_threshold_log,
+                    boundary_dilation_px=self.prior_config.boundary_dilation_px,
                 )
                 raw_depth = batch.raw_depth_m[:, self.prior_config.target_index]
                 raw_log_inverse = -raw_depth.clamp(
@@ -437,9 +426,9 @@ class FullShotTemporalDepthPriorRuntime:
                 provider=self.output_provider,
                 depth_m=prior.depth_m[0].float().cpu(),
                 valid=prior.valid[0].cpu(),
-                log_inverse_depth_correction=(
-                    prior.log_inverse_depth - raw_log_inverse
-                )[0].float().cpu(),
+                log_inverse_depth_correction=(prior.log_inverse_depth - raw_log_inverse)[0]
+                .float()
+                .cpu(),
                 correction_confidence=prior.blend_weight[0].float().cpu(),
                 temporal_support=prior.temporal_support[0].cpu(),
             )

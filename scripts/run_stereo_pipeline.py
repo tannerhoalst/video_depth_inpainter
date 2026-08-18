@@ -12,6 +12,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from dataclasses import MISSING, asdict, dataclass
 from pathlib import Path
 from typing import Any, Mapping, Sequence
@@ -51,16 +52,32 @@ from warping import (
     RectilinearStereoRendererConfig,
 )
 
+_DEPTH_FOCAL_POLICY: Mapping[str, Any] = {
+    "estimator": "depth-pro-fov",
+    "input_domain": "source-left-unrectified",
+    "scope": "recording",
+    "aggregation": "geometric-median",
+    "lock_mode": "median",
+    "calibration_samples": 32,
+    "minimum_focal_width_ratio": 0.25,
+    "maximum_focal_width_ratio": 3.0,
+}
+
 
 @dataclass(frozen=True)
 class ReleaseConfig:
     inpainter_checkpoint: Path
     open_clip_checkpoint: Path
-    temporal_depth_mode: str = "calibrated-prior"
-    temporal_depth_blend_ratio: float = 0.8
+    temporal_depth_mode: str = "raw-depth"
+    temporal_depth_blend_ratio: float = 0.0
     temporal_depth_window_size: int = 5
     temporal_depth_minimum_depth_m: float = 0.05
     temporal_depth_maximum_depth_m: float = 500.0
+    temporal_depth_minimum_supporting_neighbors: int = 2
+    temporal_depth_maximum_pair_disagreement_log: float = 0.05
+    temporal_depth_maximum_correction_log: float = 0.12
+    temporal_depth_boundary_threshold_log: float = 0.05
+    temporal_depth_boundary_dilation_px: int = 1
     temporal_depth_checkpoint: Path | None = None
     temporal_depth_checkpoint_sha256: str | None = None
     geometry_adapter_checkpoint: Path | None = None
@@ -106,29 +123,40 @@ class ReleaseConfig:
                 values[name] = value if value.is_absolute() else (path.parent / value).resolve()
         config = cls(**values)
         if config.temporal_depth_mode not in {
+            "raw-depth",
             "calibrated-prior",
             "learned-stabilizer",
         }:
             raise ValueError(
-                "temporal_depth_mode must be 'calibrated-prior' or 'learned-stabilizer'."
+                "temporal_depth_mode must be 'raw-depth', 'calibrated-prior', or "
+                "'learned-stabilizer'."
             )
         CalibratedTemporalDepthPriorConfig(
             window_size=config.temporal_depth_window_size,
             blend_ratio=config.temporal_depth_blend_ratio,
             minimum_depth_m=config.temporal_depth_minimum_depth_m,
             maximum_depth_m=config.temporal_depth_maximum_depth_m,
+            minimum_supporting_neighbors=(config.temporal_depth_minimum_supporting_neighbors),
+            maximum_pair_disagreement_log=(config.temporal_depth_maximum_pair_disagreement_log),
+            maximum_log_inverse_depth_correction=(config.temporal_depth_maximum_correction_log),
+            boundary_threshold_log=config.temporal_depth_boundary_threshold_log,
+            boundary_dilation_px=config.temporal_depth_boundary_dilation_px,
         )
-        if config.temporal_depth_mode == "calibrated-prior":
+        if config.temporal_depth_mode in {"raw-depth", "calibrated-prior"}:
             if (
                 config.temporal_depth_checkpoint is not None
                 or config.temporal_depth_checkpoint_sha256 is not None
             ):
-                raise ValueError("Calibrated-prior releases must not declare a learned checkpoint.")
+                raise ValueError(
+                    "Raw-depth and calibrated-prior releases must not declare a learned checkpoint."
+                )
         elif (
             config.temporal_depth_checkpoint is None
             or config.temporal_depth_checkpoint_sha256 is None
         ):
             raise ValueError("Learned-stabilizer releases require a checkpoint and SHA-256.")
+        if config.temporal_depth_mode == "raw-depth" and config.temporal_depth_blend_ratio != 0:
+            raise ValueError("Raw-depth releases require temporal_depth_blend_ratio: 0.0.")
         if config.baseline_m <= 0:
             raise ValueError("baseline_m must be positive.")
         if not 0 < config.maximum_angular_parallax_deg < 180:
@@ -299,7 +327,7 @@ def _work_identity(
 ) -> dict[str, Any]:
     stat = source.stat()
     return {
-        "schema_version": "stereo-work-identity-v1",
+        "schema_version": "stereo-work-identity-v2",
         "source": {
             "path": str(source.resolve()),
             "size_bytes": stat.st_size,
@@ -310,6 +338,7 @@ def _work_identity(
             "working_width": working_width,
             "max_frames": max_frames,
         },
+        "depth_focal_policy": _DEPTH_FOCAL_POLICY,
     }
 
 
@@ -498,19 +527,45 @@ def _stabilize_depth(
     resume: bool,
 ) -> tuple[Path, dict[str, Any]]:
     image_paths = _frame_paths(sequence / "image")
+    frame_count = len(image_paths)
+    if release.temporal_depth_mode == "raw-depth":
+        raw_depth_dir = sequence / "depthpro"
+        missing = next(
+            (
+                raw_depth_dir / f"mono_depth_{index:06d}.npy"
+                for index in range(frame_count)
+                if not (raw_depth_dir / f"mono_depth_{index:06d}.npy").is_file()
+            ),
+            None,
+        )
+        if missing is not None:
+            raise FileNotFoundError(f"Missing raw Depth Pro artifact: {missing}")
+        return raw_depth_dir, {
+            "schema_version": "raw-depth-run-v1",
+            "method": "raw-depth",
+            "frame_count": frame_count,
+            "shot_boundaries": list(boundaries),
+            "source": "framewise-depth-pro",
+            "temporal_processing": False,
+            "flow_processing": False,
+        }
+
     output_dir = sequence / "stabilized_depth"
     correction_dir = sequence / "stabilizer_correction_confidence"
     support_dir = sequence / "stabilizer_temporal_support"
     manifest_path = sequence / "stabilized_depth_manifest.json"
     for path in (output_dir, correction_dir, support_dir):
         path.mkdir(parents=True, exist_ok=True)
-    frame_count = len(image_paths)
-
     prior_config = CalibratedTemporalDepthPriorConfig(
         window_size=release.temporal_depth_window_size,
         blend_ratio=release.temporal_depth_blend_ratio,
         minimum_depth_m=release.temporal_depth_minimum_depth_m,
         maximum_depth_m=release.temporal_depth_maximum_depth_m,
+        minimum_supporting_neighbors=(release.temporal_depth_minimum_supporting_neighbors),
+        maximum_pair_disagreement_log=(release.temporal_depth_maximum_pair_disagreement_log),
+        maximum_log_inverse_depth_correction=(release.temporal_depth_maximum_correction_log),
+        boundary_threshold_log=release.temporal_depth_boundary_threshold_log,
+        boundary_dilation_px=release.temporal_depth_boundary_dilation_px,
     )
     model = None
     if release.temporal_depth_mode == "learned-stabilizer":
@@ -547,7 +602,7 @@ def _stabilize_depth(
             CALIBRATED_PRIOR_RUNTIME_SCHEMA_VERSION.encode("utf-8")
         ).hexdigest()
         provider = ProviderIdentity(
-            name="calibrated-flow-robust-temporal-depth-prior",
+            name="conservative-bracketing-temporal-depth-prior",
             version=CALIBRATED_PRIOR_RUNTIME_SCHEMA_VERSION,
             checkpoint_sha256=algorithm_digest,
             config_sha256=config_digest,
@@ -656,13 +711,18 @@ def _load_video_chunk(paths: Sequence[Path], device: torch.device) -> torch.Tens
     return value.to(device=device, dtype=torch.float16).unsqueeze(0)
 
 
-def _load_depth_chunk(root: Path, indices: Sequence[int], device: torch.device) -> torch.Tensor:
-    depth = np.stack([np.load(root / f"{index:06d}.npy") for index in indices]).astype(
-        np.float32,
-        copy=False,
-    )
+def _load_depth_chunk(
+    root: Path,
+    indices: Sequence[int],
+    device: torch.device,
+    *,
+    filename_pattern: str = "{index:06d}.npy",
+) -> torch.Tensor:
+    depth = np.stack(
+        [np.load(root / filename_pattern.format(index=index)) for index in indices]
+    ).astype(np.float32, copy=False)
     if not np.isfinite(depth).all() or np.any(depth < 0):
-        raise ValueError(f"Invalid stabilized metric-depth artifact in {root}.")
+        raise ValueError(f"Invalid metric-depth artifact in {root}.")
     return torch.from_numpy(depth).to(device=device, dtype=torch.float32).unsqueeze(0)
 
 
@@ -749,14 +809,22 @@ def _render_stage_identity(
     frame_count: int,
     boundaries: Sequence[int],
     stabilized_depth_dir: Path,
+    temporal_depth_report: Mapping[str, Any],
     skip_inpaint: bool,
+    depth_filename_pattern: str = "{index:06d}.npy",
 ) -> dict[str, Any]:
     completion_mode = "warp-only" if skip_inpaint else "M2SVid"
+    temporal_depth_identity = {
+        name: value
+        for name, value in temporal_depth_report.items()
+        if name not in {"resumed", "shots"}
+    }
     identity: dict[str, Any] = {
-        "schema_version": "stereo-render-stage-v4",
+        "schema_version": "stereo-render-stage-v5",
         "frame_count": frame_count,
         "shot_boundaries": list(boundaries),
         "stabilized_depth_dir": str(stabilized_depth_dir.resolve()),
+        "temporal_depth": temporal_depth_identity,
         "completion_mode": completion_mode,
         "baseline_m": release.baseline_m,
         "maximum_angular_parallax_deg": release.maximum_angular_parallax_deg,
@@ -769,6 +837,8 @@ def _render_stage_identity(
         "inpainter_noise_policy": "global-frame-spatial-v1",
         "inpainter_blend_policy": "raised-cosine-halo-v1",
     }
+    if depth_filename_pattern != "{index:06d}.npy":
+        identity["depth_filename_pattern"] = depth_filename_pattern
     if not skip_inpaint:
         identity["inpainter_checkpoint"] = _asset_stat_identity(release.inpainter_checkpoint)
         identity["open_clip_checkpoint"] = _asset_stat_identity(release.open_clip_checkpoint)
@@ -788,9 +858,11 @@ def _render_and_inpaint(
     boundaries: Sequence[int],
     stabilized_depth_dir: Path,
     *,
+    temporal_depth_report: Mapping[str, Any],
     device: torch.device,
     skip_inpaint: bool,
     resume: bool,
+    depth_filename_pattern: str = "{index:06d}.npy",
 ) -> tuple[Path, dict[str, Any]]:
     image_paths = _frame_paths(sequence / "image")
     output_dir = sequence / "stereo_frames"
@@ -801,7 +873,9 @@ def _render_and_inpaint(
         frame_count=len(image_paths),
         boundaries=boundaries,
         stabilized_depth_dir=stabilized_depth_dir,
+        temporal_depth_report=temporal_depth_report,
         skip_inpaint=skip_inpaint,
+        depth_filename_pattern=depth_filename_pattern,
     )
     if (
         resume
@@ -845,22 +919,26 @@ def _render_and_inpaint(
             if event == "complete":
                 completion_progress.update()
 
-        with tqdm(total=1, desc="M2SVid model setup", unit="stage") as setup_progress:
-            inpainter = M2SVideoInpainter(
-                M2SVideoConfig(
-                    checkpoint=release.inpainter_checkpoint,
-                    open_clip_checkpoint=release.open_clip_checkpoint,
-                    geometry_adapter_checkpoint=release.geometry_adapter_checkpoint,
-                    geometry_adapter_checkpoint_sha256=(release.geometry_adapter_checkpoint_sha256),
-                    device=str(device),
-                    tile_size=release.inpainter_tile_size,
-                    tile_overlap=release.inpainter_tile_overlap,
-                    temporal_overlap=release.inpainter_temporal_overlap,
-                ),
-                eager=True,
-                progress_callback=update_completion_progress,
-            )
-            setup_progress.update()
+        print("Initializing M2SVid model...", flush=True)
+        setup_started_at = time.perf_counter()
+        inpainter = M2SVideoInpainter(
+            M2SVideoConfig(
+                checkpoint=release.inpainter_checkpoint,
+                open_clip_checkpoint=release.open_clip_checkpoint,
+                geometry_adapter_checkpoint=release.geometry_adapter_checkpoint,
+                geometry_adapter_checkpoint_sha256=(release.geometry_adapter_checkpoint_sha256),
+                device=str(device),
+                tile_size=release.inpainter_tile_size,
+                tile_overlap=release.inpainter_tile_overlap,
+                temporal_overlap=release.inpainter_temporal_overlap,
+            ),
+            eager=True,
+            progress_callback=update_completion_progress,
+        )
+        print(
+            f"M2SVid model initialized in {time.perf_counter() - setup_started_at:.2f}s.",
+            flush=True,
+        )
     pipeline = StereoVideoPipeline(
         renderer,
         inpainter,
@@ -925,7 +1003,12 @@ def _render_and_inpaint(
         shot_length = shot_stop - shot_start
         frame_stride = max(1, (shot_length + 31) // 32)
         sample_indices = list(range(shot_start, shot_stop, frame_stride))
-        sampled_depth = _load_depth_chunk(stabilized_depth_dir, sample_indices, device)[0].float()
+        sampled_depth = _load_depth_chunk(
+            stabilized_depth_dir,
+            sample_indices,
+            device,
+            filename_pattern=depth_filename_pattern,
+        )[0].float()
         sampled_intrinsics = torch.from_numpy(intrinsics[sample_indices]).to(
             device=device, dtype=torch.float32
         )
@@ -977,7 +1060,12 @@ def _render_and_inpaint(
             completion_progress.set_postfix(progress_context, refresh=True)
             indices = list(range(start, stop))
             left = _load_video_chunk(image_paths[start:stop], device)
-            depth = _load_depth_chunk(stabilized_depth_dir, indices, device)
+            depth = _load_depth_chunk(
+                stabilized_depth_dir,
+                indices,
+                device,
+                filename_pattern=depth_filename_pattern,
+            )
             K = torch.from_numpy(intrinsics[start:stop]).to(device=device, dtype=torch.float32)
             with torch.inference_mode():
                 output = pipeline(
@@ -1403,7 +1491,13 @@ def main() -> None:
                 "--save-invdepth",
                 "--auto-focal",
                 "--focal-lock-mode",
-                "piecewise",
+                str(_DEPTH_FOCAL_POLICY["lock_mode"]),
+                "--focal-calibration-samples",
+                str(_DEPTH_FOCAL_POLICY["calibration_samples"]),
+                "--focal-clip-min-ratio",
+                str(_DEPTH_FOCAL_POLICY["minimum_focal_width_ratio"]),
+                "--focal-clip-max-ratio",
+                str(_DEPTH_FOCAL_POLICY["maximum_focal_width_ratio"]),
                 "--gpu-id",
                 str(args.gpu_id),
                 "--precision",
@@ -1425,14 +1519,21 @@ def main() -> None:
         fps=metadata.fps,
         resume=args.resume,
     )
+    depth_filename_pattern = (
+        "mono_depth_{index:06d}.npy"
+        if release.temporal_depth_mode == "raw-depth"
+        else "{index:06d}.npy"
+    )
     stereo_frames, report = _render_and_inpaint(
         sequence,
         release,
         boundaries,
         stabilized_depth_dir,
+        temporal_depth_report=temporal_depth_report,
         device=device,
         skip_inpaint=args.skip_inpaint,
         resume=args.resume,
+        depth_filename_pattern=depth_filename_pattern,
     )
     _encode_outputs(
         stereo_frames,

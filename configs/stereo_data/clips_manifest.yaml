@@ -1,0 +1,19 @@
+root: /mnt/vrdata/clips
+output: ../../artifacts/stereo_data/clips_manifest.json
+checksum_cache: ../../artifacts/stereo_data/clips_checksum_cache.json
+split_seed: rectangular-stereo-clips-v1
+split_counts:
+  train: 6
+  calibration: 2
+  validation: 2
+  test: 2
+
+# Camera identity is absent from the containers. Unmapped source groups deliberately receive
+# distinct `unverified-source-group:<group>` rig IDs. Pool groups here only after confirming that
+# they share one physical camera, lens configuration, flat-projection export, and baseline.
+rig_mapping: {}
+
+# Rectification identity is deliberately narrower than physical-rig identity because these files
+# show recording-specific stabilization/export geometry. Every unmapped pair receives its own
+# `recording:<pair_id>` unit. Pool exact pair IDs only after a held-out cross-recording gate passes.
+rectification_mapping: {}

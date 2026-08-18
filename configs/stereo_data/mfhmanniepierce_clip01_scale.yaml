@@ -1,0 +1,33 @@
+manifest: ../../artifacts/stereo_data/clips_manifest.json
+segment_manifest: ../../reports/stereo_data/mfhmanniepierce_clip01_segments.json
+focal_report: ../../reports/stereo_data/mfhmanniepierce_clip01_effective_scale.json
+depth_checkpoint: ../../checkpoints/depth_pro.pt
+artifact_directory: ../../artifacts/stereo_data/effective_scale/mfhmanniepierce_clip01
+output: ../../reports/stereo_data/mfhmanniepierce_clip01_effective_scale.json
+
+calibration_fractions: [0.25, 0.45]
+validation_fractions: [0.65, 0.85]
+
+matching:
+  max_analysis_dimension: 1440
+  maximum_features: 8000
+  maximum_matches_per_sample: 2000
+  ratio_threshold: 0.75
+  local_ransac_threshold_px: 1.5
+  shared_ransac_threshold_px: 1.5
+  rectification_threshold_px: 5.0
+  maximum_p95_vertical_disparity_px: 2.0
+  minimum_validation_inliers: 100
+  minimum_validation_inlier_fraction: 0.50
+  crop_analysis_max_dimension: 1440
+
+scale:
+  minimum_depth_m: 0.05
+  maximum_depth_m: 500.0
+  maximum_vertical_disparity_px: 2.0
+  minimum_correspondences_per_frame: 100
+  huber_delta: 1.5
+  maximum_irls_iterations: 30
+  maximum_validation_median_error_px: 2.0
+  maximum_validation_p95_error_px: 8.0
+  minimum_validation_r_squared: 0.50

@@ -117,22 +117,42 @@ reviewed cleanup command. They must never be removed as an incidental code migra
   resumable atomic completion indexes.
 - [ ] Compute normalization statistics from the training split only.
 - [x] Add split-leakage, duplicate-sequence, stale-cache, and missing-frame checks.
+- [x] Build the rectangular stereo corpus manifest and recording-scoped held-out rectification
+  preparer.
+- [x] Lock one source-left focal and evaluate bounded per-eye principal point, export-scale, and
+  radial-`k1` calibration tiers without validation leakage.
+- [x] Apply radial calibration with the complete point/frame camera model and cached remap.
+- [x] Audit packet timing, integer/sub-frame eye offset, and rolling readout on disjoint motion-rich
+  frames; zero integer offset wins and no sub-frame/readout correction passes unseen gates.
+- [ ] Recover original camera/export calibration metadata; the containers expose only matching
+  FFmpeg/NVENC timing and no camera model.
+- [x] Replace ten-second interval admission with dense unseen two-second validation and
+  low/medium/high motion-stratum reporting; 0/3 sparse leaves survive the unchanged gates.
+- [ ] Recover or fit shorter geometry-stable units from dense change points, with their own
+  disjoint calibration/validation partitions, before reconsidering effective scale.
+- [ ] Pass locked effective-scale validation before using real stereo as M2SVid supervision.
 - [ ] Add complete non-finite-data validation over every materialized tensor.
 - [ ] Build a small deterministic analytic corpus containing injected depth flicker, camera
   motion, object motion, occlusion, thin structures, and shot cuts.
 
 ## 6. Temporal depth stabilizer
 
-### Canonical calibrated prior
+### Conservative temporal-prior candidate
 
 - [x] Implement a target-centered five-frame window.
 - [x] Mask invalid, occluded, out-of-bounds, and low-confidence temporal evidence.
-- [x] Compute a robust flow-aligned log-inverse-depth estimate.
+- [x] Require symmetric past/future evidence and reject one-sided corrections.
+- [x] Use nearest-neighbor depth sampling and exclude depth-boundary neighborhoods.
+- [x] Weight accepted evidence by continuous correspondence confidence.
+- [x] Reject contradictory candidate pairs and hard-bound accepted corrections.
 - [x] Select a raw/robust blend using calibration only and evaluate it once on locked validation.
 - [x] Preserve raw Depth Pro exactly wherever no validated temporal support exists.
 - [x] Implement bounded full-shot prior inference with no attention checkpoint.
 - [x] Keep runtime memory constant with video duration and reset all state at shot boundaries.
-- [x] Qualify blend ratio `0.8` on the sequence-disjoint pilot.
+- [ ] Recalibrate the repaired algorithm on the sequence-disjoint pilot; the retired `0.8`
+  calibration is incompatible.
+- [ ] Pass full-resolution raw-versus-prior diagnostics and downstream stereo gates on Savannah
+  and diverse real videos.
 
 ### Experimental learned candidate
 
@@ -203,7 +223,8 @@ reviewed cleanup command. They must never be removed as an incidental code migra
   checkpoint can be promoted.
 - [x] Require learned checkpoints to beat the fixed prior temporally and fall back to an exact
   zero-residual prior checkpoint when none qualifies.
-- [x] Deploy the calibrated prior directly when no learned checkpoint qualifies.
+- [ ] Deploy the repaired prior only after it passes the new locked and downstream gates;
+  production uses raw depth meanwhile.
 
 ### Learned-model research gate
 
@@ -335,7 +356,8 @@ Adapter training may begin only when:
 
 The project is ready for real conversion runs only when all of the following are true:
 
-- [x] A locked, validated calibrated-prior temporal-depth configuration exists.
+- [ ] A new locked, validated calibrated-prior temporal-depth configuration exists for the
+  repaired algorithm.
 - [ ] A compatible frozen flow provider passes full-resolution quality and throughput gates.
 - [ ] Renderer masks and occluder-relative bounds pass calibrated stereo evaluation.
 - [ ] A promoted M2SVid geometry-adapter checkpoint exists.

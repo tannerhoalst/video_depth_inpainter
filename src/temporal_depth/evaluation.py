@@ -21,13 +21,13 @@ from .dataset import (
     collate_temporal_windows,
 )
 from .model import TemporalDepthStabilizer
-from .prior import build_temporal_depth_prior
+from .prior import CalibratedTemporalDepthPriorConfig, build_temporal_depth_prior
 
-EVALUATION_SCHEMA_VERSION = "temporal-depth-evaluation-v5"
+EVALUATION_SCHEMA_VERSION = "temporal-depth-evaluation-v6"
 CALIBRATION_SCHEMA_VERSION = "temporal-depth-calibration-v1"
-PROMOTION_SCHEMA_VERSION = "temporal-depth-promotion-v5"
-PRIOR_CALIBRATION_SCHEMA_VERSION = "temporal-depth-prior-calibration-v2"
-PRIOR_VALIDATION_SCHEMA_VERSION = "temporal-depth-prior-validation-v2"
+PROMOTION_SCHEMA_VERSION = "temporal-depth-promotion-v6"
+PRIOR_CALIBRATION_SCHEMA_VERSION = "temporal-depth-prior-calibration-v3"
+PRIOR_VALIDATION_SCHEMA_VERSION = "temporal-depth-prior-validation-v3"
 
 
 def _log_inverse(depth: Tensor, valid: Tensor) -> Tensor:
@@ -50,17 +50,27 @@ def _ema_prediction(batch: TemporalTrainingBatch, target: int) -> Tensor:
     return torch.exp(-average)
 
 
-def _robust_flow_prediction(batch: TemporalTrainingBatch, target: int) -> Tensor:
+def _robust_flow_prediction(
+    batch: TemporalTrainingBatch,
+    target: int,
+    config: CalibratedTemporalDepthPriorConfig,
+) -> Tensor:
     return build_temporal_depth_prior(
         raw_depth_m=batch.model.raw_depth_m,
         raw_depth_valid=batch.model.raw_depth_valid,
         flow_target_to_frame=batch.model.flow_target_to_frame,
         correspondence_valid=batch.model.correspondence_valid,
+        correspondence_confidence=batch.model.correspondence_confidence,
         context_frame_valid=batch.model.context_frame_valid,
         target_index=target,
-        blend_ratio=1.0,
-        minimum_depth_m=1e-6,
-        maximum_depth_m=float("inf"),
+        blend_ratio=config.blend_ratio,
+        minimum_depth_m=config.minimum_depth_m,
+        maximum_depth_m=config.maximum_depth_m,
+        minimum_supporting_neighbors=config.minimum_supporting_neighbors,
+        maximum_pair_disagreement_log=config.maximum_pair_disagreement_log,
+        maximum_log_inverse_depth_correction=(config.maximum_log_inverse_depth_correction),
+        boundary_threshold_log=config.boundary_threshold_log,
+        boundary_dilation_px=config.boundary_dilation_px,
     ).depth_m
 
 
@@ -162,8 +172,7 @@ def _temporal_metric(records: Mapping[tuple[str, int], _PredictionRecord]) -> fl
             - sampled_prediction[0, 0].clamp_min(1e-6).log()
         )
         true_change = (
-            current.ground_truth.clamp_min(1e-6).log()
-            - sampled_gt[0, 0].clamp_min(1e-6).log()
+            current.ground_truth.clamp_min(1e-6).log() - sampled_gt[0, 0].clamp_min(1e-6).log()
         )
         error_sum += float((predicted_change - true_change).abs().masked_select(valid).sum())
         valid_count += int(valid.sum())
@@ -264,9 +273,7 @@ class TemporalPriorSelectionConfig:
             if not math.isfinite(value) or value < 0:
                 raise ValueError(f"{name} must be finite and non-negative.")
         if self.temporal_selection_relative_tolerance > 1:
-            raise ValueError(
-                "temporal_selection_relative_tolerance must not exceed one."
-            )
+            raise ValueError("temporal_selection_relative_tolerance must not exceed one.")
 
 
 def _select_temporal_plateau_candidate(
@@ -289,8 +296,7 @@ def _select_temporal_plateau_candidate(
         (
             (ratio, method)
             for ratio, method in eligible
-            if float(method["motion_compensated_temporal_gradient_mae"])
-            <= plateau_limit
+            if float(method["motion_compensated_temporal_gradient_mae"]) <= plateau_limit
         ),
         key=lambda item: item[0],
     )
@@ -321,10 +327,13 @@ def evaluate_temporal_prior_blends(
     )
     minimum_depth_m = dataset.config.minimum_depth_m
     maximum_depth_m = dataset.config.maximum_depth_m
-    accumulators = [
-        _MetricAccumulator(minimum_depth_m, maximum_depth_m)
-        for _ in canonical_ratios
-    ]
+    prior_config = CalibratedTemporalDepthPriorConfig(
+        window_size=dataset.config.window_size,
+        blend_ratio=1.0,
+        minimum_depth_m=minimum_depth_m,
+        maximum_depth_m=maximum_depth_m,
+    )
+    accumulators = [_MetricAccumulator(minimum_depth_m, maximum_depth_m) for _ in canonical_ratios]
     records: dict[tuple[str, int], _BlendPredictionRecord] = {}
     target = dataset.config.window_size // 2
     for raw_batch in tqdm(
@@ -341,22 +350,17 @@ def evaluate_temporal_prior_blends(
         batch = raw_batch.to(device)
         with torch.inference_mode():
             raw_prediction = _raw_prediction(batch, target)
-            robust_prediction = _robust_flow_prediction(batch, target)
+            robust_prediction = _robust_flow_prediction(batch, target, prior_config)
             raw_log_inverse = -raw_prediction.clamp_min(1e-6).log()
             robust_log_inverse = -robust_prediction.clamp_min(1e-6).log()
         ground_truth = batch.ground_truth_depth_m[:, target]
-        valid = (
-            batch.ground_truth_valid[:, target]
-            & batch.model.raw_depth_valid[:, target]
-        )
+        valid = batch.ground_truth_valid[:, target] & batch.model.raw_depth_valid[:, target]
         for ratio, accumulator in zip(
             canonical_ratios,
             accumulators,
             strict=True,
         ):
-            prediction = torch.exp(
-                -torch.lerp(raw_log_inverse, robust_log_inverse, ratio)
-            )
+            prediction = torch.exp(-torch.lerp(raw_log_inverse, robust_log_inverse, ratio))
             accumulator.add(prediction, ground_truth, valid)
         for sample_index, sequence_id in enumerate(batch.sequence_ids):
             frame_index = int(batch.target_frame_indices[sample_index])
@@ -368,7 +372,9 @@ def evaluate_temporal_prior_blends(
                 flow_to_next=batch.model.flow_target_to_frame[
                     sample_index,
                     target + 1,
-                ].float().cpu(),
+                ]
+                .float()
+                .cpu(),
                 correspondence_to_next=batch.model.correspondence_valid[
                     sample_index,
                     target + 1,
@@ -390,6 +396,7 @@ def evaluate_temporal_prior_blends(
     return {
         "sample_count": len(dataset),
         "split": dataset.split,
+        "prior_config": asdict(prior_config),
         "methods": methods,
     }
 
@@ -425,9 +432,7 @@ def calibrate_temporal_prior_blend(
     eligible: list[tuple[float, Mapping[str, Any]]] = []
     for ratio in cfg.blend_ratios:
         method = methods[f"{ratio:.4f}"]
-        metric_regression = float(method["metric_log_mae"]) - float(
-            raw["metric_log_mae"]
-        )
+        metric_regression = float(method["metric_log_mae"]) - float(raw["metric_log_mae"])
         boundary_regression = float(method["boundary_gradient_mae"]) - float(
             raw["boundary_gradient_mae"]
         )
@@ -451,12 +456,10 @@ def calibrate_temporal_prior_blend(
         eligible,
         relative_tolerance=cfg.temporal_selection_relative_tolerance,
     )
-    temporal_improvement = 1 - float(
-        selected["motion_compensated_temporal_gradient_mae"]
-    ) / max(float(raw["motion_compensated_temporal_gradient_mae"]), 1e-8)
-    passed = (
-        temporal_improvement >= cfg.minimum_calibration_temporal_improvement
+    temporal_improvement = 1 - float(selected["motion_compensated_temporal_gradient_mae"]) / max(
+        float(raw["motion_compensated_temporal_gradient_mae"]), 1e-8
     )
+    passed = temporal_improvement >= cfg.minimum_calibration_temporal_improvement
     return {
         "schema_version": PRIOR_CALIBRATION_SCHEMA_VERSION,
         "selection_split": "calibration",
@@ -471,9 +474,8 @@ def calibrate_temporal_prior_blend(
             "best_temporal_error": best_temporal,
             "selection_plateau_limit": plateau_limit,
         },
-        "selection_strategy": (
-            "smallest-quality-eligible-ratio-within-relative-temporal-plateau"
-        ),
+        "selection_strategy": ("smallest-quality-eligible-ratio-within-relative-temporal-plateau"),
+        "prior_config": matrix["prior_config"],
         "constraints": asdict(cfg),
         "methods": methods,
     }
@@ -511,27 +513,23 @@ def validate_locked_temporal_prior_blend(
         progress_position=progress_position,
         leave_progress=leave_progress,
     )
+    if calibration.get("prior_config") != matrix["prior_config"]:
+        raise ValueError("Temporal-prior calibration algorithm configuration does not match.")
     raw = matrix["methods"]["0.0000"]
     selected = matrix["methods"][f"{ratio:.4f}"]
-    metric_regression = float(selected["metric_log_mae"]) - float(
-        raw["metric_log_mae"]
-    )
+    metric_regression = float(selected["metric_log_mae"]) - float(raw["metric_log_mae"])
     boundary_regression = float(selected["boundary_gradient_mae"]) - float(
         raw["boundary_gradient_mae"]
     )
-    temporal_improvement = 1 - float(
-        selected["motion_compensated_temporal_gradient_mae"]
-    ) / max(float(raw["motion_compensated_temporal_gradient_mae"]), 1e-8)
+    temporal_improvement = 1 - float(selected["motion_compensated_temporal_gradient_mae"]) / max(
+        float(raw["motion_compensated_temporal_gradient_mae"]), 1e-8
+    )
     checks = {
         "temporal_improvement": (
             temporal_improvement >= cfg.minimum_validation_temporal_improvement
         ),
-        "metric_regression": (
-            metric_regression <= cfg.maximum_metric_log_regression
-        ),
-        "boundary_regression": (
-            boundary_regression <= cfg.maximum_boundary_regression
-        ),
+        "metric_regression": (metric_regression <= cfg.maximum_metric_log_regression),
+        "boundary_regression": (boundary_regression <= cfg.maximum_boundary_regression),
     }
     calibration_identity = hashlib.sha256(
         json.dumps(calibration, sort_keys=True, separators=(",", ":")).encode()
@@ -548,6 +546,7 @@ def validate_locked_temporal_prior_blend(
             "metric_log_regression": metric_regression,
             "boundary_regression": boundary_regression,
         },
+        "prior_config": matrix["prior_config"],
         "constraints": asdict(cfg),
         "methods": matrix["methods"],
     }
@@ -589,14 +588,18 @@ def evaluate_depth_methods(
         )
         for name in names
     }
-    records: dict[str, dict[tuple[str, int], _PredictionRecord]] = {
-        name: {} for name in names
-    }
+    records: dict[str, dict[tuple[str, int], _PredictionRecord]] = {name: {} for name in names}
     confidence_values = []
     improvement_values = []
     calibration_population = 0
     calibration_quota = math.ceil(maximum_calibration_samples / max(len(loader), 1))
     target = model.config.target_index
+    prior_config = CalibratedTemporalDepthPriorConfig(
+        window_size=model.config.window_size,
+        blend_ratio=1.0,
+        minimum_depth_m=model.config.minimum_depth_m,
+        maximum_depth_m=model.config.maximum_depth_m,
+    )
     for raw_batch in tqdm(
         loader,
         total=len(loader),
@@ -614,32 +617,32 @@ def evaluate_depth_methods(
             predictions = {
                 "raw_depth_pro": _raw_prediction(batch, target),
                 "ema": _ema_prediction(batch, target),
-                "flow_robust": _robust_flow_prediction(batch, target),
+                "flow_robust": _robust_flow_prediction(batch, target, prior_config),
                 "temporal_prior": output.prior_depth_m,
                 "stabilizer": output.depth_m,
             }
         ground_truth = batch.ground_truth_depth_m[:, target]
         valid = batch.ground_truth_valid[:, target] & output.valid
         reference_error = (
-            predictions["temporal_prior"].clamp_min(1e-6).log()
-            - ground_truth.clamp_min(1e-6).log()
+            predictions["temporal_prior"].clamp_min(1e-6).log() - ground_truth.clamp_min(1e-6).log()
         ).abs()
         refined_error = (
-            output.depth_m.clamp_min(1e-6).log()
-            - ground_truth.clamp_min(1e-6).log()
+            output.depth_m.clamp_min(1e-6).log() - ground_truth.clamp_min(1e-6).log()
         ).abs()
         batch_confidence = output.correction_confidence.masked_select(valid).float().cpu()
-        batch_improvement = (
-            (refined_error < reference_error).masked_select(valid).float().cpu()
-        )
+        batch_improvement = (refined_error < reference_error).masked_select(valid).float().cpu()
         calibration_population += batch_confidence.numel()
         if batch_confidence.numel() > calibration_quota:
-            selected = torch.linspace(
-                0,
-                batch_confidence.numel() - 1,
-                calibration_quota,
-                dtype=torch.float64,
-            ).round().long()
+            selected = (
+                torch.linspace(
+                    0,
+                    batch_confidence.numel() - 1,
+                    calibration_quota,
+                    dtype=torch.float64,
+                )
+                .round()
+                .long()
+            )
             batch_confidence = batch_confidence[selected]
             batch_improvement = batch_improvement[selected]
         confidence_values.append(batch_confidence)
@@ -655,7 +658,9 @@ def evaluate_depth_methods(
                     flow_to_next=batch.model.flow_target_to_frame[
                         sample_index,
                         target + 1,
-                    ].float().cpu(),
+                    ]
+                    .float()
+                    .cpu(),
                     correspondence_to_next=batch.model.correspondence_valid[
                         sample_index,
                         target + 1,
@@ -674,6 +679,7 @@ def evaluate_depth_methods(
     return {
         "schema_version": EVALUATION_SCHEMA_VERSION,
         "sample_count": len(dataset),
+        "prior_config": asdict(prior_config),
         "methods": methods,
         "calibration_rows": {
             "confidence": confidence.tolist(),
@@ -777,9 +783,8 @@ def check_checkpoint_promotion(
 ) -> dict[str, Any]:
     cfg = thresholds or PromotionThresholds()
     checkpoint_sha256 = str(evaluation.get("checkpoint_sha256", ""))
-    checkpoint_identity_valid = (
-        len(checkpoint_sha256) == 64
-        and all(character in "0123456789abcdef" for character in checkpoint_sha256)
+    checkpoint_identity_valid = len(checkpoint_sha256) == 64 and all(
+        character in "0123456789abcdef" for character in checkpoint_sha256
     )
     methods = evaluation["methods"]
     raw = methods["raw_depth_pro"]
@@ -795,8 +800,7 @@ def check_checkpoint_promotion(
         if (
             float(methods[name]["metric_log_mae"]) - float(raw["metric_log_mae"])
             <= cfg.maximum_metric_log_regression
-            and float(methods[name]["boundary_gradient_mae"])
-            - float(raw["boundary_gradient_mae"])
+            and float(methods[name]["boundary_gradient_mae"]) - float(raw["boundary_gradient_mae"])
             <= cfg.maximum_boundary_regression
         )
     ]
@@ -804,20 +808,14 @@ def check_checkpoint_promotion(
         baseline_names = ["raw_depth_pro"]
     best_baseline_name = min(
         baseline_names,
-        key=lambda name: float(
-            methods[name]["motion_compensated_temporal_gradient_mae"]
-        ),
+        key=lambda name: float(methods[name]["motion_compensated_temporal_gradient_mae"]),
     )
     baseline_temporal = float(
         methods[best_baseline_name]["motion_compensated_temporal_gradient_mae"]
     )
-    stabilizer_temporal = float(
-        stabilizer["motion_compensated_temporal_gradient_mae"]
-    )
+    stabilizer_temporal = float(stabilizer["motion_compensated_temporal_gradient_mae"])
     temporal_improvement = 1 - stabilizer_temporal / max(baseline_temporal, 1e-8)
-    metric_regression = float(stabilizer["metric_log_mae"]) - float(
-        raw["metric_log_mae"]
-    )
+    metric_regression = float(stabilizer["metric_log_mae"]) - float(raw["metric_log_mae"])
     boundary_regression = float(stabilizer["boundary_gradient_mae"]) - float(
         raw["boundary_gradient_mae"]
     )
@@ -827,9 +825,7 @@ def check_checkpoint_promotion(
         "one_batch_resume_smoke": smoke_passed,
         "temporal_improvement": temporal_improvement >= cfg.minimum_temporal_improvement,
         "metric_regression": metric_regression <= cfg.maximum_metric_log_regression,
-        "boundary_regression": (
-            boundary_regression <= cfg.maximum_boundary_regression
-        ),
+        "boundary_regression": (boundary_regression <= cfg.maximum_boundary_regression),
         "confidence_calibration": (
             calibration.expected_calibration_error <= cfg.maximum_calibration_ece
         ),

@@ -1,0 +1,27 @@
+# Diagnostic-only maximum-strength test of the repaired conservative prior. This is intentionally
+# not a production release: recalibration and downstream qualification are still required. Every
+# renderer and inpainter setting matches savannah_raw_depth_ablation.yaml for a controlled A/B.
+temporal_depth_mode: calibrated-prior
+temporal_depth_blend_ratio: 1.0
+temporal_depth_window_size: 5
+temporal_depth_minimum_depth_m: 0.05
+temporal_depth_maximum_depth_m: 500.0
+temporal_depth_minimum_supporting_neighbors: 2
+temporal_depth_maximum_pair_disagreement_log: 0.05
+temporal_depth_maximum_correction_log: 0.12
+temporal_depth_boundary_threshold_log: 0.05
+temporal_depth_boundary_dilation_px: 1
+flow_weights: C_T_SKHT_V2
+shot_cut_threshold: 0.35
+inpainter_checkpoint: ../../checkpoints/m2svid/m2svid_weights.pt
+open_clip_checkpoint: ../../checkpoints/m2svid/open_clip_pytorch_model.bin
+geometry_adapter_checkpoint: null
+geometry_adapter_checkpoint_sha256: null
+baseline_m: 0.065
+maximum_angular_parallax_deg: 2.0
+inpainter_tile_size: 384
+inpainter_tile_overlap: 64
+inpainter_temporal_overlap: 5
+renderer_confidence_threshold: 0.0
+renderer_uncertainty_band_px: 1
+renderer_mask_dilation_px: 3

@@ -57,3 +57,21 @@ def test_mask_visualization_is_magenta() -> None:
 
     np.testing.assert_array_equal(rgb[0, 0], (0, 0, 0))
     np.testing.assert_array_equal(rgb[0, 1], (255, 0, 255))
+
+
+def test_raw_depth_source_routes_depth_pro_directly() -> None:
+    sequence = Path("/work/sequence")
+
+    root, pattern = diagnostics._depth_source(sequence, "raw")  # noqa: SLF001
+
+    assert root == sequence / "depthpro"
+    assert pattern == "mono_depth_{index:06d}.npy"
+
+
+def test_stabilized_depth_source_uses_refined_artifacts() -> None:
+    sequence = Path("/work/sequence")
+
+    root, pattern = diagnostics._depth_source(sequence, "stabilized")  # noqa: SLF001
+
+    assert root == sequence / "stabilized_depth"
+    assert pattern == "{index:06d}.npy"

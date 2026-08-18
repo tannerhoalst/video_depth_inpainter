@@ -1,0 +1,43 @@
+manifest: ../../artifacts/stereo_data/clips_manifest.json
+segment_manifest: ../../reports/stereo_data/mfhmanniepierce_clip01_radial_segments.json
+output: ../../reports/stereo_data/mfhmanniepierce_clip01_synchronization.json
+
+selection:
+  frames_per_segment_per_partition: 3
+  candidate_interval_seconds: 2.0
+  candidate_edge_margin_seconds: 0.5
+  integer_offset_radius_frames: 2
+  motion_analysis_max_dimension: 960
+  motion_maximum_features: 2000
+  minimum_motion_tracks: 100
+  maximum_lk_error: 30.0
+  maximum_observations_per_frame: 750
+  minimum_observations_per_frame: 100
+  minimum_nonzero_integer_improvement_fraction: 0.10
+
+matching:
+  max_analysis_dimension: 1440
+  maximum_features: 8000
+  maximum_matches_per_sample: 1000
+  ratio_threshold: 0.75
+  local_ransac_threshold_px: 1.5
+  shared_ransac_threshold_px: 1.5
+  rectification_threshold_px: 5.0
+  maximum_p95_vertical_disparity_px: 2.0
+  minimum_validation_inliers: 100
+  minimum_validation_inlier_fraction: 0.50
+  crop_analysis_max_dimension: 1440
+
+synchronization:
+  minimum_calibration_frames: 9
+  minimum_validation_frames: 9
+  minimum_vertical_motion_p75_px_per_frame: 0.25
+  maximum_absolute_center_offset_frames: 1.0
+  maximum_absolute_readout_span_frames: 1.0
+  zero_offset_tolerance_frames: 0.10
+  minimum_validation_median_improvement_fraction: 0.05
+  maximum_validation_p95_vertical_disparity_px: 2.0
+  maximum_bootstrap_interval_width_frames: 0.50
+  bootstrap_samples: 128
+  huber_delta: 1.5
+  maximum_irls_iterations: 30
