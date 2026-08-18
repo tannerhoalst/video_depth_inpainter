@@ -68,6 +68,7 @@ def _completed_report(path: Path, radius: int) -> dict[str, Any] | None:
 def _metric_summary(report: dict[str, Any], radius: int) -> dict[str, Any]:
     names = (
         "mean_inpaint_mask_fraction",
+        "source_supported_max_absolute_change",
         "known_pixel_max_absolute_error",
         "generated_region_temporal_l1_right",
         "generated_region_temporal_l1_left",
@@ -158,8 +159,8 @@ def main() -> None:
         },
         "selection_policy": (
             "Choose the narrowest radius that removes the visible warped contour, "
-            "preserves exact known pixels, and does not materially regress generated-region "
-            "temporal or boundary metrics."
+            "minimizes source-supported detail changes, and does not materially regress "
+            "generated-region temporal or boundary metrics."
         ),
         "variants": summaries,
     }

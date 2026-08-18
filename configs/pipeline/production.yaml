@@ -20,11 +20,14 @@ geometry_adapter_checkpoint: null
 geometry_adapter_checkpoint_sha256: null
 baseline_m: 0.065
 maximum_angular_parallax_deg: 2.0
-# 384 keeps 25-frame M2SVid inference within a 32 GiB RTX 5090 memory budget. Larger tiles can
-# trigger multi-gigabyte convolution-workspace allocation failures even when PyTorch falls back.
-inpainter_tile_size: 384
+# 320 retains practical workspace headroom while avoiding the much larger 384-pixel activation
+# profile. Unusually tall frames may use cuDNN's recoverable lower-workspace convolution fallback.
+inpainter_tile_size: 320
 inpainter_tile_overlap: 64
 inpainter_temporal_overlap: 12
+# Product composition: use M2SVid's complete predicted right eye. Headset A/B testing found this
+# substantially more coherent than restoring source-supported warp pixels after generation.
+right_composition_mode: generated-full
 renderer_confidence_threshold: 0.0
 renderer_uncertainty_band_px: 1
 renderer_mask_dilation_px: 2

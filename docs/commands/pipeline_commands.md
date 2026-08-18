@@ -310,14 +310,15 @@ python scripts/inpainter/run_mask_radius_ablation.py \
 
 Each variant produces an ordinary `mask_radius_<N>_Full_SBS.mp4`, right-eye video, immutable
 release snapshot, and report. `mask_radius_ablation.json` compares generated-region temporal
-change, generated-region sharpness, edit-boundary gradients, mask coverage, tile seams, and exact
-known-pixel preservation. Select the narrowest radius that removes the visible warped contour
-without a material temporal or boundary regression. This is a renderer-mask calibration, not
-permission to expand masks around unrelated depth edges.
+change, generated-region sharpness, edit-boundary gradients, mask coverage, tile seams, and
+source-supported-region change. Select the narrowest radius that removes the visible warped
+contour without a material detail, temporal, or boundary regression. This is a renderer-mask
+calibration, not permission to expand masks around unrelated depth edges.
 
-The current production release locks a two-pixel final dilation. In the recorded 1/2/3-pixel
-ablation it removed the residual contour, preserved all known pixels exactly, and used a narrower
-generated region with a better boundary metric than the three-pixel variant.
+The current production release locks a two-pixel final dilation. In the recorded masked-exact
+1/2/3-pixel ablation it removed the residual contour, preserved all known pixels exactly, and used
+a narrower generated region with a better boundary metric than the three-pixel variant. New
+production calibration must additionally evaluate complete-frame predictions.
 
 ## 11. Rectilinear stereo rendering
 
@@ -347,8 +348,8 @@ records depth-bound coverage, depth-order loss coverage, generated-region qualit
 preservation, temporal consistency, peak memory, and exact base/adapter checkpoint identities.
 
 The adapter is promoted only if it beats the frozen base M2SVid ablation on locked calibrated
-stereo without regressing trusted-pixel preservation, stereo geometry, temporal seams, or memory
-beyond the declared budgets.
+stereo without unacceptable source-supported detail changes, stereo-geometry regressions,
+temporal seams, or memory beyond the declared budgets.
 
 ## 13. M2SVid validation
 
@@ -362,9 +363,9 @@ python scripts/inpainter/evaluate_m2svid.py \
   --resolution 512
 ```
 
-This test checks finite output, exact trusted-pixel preservation, temporal behavior, overlap tile
-boundaries, and depth-order compliance where an occluder-relative bound is valid. Release still
-requires calibrated real-stereo metrics.
+This test checks finite complete-frame output, source-supported-region change, temporal behavior,
+overlap tile boundaries, and depth-order compliance where an occluder-relative bound is valid.
+Release still requires calibrated real-stereo metrics.
 
 ## 14. Rectilinear end-to-end conversion
 
@@ -406,9 +407,39 @@ Every work directory is bound to the canonical input path, source file identity,
 frame limit. Never reuse a work directory for a different input video: the runner fails closed
 before decoding so `--resume` cannot mix RGB, depth, flow, or inpainting artifacts across videos.
 
-The production release uses 384-pixel M2SVid tiles with 64-pixel overlap to keep 25-frame
-completion windows within the 32 GiB RTX 5090 memory budget. Remove `--max-frames` to process the
-complete input video.
+The production release uses 320-pixel M2SVid tiles with 64-pixel overlap. On unusually large
+portrait frame areas, cuDNN may reject optional high-workspace convolution plans and continue with
+a lower-workspace fallback. This warning is recoverable when tile progress continues; a fatal OOM
+instead raises an exception and stops the process. Remove `--max-frames` to process the complete
+input video.
+
+Production now uses M2SVid's complete predicted right eye without restoring warped pixels. The
+standard `production.yaml` command above therefore generates every spatial tile and blends the
+complete prediction across temporal windows. The warp and true disocclusion mask remain M2SVid
+conditioning; production does not replace them with an all-masked, out-of-distribution input.
+
+To compare against the former exact-composition policy, run this profile after the corresponding
+production run has finished:
+
+```bash
+python scripts/run_stereo_pipeline.py \
+  --input /home/thoalst/Videos/bj.mp4 \
+  --output artifacts/stereo_smoke/bj_masked_exact_right_sbs.mkv \
+  --right-output artifacts/stereo_smoke/bj_masked_exact_right.mkv \
+  --viewable-output artifacts/stereo_smoke/bj_masked_exact_right_Full_SBS.mp4 \
+  --release configs/pipeline/masked_exact_right_ablation.yaml \
+  --work-dir artifacts/stereo_smoke/bj_raw_depth_work \
+  --working-width 960 \
+  --keep-work-dir \
+  --resume
+```
+
+Reusing this work directory with `--resume` retains decoded RGB, raw Depth Pro, and the
+recording-locked focal calibration. The changed render-stage identity deliberately reruns M2SVid
+and replaces only the work directory's intermediate stereo frames; already encoded production
+outputs remain untouched. Do not run two pipelines against the same work directory concurrently.
+The masked-exact profile may skip tiles with no holes, then restores warped pixels outside the
+edit mask exactly.
 
 With a qualified temporal-prior release, the command performs:
 
@@ -420,7 +451,7 @@ decode and shot detection
 → shot-stable rectilinear stereo rendering
 → renderer-derived edit mask and depth-bound metadata
 → depth-conditioned M2SVid completion
-→ exact trusted-pixel composition
+→ complete M2SVid-predicted right eye
 → [ LEFT | RIGHT ] full-SBS encoding
 → viewable H.264/AAC Full-SBS MP4 adapter
 ```

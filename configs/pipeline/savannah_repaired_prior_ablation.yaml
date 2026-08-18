@@ -22,6 +22,7 @@ maximum_angular_parallax_deg: 2.0
 inpainter_tile_size: 384
 inpainter_tile_overlap: 64
 inpainter_temporal_overlap: 5
+right_composition_mode: generated-full
 renderer_confidence_threshold: 0.0
 renderer_uncertainty_band_px: 1
 renderer_mask_dilation_px: 3

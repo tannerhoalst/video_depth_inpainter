@@ -42,7 +42,7 @@ comfort-bounded rectangular stereo warp
         depth-conditioned M2SVid right-eye completion
                     │
                     ▼
-        exact trusted-pixel composition
+        complete M2SVid-predicted right eye
                     │
                     ▼
         full-SBS and optional right-eye export
@@ -167,20 +167,23 @@ Neither windowing nor tiling may mix the two packed eyes.
 Generic image-to-video SVD is not a masked stereo-inpainting replacement. If the M2SVid
 architecture or weights are unavailable, production execution fails clearly.
 
-## 8. Exact composition
+## 8. Production composition
 
-M2SVid may predict a complete right-eye frame, but the product output is masked composition:
+M2SVid predicts a complete right-eye frame. Production uses that complete prediction:
 
 $$
-I^R=(1-M_{\mathrm{edit}})I^{R,\mathrm{warp}}
-+M_{\mathrm{edit}}I^{R,\mathrm{pred}}.
+I^R=I^{R,\mathrm{pred}}.
 $$
 
-Pixels outside the edit mask are copied exactly from the geometric warp before encoding. This
-protects faces, text, texture, and stereo geometry from unnecessary generative changes.
+The geometric warp and renderer-derived edit mask remain model conditioning, so the prediction is
+anchored to calibrated stereo geometry. Controlled headset A/B testing found the complete
+prediction substantially more coherent than restoring warped pixels after generation. Every
+spatial tile is therefore evaluated, including tiles with no renderer holes.
 
-Temporal-window overlap blends only pixels editable in both windows. If either window marks a
-pixel as trusted, the trusted result wins instead of being averaged with generated content.
+Temporal-window overlap blends the complete predicted frames. The former `masked-exact` policy
+remains available as a comparison mode; it restores source-supported warped pixels exactly and
+blends only mutually editable regions. Evaluation must continue measuring identity, text,
+fine-detail, binocular consistency, and temporal stability in the complete prediction.
 
 ## 9. Output
 
@@ -203,7 +206,8 @@ The full-SBS frame is twice the per-eye width. Players should use their `3D SBS`
 - Unsupported dynamic motion: avoid aggressive temporal depth correction.
 - Excessive parallax: lower the shot baseline.
 - Missing M2SVid assets: fail rather than silently substitute an incompatible generator.
-- Generator uncertainty: preserve source-supported warped pixels.
+- Generator regression: compare against the `masked-exact` profile and revert the release policy
+  if full-frame prediction fails the locked visual or stereo gates.
 - Unsupported projection: reject instead of fabricating pinhole intrinsics for spherical media.
 
 ## 11. Non-goals and future experiments
@@ -214,7 +218,7 @@ The production pipeline does not include:
 - multi-view fusion or pixel provenance tracking;
 - dynamic scene-flow recovery;
 - layered depth images;
-- direct full-frame novel-view generation;
+- unconditioned direct novel-view generation without the calibrated warp and renderer mask;
 - spherical, equirectangular, fisheye, or VR180 rendering.
 
 Explicit multi-view recovery or a layered representation may be reconsidered if calibrated
@@ -228,6 +232,6 @@ as an isolated ablation and is promoted only if it clearly beats the simple pipe
 3. Validate the same-frame rectangular warp and edit mask.
 4. Establish M2SVid quality at its native training resolution.
 5. Validate temporal-window and spatial-tile stitching.
-6. Validate exact trusted-pixel preservation.
+6. Validate complete-prediction quality against the exact masked-composition baseline.
 7. Validate comfort and full-SBS playback on target headsets and players.
 8. Only then evaluate optional architectural additions.

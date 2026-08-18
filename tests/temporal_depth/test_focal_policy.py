@@ -80,6 +80,7 @@ def test_dataset_depth_pass_uses_only_the_precalibrated_focal(tmp_path: Path) ->
             self.total = 0
             self.description = ""
             self.updates = 0
+            self.closed = False
 
         def reset(self, *, total: int) -> None:
             self.total = total
@@ -96,6 +97,9 @@ def test_dataset_depth_pass_uses_only_the_precalibrated_focal(tmp_path: Path) ->
 
         def update(self, count: int = 1) -> None:
             self.updates += count
+
+        def close(self) -> None:
+            self.closed = True
 
     focal_progress = ProgressRecorder()
     depth_progress = ProgressRecorder()
@@ -134,6 +138,7 @@ def test_dataset_depth_pass_uses_only_the_precalibrated_focal(tmp_path: Path) ->
         2,
         2,
     )
+    assert focal_progress.closed
     assert (depth_progress.description, depth_progress.updates, depth_progress.total) == (
         "Depth estimation",
         2,

@@ -16,7 +16,7 @@ disocclusion mask + occluder-relative depth bounds
         ↓
 depth-conditioned M2SVid right-eye completion
         ↓
-preserve trustworthy warped pixels
+use complete M2SVid-predicted right eye
         ↓
 [ LEFT | RIGHT ] full side-by-side video
 ```
@@ -30,7 +30,8 @@ This is the complete product pipeline. It is intentionally not a general 3D reco
 3. The right eye is produced by calibrated pinhole geometry, not spherical warping.
 4. M2SVid receives the left video, warped right video, edit mask, visible target depth, and valid
    one-sided depth bounds for attributable holes.
-5. The generator may change only masked holes and narrowly declared unreliable boundaries.
+5. The renderer mask defines M2SVid conditioning; production uses the model's complete predicted
+   right eye, including its refinement of source-supported regions.
 6. The final output contains two synchronized rectangular views in `[ LEFT | RIGHT ]` order.
 
 Temporal depth stabilization and temporal video inpainting are both required. The depth stage uses
@@ -46,7 +47,7 @@ Read these pages in order:
 2. [Geometry contract](geometry.md) — depth, intrinsics, transforms, rendering, and masks.
 3. [Temporal correspondence](temporal_correspondence.md) — bidirectional flow and validity.
 4. [Temporal depth stabilizer](temporal_depth_stabilizer.md) — the canonical RGB-D model.
-5. [Stereo video inpainter](inpainter.md) — M2SVid conditioning and exact compositing.
+5. [Stereo video inpainter](inpainter.md) — M2SVid conditioning and right-eye composition.
 6. [Evaluation](evaluation.md) — release metrics and quality gates.
 7. [Data and artifacts](data.md) — dataset and manifest contracts.
 8. [Implementation status](implementation_status.md) — what exists and what remains.
@@ -86,7 +87,8 @@ navigable 3D scene.
 | Released M2SVid adapter | Implemented |
 | M2SVid geometry-conditioning adapter | Runtime architecture and strict checkpoint contract implemented; calibrated-stereo training and promotion pending |
 | Temporal/spatial overlap for M2SVid | Implemented |
-| Exact trusted-pixel composition | Implemented |
+| Full-frame M2SVid right-eye composition | Implemented and production-default |
+| Exact masked warp/prediction composition | Implemented comparison mode |
 | Full-SBS and standalone right-eye export | Implemented |
 | Explicit neighboring-frame right-view recovery | Removed from product scope |
 | LDI, scene-flow recovery, spherical/VR180 rendering | Out of scope |

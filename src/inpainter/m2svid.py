@@ -4,6 +4,7 @@ import hashlib
 import importlib
 import math
 import sys
+from collections.abc import Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -21,7 +22,43 @@ from .geometry_adapter import (
 from .pipeline import InpaintConditioning
 
 _BUNDLED_RUNTIME = Path(__file__).resolve().parent / "_vendor" / "m2svid_runtime"
+_TRAINING_ONLY_CHECKPOINT_PREFIXES = ("loss_fn.lpips.",)
 M2SVideoProgressCallback = Callable[[Literal["start", "complete"], int, int, bool], None]
+
+
+def _load_inference_checkpoint(model: nn.Module, checkpoint: Path) -> int:
+    """Load released M2SVid weights while rejecting non-LPIPS incompatibilities."""
+    if checkpoint.suffix.lower() != ".pt":
+        raise ValueError(f"Released M2SVid inference requires a .pt checkpoint: {checkpoint}")
+    payload = torch.load(checkpoint, map_location="cpu", weights_only=True)
+    if not isinstance(payload, Mapping) or not isinstance(payload.get("module"), Mapping):
+        raise ValueError("M2SVid checkpoint must contain a 'module' state dictionary.")
+
+    state_dict: dict[str, Tensor] = {}
+    ignored_training_keys: list[str] = []
+    for stored_key, value in payload["module"].items():
+        if not isinstance(stored_key, str) or not isinstance(value, Tensor):
+            raise ValueError("M2SVid checkpoint state entries must map strings to tensors.")
+        key = stored_key.removeprefix("module.")
+        if key in state_dict:
+            raise ValueError(f"Duplicate M2SVid state key after prefix removal: {key}")
+        if key.startswith(_TRAINING_ONLY_CHECKPOINT_PREFIXES):
+            ignored_training_keys.append(key)
+        else:
+            state_dict[key] = value
+
+    incompatible = model.load_state_dict(state_dict, strict=False)
+    if incompatible.missing_keys or incompatible.unexpected_keys:
+        raise RuntimeError(
+            "M2SVid inference checkpoint is incompatible: "
+            f"missing={incompatible.missing_keys}, unexpected={incompatible.unexpected_keys}"
+        )
+    print(
+        f"Restored M2SVid inference weights from {checkpoint} "
+        f"(excluded {len(ignored_training_keys)} training-only LPIPS tensors).",
+        flush=True,
+    )
+    return len(ignored_training_keys)
 
 
 def temporal_window_starts(length: int, window: int, overlap: int) -> list[int]:
@@ -94,8 +131,9 @@ class M2SVideoConfig:
     fps_condition: int = 30
     frames_per_window: int = 25
     temporal_overlap: int = 5
-    tile_size: int = 384
+    tile_size: int = 320
     tile_overlap: int = 64
+    generate_all_tiles: bool = True
     mask_closing_kernel: int = 11
     mask_dilation_kernel: int = 3
     seed: int = 17
@@ -192,7 +230,7 @@ class M2SVideoInpainter(nn.Module):
             # Gradient checkpointing only adds dispatch overhead when autograd is disabled.
             model_config.model.params.network_config.params.use_checkpoint = False
             model = util_module.instantiate_from_config(model_config.model).cpu()
-            model.init_from_ckpt(str(cfg.checkpoint.resolve()))
+            _load_inference_checkpoint(model, cfg.checkpoint.resolve())
         device = torch.device(cfg.device)
         if device.type != "cuda" or not torch.cuda.is_available():
             raise RuntimeError("M2SVid production inference requires CUDA.")
@@ -513,7 +551,7 @@ class M2SVideoInpainter(nn.Module):
                 slice(left_index // 8, (left_index + tile) // 8),
             )
             tile_mask = mask_pad[region]
-            requires_generation = bool(tile_mask.any())
+            requires_generation = self.config.generate_all_tiles or bool(tile_mask.any())
             if self._progress_callback is not None:
                 self._progress_callback(
                     "start",

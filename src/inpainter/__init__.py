@@ -15,6 +15,7 @@ from .m2svid import (
 from .pipeline import (
     InpaintConditioning,
     InpaintMaskConfig,
+    RightCompositionMode,
     StereoVideoOutput,
     StereoVideoPipeline,
     VideoInpainter,
@@ -28,6 +29,7 @@ __all__ = [
     "M2SVideoGeometryAdapter",
     "InpaintConditioning",
     "InpaintMaskConfig",
+    "RightCompositionMode",
     "StereoVideoOutput",
     "StereoVideoPipeline",
     "VideoInpainter",

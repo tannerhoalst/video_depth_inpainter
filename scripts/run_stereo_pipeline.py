@@ -24,6 +24,7 @@ from inpainter import (
     InpaintMaskConfig,
     M2SVideoConfig,
     M2SVideoInpainter,
+    RightCompositionMode,
     StereoVideoPipeline,
     blend_temporal_overlap,
     temporal_window_starts,
@@ -86,9 +87,10 @@ class ReleaseConfig:
     shot_cut_threshold: float = 0.35
     baseline_m: float = 0.065
     maximum_angular_parallax_deg: float = 2.0
-    inpainter_tile_size: int = 384
+    inpainter_tile_size: int = 320
     inpainter_tile_overlap: int = 64
     inpainter_temporal_overlap: int = 5
+    right_composition_mode: RightCompositionMode = "generated-full"
     renderer_confidence_threshold: float = 0.0
     renderer_uncertainty_band_px: int = 1
     renderer_mask_dilation_px: int = 1
@@ -184,6 +186,8 @@ class ReleaseConfig:
             raise ValueError("shot_cut_threshold must lie in (0,1].")
         if not 0 <= config.inpainter_temporal_overlap < 25:
             raise ValueError("inpainter_temporal_overlap must lie in [0,25).")
+        if config.right_composition_mode not in {"masked-exact", "generated-full"}:
+            raise ValueError("right_composition_mode must be 'masked-exact' or 'generated-full'.")
         if not 0 <= config.renderer_confidence_threshold <= 1:
             raise ValueError("renderer_confidence_threshold must lie in [0,1].")
         if config.renderer_uncertainty_band_px < 0:
@@ -730,9 +734,27 @@ def _save_sbs(left: torch.Tensor, right: torch.Tensor, root: Path, start: int) -
     left_u8 = left[0].float().clamp(0, 1).mul(255).byte().cpu().permute(0, 2, 3, 1).numpy()
     right_u8 = right[0].float().clamp(0, 1).mul(255).byte().cpu().permute(0, 2, 3, 1).numpy()
     for offset, (left_frame, right_frame) in enumerate(zip(left_u8, right_u8)):
-        Image.fromarray(np.concatenate((left_frame, right_frame), axis=1)).save(
-            root / f"{start + offset:06d}.png"
-        )
+        output_path = root / f"{start + offset:06d}.png"
+        temporary_path: Path | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w+b",
+                dir=root,
+                prefix=f".{output_path.name}.",
+                suffix=".tmp",
+                delete=False,
+            ) as handle:
+                temporary_path = Path(handle.name)
+                Image.fromarray(np.concatenate((left_frame, right_frame), axis=1)).save(
+                    handle,
+                    format="PNG",
+                )
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(temporary_path, output_path)
+        finally:
+            if temporary_path is not None:
+                temporary_path.unlink(missing_ok=True)
 
 
 def _tile_boundaries(length: int, tile_size: int, overlap: int) -> list[int]:
@@ -820,12 +842,13 @@ def _render_stage_identity(
         if name not in {"resumed", "shots"}
     }
     identity: dict[str, Any] = {
-        "schema_version": "stereo-render-stage-v5",
+        "schema_version": "stereo-render-stage-v6",
         "frame_count": frame_count,
         "shot_boundaries": list(boundaries),
         "stabilized_depth_dir": str(stabilized_depth_dir.resolve()),
         "temporal_depth": temporal_depth_identity,
         "completion_mode": completion_mode,
+        "right_composition_mode": release.right_composition_mode,
         "baseline_m": release.baseline_m,
         "maximum_angular_parallax_deg": release.maximum_angular_parallax_deg,
         "renderer_confidence_threshold": release.renderer_confidence_threshold,
@@ -931,6 +954,7 @@ def _render_and_inpaint(
                 tile_size=release.inpainter_tile_size,
                 tile_overlap=release.inpainter_tile_overlap,
                 temporal_overlap=release.inpainter_temporal_overlap,
+                generate_all_tiles=release.right_composition_mode == "generated-full",
             ),
             eager=True,
             progress_callback=update_completion_progress,
@@ -947,6 +971,7 @@ def _render_and_inpaint(
             edge_uncertainty_radius_px=release.renderer_uncertainty_band_px,
             dilation_px=release.renderer_mask_dilation_px,
         ),
+        composition_mode=release.right_composition_mode,
     ).to(device)
     intrinsics = np.load(sequence / "K.npy").astype(np.float32)
     baseline_selector = AngularParallaxBaselineSelector(
@@ -1081,6 +1106,11 @@ def _render_and_inpaint(
                     ).unsqueeze(0),
                 )
             right = output.right
+            composition_mask = (
+                torch.ones_like(output.inpaint_mask)
+                if release.right_composition_mode == "generated-full"
+                else output.inpaint_mask
+            )
             if pending_right is not None:
                 if pending_mask is None or pending_start != start:
                     raise RuntimeError("Temporal overlap state is inconsistent.")
@@ -1091,7 +1121,7 @@ def _render_and_inpaint(
                     pending_right,
                     right[:, :overlap],
                     pending_mask,
-                    output.inpaint_mask[:, :overlap],
+                    composition_mask[:, :overlap],
                 )
                 right = torch.cat((prefix, right[:, overlap:]), dim=1)
             next_start = starts[window_index + 1] if window_index + 1 < len(starts) else stop
@@ -1192,19 +1222,23 @@ def _render_and_inpaint(
                 start,
             )
             pending_right = right[:, emit_count:].detach().clone()
-            pending_mask = output.inpaint_mask[:, emit_count:].detach().clone()
+            pending_mask = composition_mask[:, emit_count:].detach().clone()
             pending_start = next_start
             if skip_inpaint:
                 completion_progress.update(emit_count)
             del emitted_left, emitted_mask, emitted_right
-            del left, depth, K, output, right
+            del composition_mask, left, depth, K, output, right
             torch.cuda.empty_cache()
         if pending_right is None or pending_right.shape[1] != 0:
             raise RuntimeError("Temporal overlap left un-emitted frames.")
     completion_progress.close()
     report = {
         "stage_identity": stage_identity,
-        "known_pixel_max_absolute_error": known_max_error,
+        "source_supported_max_absolute_change": known_max_error,
+        "known_pixel_max_absolute_error": (
+            known_max_error if release.right_composition_mode == "masked-exact" else None
+        ),
+        "known_pixel_preservation_enforced": release.right_composition_mode == "masked-exact",
         "mean_inpaint_mask_fraction": float(np.mean(mask_fractions)),
         "mean_disocclusion_fraction": float(np.mean(disocclusion_fractions)),
         "mean_collision_fraction": float(np.mean(collision_fractions)),
@@ -1251,6 +1285,7 @@ def _render_and_inpaint(
         "maximum_angular_parallax_deg": release.maximum_angular_parallax_deg,
         "shot_baselines": baseline_reports,
         "inpainter": "warp-only" if skip_inpaint else "M2SVid",
+        "right_composition_mode": release.right_composition_mode,
         "inpainter_temporal_overlap": release.inpainter_temporal_overlap,
         "inpainter_noise_policy": "global-frame-spatial-v1",
         "inpainter_blend_policy": "raised-cosine-halo-v1",
@@ -1263,7 +1298,7 @@ def _render_and_inpaint(
         "renderer_uncertainty_band_px": release.renderer_uncertainty_band_px,
         "renderer_mask_dilation_px": release.renderer_mask_dilation_px,
     }
-    if known_max_error != 0.0:
+    if release.right_composition_mode == "masked-exact" and known_max_error != 0.0:
         raise RuntimeError("Known-pixel preservation invariant was violated.")
     _write_json_atomic(stage_report_path, report)
     return output_dir, report

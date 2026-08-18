@@ -15,7 +15,8 @@ product contract:
 - render a normal rectangular right-eye video with calibrated pinhole depth warping.
 - derive disocclusion and narrow uncertainty masks directly from the stereo render.
 - use M2SVid to complete the masked right-eye regions with temporal context.
-- preserve trustworthy warped pixels exactly during final composition.
+- use M2SVid's complete predicted frame as the production right eye; retain exact masked
+  warp/prediction composition as an explicit comparison mode.
 - export full side-by-side stereoscopic video in `[ LEFT | RIGHT ]` order for VR-headset and
   3D-player playback; optionally export the generated right eye by itself.
 - explicit neighboring-frame RGB/depth reprojection, multi-view fusion, scene flow, and layered

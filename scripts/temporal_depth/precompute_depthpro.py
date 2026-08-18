@@ -419,6 +419,8 @@ def _estimate_recording_focal(
         predictions.append(value)
         if progress is not None:
             progress.update()
+    if progress is not None:
+        progress.close()
     assert frame_width is not None
     locked, _ = _compute_focal_lock(
         np.asarray(predictions, dtype=np.float32),

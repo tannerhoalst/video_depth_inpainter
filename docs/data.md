@@ -192,7 +192,8 @@ Persisted renderer artifacts contain:
 
 Inpainter artifacts record the base M2SVid checkpoint, geometry-adapter checkpoint, window/tile
 settings, generated prediction, and final composed right eye. Evaluation may retain the pre-encode
-SBS frames to verify eye order, depth-order compliance, and exact known-pixel preservation.
+SBS frames to verify eye order, depth-order compliance, source-supported detail retention, and
+exact preservation in the masked-exact comparison profile.
 
 ## 9. Calibration and statistics
 
@@ -267,8 +268,9 @@ Before training, validate:
 - pinhole intrinsics match frame resolution;
 - target geometry uses optical-axis `depth_target`;
 - disocclusion, uncertainty, and edit masks are mutually consistent;
-- all pixels outside the edit mask remain unchanged by final composition;
-- temporal windows and spatial tiles preserve trusted pixels;
+- source-supported-region change is measured for complete-prediction composition;
+- temporal windows and spatial tiles blend complete predictions without visible seams;
+- the `masked-exact` comparison profile preserves all pixels outside the edit mask exactly;
 - packed-eye boundaries remain isolated;
 - pose round trips are identity within tolerance;
 - correspondence has plausible in-bounds and occlusion fractions;

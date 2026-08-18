@@ -37,14 +37,25 @@ the narrowest radius that removes renderer-contaminated antialiasing at the caus
 disocclusion boundary. Every variant must keep the edge-admission rule, renderer, depth, model,
 global noise, and all other settings fixed.
 
-M2SVid predicts $I^{R,\mathrm{pred}}$. Final output is:
+M2SVid predicts $I^{R,\mathrm{pred}}$. The production output is the complete prediction:
+
+$$
+I^R=I^{R,\mathrm{pred}}.
+$$
+
+The warp and edit mask remain conditioning inputs, but no final right-eye pixel is locked to the
+warp. Every spatial tile is generated. Headset A/B testing found this composition substantially
+better on the initial evaluation clips.
+
+The `masked-exact` comparison mode restores the former policy:
 
 $$
 I^R=(1-M_{\mathrm{edit}})I^{R,\mathrm{warp}}
 +M_{\mathrm{edit}}I^{R,\mathrm{pred}}.
 $$
 
-Reliable warped pixels are therefore preserved exactly before encoding.
+This exact-composition baseline remains important for detecting full-frame identity, texture,
+text, or fine-detail regressions.
 
 The depth bound does not assign a guessed depth to a hole. It says only that a generated hidden
 surface must remain behind the foreground surface that revealed it:
@@ -137,8 +148,8 @@ The released model uses 25-frame clips. Production inference:
 1. splits work at shot boundaries;
 2. pads shots shorter than one model window;
 3. uses deterministic overlapping windows for long shots;
-4. blends only pixels editable in both overlapping windows;
-5. prefers a trusted result if either window marks a pixel as known;
+4. blends the complete predictions from overlapping windows;
+5. retains mask-aware exact overlap behavior in the `masked-exact` comparison mode;
 6. uses overlap tiling for frames larger than the model's practical resolution.
 
 Each global frame owns deterministic diffusion noise and separate deterministic conditioning
@@ -208,14 +219,14 @@ model to generated RGB is acceptable only as a measured ablation.
 3. Derive disocclusion, uncertainty, and occluder-relative depth-bound metadata.
 4. Build RGB, mask, and geometry conditioning.
 5. Run shot-local overlapping inference.
-6. Composite generated pixels only under the edit mask.
-7. Blend temporal windows and spatial tiles without altering trusted pixels.
+6. Use the complete M2SVid-predicted frame as the right eye.
+7. Blend complete predicted temporal windows and spatial tiles without visible seams.
 8. Validate stereo geometry, seams, temporal stability, and comfort.
 
 The original left eye is unchanged except for declared output color handling and encoding.
-The 32 GiB RTX 5090 release profile uses 384-pixel spatial tiles with 64-pixel overlap. This keeps
-the released 25-frame M2SVid window within the card's memory budget; 512-pixel tiles can request
-multi-gigabyte convolution workspaces and are not the production default.
+The 32 GiB RTX 5090 release profile uses 320-pixel spatial tiles with 64-pixel overlap. This keeps
+workspace headroom for released 25-frame M2SVid windows on landscape and square 960-pixel inputs.
+Larger tiles can request multi-gigabyte convolution workspaces and are not the production default.
 
 ## 9. Evaluation gates
 
@@ -223,7 +234,8 @@ Measure:
 
 - hole-region PSNR/SSIM/perceptual quality;
 - boundary seam error;
-- exact known-region preservation;
+- source-supported-region quality and change relative to the warp;
+- exact known-region preservation in the masked-exact baseline;
 - temporal warping error in generated regions;
 - non-motion-compensated generated-region temporal L1 as a diagnostic, reported alongside the
   same-pixel left-eye value and generated-pair coverage;

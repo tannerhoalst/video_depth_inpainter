@@ -52,6 +52,31 @@ def test_sbs_frame_packing_is_left_then_right(tmp_path: Path) -> None:
     assert np.all(packed[:, 3:] == 255)
 
 
+def test_sbs_frame_write_is_atomic(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    left = torch.zeros((1, 1, 3, 2, 3))
+    right = torch.ones_like(left)
+    run_stereo_pipeline._save_sbs(left, right, tmp_path, 0)  # noqa: SLF001
+    output = tmp_path / "000000.png"
+    original = output.read_bytes()
+
+    def fail_during_save(
+        _image: Image.Image,
+        handle: object,
+        *_args: object,
+        **_kwargs: object,
+    ) -> None:
+        handle.write(b"partial")  # type: ignore[attr-defined]
+        raise RuntimeError("injected interrupted write")
+
+    monkeypatch.setattr(Image.Image, "save", fail_during_save)
+
+    with pytest.raises(RuntimeError, match="interrupted write"):
+        run_stereo_pipeline._save_sbs(left, right, tmp_path, 0)  # noqa: SLF001
+
+    assert output.read_bytes() == original
+    assert list(tmp_path.glob(".000000.png.*.tmp")) == []
+
+
 def test_optional_right_output_crops_the_right_half(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -210,7 +235,7 @@ def test_render_resume_requires_and_preserves_stage_report(
     output_dir = sequence / "stereo_frames"
     image_dir.mkdir(parents=True)
     output_dir.mkdir()
-    (image_dir / "000000.png").touch()
+    Image.new("RGB", (2, 2)).save(image_dir / "000000.png")
     (output_dir / "000000.png").touch()
     release = run_stereo_pipeline.ReleaseConfig(
         inpainter_checkpoint=tmp_path / "m2svid.pt",
@@ -366,16 +391,28 @@ def test_raw_depth_release_requires_no_temporal_checkpoint(tmp_path: Path) -> No
     release.validate_assets(require_inpainter=False)
 
 
-def test_checked_in_fail_safe_and_repaired_ablation_configs_are_distinct() -> None:
+def test_checked_in_production_and_ablation_configs_declare_composition() -> None:
     config_dir = Path(__file__).resolve().parents[1] / "configs" / "pipeline"
 
     production = run_stereo_pipeline.ReleaseConfig.load(config_dir / "production.yaml")
+    full_generated = run_stereo_pipeline.ReleaseConfig.load(
+        config_dir / "full_generated_right_ablation.yaml"
+    )
+    masked_exact = run_stereo_pipeline.ReleaseConfig.load(
+        config_dir / "masked_exact_right_ablation.yaml"
+    )
     candidate = run_stereo_pipeline.ReleaseConfig.load(
         config_dir / "savannah_repaired_prior_ablation.yaml"
     )
 
     assert production.temporal_depth_mode == "raw-depth"
     assert production.temporal_depth_blend_ratio == 0
+    assert production.inpainter_tile_size == 320
+    assert production.right_composition_mode == "generated-full"
+    assert full_generated.temporal_depth_mode == "raw-depth"
+    assert full_generated.right_composition_mode == "generated-full"
+    assert masked_exact.temporal_depth_mode == "raw-depth"
+    assert masked_exact.right_composition_mode == "masked-exact"
     assert candidate.temporal_depth_mode == "calibrated-prior"
     assert candidate.temporal_depth_blend_ratio == 1
     assert candidate.temporal_depth_maximum_correction_log == 0.12
@@ -464,7 +501,8 @@ def test_render_stage_identity_records_stitching_and_geometry_adapter(
         skip_inpaint=False,
     )
 
-    assert identity["schema_version"] == "stereo-render-stage-v5"
+    assert identity["schema_version"] == "stereo-render-stage-v6"
+    assert identity["right_composition_mode"] == "generated-full"
     assert identity["inpainter_noise_policy"] == "global-frame-spatial-v1"
     assert identity["inpainter_blend_policy"] == "raised-cosine-halo-v1"
     assert identity["renderer_mask_dilation_px"] == 1
@@ -476,6 +514,14 @@ def test_release_config_rejects_negative_mask_dilation(tmp_path: Path) -> None:
     _write_release_config(config, "renderer_mask_dilation_px: -1")
 
     with pytest.raises(ValueError, match="mask_dilation"):
+        run_stereo_pipeline.ReleaseConfig.load(config)
+
+
+def test_release_config_rejects_unknown_right_composition_mode(tmp_path: Path) -> None:
+    config = tmp_path / "release.yaml"
+    _write_release_config(config, "right_composition_mode: hallucinated")
+
+    with pytest.raises(ValueError, match="right_composition_mode"):
         run_stereo_pipeline.ReleaseConfig.load(config)
 
 

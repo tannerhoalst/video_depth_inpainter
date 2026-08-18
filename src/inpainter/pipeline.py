@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Protocol
+from typing import Literal, Protocol
 
 import torch
 from torch import Tensor, nn
@@ -10,6 +10,8 @@ from warping.stereo_renderer import (
     RectilinearStereoRenderer,
     RectilinearStereoRenderOutput,
 )
+
+RightCompositionMode = Literal["masked-exact", "generated-full"]
 
 
 @dataclass(frozen=True)
@@ -126,18 +128,23 @@ def build_inpaint_mask(
 
 
 class StereoVideoPipeline(nn.Module):
-    """Render, complete only uncertain right-eye pixels, and preserve known pixels exactly."""
+    """Render and complete a right eye with explicit final-composition policy."""
 
     def __init__(
         self,
         renderer: RectilinearStereoRenderer,
         inpainter: VideoInpainter,
         mask_config: InpaintMaskConfig | None = None,
+        *,
+        composition_mode: RightCompositionMode = "generated-full",
     ) -> None:
         super().__init__()
+        if composition_mode not in {"masked-exact", "generated-full"}:
+            raise ValueError(f"Unsupported right-eye composition mode: {composition_mode!r}.")
         self.renderer = renderer
         self.inpainter = inpainter
         self.mask_config = mask_config or InpaintMaskConfig()
+        self.composition_mode = composition_mode
 
     def forward(
         self,
@@ -226,7 +233,11 @@ class StereoVideoPipeline(nn.Module):
             raise ValueError("Inpainter output must have shape [B,T,C,H,W].")
         if not torch.isfinite(generated).all():
             raise ValueError("Inpainter output contains non-finite values.")
-        right = torch.where(mask.unsqueeze(2), generated, warped)
+        right = (
+            generated
+            if self.composition_mode == "generated-full"
+            else torch.where(mask.unsqueeze(2), generated, warped)
+        )
         return StereoVideoOutput(
             left=left_video,
             right=right,
@@ -240,6 +251,7 @@ class StereoVideoPipeline(nn.Module):
 __all__ = [
     "InpaintConditioning",
     "InpaintMaskConfig",
+    "RightCompositionMode",
     "StereoVideoOutput",
     "StereoVideoPipeline",
     "VideoInpainter",

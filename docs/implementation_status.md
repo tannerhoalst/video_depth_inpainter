@@ -10,7 +10,7 @@ rectangular left video
 → temporally stable metric depth
 → rectangular right-eye warp, mask, and valid depth bounds
 → depth-conditioned M2SVid completion
-→ exact trusted-pixel composition
+→ complete M2SVid-predicted right eye
 → [ LEFT | RIGHT ] full-SBS export
 ```
 
@@ -114,11 +114,12 @@ metadata or newly fitted shorter geometry-stable units. See
 - exposes final renderer-supported mask dilation as a release identity for locked boundary-cleanup
   ablations; the current production release locks two pixels after the 1/2/3-pixel comparison;
 - reports generated-region temporal change and sharpness, edit-boundary gradients, generated-pair
-  coverage, tile seams, and exact trusted-pixel preservation.
+  coverage, tile seams, and source-supported-region change.
 
 `inpainter.StereoVideoPipeline` derives the edit mask from the same-frame render, invokes the
-inpainter, and copies all pixels outside the mask exactly from the warped right eye. Ordinary SVD
-is rejected rather than silently substituted for a stereo-inpainting checkpoint.
+inpainter, and uses its complete prediction as the production right eye. The former exact
+warp/prediction compositor remains available through `masked-exact` for controlled comparisons.
+Ordinary SVD is rejected rather than silently substituted for a stereo-inpainting checkpoint.
 
 `InpaintConditioning` carries target-depth validity and occluder-relative bounds. A
 zero-initialized geometry branch now encodes nine declared renderer channels on the latent grid and
@@ -191,7 +192,7 @@ quality, memory, throughput, and downstream stereo gates remain before release.
 4. shot-stable baseline selection;
 5. same-frame rectangular right-eye rendering;
 6. M2SVid completion with temporal/spatial overlap;
-7. exact trusted-pixel composition;
+7. complete M2SVid right-eye composition;
 8. left-first full-SBS encoding;
 9. optional standalone right-eye encoding;
 10. audio and source-metadata remux.
@@ -213,8 +214,8 @@ Code completeness is not model-quality validation. Before calling the system pro
 9. evaluate same-frame renderer masks and depth bounds against calibrated real stereo;
 10. fine-tune and calibrate the M2SVid geometry-conditioning adapter;
 11. benchmark base and depth-conditioned M2SVid on calibrated rectangular stereo;
-12. validate temporal overlap, spatial tiling, exact trusted-pixel composition, comfort, and SBS
-    playback;
+12. validate temporal overlap, spatial tiling, complete-prediction quality against masked-exact,
+    comfort, and SBS playback;
 13. lock color, encoder, memory, throughput, and viewing-comfort budgets.
 
 If M2SVid fails a locked quality gate, first tune masks, depth, warping, overlap, or M2SVid itself.

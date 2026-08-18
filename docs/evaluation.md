@@ -109,8 +109,8 @@ Before M2SVid, evaluate the same-frame right-eye render:
 - source-supported RGB error;
 - runtime and peak memory.
 
-The mask should cover genuine holes and unreliable boundaries without unnecessarily exposing
-trusted texture to generation.
+The mask should cover genuine holes and unreliable boundaries without unnecessarily hiding
+source-supported texture from M2SVid conditioning.
 
 ## 8. Right-eye image quality
 
@@ -119,7 +119,7 @@ Against real calibrated rectangular stereo targets, report:
 - PSNR, SSIM, and perceptual distance;
 - hole-region reconstruction;
 - boundary-seam error;
-- known-region preservation;
+- source-supported-region quality and change relative to the warp;
 - temporal perceptual consistency;
 - generated depth-order violation rate where an occluder bound is valid;
 - identity consistency for people and salient objects;
@@ -182,7 +182,8 @@ Required tests include:
 - cached versus uncached stabilizer execution;
 - target-window-position and tile seam checks;
 - temporal-window, spatial-tile, and packed-eye isolation checks;
-- exact trusted-pixel preservation across overlapping windows;
+- complete-prediction consistency across overlapping windows, plus exact preservation in the
+  `masked-exact` comparison profile;
 - cross-shot reset of depth and M2SVid state;
 - hard cuts, dissolves, and abrupt zoom;
 - invalid and missing metadata;

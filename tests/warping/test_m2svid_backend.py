@@ -17,6 +17,7 @@ from inpainter import (
     temporal_window_starts,
 )
 from inpainter.geometry_adapter import sha256_file
+from inpainter.m2svid import _load_inference_checkpoint
 
 
 def _conditioning(*, time: int, height: int, width: int, masked: bool) -> InpaintConditioning:
@@ -64,15 +65,35 @@ def test_temporal_and_spatial_stitching_normalizes_overlap_weights() -> None:
 
 def test_tiles_without_holes_bypass_the_generator() -> None:
     conditioning = _conditioning(time=3, height=64, width=64, masked=False)
-    inpainter = _FakeM2SVideoInpainter(M2SVideoConfig(tile_size=64, tile_overlap=16))
+    inpainter = _FakeM2SVideoInpainter(
+        M2SVideoConfig(tile_size=64, tile_overlap=16, generate_all_tiles=False)
+    )
     output = inpainter(conditioning)
     torch.testing.assert_close(output, conditioning.warped_right, atol=0.0, rtol=0.0)
+
+
+def test_generate_all_tiles_returns_model_predictions_without_holes() -> None:
+    events: list[tuple[str, int, int, bool]] = []
+    conditioning = _conditioning(time=3, height=64, width=64, masked=False)
+    inpainter = _FakeM2SVideoInpainter(
+        M2SVideoConfig(
+            tile_size=64,
+            tile_overlap=16,
+            generate_all_tiles=True,
+        ),
+        progress_callback=lambda *event: events.append(event),
+    )
+
+    output = inpainter(conditioning)
+
+    torch.testing.assert_close(output, torch.ones_like(output), atol=0.0, rtol=0.0)
+    assert events == [("start", 1, 1, True), ("complete", 1, 1, True)]
 
 
 def test_spatial_tile_progress_reports_generated_and_copied_tiles() -> None:
     events: list[tuple[str, int, int, bool]] = []
     inpainter = _FakeM2SVideoInpainter(
-        M2SVideoConfig(tile_size=64, tile_overlap=16),
+        M2SVideoConfig(tile_size=64, tile_overlap=16, generate_all_tiles=False),
         progress_callback=lambda *event: events.append(event),
     )
 
@@ -102,11 +123,59 @@ def test_missing_runtime_assets_fail_explicitly(tmp_path: Path) -> None:
 def test_default_runtime_is_packaged_with_licenses_and_model_config() -> None:
     config = M2SVideoConfig()
 
+    assert config.tile_size == 320
+    assert config.generate_all_tiles is True
     assert config.runtime_root.is_dir()
     assert config.model_config.is_file()
     assert (config.runtime_root / "LICENSE-M2SVID").is_file()
     assert (config.runtime_root / "LICENSE-HI3D").is_file()
     assert (config.runtime_root / "PROVENANCE.md").is_file()
+
+
+def test_inference_checkpoint_excludes_only_training_lpips_state(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    model = torch.nn.Linear(2, 1)
+    expected_weight = torch.full_like(model.weight, 0.25)
+    expected_bias = torch.full_like(model.bias, -0.5)
+    checkpoint = tmp_path / "m2svid.pt"
+    torch.save(
+        {
+            "module": {
+                "module.weight": expected_weight,
+                "module.bias": expected_bias,
+                "module.loss_fn.lpips.scaling_layer.shift": torch.zeros(3),
+            }
+        },
+        checkpoint,
+    )
+
+    excluded = _load_inference_checkpoint(model, checkpoint)
+
+    assert excluded == 1
+    torch.testing.assert_close(model.weight, expected_weight)
+    torch.testing.assert_close(model.bias, expected_bias)
+    output = capsys.readouterr().out
+    assert "excluded 1 training-only LPIPS tensor" in output
+    assert "unexpected" not in output.lower()
+
+
+def test_inference_checkpoint_rejects_real_incompatibilities(tmp_path: Path) -> None:
+    model = torch.nn.Linear(2, 1)
+    checkpoint = tmp_path / "m2svid.pt"
+    torch.save(
+        {
+            "module": {
+                "module.weight": torch.zeros_like(model.weight),
+                "module.not_a_model_parameter": torch.zeros(1),
+            }
+        },
+        checkpoint,
+    )
+
+    with pytest.raises(RuntimeError, match="missing=.*bias.*unexpected=.*not_a_model_parameter"):
+        _load_inference_checkpoint(model, checkpoint)
 
 
 def test_released_checkpoint_mask_morphology_closes_small_known_islands() -> None:

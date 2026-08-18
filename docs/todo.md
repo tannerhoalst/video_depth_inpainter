@@ -14,7 +14,7 @@ rectangular left-eye video
 → calibrated rectangular right-eye rendering
 → edit mask + valid occluder-relative depth bounds
 → depth-conditioned M2SVid completion
-→ exact trusted-pixel composition
+→ complete M2SVid-predicted right eye
 → [ LEFT | RIGHT ] full-SBS export
 ```
 
@@ -290,8 +290,8 @@ A new learned temporal-depth experiment may begin only when:
 - [ ] Apply depth-order loss only where `occluder_bound_valid` is true.
 - [ ] Implement `scripts/inpainter/train_m2svid_geometry_adapter.py`.
 - [x] Preserve deterministic 25-frame temporal overlap and spatial overlap tiling.
-- [x] Composite predicted RGB only under `M_edit`.
-- [x] Prove trusted pixels remain exact across clips, temporal windows, and spatial tiles.
+- [x] Generate every spatial tile and use the complete predicted RGB as the production right eye.
+- [x] Retain and test exact `M_edit` composition as the masked-exact comparison profile.
 
 ### Ready to train the M2SVid adapter
 
@@ -307,7 +307,8 @@ Adapter training may begin only when:
 
 - [ ] Compare warp-only, frozen base M2SVid, and depth-conditioned M2SVid.
 - [ ] Measure hole-region PSNR, SSIM, perceptual quality, and boundary seams.
-- [ ] Measure known-region bit-exact preservation.
+- [ ] Measure source-supported-region quality for generated-full and bit-exact preservation for
+  masked-exact.
 - [ ] Measure temporal warping error and window/tile seams.
 - [ ] Measure identity, faces, text, repeated patterns, and thin structures.
 - [ ] Measure stereo disparity, vertical alignment, and generated depth-order violations.
@@ -361,7 +362,8 @@ The project is ready for real conversion runs only when all of the following are
 - [ ] A compatible frozen flow provider passes full-resolution quality and throughput gates.
 - [ ] Renderer masks and occluder-relative bounds pass calibrated stereo evaluation.
 - [ ] A promoted M2SVid geometry-adapter checkpoint exists.
-- [ ] Exact trusted-pixel composition passes before encoding.
+- [ ] Complete-prediction composition beats masked-exact on locked visual, stereo, and temporal
+  evaluation before encoding.
 - [ ] Full-SBS output passes automated eye-order, dimensions, timing, and metadata checks.
 - [ ] Representative outputs pass human quality and headset-comfort review.
 - [ ] Peak memory and throughput meet the locked RTX 5090 budgets.

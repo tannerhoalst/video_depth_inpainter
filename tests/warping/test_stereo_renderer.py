@@ -83,8 +83,7 @@ def test_interior_disocclusion_has_conservative_occluder_depth_bound() -> None:
         torch.full((height,), 1.01),
     )
     assert torch.all(
-        output.occluder_depth_lower_bound[output.occluder_bound_valid]
-        > torch.tensor(1.0)
+        output.occluder_depth_lower_bound[output.occluder_bound_valid] > torch.tensor(1.0)
     )
 
 
@@ -175,6 +174,7 @@ def test_pipeline_preserves_every_known_renderer_pixel_exactly() -> None:
             include_edge_uncertainty=False,
             dilation_px=0,
         ),
+        composition_mode="masked-exact",
     )
 
     output = pipeline(left, depth, intrinsics, intrinsics, transform)
@@ -186,6 +186,34 @@ def test_pipeline_preserves_every_known_renderer_pixel_exactly() -> None:
         output.warped_right.masked_select(known.unsqueeze(2)),
     )
     assert torch.all(output.right.masked_select(output.inpaint_mask.unsqueeze(2)) == 1)
+
+
+def test_default_composition_uses_the_model_prediction_at_every_pixel() -> None:
+    height, width = 6, 10
+    left = torch.rand((1, 2, 3, height, width))
+    depth = torch.full((1, 2, height, width), 2.0)
+    intrinsics, transform = _calibration(1, height, width)
+    pipeline = StereoVideoPipeline(
+        RectilinearStereoRenderer(
+            RectilinearStereoRendererConfig(edge_dilation_px=0, edge_threshold=10.0)
+        ),
+        _WhiteInpainter(),
+        InpaintMaskConfig(
+            confidence_threshold=0.0,
+            include_edge_uncertainty=False,
+            dilation_px=0,
+        ),
+    )
+
+    output = pipeline(left, depth, intrinsics, intrinsics, transform)
+
+    assert (~output.inpaint_mask).any()
+    assert torch.equal(output.right, output.generated_right)
+    assert torch.all(output.right == 1)
+    assert not torch.equal(
+        output.right.masked_select((~output.inpaint_mask).unsqueeze(2)),
+        output.warped_right.masked_select((~output.inpaint_mask).unsqueeze(2)),
+    )
 
 
 def test_calibrated_source_confidence_expands_stereo_edit_mask() -> None:
@@ -205,6 +233,7 @@ def test_calibrated_source_confidence_expands_stereo_edit_mask() -> None:
             include_edge_uncertainty=False,
             dilation_px=0,
         ),
+        composition_mode="masked-exact",
     )
 
     output = pipeline(

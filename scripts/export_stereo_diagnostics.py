@@ -358,6 +358,7 @@ def main() -> None:
             edge_uncertainty_radius_px=int(report.get("renderer_uncertainty_band_px", 1)),
             dilation_px=int(report.get("renderer_mask_dilation_px", 1)),
         ),
+        composition_mode="masked-exact",
     ).to(device)
     progress = tqdm(total=frame_count, desc="Stereo diagnostics", unit="frame")
     try:

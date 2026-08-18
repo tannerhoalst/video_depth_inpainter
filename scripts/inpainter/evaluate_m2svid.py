@@ -78,12 +78,20 @@ def main() -> None:
     transform[0, 3] = -float(args.baseline)
     pipeline = StereoVideoPipeline(
         RectilinearStereoRenderer(RectilinearStereoRendererConfig()),
-        M2SVideoInpainter(M2SVideoConfig(tile_size=256, tile_overlap=32), eager=True),
+        M2SVideoInpainter(
+            M2SVideoConfig(
+                tile_size=256,
+                tile_overlap=32,
+                generate_all_tiles=True,
+            ),
+            eager=True,
+        ),
+        composition_mode="generated-full",
     ).to(device)
     with torch.inference_mode():
         output = pipeline(left, depth, intrinsics, intrinsics, transform)
     known = ~output.inpaint_mask
-    known_error = float(
+    source_supported_change = float(
         (output.right - output.warped_right).abs().masked_select(known.unsqueeze(2)).max()
     )
     temporal_left = float((output.left[:, 1:] - output.left[:, :-1]).abs().mean())
@@ -117,7 +125,8 @@ def main() -> None:
         "frames": int(left.shape[1]),
         "resolution": args.resolution,
         "finite": bool(torch.isfinite(output.right).all()),
-        "known_pixel_max_absolute_error": known_error,
+        "source_supported_max_absolute_change": source_supported_change,
+        "right_composition_mode": "generated-full",
         "inpaint_mask_fraction": float(output.inpaint_mask.float().mean()),
         "temporal_l1_left": temporal_left,
         "temporal_l1_right": temporal_right,
@@ -127,7 +136,7 @@ def main() -> None:
         ),
         "baseline_m": args.baseline,
     }
-    if known_error != 0.0 or not report["finite"]:
+    if not report["finite"]:
         raise RuntimeError(f"Inpainter validation invariant failed: {report}")
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
