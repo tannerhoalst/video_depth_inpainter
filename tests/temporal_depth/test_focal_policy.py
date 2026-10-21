@@ -103,7 +103,7 @@ def test_dataset_depth_pass_uses_only_the_precalibrated_focal(tmp_path: Path) ->
 
     focal_progress = ProgressRecorder()
     depth_progress = ProgressRecorder()
-    precompute_depthpro.process_dataset_dir(
+    report = precompute_depthpro.process_dataset_dir(
         rgb_dir,
         tmp_path / "depth",
         None,
@@ -144,3 +144,6 @@ def test_dataset_depth_pass_uses_only_the_precalibrated_focal(tmp_path: Path) ->
         2,
         2,
     )
+    assert report is not None
+    assert report["schema_version"] == "depth-pro-sequential-pass-v1"
+    assert report["frame_count"] == 2

@@ -54,6 +54,54 @@ known focal length, Depth Pro checkpoint, preprocessing, optical-axis convention
 resolution, and finite validity. A changed focal length invalidates the affected Depth Pro
 artifacts. It does not invalidate RGB-only RAFT correspondence.
 
+### Reproducible Depth Pro performance benchmark
+
+Benchmark the production precision and fixed-focal inference path independently of model loading:
+
+```bash
+python scripts/benchmark_depth_pro.py \
+  --output artifacts/benchmarks/depth_pro_bf16.json \
+  --width 1920 \
+  --height 1080 \
+  --warmup 10 \
+  --iterations 50 \
+  --precision bfloat16
+```
+
+The JSON report records synchronized upload, preprocessing, inference, download, and end-to-end
+timings; peak allocated and reserved VRAM; GPU, driver, CUDA, cuDNN, PyTorch, torchvision, timm,
+Python, platform, and Git state; and every benchmark setting. Model loading and warmup are reported
+separately from steady-state throughput. Use `--input IMAGE` to replace seeded RGB noise with a
+locked source frame, `--compile` to benchmark the compiled inference graph, and
+`--focal-length-px 0` to include Depth Pro's FOV head.
+
+Export an operator-level PyTorch Chrome trace with:
+
+```bash
+python scripts/benchmark_depth_pro.py \
+  --output artifacts/benchmarks/depth_pro_profile.json \
+  --torch-trace artifacts/benchmarks/depth_pro_trace.json
+```
+
+When Nsight Systems is installed, the command can re-execute itself under `nsys`:
+
+```bash
+python scripts/benchmark_depth_pro.py \
+  --output artifacts/benchmarks/depth_pro_nsys.json \
+  --nsight-output artifacts/benchmarks/depth_pro_nsys
+```
+
+The fixed-focal dataset/video pass uses bounded parallel RGB loading, pinned host memory, dedicated
+upload/download CUDA streams, and bounded asynchronous artifact writers. It emits
+`mono_performance.json` beside the depth maps with per-stage service times and achieved pipeline
+throughput. Focal calibration remains a separate measured prepass, and fixed-focal inference skips
+the unused FOV network. Use `--no-pipelined-io` as the controlled synchronous I/O baseline when
+measuring the pipeline-throughput improvement.
+
+The production release setting `depth_compile: true` opts the full stereo command into the same
+compiled Depth Pro forward graph. Compilation has a material cold-start cost, so it remains false
+in the default release profile until a representative full-video A/B run justifies enabling it.
+
 ## 4. Precompute temporal correspondence
 
 Run the frozen bidirectional optical-flow provider for offsets required by the five-frame window:

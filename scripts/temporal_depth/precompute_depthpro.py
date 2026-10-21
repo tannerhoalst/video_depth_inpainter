@@ -10,11 +10,15 @@
 import argparse
 import hashlib
 import json
+import os
 import shutil
 import subprocess
 import time
+from collections import deque
+from concurrent.futures import Future, ThreadPoolExecutor
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, List, Optional, Sequence, cast
+from typing import Any, Iterator, List, Optional, Sequence, cast
 
 import numpy as np
 import torch
@@ -190,6 +194,36 @@ def parse_args() -> argparse.Namespace:
             "Enable torch.compile for the depth model (CUDA only). First iteration will recompile."
         ),
     )
+    parser.add_argument(
+        "--io-workers",
+        type=int,
+        default=min(4, os.cpu_count() or 1),
+        help="Parallel RGB loaders used by the fixed-focal CUDA depth pass.",
+    )
+    parser.add_argument(
+        "--prefetch-frames",
+        type=int,
+        default=8,
+        help="Bounded number of pinned CPU frames prefetched ahead of inference.",
+    )
+    parser.add_argument(
+        "--output-workers",
+        type=int,
+        default=2,
+        help="Parallel CPU workers for depth postprocessing and artifact writes.",
+    )
+    parser.add_argument(
+        "--max-pending-writes",
+        type=int,
+        default=8,
+        help="Bounded asynchronous output queue depth.",
+    )
+    parser.add_argument(
+        "--pipelined-io",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Overlap fixed-focal RGB loading, CUDA transfers, inference, and artifact writes.",
+    )
     if defaults:
         valid = {action.dest for action in parser._actions}
         unknown = sorted(set(defaults) - valid)
@@ -209,11 +243,19 @@ def _grad_mag(arr: np.ndarray) -> np.ndarray:
 
 def load_rgb_image(path: Path, device: torch.device) -> torch.Tensor:
     """Load an RGB image file to CUDA uint8 CHW tensor."""
-    img = Image.open(path).convert("RGB")
-    arr = torch.from_numpy(np.array(img, copy=True)).to(device)
+    arr = _load_rgb_image_cpu(path, pin_memory=device.type == "cuda")
+    arr = arr.to(device, non_blocking=device.type == "cuda")
+    return arr
+
+
+def _load_rgb_image_cpu(path: Path, *, pin_memory: bool) -> torch.Tensor:
+    with Image.open(path) as image:
+        array = np.array(image.convert("RGB"), copy=True)
+    arr = torch.from_numpy(array)
     if arr.dim() != 3 or arr.shape[2] != 3:
         raise ValueError(f"Unexpected RGB shape for {path}: {arr.shape}")
-    return arr.permute(2, 0, 1).contiguous()
+    chw = arr.permute(2, 0, 1).contiguous()
+    return chw.pin_memory() if pin_memory else chw
 
 
 def find_matching_gt(stem: str, gt_dir: Path, prefix: Optional[str] = None) -> Optional[Path]:
@@ -568,6 +610,277 @@ def flush_encoder(encoder: Any, device: torch.device) -> bytes:
     return encoder.EndEncode()
 
 
+@dataclass(frozen=True)
+class _PrefetchedFrame:
+    index: int
+    path: Path
+    rgb: torch.Tensor
+    load_ms: float
+
+
+@dataclass(frozen=True)
+class _ArtifactWriteResult:
+    focal_length_px: float
+    load_ms: float
+    upload_ms: float
+    preprocess_ms: float
+    inference_ms: float
+    download_ms: float
+    output_ms: float
+
+
+def _load_prefetched_frame(index: int, path: Path, *, pin_memory: bool) -> _PrefetchedFrame:
+    started_at = time.perf_counter()
+    rgb = _load_rgb_image_cpu(path, pin_memory=pin_memory)
+    return _PrefetchedFrame(
+        index=index,
+        path=path,
+        rgb=rgb,
+        load_ms=(time.perf_counter() - started_at) * 1000.0,
+    )
+
+
+def _prefetch_rgb_frames(
+    paths: Sequence[Path],
+    *,
+    workers: int,
+    capacity: int,
+    pin_memory: bool,
+) -> Iterator[_PrefetchedFrame]:
+    """Load frames concurrently while yielding them in deterministic source order."""
+    if workers < 1 or capacity < 1:
+        raise ValueError("I/O worker count and prefetch capacity must be positive.")
+    iterator = iter(enumerate(paths))
+    pending: deque[Future[_PrefetchedFrame]] = deque()
+    with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="depth-rgb") as executor:
+        for _ in range(min(capacity, len(paths))):
+            index, path = next(iterator)
+            pending.append(
+                executor.submit(_load_prefetched_frame, index, path, pin_memory=pin_memory)
+            )
+        while pending:
+            yield pending.popleft().result()
+            try:
+                index, path = next(iterator)
+            except StopIteration:
+                continue
+            pending.append(
+                executor.submit(_load_prefetched_frame, index, path, pin_memory=pin_memory)
+            )
+
+
+def _write_depth_artifacts(
+    *,
+    completion: torch.cuda.Event,
+    timing_events: dict[str, tuple[torch.cuda.Event, torch.cuda.Event]],
+    depth_cpu: torch.Tensor,
+    retained_rgb_cpu: torch.Tensor,
+    index: int,
+    rgb_path: Path,
+    depth_dir: Path,
+    mask_dir: Path,
+    inv_dir: Path | None,
+    gt_dir: Path | None,
+    gt_scale: float,
+    prefix: str,
+    focal_length_px: float,
+    load_ms: float,
+) -> _ArtifactWriteResult:
+    completion.synchronize()
+    del retained_rgb_cpu  # Its lifetime protects the non-blocking pinned-memory upload.
+    output_started_at = time.perf_counter()
+    depth = depth_cpu.numpy()
+    np.save(depth_dir / f"{prefix}_depth_{index:06d}.npy", depth)
+    np.save(
+        depth_dir / f"{prefix}_focal_px_{index:06d}.npy",
+        np.array([focal_length_px], dtype=np.float32),
+    )
+    inv = np.zeros_like(depth, dtype=np.float32)
+    valid = np.isfinite(depth) & (depth > 0)
+    inv[valid] = 1.0 / (depth[valid] + 1e-8)
+    if inv_dir is not None:
+        np.save(inv_dir / f"{prefix}_invdepth_{index:06d}.npy", inv)
+    np.save(depth_dir / f"{prefix}_g_invdepth_{index:06d}.npy", _grad_mag(inv))
+
+    if gt_dir is not None:
+        gt_path = find_matching_gt(rgb_path.stem, gt_dir, prefix=prefix)
+        if gt_path is None:
+            tried = ", ".join(
+                path.name for path in _gt_candidates(rgb_path.stem, gt_dir, prefix)
+            )
+            raise FileNotFoundError(
+                f"Missing GT depth for frame {index} ({rgb_path.name}) in {gt_dir}. "
+                f"Tried: {tried}"
+            )
+        gt_depth = load_gt_depth(gt_path, scale=gt_scale)
+        mask = (np.isfinite(gt_depth) & (gt_depth > 0)).astype(np.uint8)
+        np.save(mask_dir / f"{prefix}_m_gt_{index:06d}.npy", mask)
+
+    stage_ms = {
+        name: start.elapsed_time(end) for name, (start, end) in timing_events.items()
+    }
+    return _ArtifactWriteResult(
+        focal_length_px=focal_length_px,
+        load_ms=load_ms,
+        upload_ms=stage_ms["upload"],
+        preprocess_ms=stage_ms["preprocess"],
+        inference_ms=stage_ms["inference"],
+        download_ms=stage_ms["download"],
+        output_ms=(time.perf_counter() - output_started_at) * 1000.0,
+    )
+
+
+def _fixed_focal_cuda_depth_pass(
+    rgb_paths: Sequence[Path],
+    *,
+    depth_dir: Path,
+    mask_dir: Path,
+    inv_dir: Path | None,
+    gt_dir: Path | None,
+    gt_scale: float,
+    prefix: str,
+    model: depth_pro.DepthPro,
+    device: torch.device,
+    focal_length_px: float,
+    io_workers: int,
+    prefetch_frames: int,
+    output_workers: int,
+    max_pending_writes: int,
+    progress: Optional[tqdm],
+) -> tuple[np.ndarray, int, dict[str, Any]]:
+    """Run a bounded fixed-focal pipeline with overlapped CPU, CUDA, and output work."""
+    if output_workers < 1 or max_pending_writes < 1:
+        raise ValueError("Output worker count and pending-write capacity must be positive.")
+    current_stream = torch.cuda.current_stream(device)
+    upload_stream = torch.cuda.Stream(device=device)
+    download_stream = torch.cuda.Stream(device=device)
+    pending: deque[Future[_ArtifactWriteResult]] = deque()
+    results: list[_ArtifactWriteResult] = []
+    frame_width: int | None = None
+    started_at = time.perf_counter()
+
+    def collect(future: Future[_ArtifactWriteResult]) -> None:
+        results.append(future.result())
+        if progress is not None:
+            progress.update()
+
+    with ThreadPoolExecutor(
+        max_workers=output_workers,
+        thread_name_prefix="depth-output",
+    ) as output_executor:
+        for frame in _prefetch_rgb_frames(
+            rgb_paths,
+            workers=io_workers,
+            capacity=prefetch_frames,
+            pin_memory=True,
+        ):
+            if frame_width is None:
+                frame_width = int(frame.rgb.shape[-1])
+            while len(pending) >= max_pending_writes:
+                collect(pending.popleft())
+
+            upload_start = torch.cuda.Event(enable_timing=True)
+            upload_end = torch.cuda.Event(enable_timing=True)
+            preprocess_start = torch.cuda.Event(enable_timing=True)
+            preprocess_end = torch.cuda.Event(enable_timing=True)
+            with torch.cuda.stream(upload_stream):
+                upload_start.record()
+                frame_cuda = frame.rgb.to(device=device, non_blocking=True)
+                upload_end.record()
+                preprocess_start.record()
+                model_input = preprocess_frame(frame_cuda, precision=torch.float32)
+                preprocess_end.record()
+
+            current_stream.wait_event(preprocess_end)
+            model_input.record_stream(current_stream)
+            inference_start = torch.cuda.Event(enable_timing=True)
+            inference_end = torch.cuda.Event(enable_timing=True)
+            inference_start.record(current_stream)
+            prediction = model.infer(model_input, f_px=focal_length_px)
+            inference_end.record(current_stream)
+
+            download_start = torch.cuda.Event(enable_timing=True)
+            download_end = torch.cuda.Event(enable_timing=True)
+            with torch.cuda.stream(download_stream):
+                download_stream.wait_event(inference_end)
+                download_start.record()
+                depth_gpu = prediction["depth"].detach().float()
+                depth_cpu = torch.empty(
+                    depth_gpu.shape,
+                    dtype=torch.float32,
+                    device="cpu",
+                    pin_memory=True,
+                )
+                depth_cpu.copy_(depth_gpu, non_blocking=True)
+                download_end.record()
+                depth_gpu.record_stream(download_stream)
+
+            pending.append(
+                output_executor.submit(
+                    _write_depth_artifacts,
+                    completion=download_end,
+                    timing_events={
+                        "upload": (upload_start, upload_end),
+                        "preprocess": (preprocess_start, preprocess_end),
+                        "inference": (inference_start, inference_end),
+                        "download": (download_start, download_end),
+                    },
+                    depth_cpu=depth_cpu,
+                    retained_rgb_cpu=frame.rgb,
+                    index=frame.index,
+                    rgb_path=frame.path,
+                    depth_dir=depth_dir,
+                    mask_dir=mask_dir,
+                    inv_dir=inv_dir,
+                    gt_dir=gt_dir,
+                    gt_scale=gt_scale,
+                    prefix=prefix,
+                    focal_length_px=focal_length_px,
+                    load_ms=frame.load_ms,
+                )
+            )
+
+        while pending:
+            collect(pending.popleft())
+
+    torch.cuda.synchronize(device)
+    wall_s = time.perf_counter() - started_at
+    if frame_width is None:
+        raise RuntimeError("No RGB frames were processed.")
+
+    def stage(name: str) -> dict[str, float]:
+        values = [float(getattr(result, f"{name}_ms")) for result in results]
+        return {
+            "mean_ms": float(np.mean(values)),
+            "median_ms": float(np.median(values)),
+            "p95_ms": float(np.percentile(values, 95)),
+        }
+
+    report = {
+        "schema_version": "depth-pro-pipelined-pass-v1",
+        "frame_count": len(results),
+        "wall_time_s": wall_s,
+        "throughput_fps": len(results) / wall_s,
+        "peak_allocated_bytes": torch.cuda.max_memory_allocated(device),
+        "peak_reserved_bytes": torch.cuda.max_memory_reserved(device),
+        "pipeline": {
+            "io_workers": io_workers,
+            "prefetch_frames": prefetch_frames,
+            "output_workers": output_workers,
+            "max_pending_writes": max_pending_writes,
+            "pinned_memory": True,
+            "asynchronous_h2d": True,
+            "asynchronous_d2h": True,
+        },
+        "stage_service_time": {
+            name: stage(name)
+            for name in ("load", "upload", "preprocess", "inference", "download", "output")
+        },
+    }
+    focal_series = np.full(len(results), focal_length_px, dtype=np.float32)
+    return focal_series, frame_width, report
+
+
 def process_dataset_dir(
     rgb_dir: Path,
     out_dir: Path,
@@ -592,7 +905,12 @@ def process_dataset_dir(
     focal_progress: Optional[tqdm] = None,
     progress: Optional[tqdm] = None,
     progress_label: Optional[str] = None,
-) -> None:
+    io_workers: int = min(4, os.cpu_count() or 1),
+    prefetch_frames: int = 8,
+    output_workers: int = 2,
+    max_pending_writes: int = 8,
+    pipelined_io: bool = True,
+) -> dict[str, Any] | None:
     if output_format != "npy":
         raise ValueError("Dataset mode supports only --format npy.")
 
@@ -637,82 +955,111 @@ def process_dataset_dir(
     if has_gt and gt_dir is not None and not gt_dir.exists():
         raise FileNotFoundError(f"GT dir not found: {gt_dir}")
 
-    focal_pred_series: List[float] = []
-    frame_width: Optional[int] = None
-    for idx, rgb_path in enumerate(rgb_paths):
-        frame_uint8 = load_rgb_image(rgb_path, device=device)
-        if frame_width is None:
-            frame_width = int(frame_uint8.shape[-1])
-        inp = preprocess_frame(frame_uint8, precision=torch.float32)
-        with (
-            torch.no_grad(),
-            torch.autocast(
-                device_type=device.type,
-                dtype=autocast_dtype,
-                enabled=(autocast_dtype != torch.float32),
-            ),
-        ):
-            inference_focal = (
-                locked_inference_focal
-                if locked_inference_focal is not None
-                else None
-                if auto_focal
-                else float(cast(float, f_px))
-            )
-            pred = model.infer(inp, f_px=inference_focal)
-        depth = pred["depth"].squeeze(0).detach().cpu().numpy()
-        focal_pred_raw = pred.get("focallength_px")
-        if focal_pred_raw is None:
-            if auto_focal:
-                raise RuntimeError(
-                    "DepthPro infer did not return focallength_px in auto-focal mode."
-                )
-            focal_pred = float(cast(float, f_px))
-        elif torch.is_tensor(focal_pred_raw):
-            focal_pred = float(focal_pred_raw.detach().float().cpu().reshape(-1)[0].item())
-        else:
-            focal_pred = float(focal_pred_raw)
-        if not np.isfinite(focal_pred) or focal_pred <= 0.0:
-            raise ValueError(f"Invalid predicted focal at frame {idx}: {focal_pred}.")
-        focal_pred_series.append(focal_pred)
-
-        depth_fname = depth_dir / f"{prefix}_depth_{idx:06d}.npy"
-        np.save(depth_fname, depth)
-        np.save(
-            depth_dir / f"{prefix}_focal_px_{idx:06d}.npy",
-            np.array([focal_pred], dtype=np.float32),
+    inference_focal = (
+        locked_inference_focal
+        if locked_inference_focal is not None
+        else None
+        if auto_focal
+        else float(cast(float, f_px))
+    )
+    performance_report: dict[str, Any] | None = None
+    if pipelined_io and device.type == "cuda" and inference_focal is not None:
+        torch.cuda.reset_peak_memory_stats(device)
+        focal_pred_np, frame_width, performance_report = _fixed_focal_cuda_depth_pass(
+            rgb_paths,
+            depth_dir=depth_dir,
+            mask_dir=mask_dir,
+            inv_dir=inv_dir,
+            gt_dir=gt_dir if has_gt else None,
+            gt_scale=gt_scale,
+            prefix=prefix,
+            model=model,
+            device=device,
+            focal_length_px=inference_focal,
+            io_workers=io_workers,
+            prefetch_frames=prefetch_frames,
+            output_workers=output_workers,
+            max_pending_writes=max_pending_writes,
+            progress=progress,
         )
+    else:
+        focal_pred_series: List[float] = []
+        frame_width = None
+        sequential_started_at = time.perf_counter()
+        for idx, rgb_path in enumerate(rgb_paths):
+            frame_uint8 = load_rgb_image(rgb_path, device=device)
+            if frame_width is None:
+                frame_width = int(frame_uint8.shape[-1])
+            inp = preprocess_frame(frame_uint8, precision=torch.float32)
+            with (
+                torch.no_grad(),
+                torch.autocast(
+                    device_type=device.type,
+                    dtype=autocast_dtype,
+                    enabled=(device.type == "cuda" and autocast_dtype != torch.float32),
+                ),
+            ):
+                pred = model.infer(inp, f_px=inference_focal)
+            depth = pred["depth"].squeeze(0).detach().cpu().numpy()
+            focal_pred_raw = pred.get("focallength_px")
+            if focal_pred_raw is None:
+                if auto_focal:
+                    raise RuntimeError(
+                        "DepthPro infer did not return focallength_px in auto-focal mode."
+                    )
+                focal_pred = float(cast(float, f_px))
+            elif torch.is_tensor(focal_pred_raw):
+                focal_pred = float(focal_pred_raw.detach().float().cpu().reshape(-1)[0].item())
+            else:
+                focal_pred = float(focal_pred_raw)
+            if not np.isfinite(focal_pred) or focal_pred <= 0.0:
+                raise ValueError(f"Invalid predicted focal at frame {idx}: {focal_pred}.")
+            focal_pred_series.append(focal_pred)
 
-        inv = np.zeros_like(depth, dtype=np.float32)
-        valid = np.isfinite(depth) & (depth > 0)
-        inv[valid] = 1.0 / (depth[valid] + 1e-8)
-        if inv_dir:
-            np.save(inv_dir / f"{prefix}_invdepth_{idx:06d}.npy", inv)
+            np.save(depth_dir / f"{prefix}_depth_{idx:06d}.npy", depth)
+            np.save(
+                depth_dir / f"{prefix}_focal_px_{idx:06d}.npy",
+                np.array([focal_pred], dtype=np.float32),
+            )
+            inv = np.zeros_like(depth, dtype=np.float32)
+            valid = np.isfinite(depth) & (depth > 0)
+            inv[valid] = 1.0 / (depth[valid] + 1e-8)
+            if inv_dir:
+                np.save(inv_dir / f"{prefix}_invdepth_{idx:06d}.npy", inv)
+            np.save(depth_dir / f"{prefix}_g_invdepth_{idx:06d}.npy", _grad_mag(inv))
 
-        g_inv = _grad_mag(inv)
-        np.save(depth_dir / f"{prefix}_g_invdepth_{idx:06d}.npy", g_inv)
+            if has_gt:
+                assert gt_dir is not None
+                gt_path = find_matching_gt(rgb_path.stem, gt_dir, prefix=prefix)
+                if gt_path is None:
+                    tried = ", ".join(
+                        path.name for path in _gt_candidates(rgb_path.stem, gt_dir, prefix)
+                    )
+                    raise FileNotFoundError(
+                        f"Missing GT depth for frame {idx} ({rgb_path.name}) in {gt_dir}. "
+                        f"Tried: {tried}"
+                    )
+                gt_depth = load_gt_depth(gt_path, scale=gt_scale)
+                mask = (np.isfinite(gt_depth) & (gt_depth > 0)).astype(np.uint8)
+                np.save(mask_dir / f"{prefix}_m_gt_{idx:06d}.npy", mask)
 
-        if has_gt:
-            assert gt_dir is not None
-            gt_path = find_matching_gt(rgb_path.stem, gt_dir, prefix=prefix)
-            if gt_path is None:
-                tried = ", ".join(
-                    path.name for path in _gt_candidates(rgb_path.stem, gt_dir, prefix)
-                )
-                raise FileNotFoundError(
-                    f"Missing GT depth for frame {idx} ({rgb_path.name}) in {gt_dir}. "
-                    f"Tried: {tried}"
-                )
-            gt_depth = load_gt_depth(gt_path, scale=gt_scale)
-            mask = (np.isfinite(gt_depth) & (gt_depth > 0)).astype(np.uint8)
-            np.save(mask_dir / f"{prefix}_m_gt_{idx:06d}.npy", mask)
-
-        if progress is not None:
-            progress.update(1)
-        elif (idx + 1) % 50 == 0:
-            print(f"Processed {idx + 1}/{len(rgb_paths)} frames", end="\r")
-
-    focal_pred_np = np.asarray(focal_pred_series, dtype=np.float32)
+            if progress is not None:
+                progress.update(1)
+            elif (idx + 1) % 50 == 0:
+                print(f"Processed {idx + 1}/{len(rgb_paths)} frames", end="\r")
+        focal_pred_np = np.asarray(focal_pred_series, dtype=np.float32)
+        sequential_wall_s = time.perf_counter() - sequential_started_at
+        performance_report = {
+            "schema_version": "depth-pro-sequential-pass-v1",
+            "frame_count": len(rgb_paths),
+            "wall_time_s": sequential_wall_s,
+            "throughput_fps": len(rgb_paths) / sequential_wall_s,
+            "pipeline": {
+                "overlapped": False,
+                "pinned_memory": device.type == "cuda",
+                "asynchronous_output": False,
+            },
+        }
     if frame_width is None:
         raise RuntimeError("No RGB frames were processed.")
     focal_locked_np, segment_ids = _compute_focal_lock(
@@ -761,11 +1108,17 @@ def process_dataset_dir(
         "calibration": focal_calibration,
     }
     (depth_dir / f"{prefix}_focal_lock_meta.json").write_text(json.dumps(meta, indent=2) + "\n")
+    if performance_report is not None:
+        (depth_dir / f"{prefix}_performance.json").write_text(
+            json.dumps(performance_report, indent=2) + "\n",
+            encoding="utf-8",
+        )
 
     if progress is None:
         print(f"Finished dataset mode: {len(rgb_paths)} frames → {depth_dir}")
     else:
         progress.refresh()
+    return performance_report
 
 
 def collect_sequence_dirs(roots: Sequence[Path]) -> List[Path]:
@@ -834,6 +1187,18 @@ def main() -> None:
         args.gt_dir = Path(args.gt_dir)
     if args.intrinsics_npy is not None and not isinstance(args.intrinsics_npy, Path):
         args.intrinsics_npy = Path(args.intrinsics_npy)
+    queue_settings = {
+        "io_workers": args.io_workers,
+        "prefetch_frames": args.prefetch_frames,
+        "output_workers": args.output_workers,
+        "max_pending_writes": args.max_pending_writes,
+    }
+    invalid_queue_settings = [name for name, value in queue_settings.items() if value < 1]
+    if invalid_queue_settings:
+        raise ValueError(
+            "Depth pipeline worker and queue settings must be positive: "
+            + ", ".join(invalid_queue_settings)
+        )
     if args.out_dir is not None:
         args.out_dir.mkdir(parents=True, exist_ok=True)
     if not torch.cuda.is_available():
@@ -1004,6 +1369,11 @@ def main() -> None:
                     focal_progress=focal_bar if args.auto_focal else None,
                     progress=micro_bar,
                     progress_label=seq_dir.name,
+                    io_workers=args.io_workers,
+                    prefetch_frames=args.prefetch_frames,
+                    output_workers=args.output_workers,
+                    max_pending_writes=args.max_pending_writes,
+                    pipelined_io=args.pipelined_io,
                 )
                 macro_bar.update(1)
         return
@@ -1065,6 +1435,11 @@ def main() -> None:
                 focal_progress=focal_bar if args.auto_focal else None,
                 progress=micro_bar,
                 progress_label=args.rgb_dir.name,
+                io_workers=args.io_workers,
+                prefetch_frames=args.prefetch_frames,
+                output_workers=args.output_workers,
+                max_pending_writes=args.max_pending_writes,
+                pipelined_io=args.pipelined_io,
             )
             macro_bar.update(1)
         return

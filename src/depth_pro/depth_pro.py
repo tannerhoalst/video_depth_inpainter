@@ -98,9 +98,12 @@ def create_model_and_transforms(
 
     """
     if device is None:
-        device = torch.device("cuda")
+        resolved_device = torch.device("cuda")
     elif isinstance(device, str):
-        device = torch.device(device)
+        resolved_device = torch.device(device)
+    else:
+        resolved_device = device
+    device = resolved_device
     if device.type != "cuda":
         raise RuntimeError(
             "DepthPro production runtime requires CUDA execution. "
@@ -144,10 +147,16 @@ def create_model_and_transforms(
         fov_encoder=fov_encoder,
     )
 
-    # Enable fused/scaled-dot-product attention blocks (timm Attention supports fused_attn flag).
-    if enable_flash_attention and device.type == "cuda":
-        enabled_blocks = _enable_fused_attention(model)
-        LOGGER.info("Enabled fused attention on %d blocks", enabled_blocks)
+    # Configure timm's SDPA dispatch explicitly so performance ablations are truthful.
+    fused_blocks = _configure_fused_attention(
+        model,
+        enabled=enable_flash_attention and device.type == "cuda",
+    )
+    LOGGER.info(
+        "%s fused attention on %d blocks",
+        "Enabled" if enable_flash_attention and device.type == "cuda" else "Disabled",
+        fused_blocks,
+    )
 
     model = model.to(device)
 
@@ -186,7 +195,7 @@ def create_model_and_transforms(
             raise KeyError(f"Keys are missing when loading monodepth: {missing_keys}")
 
     if compile_model:
-        model = cast(DepthPro, torch.compile(model, mode="reduce-overhead", fullgraph=False))
+        model.compile_for_inference()
 
     return model, transform
 
@@ -255,7 +264,12 @@ class DepthPro(nn.Module):
         """Return the internal image size of the network."""
         return self.encoder.img_size
 
-    def forward(self, x: torch.Tensor) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
+    def forward(
+        self,
+        x: torch.Tensor,
+        *,
+        estimate_focal_length: bool = True,
+    ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
         """Decode by projection and fusion of multi-resolution encodings.
 
         Args:
@@ -275,10 +289,24 @@ class DepthPro(nn.Module):
         canonical_inverse_depth = self.head(features)
 
         fov_deg = None
-        if hasattr(self, "fov"):
+        if estimate_focal_length and hasattr(self, "fov"):
             fov_deg = self.fov.forward(x, features_0.detach())
 
         return canonical_inverse_depth, fov_deg
+
+    def compile_for_inference(self) -> None:
+        """Compile the bound forward method that :meth:`infer` actually invokes.
+
+        Wrapping the module with ``torch.compile(model)`` only compiles calls through
+        ``model(...)``. Depth Pro's public inference API calls the custom ``infer`` method, so the
+        compiled module wrapper is bypassed. Replacing this bound forward callable keeps the public
+        API and state-dict layout unchanged while ensuring inference enters the compiled graph.
+        """
+        if getattr(self, "_inference_compiled", False):
+            return
+        compiled_forward = torch.compile(self.forward, mode="reduce-overhead", fullgraph=False)
+        setattr(self, "forward", compiled_forward)
+        setattr(self, "_inference_compiled", True)
 
     @torch.inference_mode()
     def infer(
@@ -330,22 +358,30 @@ class DepthPro(nn.Module):
                 align_corners=False,
             )
 
-        if f_px is not None:
-            if torch.is_tensor(f_px):
-                f_px = f_px.to(device=x.device, dtype=torch.float32)
-            else:
-                f_px = torch.tensor(float(f_px), device=x.device, dtype=torch.float32)
+        focal_length_px: torch.Tensor | None
+        if f_px is None:
+            focal_length_px = None
+        elif torch.is_tensor(f_px):
+            focal_length_px = f_px.to(device=x.device, dtype=torch.float32)
+        else:
+            focal_length_px = torch.tensor(float(f_px), device=x.device, dtype=torch.float32)
 
         with amp_ctx:
-            canonical_inverse_depth, fov_deg = self.forward(x)
+            canonical_inverse_depth, fov_deg = self.forward(
+                x,
+                estimate_focal_length=focal_length_px is None,
+            )
 
-        if f_px is None:
+        if focal_length_px is None:
             if fov_deg is None:
                 raise RuntimeError("FOV head is required when focal length is not provided.")
-            f_px = 0.5 * W / torch.tan(0.5 * torch.deg2rad(fov_deg.to(torch.float)))
+            focal_length_px = 0.5 * W / torch.tan(
+                0.5 * torch.deg2rad(fov_deg.to(torch.float))
+            )
 
-        inverse_depth = canonical_inverse_depth * (W / f_px)
-        f_px = f_px.squeeze()
+        # Metric depth remains FP32 even when the network executes under BF16/FP16 autocast.
+        inverse_depth = canonical_inverse_depth.float() * (W / focal_length_px)
+        focal_length_px = focal_length_px.squeeze()
 
         if resize:
             inverse_depth = nn.functional.interpolate(
@@ -356,7 +392,7 @@ class DepthPro(nn.Module):
 
         return {
             "depth": depth.squeeze(),
-            "focallength_px": f_px,
+            "focallength_px": focal_length_px,
         }
 
 
@@ -380,14 +416,14 @@ def _configure_sdp_backends(enable_flash_attention: bool) -> None:
             LOGGER.warning("Could not configure SDP backends: %s", exc)
 
 
-def _enable_fused_attention(module: nn.Module) -> int:
-    """Set fused_attn flag on timm Attention blocks so they use SDPA."""
-    enabled = 0
+def _configure_fused_attention(module: nn.Module, *, enabled: bool) -> int:
+    """Set timm attention blocks to a reproducible fused or explicit attention path."""
+    configured = 0
     for sub in module.modules():
         if hasattr(sub, "fused_attn"):
             try:
-                setattr(sub, "fused_attn", True)
-                enabled += 1
+                setattr(sub, "fused_attn", enabled)
+                configured += 1
             except Exception:
                 continue
-    return enabled
+    return configured

@@ -69,6 +69,7 @@ _DEPTH_FOCAL_POLICY: Mapping[str, Any] = {
 class ReleaseConfig:
     inpainter_checkpoint: Path
     open_clip_checkpoint: Path
+    depth_compile: bool = False
     temporal_depth_mode: str = "raw-depth"
     temporal_depth_blend_ratio: float = 0.0
     temporal_depth_window_size: int = 5
@@ -328,10 +329,11 @@ def _work_identity(
     *,
     working_width: int,
     max_frames: int,
+    depth_compile: bool = False,
 ) -> dict[str, Any]:
     stat = source.stat()
     return {
-        "schema_version": "stereo-work-identity-v2",
+        "schema_version": "stereo-work-identity-v3",
         "source": {
             "path": str(source.resolve()),
             "size_bytes": stat.st_size,
@@ -343,6 +345,11 @@ def _work_identity(
             "max_frames": max_frames,
         },
         "depth_focal_policy": _DEPTH_FOCAL_POLICY,
+        "depth_runtime": {
+            "precision": "bfloat16-autocast",
+            "compile": depth_compile,
+            "pipelined_io": True,
+        },
     }
 
 
@@ -1496,6 +1503,7 @@ def main() -> None:
             metadata,
             working_width=args.working_width,
             max_frames=args.max_frames,
+            depth_compile=release.depth_compile,
         ),
     )
     sequence = work_dir / "sequence"
@@ -1513,32 +1521,33 @@ def main() -> None:
     frames = _frame_paths(sequence / "image")
     depth_sentinel = sequence / "depthpro" / f"mono_depth_{len(frames) - 1:06d}.npy"
     if not (args.resume and depth_sentinel.exists()):
-        _run(
-            [
-                sys.executable,
-                "scripts/temporal_depth/precompute_depthpro.py",
-                "--rgb-dir",
-                str(sequence / "image"),
-                "--out-dir",
-                str(sequence / "depthpro"),
-                "--format",
-                "npy",
-                "--save-invdepth",
-                "--auto-focal",
-                "--focal-lock-mode",
-                str(_DEPTH_FOCAL_POLICY["lock_mode"]),
-                "--focal-calibration-samples",
-                str(_DEPTH_FOCAL_POLICY["calibration_samples"]),
-                "--focal-clip-min-ratio",
-                str(_DEPTH_FOCAL_POLICY["minimum_focal_width_ratio"]),
-                "--focal-clip-max-ratio",
-                str(_DEPTH_FOCAL_POLICY["maximum_focal_width_ratio"]),
-                "--gpu-id",
-                str(args.gpu_id),
-                "--precision",
-                "auto",
-            ]
-        )
+        depth_command = [
+            sys.executable,
+            "scripts/temporal_depth/precompute_depthpro.py",
+            "--rgb-dir",
+            str(sequence / "image"),
+            "--out-dir",
+            str(sequence / "depthpro"),
+            "--format",
+            "npy",
+            "--save-invdepth",
+            "--auto-focal",
+            "--focal-lock-mode",
+            str(_DEPTH_FOCAL_POLICY["lock_mode"]),
+            "--focal-calibration-samples",
+            str(_DEPTH_FOCAL_POLICY["calibration_samples"]),
+            "--focal-clip-min-ratio",
+            str(_DEPTH_FOCAL_POLICY["minimum_focal_width_ratio"]),
+            "--focal-clip-max-ratio",
+            str(_DEPTH_FOCAL_POLICY["maximum_focal_width_ratio"]),
+            "--gpu-id",
+            str(args.gpu_id),
+            "--precision",
+            "auto",
+        ]
+        if release.depth_compile:
+            depth_command.append("--compile")
+        _run(depth_command)
     _write_intrinsics(sequence, len(frames))
     boundaries = _detect_shots(
         frames,
@@ -1586,6 +1595,12 @@ def main() -> None:
             metadata,
             args.ffmpeg,
         )
+    depth_performance_path = sequence / "depthpro" / "mono_performance.json"
+    depth_performance = (
+        json.loads(depth_performance_path.read_text(encoding="utf-8"))
+        if depth_performance_path.is_file()
+        else None
+    )
     report.update(
         {
             "input": str(args.input),
@@ -1595,6 +1610,7 @@ def main() -> None:
             "frame_count": len(frames),
             "shot_boundaries": boundaries,
             "fps": metadata.fps,
+            "depth_pro_performance": depth_performance,
             "temporal_depth": temporal_depth_report,
         }
     )

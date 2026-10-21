@@ -168,6 +168,8 @@ completion path therefore remains frozen base M2SVid.
   rejection and source-file checksums;
 - shot-safe five-frame dataset windows with deterministic crops and target-only ground truth;
 - resumable pinned Depth Pro and bidirectional RAFT corpus preprocessing;
+- a reproducible Depth Pro CUDA benchmark with stage-level JSON, PyTorch Chrome traces, optional
+  Nsight Systems capture, fixed-focal FOV skipping, and bounded pipelined frame I/O;
 - deterministic BF16/FP16/FP32 training with exact optimizer, scaler, scheduler, sampler, and RNG
   resume;
 - a deterministic injected-flicker analytic overfit gate and exact one-batch resume smoke gate;

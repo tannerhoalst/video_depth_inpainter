@@ -198,7 +198,7 @@ def test_work_identity_locks_one_recording_level_focal(tmp_path: Path) -> None:
         max_frames=0,
     )
 
-    assert identity["schema_version"] == "stereo-work-identity-v2"
+    assert identity["schema_version"] == "stereo-work-identity-v3"
     assert identity["depth_focal_policy"] == {
         "estimator": "depth-pro-fov",
         "input_domain": "source-left-unrectified",
@@ -208,6 +208,11 @@ def test_work_identity_locks_one_recording_level_focal(tmp_path: Path) -> None:
         "calibration_samples": 32,
         "minimum_focal_width_ratio": 0.25,
         "maximum_focal_width_ratio": 3.0,
+    }
+    assert identity["depth_runtime"] == {
+        "precision": "bfloat16-autocast",
+        "compile": False,
+        "pipelined_io": True,
     }
 
 
