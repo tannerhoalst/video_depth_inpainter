@@ -197,9 +197,12 @@ class RectilinearStereoRenderer(nn.Module):
         in_bounds = (
             (neighbors_u >= 0) & (neighbors_u < width) & (neighbors_v >= 0) & (neighbors_v < height)
         )
-        valid = (
-            source_valid.unsqueeze(-1) & in_bounds & (weights >= self.config.minimum_splat_weight)
-        )
+        # A foreground fringe that cannot establish coverage must not win the
+        # z-buffer and discard a well-supported background sample. Otherwise its
+        # tiny weight fails the later coverage test, creating a false hole that
+        # mask dilation expands into a square inpainting patch.
+        minimum_weight = max(self.config.minimum_splat_weight, self.config.coverage_threshold)
+        valid = source_valid.unsqueeze(-1) & in_bounds & (weights >= minimum_weight)
         target = (neighbors_v.long() * width + neighbors_u.long()).clamp(0, height * width - 1)
         offsets = torch.arange(batch, device=left.device).reshape(batch, 1, 1) * (height * width)
         target_global = (target + offsets).reshape(-1)

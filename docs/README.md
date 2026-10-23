@@ -1,5 +1,10 @@
 # Video Depth Inpainter
 
+Photographs and illustrations are supported through a separate image entry point using Depth Pro
+or Depth Anything 3, the shared stereo renderer, and StereoGen. The illustration profile supports
+foreground-caption depth and text preservation. See [image-to-stereo conversion](images.md) for
+installation, model downloads, stage diagnostics, PNG export, and the M2SVid comparison backend.
+
 Video Depth Inpainter converts a normal rectangular 2D video into rectangular stereoscopic video.
 The input is the left eye. The system estimates temporally stable depth, renders a virtual right
 eye, uses M2SVid to complete right-eye disocclusions, and exports the pair in left-first

@@ -4,6 +4,8 @@
 /.ruff_cache/
 /artifacts/
 /ckpts/
+/output
+/output_illustration/
 
 **/__pycache__/
 **/*.pyc

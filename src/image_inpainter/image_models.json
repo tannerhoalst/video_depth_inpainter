@@ -1,0 +1,51 @@
+{
+  "da3": {
+    "repository": "depth-anything/DA3MONO-LARGE",
+    "revision": "f465978e618db8cc79c83b8bbf24964857db1875",
+    "directory": "da3mono-large",
+    "files": {
+      "README.md": {
+        "size": 4752,
+        "algorithm": "sha1",
+        "digest": "84f925ec2ccaf541eb8808a954af341f40fd1a0e"
+      },
+      "config.json": {
+        "size": 845,
+        "algorithm": "sha1",
+        "digest": "2b72bd53c7f3c084fc67f7e2e20a269500f2ef50"
+      },
+      "model.safetensors": {
+        "size": 1336734448,
+        "algorithm": "sha256",
+        "digest": "7a799a7f95eb8d4c404c2ca8be3dc3276b350a417ddc4420db72ba850cc0e960"
+      }
+    }
+  },
+  "ocr": {
+    "repository": "PaddlePaddle/PP-OCRV5_server_det_safetensors",
+    "revision": "cbea9f3c3254c6ff7b0016cfbf90549e1ad4c5bb",
+    "directory": "pp-ocrv5",
+    "files": {
+      "README.md": {
+        "size": 2023,
+        "algorithm": "sha1",
+        "digest": "9fd0fb7f361f350b3784e6fbb1f170b6313b8a0d"
+      },
+      "config.json": {
+        "size": 1591,
+        "algorithm": "sha1",
+        "digest": "2f6174b9a274bb5962772e0e89ea644feced5288"
+      },
+      "model.safetensors": {
+        "size": 87994336,
+        "algorithm": "sha256",
+        "digest": "06e7a44aa5c4146531e88703140e0f7329910b92f84f8bf2756bfd37cec5cb0a"
+      },
+      "preprocessor_config.json": {
+        "size": 812,
+        "algorithm": "sha1",
+        "digest": "c9f9f47091a5f6191111cd95d8d9c713bca96219"
+      }
+    }
+  }
+}

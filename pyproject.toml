@@ -39,6 +39,12 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+image = [
+    "addict==2.4.0",
+    "diffusers==0.38.0",
+    "accelerate==1.15.0",
+    "safetensors==0.8.0",
+]
 dev = [
     "pyright==1.1.411",
     "pytest==9.1.1",
@@ -60,6 +66,7 @@ inpainter = [
 
 [project.scripts]
 depth-pro-run = "depth_pro.cli:run_main"
+stereo-image = "image_inpainter.cli:main"
 
 [project.urls]
 Repository = "https://github.com/tannerhoalst/depth"
@@ -80,6 +87,7 @@ wheel.packages = [
     "src/temporal_depth",
     "src/warping",
     "src/inpainter",
+    "src/image_inpainter",
 ]
 
 [tool.pyright]
@@ -90,6 +98,7 @@ exclude = [
     "**/.*",
     ".venv",
     "src/inpainter/_vendor",
+    "src/image_inpainter/_vendor",
 ]
 pythonVersion = "3.12"
 
@@ -112,6 +121,7 @@ lint.select = ["E", "F", "I"]
 extend-exclude = [
     "*external*",
     "src/inpainter/_vendor",
+    "src/image_inpainter/_vendor",
     "third_party",
 ]
 src = ["depth_pro", "tests"]

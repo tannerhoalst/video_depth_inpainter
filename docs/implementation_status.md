@@ -1,5 +1,20 @@
 # Implementation status
 
+## Single-image extension
+
+`src/image_inpainter/` provides the StereoGen adapter and a thin singleton-frame wrapper around
+the existing rendering, mask, and composition core. `scripts/run_image_pipeline.py` estimates
+depth from one photograph or illustration, applies the shared baseline selector, and exports
+full-SBS PNG plus diagnostics. The photo profile uses Depth Pro metric depth. The illustration
+profile uses pinned DA3MONO-LARGE relative depth mapped to explicit virtual metres, with adjustable
+relief and numeric disparity diagnostics. Optional PaddleOCR detection plus local mask refinement
+supports text preservation or a foreground caption plane. A size threshold leaves small background
+lettering at scene depth, and manual masks bypass detection. Text restoration respects target-space
+visibility. `scripts/download_stereogen.py` and `scripts/download_image_models.py` install pinned,
+verified assets. Model inference and preprocessing use local files only.
+M2SVid is available as a single-image comparison backend. Image quality promotion remains pending;
+see [image workflow](images.md). The video production policy is unchanged.
+
 This page separates the approved architecture from completed implementation and release-quality
 validation. Design approval is not a claim that the corresponding code or checkpoint exists.
 

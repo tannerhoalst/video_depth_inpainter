@@ -1,0 +1,67 @@
+{
+  "repository": "Windsrain/ZeroStereo",
+  "revision": "a03872e20378c51fc64358a67e31c70b9c9c8c1e",
+  "source_revision": "69b2f4a61fa46f6ee5353fe0665e2d77aa0bf06e",
+  "files": {
+    "model_index.json": {
+      "size": 430,
+      "algorithm": "sha1",
+      "digest": "4c801178bad341dee83527f78a0c13b2160246d8"
+    },
+    "scheduler/scheduler_config.json": {
+      "size": 374,
+      "algorithm": "sha1",
+      "digest": "164edcdffffcea56a9534de6139bfb979af99eab"
+    },
+    "text_encoder/config.json": {
+      "size": 555,
+      "algorithm": "sha1",
+      "digest": "9a78ebf46ea97cdcfe976bf2e2d9a4b153ec8e83"
+    },
+    "text_encoder/model.safetensors": {
+      "size": 1361596304,
+      "algorithm": "sha256",
+      "digest": "67e013543d4fac905c882e2993d86a2d454ee69dc9e8f37c0c23d33a48959d15"
+    },
+    "tokenizer/merges.txt": {
+      "size": 524619,
+      "algorithm": "sha1",
+      "digest": "76e821f1b6f0a9709293c3b6b51ed90980b3166b"
+    },
+    "tokenizer/special_tokens_map.json": {
+      "size": 460,
+      "algorithm": "sha1",
+      "digest": "ae0c5be6f35217e51c4c000fd325d8de0294e99c"
+    },
+    "tokenizer/tokenizer_config.json": {
+      "size": 886,
+      "algorithm": "sha1",
+      "digest": "94655315ab76e016a2ae4c594e13df5c54342183"
+    },
+    "tokenizer/vocab.json": {
+      "size": 1059962,
+      "algorithm": "sha1",
+      "digest": "469be27c5c010538f845f518c4f5e8574c78f7c8"
+    },
+    "unet/config.json": {
+      "size": 1881,
+      "algorithm": "sha1",
+      "digest": "e7e0277a5cf94530a8f67d5b21f0a60375716231"
+    },
+    "unet/diffusion_pytorch_model.safetensors": {
+      "size": 3463784120,
+      "algorithm": "sha256",
+      "digest": "ec068ec09805065a6986b7c9a33a9a5a855cf1d4b7193b3e641e6380d6405531"
+    },
+    "vae/config.json": {
+      "size": 831,
+      "algorithm": "sha1",
+      "digest": "8940d750af17ca2c9c0e3e760dcfabe3882b1b0a"
+    },
+    "vae/diffusion_pytorch_model.safetensors": {
+      "size": 167335342,
+      "algorithm": "sha256",
+      "digest": "3e4c08995484ee61270175e9e7a072b66a6e4eeb5f0c266667fe1f45b90daf9a"
+    }
+  }
+}

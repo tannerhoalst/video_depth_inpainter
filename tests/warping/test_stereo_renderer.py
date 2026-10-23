@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import math
 
+import pytest
 import torch
 from inpainter.pipeline import (
     InpaintConditioning,
@@ -60,6 +61,35 @@ def test_nearer_surface_wins_z_buffer_collision() -> None:
     assert output.collision.any()
     collision_values = output.right_warped[0, 0][output.collision[0]]
     assert torch.any(collision_values > 0.9)
+
+
+@pytest.mark.parametrize("coverage_threshold", [1e-3, 1e-2])
+def test_subthreshold_foreground_splat_cannot_erase_supported_background(coverage_threshold):
+    height, width = 3, 24
+    left = torch.full((1, 1, height, width), 0.2)
+    depth = torch.full((1, height, width), 10.0)
+    intrinsics, transform = _calibration(1, height, width)
+    intrinsics[:, 0, 0] = 40  # fx * baseline = 4.
+    left[..., 13] = 0.7
+    depth[..., 13] = 4 / 2.8  # Projects to x=10.2; strongly covers target x=10.
+    left[..., 14] = 1.0
+    depth[..., 14] = 4 / (3 + coverage_threshold / 2)  # Barely touches x=10, mainly covers x=11.
+    output = RectilinearStereoRenderer(
+        RectilinearStereoRendererConfig(
+            coverage_threshold=coverage_threshold,
+            edge_dilation_px=0,
+        )
+    )(left, depth, intrinsics, intrinsics, transform)
+
+    # The tiny foreground fringe must not win z-buffering and then fail coverage,
+    # turning a fully supported pixel into an isolated diffusion edit.
+    assert output.coverage[0, 1, 10]
+    assert not output.disocclusion[0, 1, 10]
+    torch.testing.assert_close(output.right_warped[0, 0, 1, 10], torch.tensor(0.7))
+    assert output.provenance[0, 1, 10] == width + 13
+    # The same foreground sample still occludes correctly where it has real support.
+    torch.testing.assert_close(output.right_warped[0, 0, 1, 11], torch.tensor(1.0))
+    assert output.provenance[0, 1, 11] == width + 14
 
 
 def test_interior_disocclusion_has_conservative_occluder_depth_bound() -> None:
