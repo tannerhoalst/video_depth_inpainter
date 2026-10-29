@@ -128,7 +128,7 @@ class M2SVideoConfig:
     geometry_adapter_checkpoint_sha256: str | None = None
     device: str = "cuda:0"
     dtype: torch.dtype = torch.float16
-    fps_condition: int = 30
+    fps_condition: float = 30.0
     frames_per_window: int = 25
     temporal_overlap: int = 5
     tile_size: int = 320
@@ -139,6 +139,8 @@ class M2SVideoConfig:
     seed: int = 17
 
     def __post_init__(self) -> None:
+        if not math.isfinite(self.fps_condition) or self.fps_condition <= 0:
+            raise ValueError("fps_condition must be finite and positive.")
         if self.frames_per_window != 25:
             raise ValueError("Released M2SVid weights require 25-frame padded windows.")
         if not 0 <= self.temporal_overlap < self.frames_per_window:
@@ -463,7 +465,9 @@ class M2SVideoInpainter(nn.Module):
             "video_2nd_view": (left.permute(0, 2, 1, 3, 4) * 2.0 - 1.0).to(device),
             "reprojected_video": (masked_warped.permute(0, 2, 1, 3, 4) * 2.0 - 1.0).to(device),
             "reprojected_mask": (latent_mask.permute(0, 2, 1, 3, 4) * 2.0 - 1.0).to(device),
-            "fps_id": torch.full((batch,), self.config.fps_condition, device=device),
+            "fps_id": torch.full(
+                (batch,), self.config.fps_condition, device=device, dtype=torch.float32
+            ),
             "motion_bucket_id": torch.full((batch,), 127, device=device),
             "caption": [""] * batch,
             "reprojected_conditioning_noise": full_conditioning_noise[:, :, :3].permute(

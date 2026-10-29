@@ -67,6 +67,24 @@ deployment.
 
 ## Implemented product components
 
+### Metric Video Depth Anything backend and comparison
+
+`generate_vr_video.py --depth-model video-depth-anything` selects the tested metric Large model
+through the normal stereo pipeline, including `--save-stages` and resume support. Depth Pro
+performs the recording-level focal calibration only. The model retains its official temporal
+inference and resets at shot boundaries. Depth caches pin the model installation, source-frame
+hashes, timing, shot boundaries, and every depth file. Model memory is released before M2SVid.
+The option is explicit; the default Depth Pro backend is unchanged, and broader quality
+qualification remains pending.
+
+`scripts/experiments/evaluate_video_depth.py` evaluates the official Metric Video Depth Anything
+Large checkpoint against a saved stereo run. It preserves source frames, camera intrinsics,
+rendering, and completion settings, and records the actual parallax-limited camera separation.
+The upstream temporal inference is retained; only the independent spatial encoder is batched
+to reduce memory. Model provenance, raw depth, stage videos, and comparison diagnostics are
+saved separately. See the
+[comparison command](commands/pipeline_commands.md#experimental-metric-video-depth-anything-comparison).
+
 ### Rectangular stereo renderer
 
 `warping.RectilinearStereoRenderer` implements general

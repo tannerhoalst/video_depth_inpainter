@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from collections.abc import Iterable
 from dataclasses import MISSING, asdict, dataclass
 from pathlib import Path
 from typing import Any, Mapping, Sequence
@@ -29,6 +30,8 @@ from inpainter import (
     blend_temporal_overlap,
     temporal_window_starts,
 )
+from inpainter.stage_export import export_stages
+from inpainter.video_io import VideoMetadata, decode_video, encode_sbs, probe_video
 from PIL import Image
 from tqdm import tqdm
 
@@ -69,8 +72,14 @@ _DEPTH_FOCAL_POLICY: Mapping[str, Any] = {
 class ReleaseConfig:
     inpainter_checkpoint: Path
     open_clip_checkpoint: Path
+    inpainter_backend: str = "m2svid"
+    depthdirector: dict[str, Any] | None = None
+    stereocrafter2: dict[str, Any] | None = None
     depth_compile: bool = False
     temporal_depth_mode: str = "raw-depth"
+    video_depth_model_root: Path | None = None
+    depth_motion_stabilization: bool = False
+    depth_surface_smoothing: bool = False
     temporal_depth_blend_ratio: float = 0.0
     temporal_depth_window_size: int = 5
     temporal_depth_minimum_depth_m: float = 0.05
@@ -114,6 +123,7 @@ class ReleaseConfig:
         if missing:
             raise ValueError(f"Missing release config keys: {sorted(missing)}")
         path_fields = {
+            "video_depth_model_root",
             "temporal_depth_checkpoint",
             "geometry_adapter_checkpoint",
             "inpainter_checkpoint",
@@ -122,17 +132,37 @@ class ReleaseConfig:
         values = dict(raw)
         for name in path_fields:
             if values.get(name) is not None:
-                value = Path(str(values[name]))
+                value = Path(str(values[name])).expanduser()
                 values[name] = value if value.is_absolute() else (path.parent / value).resolve()
+        for backend in ("depthdirector", "stereocrafter2"):
+            if isinstance(values.get(backend), dict) and values[backend].get("model_root"):
+                options = dict(values[backend])
+                root = Path(options["model_root"]).expanduser()
+                options["model_root"] = str(
+                    root if root.is_absolute() else (path.parent / root).resolve()
+                )
+                values[backend] = options
         config = cls(**values)
+        if config.inpainter_backend not in {"m2svid", "depthdirector", "stereocrafter2"}:
+            raise ValueError("inpainter_backend must be m2svid, depthdirector, or stereocrafter2.")
+        if config.inpainter_backend != "m2svid":
+            if config.inpainter_backend == "depthdirector":
+                config.depthdirector_config()
+            else:
+                config.stereocrafter2_config()
+            if config.right_composition_mode != "generated-full":
+                raise ValueError("Experimental video backends require generated-full composition.")
+            if config.geometry_adapter_checkpoint is not None:
+                raise ValueError("M2SVid geometry adapters require the M2SVid backend.")
         if config.temporal_depth_mode not in {
             "raw-depth",
             "calibrated-prior",
             "learned-stabilizer",
+            "video-depth-anything",
         }:
             raise ValueError(
                 "temporal_depth_mode must be 'raw-depth', 'calibrated-prior', or "
-                "'learned-stabilizer'."
+                "'learned-stabilizer', or 'video-depth-anything'."
             )
         CalibratedTemporalDepthPriorConfig(
             window_size=config.temporal_depth_window_size,
@@ -145,7 +175,7 @@ class ReleaseConfig:
             boundary_threshold_log=config.temporal_depth_boundary_threshold_log,
             boundary_dilation_px=config.temporal_depth_boundary_dilation_px,
         )
-        if config.temporal_depth_mode in {"raw-depth", "calibrated-prior"}:
+        if config.temporal_depth_mode in {"raw-depth", "calibrated-prior", "video-depth-anything"}:
             if (
                 config.temporal_depth_checkpoint is not None
                 or config.temporal_depth_checkpoint_sha256 is not None
@@ -158,8 +188,24 @@ class ReleaseConfig:
             or config.temporal_depth_checkpoint_sha256 is None
         ):
             raise ValueError("Learned-stabilizer releases require a checkpoint and SHA-256.")
-        if config.temporal_depth_mode == "raw-depth" and config.temporal_depth_blend_ratio != 0:
+        if config.temporal_depth_mode in {"raw-depth", "video-depth-anything"} and (
+            config.temporal_depth_blend_ratio != 0
+        ):
             raise ValueError("Raw-depth releases require temporal_depth_blend_ratio: 0.0.")
+        if (
+            config.temporal_depth_mode == "video-depth-anything"
+            and config.video_depth_model_root is None
+        ):
+            raise ValueError("Video Depth Anything requires video_depth_model_root.")
+        if (
+            config.depth_motion_stabilization
+            and config.temporal_depth_mode != "video-depth-anything"
+        ):
+            raise ValueError("Motion-depth refinement requires video-depth-anything.")
+        if config.depth_surface_smoothing and config.temporal_depth_mode != "video-depth-anything":
+            raise ValueError("Depth-surface smoothing requires video-depth-anything.")
+        if config.depth_motion_stabilization and config.depth_surface_smoothing:
+            raise ValueError("Choose one depth refinement; combining them has not been evaluated.")
         if config.baseline_m <= 0:
             raise ValueError("baseline_m must be positive.")
         if not 0 < config.maximum_angular_parallax_deg < 180:
@@ -197,11 +243,32 @@ class ReleaseConfig:
             raise ValueError("renderer_mask_dilation_px must be non-negative.")
         return config
 
+    def depthdirector_config(self):
+        from inpainter.depthdirector import DepthDirectorConfig
+
+        if not isinstance(self.depthdirector, dict) or "model_root" not in self.depthdirector:
+            raise ValueError("DepthDirector requires a depthdirector mapping with model_root.")
+        options = dict(self.depthdirector)
+        options["model_root"] = Path(options["model_root"]).expanduser().resolve()
+        return DepthDirectorConfig(**options)
+
     def validate_assets(self, *, require_inpainter: bool) -> None:
+        if self.temporal_depth_mode == "video-depth-anything":
+            from temporal_depth.video_depth_anything import load_installation
+
+            load_installation(self.video_depth_model_root)
         names: list[str] = []
         if self.temporal_depth_mode == "learned-stabilizer":
             names.append("temporal_depth_checkpoint")
-        if require_inpainter:
+        if require_inpainter and self.inpainter_backend == "depthdirector":
+            from inpainter.depthdirector import load_installation
+
+            load_installation(self.depthdirector_config().model_root)
+        if require_inpainter and self.inpainter_backend == "stereocrafter2":
+            from inpainter.stereocrafter2 import load_installation
+
+            load_installation(self.stereocrafter2_config().model_root)
+        if require_inpainter and self.inpainter_backend == "m2svid":
             names.extend(("inpainter_checkpoint", "open_clip_checkpoint"))
             if self.geometry_adapter_checkpoint is not None:
                 names.append("geometry_adapter_checkpoint")
@@ -212,13 +279,14 @@ class ReleaseConfig:
             if not path.exists():
                 raise FileNotFoundError(f"Release asset {name} does not exist: {path}")
 
+    def stereocrafter2_config(self):
+        from inpainter.stereocrafter2 import StereoCrafter2Config
 
-@dataclass(frozen=True)
-class VideoMetadata:
-    width: int
-    height: int
-    fps: float
-    frame_rate: str
+        if not isinstance(self.stereocrafter2, dict) or "model_root" not in self.stereocrafter2:
+            raise ValueError("StereoCrafter2 requires a stereocrafter2 mapping with model_root.")
+        options = dict(self.stereocrafter2)
+        options["model_root"] = Path(options["model_root"]).expanduser().resolve()
+        return StereoCrafter2Config(**options)
 
 
 def _parse_args() -> argparse.Namespace:
@@ -246,6 +314,11 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--skip-inpaint", action="store_true")
     parser.add_argument("--keep-work-dir", action="store_true")
     parser.add_argument(
+        "--save-stages",
+        action="store_true",
+        help="Save synchronized stage MP4s in <output_stem>_stages/ and retain raw work artifacts.",
+    )
+    parser.add_argument(
         "--viewable-output",
         type=Path,
         help=(
@@ -260,6 +333,12 @@ def _parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--ffmpeg", type=Path, default=Path("/usr/bin/ffmpeg"))
     parser.add_argument("--ffprobe", type=Path, default=Path("/usr/bin/ffprobe"))
+    parser.add_argument(
+        "--video-backend",
+        choices=("ffmpeg", "pyav"),
+        default="ffmpeg",
+        help="PyAV exports H.264 MP4 with source audio without a system FFmpeg executable.",
+    )
     return parser.parse_args()
 
 
@@ -330,9 +409,11 @@ def _work_identity(
     working_width: int,
     max_frames: int,
     depth_compile: bool = False,
+    video_backend: str = "ffmpeg",
+    video_depth_identity: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     stat = source.stat()
-    return {
+    identity = {
         "schema_version": "stereo-work-identity-v3",
         "source": {
             "path": str(source.resolve()),
@@ -343,6 +424,7 @@ def _work_identity(
         "decode": {
             "working_width": working_width,
             "max_frames": max_frames,
+            **({"backend": "pyav-rgb24-v1"} if video_backend == "pyav" else {}),
         },
         "depth_focal_policy": _DEPTH_FOCAL_POLICY,
         "depth_runtime": {
@@ -351,6 +433,15 @@ def _work_identity(
             "pipelined_io": True,
         },
     }
+    if video_depth_identity is not None:
+        identity["depth_runtime"] = {
+            "backend": "metric-video-depth-anything-large",
+            "precision": "float16-autocast",
+            "installation": dict(video_depth_identity),
+            "input_size": 518,
+            "spatial_encoder_batch_size": 4,
+        }
+    return identity
 
 
 def _claim_work_directory(work_dir: Path, identity: Mapping[str, Any]) -> None:
@@ -539,6 +630,44 @@ def _stabilize_depth(
 ) -> tuple[Path, dict[str, Any]]:
     image_paths = _frame_paths(sequence / "image")
     frame_count = len(image_paths)
+    if release.temporal_depth_mode == "video-depth-anything":
+        from temporal_depth.video_depth_anything import run_metric_video_depth
+
+        depth_dir = sequence / "video_depth_anything"
+        report = run_metric_video_depth(
+            image_paths,
+            list(boundaries),
+            fps,
+            depth_dir,
+            model_root=release.video_depth_model_root,
+            device=device,
+            resume=resume,
+        )
+        if release.depth_motion_stabilization:
+            from temporal_depth.motion_stabilization import run_motion_stabilization
+
+            refined_dir = sequence / "video_depth_motion"
+            refinement = run_motion_stabilization(
+                image_paths, depth_dir, list(boundaries), refined_dir, resume=resume
+            )
+            refinement.pop("resumed", None)  # Cache reuse must not change the render identity.
+            return refined_dir, {**report, "motion_refinement": refinement, "flow_processing": True}
+        if release.depth_surface_smoothing:
+            from temporal_depth.surface_smoothing import run_surface_smoothing
+
+            refined_dir = sequence / "video_depth_surface"
+            refinement = run_surface_smoothing(
+                depth_dir,
+                sequence / "K.npy",
+                list(boundaries),
+                refined_dir,
+                requested_baseline_m=release.baseline_m,
+                maximum_angular_parallax_deg=release.maximum_angular_parallax_deg,
+                resume=resume,
+            )
+            refinement.pop("resumed", None)
+            return refined_dir, {**report, "surface_refinement": refinement}
+        return depth_dir, report
     if release.temporal_depth_mode == "raw-depth":
         raw_depth_dir = sequence / "depthpro"
         missing = next(
@@ -740,7 +869,19 @@ def _load_depth_chunk(
 def _save_sbs(left: torch.Tensor, right: torch.Tensor, root: Path, start: int) -> None:
     left_u8 = left[0].float().clamp(0, 1).mul(255).byte().cpu().permute(0, 2, 3, 1).numpy()
     right_u8 = right[0].float().clamp(0, 1).mul(255).byte().cpu().permute(0, 2, 3, 1).numpy()
-    for offset, (left_frame, right_frame) in enumerate(zip(left_u8, right_u8)):
+    _save_pngs(
+        (
+            np.concatenate((left_frame, right_frame), axis=1)
+            for left_frame, right_frame in zip(left_u8, right_u8)
+        ),
+        root,
+        start,
+    )
+
+
+def _save_pngs(frames: Iterable[np.ndarray], root: Path, start: int) -> None:
+    root.mkdir(parents=True, exist_ok=True)
+    for offset, frame in enumerate(frames):
         output_path = root / f"{start + offset:06d}.png"
         temporary_path: Path | None = None
         try:
@@ -752,16 +893,32 @@ def _save_sbs(left: torch.Tensor, right: torch.Tensor, root: Path, start: int) -
                 delete=False,
             ) as handle:
                 temporary_path = Path(handle.name)
-                Image.fromarray(np.concatenate((left_frame, right_frame), axis=1)).save(
-                    handle,
-                    format="PNG",
-                )
+                Image.fromarray(frame).save(handle, format="PNG")
                 handle.flush()
                 os.fsync(handle.fileno())
             os.replace(temporary_path, output_path)
         finally:
             if temporary_path is not None:
                 temporary_path.unlink(missing_ok=True)
+
+
+def _save_render_conditioning(output, sequence: Path, start: int, count: int) -> None:
+    warp = (
+        output.warped_right[0, :count]
+        .float()
+        .clamp(0, 1)
+        .mul(255)
+        .byte()
+        .cpu()
+        .permute(0, 2, 3, 1)
+        .numpy()
+    )
+    _save_pngs(warp, sequence / "warped_right", start)
+    _save_pngs(
+        output.inpaint_mask[0, :count].byte().mul(255).cpu().numpy(),
+        sequence / "inpaint_mask",
+        start,
+    )
 
 
 def _tile_boundaries(length: int, tile_size: int, overlap: int) -> list[int]:
@@ -839,6 +996,7 @@ def _render_stage_identity(
     boundaries: Sequence[int],
     stabilized_depth_dir: Path,
     temporal_depth_report: Mapping[str, Any],
+    fps: float,
     skip_inpaint: bool,
     depth_filename_pattern: str = "{index:06d}.npy",
 ) -> dict[str, Any]:
@@ -849,7 +1007,7 @@ def _render_stage_identity(
         if name not in {"resumed", "shots"}
     }
     identity: dict[str, Any] = {
-        "schema_version": "stereo-render-stage-v6",
+        "schema_version": "stereo-render-stage-v7",
         "frame_count": frame_count,
         "shot_boundaries": list(boundaries),
         "stabilized_depth_dir": str(stabilized_depth_dir.resolve()),
@@ -870,6 +1028,7 @@ def _render_stage_identity(
     if depth_filename_pattern != "{index:06d}.npy":
         identity["depth_filename_pattern"] = depth_filename_pattern
     if not skip_inpaint:
+        identity["inpainter_fps_condition"] = fps
         identity["inpainter_checkpoint"] = _asset_stat_identity(release.inpainter_checkpoint)
         identity["open_clip_checkpoint"] = _asset_stat_identity(release.open_clip_checkpoint)
         if release.geometry_adapter_checkpoint is not None:
@@ -889,14 +1048,77 @@ def _render_and_inpaint(
     stabilized_depth_dir: Path,
     *,
     temporal_depth_report: Mapping[str, Any],
+    fps: float,
     device: torch.device,
     skip_inpaint: bool,
     resume: bool,
     depth_filename_pattern: str = "{index:06d}.npy",
+    save_stages: bool = False,
+    conditioning_only: bool = False,
 ) -> tuple[Path, dict[str, Any]]:
+    if conditioning_only and not (skip_inpaint and save_stages):
+        raise ValueError("Conditioning-only rendering requires skip_inpaint and save_stages.")
+    if release.inpainter_backend == "stereocrafter2" and not skip_inpaint:
+        from inpainter.stereocrafter2 import run_inpainting
+
+        _, render_report = _render_and_inpaint(
+            sequence,
+            release,
+            boundaries,
+            stabilized_depth_dir,
+            temporal_depth_report=temporal_depth_report,
+            fps=fps,
+            device=device,
+            skip_inpaint=True,
+            resume=resume,
+            depth_filename_pattern=depth_filename_pattern,
+            save_stages=True,
+            conditioning_only=True,
+        )
+        torch.cuda.empty_cache()
+        stereo, completion_report = run_inpainting(
+            sequence,
+            release.stereocrafter2_config(),
+            list(boundaries),
+            fps=fps,
+            device=str(device),
+            resume=resume,
+        )
+        return stereo, {
+            **completion_report,
+            "inpainter": "StereoCrafter2",
+            "shot_baselines": render_report["shot_baselines"],
+            "maximum_angular_parallax_deg": release.maximum_angular_parallax_deg,
+            "renderer_confidence_threshold": release.renderer_confidence_threshold,
+            "renderer_uncertainty_band_px": release.renderer_uncertainty_band_px,
+            "renderer_mask_dilation_px": release.renderer_mask_dilation_px,
+            "stereo_conditioning": render_report,
+        }
+    if release.inpainter_backend == "depthdirector" and not skip_inpaint:
+        from inpainter.depthdirector import render_and_complete
+
+        return render_and_complete(
+            sequence,
+            stabilized_depth_dir,
+            depth_filename_pattern,
+            list(boundaries),
+            release.depthdirector_config(),
+            baseline_m=release.baseline_m,
+            maximum_angle_deg=release.maximum_angular_parallax_deg,
+            mask_config=InpaintMaskConfig(
+                confidence_threshold=release.renderer_confidence_threshold,
+                edge_uncertainty_radius_px=release.renderer_uncertainty_band_px,
+                dilation_px=release.renderer_mask_dilation_px,
+            ),
+            device=device,
+            fps=fps,
+            resume=resume,
+        )
     image_paths = _frame_paths(sequence / "image")
-    output_dir = sequence / "stereo_frames"
-    stage_report_path = sequence / "stereo_render_report.json"
+    output_dir = sequence / ("warped_right" if conditioning_only else "stereo_frames")
+    stage_report_path = sequence / (
+        "stereo_conditioning_report.json" if conditioning_only else "stereo_render_report.json"
+    )
     output_dir.mkdir(parents=True, exist_ok=True)
     stage_identity = _render_stage_identity(
         release,
@@ -904,17 +1126,46 @@ def _render_and_inpaint(
         boundaries=boundaries,
         stabilized_depth_dir=stabilized_depth_dir,
         temporal_depth_report=temporal_depth_report,
+        fps=fps,
         skip_inpaint=skip_inpaint,
         depth_filename_pattern=depth_filename_pattern,
     )
+    if conditioning_only:
+        from inpainter.stereocrafter2 import file_sha256
+
+        stage_identity["conditioning_only"] = True
+        stage_identity["inputs_sha256"] = {
+            "intrinsics": file_sha256(sequence / "K.npy"),
+            "rgb": [file_sha256(path) for path in image_paths],
+            "depth": [
+                file_sha256(stabilized_depth_dir / depth_filename_pattern.format(index=index))
+                for index in range(len(image_paths))
+            ],
+        }
+    required_frame_dirs = [output_dir]
+    if save_stages:
+        required_frame_dirs.extend([sequence / "warped_right", sequence / "inpaint_mask"])
     if (
         resume
-        and len(list(output_dir.glob("*.png"))) == len(image_paths)
+        and all(
+            [p.name for p in sorted(directory.glob("*.png"))] == [p.name for p in image_paths]
+            for directory in required_frame_dirs
+        )
         and stage_report_path.is_file()
     ):
         completed = json.loads(stage_report_path.read_text(encoding="utf-8"))
-        if completed.get("stage_identity") == stage_identity:
-            return output_dir, {**completed, "resumed": True}
+        if completed.get("stage_identity") == stage_identity and (
+            not save_stages or completed.get("saved_render_stages") is True
+        ):
+            if not conditioning_only or (
+                len(completed.get("conditioning_sha256", {})) == 2 * len(image_paths)
+                and all(
+                    file_sha256(sequence / path) == digest
+                    for path, digest in completed["conditioning_sha256"].items()
+                )
+            ):
+                return output_dir, {**completed, "resumed": True}
+    stage_report_path.unlink(missing_ok=True)
     renderer = RectilinearStereoRenderer(RectilinearStereoRendererConfig()).to(device)
     completion_progress: Any | None = None
     progress_context: dict[str, str] = {}
@@ -949,7 +1200,7 @@ def _render_and_inpaint(
             if event == "complete":
                 completion_progress.update()
 
-        print("Initializing M2SVid model...", flush=True)
+        print(f"Initializing M2SVid model (fps conditioning: {fps:g})...", flush=True)
         setup_started_at = time.perf_counter()
         inpainter = M2SVideoInpainter(
             M2SVideoConfig(
@@ -958,6 +1209,7 @@ def _render_and_inpaint(
                 geometry_adapter_checkpoint=release.geometry_adapter_checkpoint,
                 geometry_adapter_checkpoint_sha256=(release.geometry_adapter_checkpoint_sha256),
                 device=str(device),
+                fps_condition=fps,
                 tile_size=release.inpainter_tile_size,
                 tile_overlap=release.inpainter_tile_overlap,
                 temporal_overlap=release.inpainter_temporal_overlap,
@@ -1073,6 +1325,8 @@ def _render_and_inpaint(
                 release.inpainter_temporal_overlap,
             )
         ]
+        if conditioning_only:
+            starts = list(range(shot_start, shot_stop, 4))
         pending_right: torch.Tensor | None = None
         pending_mask: torch.Tensor | None = None
         pending_start: int | None = None
@@ -1080,7 +1334,7 @@ def _render_and_inpaint(
         previous_emitted_left: torch.Tensor | None = None
         previous_emitted_mask: torch.Tensor | None = None
         for window_index, start in enumerate(starts):
-            stop = min(start + 25, shot_stop)
+            stop = min(start + (4 if conditioning_only else 25), shot_stop)
             progress_context.clear()
             progress_context.update(
                 {
@@ -1112,6 +1366,11 @@ def _render_and_inpaint(
                         dtype=torch.int64,
                     ).unsqueeze(0),
                 )
+            if conditioning_only:
+                _save_render_conditioning(output, sequence, start, stop - start)
+                completion_progress.update(stop - start)
+                del left, depth, K, output
+                continue
             right = output.right
             composition_mask = (
                 torch.ones_like(output.inpaint_mask)
@@ -1228,6 +1487,8 @@ def _render_and_inpaint(
                 output_dir,
                 start,
             )
+            if save_stages:
+                _save_render_conditioning(output, sequence, start, emit_count)
             pending_right = right[:, emit_count:].detach().clone()
             pending_mask = composition_mask[:, emit_count:].detach().clone()
             pending_start = next_start
@@ -1236,11 +1497,25 @@ def _render_and_inpaint(
             del emitted_left, emitted_mask, emitted_right
             del composition_mask, left, depth, K, output, right
             torch.cuda.empty_cache()
-        if pending_right is None or pending_right.shape[1] != 0:
+        if not conditioning_only and (pending_right is None or pending_right.shape[1] != 0):
             raise RuntimeError("Temporal overlap left un-emitted frames.")
     completion_progress.close()
+    if conditioning_only:
+        report = {
+            "stage_identity": stage_identity,
+            "saved_render_stages": True,
+            "shot_baselines": baseline_reports,
+            "conditioning_sha256": {
+                str(path.relative_to(sequence)): file_sha256(path)
+                for folder in ("warped_right", "inpaint_mask")
+                for path in sorted((sequence / folder).glob("*.png"))
+            },
+        }
+        _write_json_atomic(stage_report_path, report)
+        return output_dir, report
     report = {
         "stage_identity": stage_identity,
+        "saved_render_stages": save_stages,
         "source_supported_max_absolute_change": known_max_error,
         "known_pixel_max_absolute_error": (
             known_max_error if release.right_composition_mode == "masked-exact" else None
@@ -1292,6 +1567,7 @@ def _render_and_inpaint(
         "maximum_angular_parallax_deg": release.maximum_angular_parallax_deg,
         "shot_baselines": baseline_reports,
         "inpainter": "warp-only" if skip_inpaint else "M2SVid",
+        "inpainter_fps_condition": None if skip_inpaint else fps,
         "right_composition_mode": release.right_composition_mode,
         "inpainter_temporal_overlap": release.inpainter_temporal_overlap,
         "inpainter_noise_policy": "global-frame-spatial-v1",
@@ -1476,7 +1752,10 @@ def main() -> None:
     viewable_output = (
         None
         if args.no_viewable_mp4
-        else (args.viewable_output or _default_viewable_output(args.output))
+        else (
+            args.viewable_output
+            or (None if args.video_backend == "pyav" else _default_viewable_output(args.output))
+        )
     )
     if args.no_viewable_mp4 and args.viewable_output is not None:
         raise ValueError("--viewable-output and --no-viewable-mp4 cannot be used together.")
@@ -1486,15 +1765,45 @@ def main() -> None:
             reserved_outputs.add(args.right_output.resolve())
         if viewable_output.resolve() in reserved_outputs:
             raise ValueError("The viewable MP4 path must differ from --output and --right-output.")
-    if not args.ffmpeg.exists() or not args.ffprobe.exists():
+    if args.video_backend == "ffmpeg" and (not args.ffmpeg.exists() or not args.ffprobe.exists()):
         raise FileNotFoundError("The configured ffmpeg/ffprobe binaries do not exist.")
+    if args.video_backend == "pyav" and any(
+        path is not None and path.suffix.lower() != ".mp4"
+        for path in (args.output, args.right_output, viewable_output)
+    ):
+        raise ValueError("The PyAV backend requires .mp4 output paths.")
     release = ReleaseConfig.load(args.release.resolve())
     release.validate_assets(require_inpainter=not args.skip_inpaint)
+    video_depth_identity = None
+    if release.temporal_depth_mode == "video-depth-anything":
+        from temporal_depth.video_depth_anything import load_installation
+
+        video_depth_identity = load_installation(release.video_depth_model_root)
     if not torch.cuda.is_available():
         raise RuntimeError("The production stereo pipeline requires CUDA.")
     device = torch.device(f"cuda:{args.gpu_id}")
-    work_dir = args.work_dir or args.output.parent / f".{args.output.stem}.work"
-    metadata = _probe(args.input, args.ffprobe)
+    stages_dir = args.output.parent / f"{args.output.stem}_stages" if args.save_stages else None
+    work_dir = args.work_dir or (
+        stages_dir / "raw" if stages_dir else args.output.parent / f".{args.output.stem}.work"
+    )
+    if stages_dir is not None:
+        reserved_paths = {
+            stages_dir / f"{name}.mp4"
+            for name in ("left", "left_depth", "right_warp", "inpaint_mask", "right_inpainted")
+        }
+        if args.input.resolve() in {p.resolve() for p in reserved_paths}:
+            raise ValueError("Input video must not be one of the stage export paths.")
+        if (
+            stages_dir.exists()
+            and any(stages_dir.iterdir())
+            and not (work_dir / "work_identity.json").is_file()
+        ):
+            raise FileExistsError(f"Stage directory already contains unrelated files: {stages_dir}")
+    metadata = (
+        probe_video(args.input)
+        if args.video_backend == "pyav"
+        else _probe(args.input, args.ffprobe)
+    )
     work_dir.mkdir(parents=True, exist_ok=True)
     _claim_work_directory(
         work_dir,
@@ -1504,23 +1813,29 @@ def main() -> None:
             working_width=args.working_width,
             max_frames=args.max_frames,
             depth_compile=release.depth_compile,
+            video_backend=args.video_backend,
+            video_depth_identity=video_depth_identity,
         ),
     )
     sequence = work_dir / "sequence"
     sequence.mkdir(parents=True, exist_ok=True)
 
-    _decode(
+    decoder = decode_video if args.video_backend == "pyav" else _decode
+    decoder(
         args.input,
         sequence / "image",
         metadata,
         working_width=args.working_width,
         max_frames=args.max_frames,
-        ffmpeg=args.ffmpeg,
         resume=args.resume,
+        **({} if args.video_backend == "pyav" else {"ffmpeg": args.ffmpeg}),
     )
     frames = _frame_paths(sequence / "image")
     depth_sentinel = sequence / "depthpro" / f"mono_depth_{len(frames) - 1:06d}.npy"
-    if not (args.resume and depth_sentinel.exists()):
+    if video_depth_identity is not None:
+        depth_sentinel = sequence / "depthpro" / "mono_focal_calibration.json"
+    focal_series = sequence / "depthpro" / "mono_focal_locked_px_series.npy"
+    if not (args.resume and depth_sentinel.exists() and focal_series.exists()):
         depth_command = [
             sys.executable,
             "scripts/temporal_depth/precompute_depthpro.py",
@@ -1547,6 +1862,8 @@ def main() -> None:
         ]
         if release.depth_compile:
             depth_command.append("--compile")
+        if video_depth_identity is not None:
+            depth_command.append("--focal-only")
         _run(depth_command)
     _write_intrinsics(sequence, len(frames))
     boundaries = _detect_shots(
@@ -1574,26 +1891,45 @@ def main() -> None:
         boundaries,
         stabilized_depth_dir,
         temporal_depth_report=temporal_depth_report,
+        fps=metadata.fps,
         device=device,
         skip_inpaint=args.skip_inpaint,
         resume=args.resume,
         depth_filename_pattern=depth_filename_pattern,
+        save_stages=args.save_stages,
     )
-    _encode_outputs(
-        stereo_frames,
-        args.input,
-        args.output,
-        args.right_output,
-        metadata,
-        args.ffmpeg,
-    )
+    if args.video_backend == "pyav":
+        encode_sbs(stereo_frames, args.input, args.output, metadata)
+        if args.right_output is not None:
+            encode_sbs(stereo_frames, args.input, args.right_output, metadata, right_only=True)
+    else:
+        _encode_outputs(
+            stereo_frames,
+            args.input,
+            args.output,
+            args.right_output,
+            metadata,
+            args.ffmpeg,
+        )
     if viewable_output is not None:
-        _encode_viewable_sbs(
+        encoder = encode_sbs if args.video_backend == "pyav" else _encode_viewable_sbs
+        encoder(
             stereo_frames,
             args.input,
             viewable_output,
             metadata,
-            args.ffmpeg,
+            **({} if args.video_backend == "pyav" else {"ffmpeg": args.ffmpeg}),
+        )
+    if stages_dir is not None:
+        report["stage_exports"] = export_stages(
+            sequence,
+            stabilized_depth_dir,
+            depth_filename_pattern,
+            args.input,
+            args.output,
+            stages_dir,
+            metadata,
+            len(frames),
         )
     depth_performance_path = sequence / "depthpro" / "mono_performance.json"
     depth_performance = (
@@ -1610,13 +1946,14 @@ def main() -> None:
             "frame_count": len(frames),
             "shot_boundaries": boundaries,
             "fps": metadata.fps,
+            "video_backend": args.video_backend,
             "depth_pro_performance": depth_performance,
             "temporal_depth": temporal_depth_report,
         }
     )
     report_path = args.output.with_suffix(".report.json")
     report_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
-    if not args.keep_work_dir:
+    if not args.keep_work_dir and not args.save_stages:
         shutil.rmtree(work_dir)
     print(f"Stereo video: {args.output}")
     if args.right_output is not None:
@@ -1624,6 +1961,8 @@ def main() -> None:
     if viewable_output is not None:
         print(f"Viewable Full-SBS MP4: {viewable_output}")
     print(f"Validation report: {report_path}")
+    if stages_dir is not None:
+        print(f"Stage videos and manifest: {stages_dir}\nRetained raw artifacts: {work_dir}")
 
 
 if __name__ == "__main__":

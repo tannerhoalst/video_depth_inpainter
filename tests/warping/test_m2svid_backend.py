@@ -132,6 +132,12 @@ def test_default_runtime_is_packaged_with_licenses_and_model_config() -> None:
     assert (config.runtime_root / "PROVENANCE.md").is_file()
 
 
+@pytest.mark.parametrize("fps", [0.0, -1.0, float("nan"), float("inf")])
+def test_frame_rate_conditioning_rejects_invalid_rates(fps: float) -> None:
+    with pytest.raises(ValueError, match="fps_condition"):
+        M2SVideoConfig(fps_condition=fps)
+
+
 def test_inference_checkpoint_excludes_only_training_lpips_state(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],

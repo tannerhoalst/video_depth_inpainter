@@ -12,6 +12,7 @@ from typing import Any, Sequence
 import numpy as np
 import torch
 from inpainter import InpaintMaskConfig, StereoVideoPipeline
+from inpainter.stage_export import depth_to_rgb as _depth_to_rgb
 from PIL import Image, ImageDraw
 from torch import Tensor
 from tqdm import tqdm
@@ -21,30 +22,6 @@ from warping import (
     RectilinearStereoRenderer,
     RectilinearStereoRendererConfig,
 )
-
-_DEPTH_COLOR_ANCHORS = np.array(
-    (
-        (48, 18, 59),
-        (40, 90, 190),
-        (25, 170, 190),
-        (130, 220, 70),
-        (250, 185, 45),
-        (180, 4, 38),
-    ),
-    dtype=np.float32,
-)
-_DEPTH_LUT_X = np.linspace(0, len(_DEPTH_COLOR_ANCHORS) - 1, 256)
-_DEPTH_LUT = np.stack(
-    [
-        np.interp(
-            _DEPTH_LUT_X,
-            np.arange(len(_DEPTH_COLOR_ANCHORS)),
-            _DEPTH_COLOR_ANCHORS[:, channel],
-        )
-        for channel in range(3)
-    ],
-    axis=1,
-).astype(np.uint8)
 
 
 class _WarpOnly:
@@ -204,30 +181,6 @@ def _depth_range(root: Path, frame_count: int, pattern: str) -> tuple[float, flo
     if far_m <= near_m:
         far_m = near_m + 1e-3
     return float(near_m), float(far_m)
-
-
-def _depth_to_rgb(
-    depth_m: np.ndarray,
-    *,
-    near_m: float,
-    far_m: float,
-    valid: np.ndarray | None = None,
-) -> np.ndarray:
-    if depth_m.ndim != 2:
-        raise ValueError("depth_m must have shape [H,W].")
-    validity = np.isfinite(depth_m) & (depth_m > 0)
-    if valid is not None:
-        if valid.shape != depth_m.shape:
-            raise ValueError("valid must match depth_m.")
-        validity &= valid
-    safe = np.where(validity, depth_m, far_m)
-    near_inverse = 1.0 / near_m
-    far_inverse = 1.0 / far_m
-    normalized = (1.0 / np.clip(safe, near_m, far_m) - far_inverse) / (near_inverse - far_inverse)
-    indices = np.rint(np.clip(normalized, 0, 1) * 255).astype(np.uint8)
-    rgb = _DEPTH_LUT[indices]
-    rgb[~validity] = 0
-    return rgb
 
 
 def _mask_rgb(mask: np.ndarray) -> np.ndarray:

@@ -39,6 +39,9 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+video-depth = [
+    "easydict==1.13",
+]
 image = [
     "addict==2.4.0",
     "diffusers==0.38.0",

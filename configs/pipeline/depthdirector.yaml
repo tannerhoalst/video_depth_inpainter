@@ -1,0 +1,22 @@
+# Experimental whole-view alternative; production.yaml remains the M2SVid baseline.
+temporal_depth_mode: video-depth-anything
+video_depth_model_root: ~/.local/share/video_depth_inpainter/video-depth-anything
+temporal_depth_blend_ratio: 0.0
+inpainter_backend: depthdirector
+depthdirector:
+  model_root: ~/.local/share/video_depth_inpainter/depthdirector
+  width: 1280
+  window_size: 81
+  overlap: 20
+  steps: 30
+  seed: 20261028
+  prompt: A realistic video. Preserve the scene, subjects, lighting and motion.
+# Legacy fields are retained for the shared release schema; this backend does not load them.
+inpainter_checkpoint: ../../checkpoints/m2svid/m2svid_weights.pt
+open_clip_checkpoint: ../../checkpoints/m2svid/open_clip_pytorch_model.bin
+baseline_m: 0.065
+maximum_angular_parallax_deg: 2.0
+right_composition_mode: generated-full
+renderer_confidence_threshold: 0.0
+renderer_uncertainty_band_px: 1
+renderer_mask_dilation_px: 2

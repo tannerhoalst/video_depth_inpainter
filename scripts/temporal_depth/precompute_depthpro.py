@@ -89,6 +89,11 @@ def parse_args() -> argparse.Namespace:
         "--prefix", default="mono", help="Filename prefix for saved maps (dataset mode)."
     )
     parser.add_argument(
+        "--focal-only",
+        action="store_true",
+        help="Estimate the locked recording focal from RGB samples without saving depth maps.",
+    )
+    parser.add_argument(
         "--save-invdepth", action="store_true", help="Also save inverse depth .npy (dataset mode)."
     )
     parser.add_argument(
@@ -486,6 +491,23 @@ def _estimate_recording_focal(
     return focal_length_px, report
 
 
+def save_recording_focal(
+    rgb_paths: Sequence[Path], out_dir: Path, *, prefix: str, **calibration_kwargs: Any
+) -> None:
+    """Commit just the calibration needed by an independent video-depth backend."""
+    focal, report = _estimate_recording_focal(rgb_paths, **calibration_kwargs)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    series = out_dir / f"{prefix}_focal_locked_px_series.npy"
+    temporary = series.with_suffix(".tmp")
+    with temporary.open("wb") as stream:
+        np.save(stream, np.full(len(rgb_paths), focal, dtype=np.float32))
+    temporary.replace(series)
+    manifest = out_dir / f"{prefix}_focal_calibration.json"
+    temporary = manifest.with_suffix(".tmp")
+    temporary.write_text(json.dumps(report, indent=2) + "\n")
+    temporary.replace(manifest)
+
+
 def create_lut(device: torch.device) -> torch.Tensor:
     """Inferno colormap LUT as uint8 on the given device."""
     from matplotlib import colormaps
@@ -705,20 +727,15 @@ def _write_depth_artifacts(
     if gt_dir is not None:
         gt_path = find_matching_gt(rgb_path.stem, gt_dir, prefix=prefix)
         if gt_path is None:
-            tried = ", ".join(
-                path.name for path in _gt_candidates(rgb_path.stem, gt_dir, prefix)
-            )
+            tried = ", ".join(path.name for path in _gt_candidates(rgb_path.stem, gt_dir, prefix))
             raise FileNotFoundError(
-                f"Missing GT depth for frame {index} ({rgb_path.name}) in {gt_dir}. "
-                f"Tried: {tried}"
+                f"Missing GT depth for frame {index} ({rgb_path.name}) in {gt_dir}. Tried: {tried}"
             )
         gt_depth = load_gt_depth(gt_path, scale=gt_scale)
         mask = (np.isfinite(gt_depth) & (gt_depth > 0)).astype(np.uint8)
         np.save(mask_dir / f"{prefix}_m_gt_{index:06d}.npy", mask)
 
-    stage_ms = {
-        name: start.elapsed_time(end) for name, (start, end) in timing_events.items()
-    }
+    stage_ms = {name: start.elapsed_time(end) for name, (start, end) in timing_events.items()}
     return _ArtifactWriteResult(
         focal_length_px=focal_length_px,
         load_ms=load_ms,
@@ -1167,6 +1184,17 @@ def remux_raw_to_mp4(raw_path: Path, mp4_path: Path, codec: str) -> bool:
 
 def main() -> None:
     args = parse_args()
+    if args.focal_only and (
+        args.rgb_dir is None
+        or args.out_dir is None
+        or not args.auto_focal
+        or args.focal_lock_mode != "median"
+        or args.format != "npy"
+    ):
+        raise ValueError(
+            "--focal-only requires --rgb-dir, --out-dir, --auto-focal, "
+            "--focal-lock-mode median, and --format npy."
+        )
     if args.video is None and args.rgb_dir is None and args.roots is None and args.manifest is None:
         raise SystemExit(
             "Provide --video, --rgb-dir, --roots, or --manifest (or set one in --config)."
@@ -1229,6 +1257,26 @@ def main() -> None:
         f"Depth Pro model initialized in {time.perf_counter() - setup_started_at:.2f}s.",
         flush=True,
     )
+
+    if args.focal_only:
+        frames = sorted(
+            path
+            for path in args.rgb_dir.iterdir()
+            if path.suffix.lower() in {".png", ".jpg", ".jpeg"}
+        )
+        save_recording_focal(
+            frames,
+            args.out_dir,
+            prefix=args.prefix,
+            model=model,
+            autocast_dtype=autocast_dtype,
+            device=device,
+            maximum_samples=args.focal_calibration_samples,
+            focal_clip_min_ratio=args.focal_clip_min_ratio,
+            focal_clip_max_ratio=args.focal_clip_max_ratio,
+            progress=tqdm(desc="Focal calibration", unit="frame"),
+        )
+        return
 
     if args.manifest is not None:
         if args.auto_focal:

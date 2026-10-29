@@ -152,6 +152,13 @@ The released model uses 25-frame clips. Production inference:
 5. retains mask-aware exact overlap behavior in the `masked-exact` comparison mode;
 6. uses overlap tiling for frames larger than the model's practical resolution.
 
+The production video runner passes the probed source frame rate to M2SVid's `fps_id`
+conditioning, preserving fractional rates. This is separate from the fixed 25-frame window
+length and does not resample playback. The render report and cache identity record
+`inpainter_fps_condition`; older render caches are invalidated. Direct backend callers must
+supply their video's frame rate through `M2SVideoConfig.fps_condition` (default 30 for callers
+without video metadata, including the still-image comparison backend).
+
 Each global frame owns deterministic diffusion noise and separate deterministic conditioning
 augmentation noise. Spatial tiles crop those same latent fields, and temporal windows reuse them
 for repeated global frame indices. Tile positions are balanced across the image rather than
@@ -429,3 +436,23 @@ Four inspected raw predictions from the shared window starting at frame 195 matc
 overlap-12 baseline byte for byte, confirming unchanged inference for that shared window.
 Headset comparison is still needed to determine whether the increased overlap reduces the
 reported background shimmer without introducing visible softness or other artifacts.
+
+### H3 source-frame-rate comparison: 2026-10-27
+
+The first H3 garden conversion used the backend's default 30 fps conditioning despite a 24 fps
+source. Production now passes the source rate explicitly and records it in the render identity.
+The complete 124-frame clip was rerun at 24 fps conditioning with the same native 1344×768 RGB,
+raw Depth Pro maps, calibration, selected baseline, seed 17, 576-pixel tiles, 25-frame windows,
+20-frame temporal overlap, and complete-prediction composition. The 30 fps baseline was retained.
+
+The corrected output and validation artifacts are under
+`artifacts/stereo_smoke/h3_garden_576_overlap20_fps24_full/`. The run completed in 681.6 seconds.
+Both MP4 exports decode all 124 frames at 24 fps and retain the source AAC packets exactly.
+The SBS contains equal 1344×768 eyes in left/right order. Comparison verified 249 unchanged
+RGB/depth/calibration file checksums, identical remaining render settings, and identical left-eye
+pixels across every lossless output frame.
+
+The mean absolute right-eye difference from the 30 fps baseline is 0.04634 on an 8-bit 0–255
+scale; the maximum channel difference is 13. The sampled comparison frames look very similar.
+These are change measurements, not quality scores: this clip does not demonstrate a substantial
+quality gain from correcting the conditioning, and headset comparison remains subjective.
