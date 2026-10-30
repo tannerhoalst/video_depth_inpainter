@@ -62,8 +62,8 @@ Large installations available:
 
 ```bash
 .venv/bin/python scripts/generate_vr_video.py \
-  --prompt "a sexy blonde girl with blue eyes, in lingerie and stockings. looking seductive." \
-  --output test_output_folder/sexy_girl.mp4 \
+  --prompt "a hot girl doing a strip tease in sexy white lingerie" \
+  --output test_output_folder2/sexy_girl.mp4 \
   --depth-model video-depth-anything \
   --depth-surface-smoothing \
   --inpainter stereocrafter2 \
@@ -74,6 +74,10 @@ Large installations available:
   --stereocrafter2-overlap 20 \
   --save-stages
 ```
+
+--prompt "a sexy blonde girl with blue eyes, in lingerie and stockings. looking seductive." \
+--prompt "a sexy blonde girl with blue eyes, in lingerie and stockings. looking seductive." \
+--prompt "a sexy blonde girl with blue eyes, in lingerie and stockings. looking seductive." \
 
 This uses the video-depth model tested on `test_girl`, with its 32-frame temporal windows.
 The command creates `artifacts/generated_videos/test_girl_vda/` automatically and saves the final
