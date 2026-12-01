@@ -13,7 +13,7 @@ from .flow_provider import BidirectionalFlowEvidence, DirectionalFlowEvidence
 from .model import EncodedRGBDFeatures, TemporalDepthBatch, TemporalDepthStabilizer
 from .prior import CalibratedTemporalDepthPriorConfig, build_temporal_depth_prior
 
-CALIBRATED_PRIOR_RUNTIME_SCHEMA_VERSION = "calibrated-temporal-depth-prior-v2"
+CALIBRATED_PRIOR_RUNTIME_SCHEMA_VERSION = "calibrated-temporal-depth-prior-v3"
 
 
 @dataclass(frozen=True, slots=True)

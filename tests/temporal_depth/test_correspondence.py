@@ -1,6 +1,12 @@
 from __future__ import annotations
 
+import pytest
 import torch
+from temporal_depth.correspondence import (
+    _bilinear_pixels,
+    _target_coordinates,
+    resize_correspondence,
+)
 
 from temporal_depth import (
     CorrespondenceValidationConfig,
@@ -78,3 +84,45 @@ def test_validation_rejects_occlusion_low_confidence_and_shot_cut() -> None:
         config=config,
     )
     assert not cut.valid.any()
+
+
+def test_pixel_bilinear_sampler_matches_grid_sample_values_and_gradients() -> None:
+    field = torch.arange(45, dtype=torch.float64).reshape(1, 3, 3, 5).square().requires_grad_()
+    flow = torch.tensor(
+        [[0, 0.25, -1.5, 0.75, 0.25], [0, -0.5, -2.5, -1.0, 0], [0.25, -0.25, 0, 1, 0]],
+        dtype=field.dtype,
+    )
+    flow = torch.stack((flow, flow.flip((1,)))).unsqueeze(0).requires_grad_()
+    expected, _ = sample_with_flow(field, flow)
+    x, y, _ = _target_coordinates(flow)
+    actual = _bilinear_pixels(field, x, y)
+    weights = torch.linspace(0.1, 1, field.numel(), dtype=field.dtype).reshape_as(field)
+    torch.testing.assert_close(actual, expected)
+    for observed, reference in zip(
+        torch.autograd.grad((actual * weights).sum(), (field, flow)),
+        torch.autograd.grad((expected * weights).sum(), (field, flow)),
+        strict=True,
+    ):
+        torch.testing.assert_close(observed, reference)
+
+def test_flow_validity_and_confidence_use_the_vector_interpolation_footprint():
+    flow = torch.tensor([[[[1.0, 3.0, 90.0]], [[0.0, 0.0, 0.0]]]])
+    confidence = torch.tensor([[[0.5, 1.0, 0.0]]])
+    valid = torch.tensor([[[True, True, False]]])
+    vectors, conf, keep = resize_correspondence(flow, confidence, valid, (1, 9))
+    assert keep.flatten().tolist() == [True] * 5 + [False] * 4
+    torch.testing.assert_close(conf[0, 0, :5], torch.linspace(0.5, 1.0, 5))
+    torch.testing.assert_close(vectors[0, 0, 0, :5], torch.linspace(3.0, 9.0, 5))
+    assert not conf[~keep].any()
+    assert not vectors.masked_select(~keep[:, None]).any()
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_half_precision_flow_keeps_subpixel_coordinates_across_wide_images(dtype):
+    flow = torch.zeros(2, 1, 4096, dtype=dtype)
+    flow[0] = 0.5
+    field = (torch.arange(4096) % 2).to(dtype).reshape(1, 1, -1)
+    sampled, valid = sample_with_flow(field, flow)
+    assert sampled[0, 0, 3001].item() == pytest.approx(0.5, abs=3e-4)
+    assert valid[0, :-1].all()
+    assert not valid[0, -1]

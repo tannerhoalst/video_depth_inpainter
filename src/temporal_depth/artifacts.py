@@ -79,6 +79,47 @@ class LoadedArtifact:
     tensors: Mapping[str, Tensor]
 
 
+def validate_raw_depth_grid(tensors: Mapping[str, Tensor], size: tuple[int, int]) -> None:
+    depth, valid = tensors.get("depth_m"), tensors.get("valid")
+    if depth is None or depth.shape != size or not depth.is_floating_point():
+        raise ValueError(f"Raw depth must be a floating map on the RGB grid {size}.")
+    if valid is None or valid.shape != size or valid.dtype != torch.bool:
+        raise ValueError(f"Raw depth validity must be a boolean map on the RGB grid {size}.")
+
+
+def compact_grid_size(full_size: tuple[int, int], downsample: int) -> tuple[int, int]:
+    if downsample < 1:
+        raise ValueError("Correspondence storage_downsample must be positive.")
+    height, width = full_size
+    return (height + downsample - 1) // downsample, (width + downsample - 1) // downsample
+
+
+def validate_pair_grid(tensors: Mapping[str, Tensor], full_size: tuple[int, int]) -> int:
+    def integer(name: str) -> int:
+        tensor = tensors.get(name)
+        if tensor is None or tensor.numel() != 1 or tensor.dtype not in (torch.int32, torch.int64):
+            raise ValueError(f"Correspondence pair requires an integer {name}.")
+        return int(tensor.item())
+
+    if (integer("full_height"), integer("full_width")) != full_size:
+        raise ValueError(f"Correspondence pair does not match the RGB grid {full_size}.")
+    downsample = integer("storage_downsample")
+    size = compact_grid_size(full_size, downsample)
+    for direction in ("low_to_high", "high_to_low"):
+        for field, dtype, shape in (
+            ("flow", torch.float16, (2, *size)),
+            ("confidence", torch.float16, size),
+            ("valid", torch.bool, size),
+        ):
+            name = f"{field}_{direction}"
+            value = tensors.get(name)
+            if value is None or value.shape != shape or value.dtype != dtype:
+                raise ValueError(
+                    f"Correspondence {name} must have shape {shape} and dtype {dtype}."
+                )
+    return downsample
+
+
 def sha256_file(path: Path) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as handle:

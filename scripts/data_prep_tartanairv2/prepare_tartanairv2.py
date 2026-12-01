@@ -19,7 +19,7 @@ from PIL import Image
 from temporal_depth.config import load_config
 from tqdm import tqdm
 
-_INDEX_RE = re.compile(r"(\d+)")
+_FRAME_PREFIX = re.compile(r"^(\d+)(?:_|$)")
 
 
 def _apply_config_defaults(parser: argparse.ArgumentParser, defaults: Dict[str, object]) -> None:
@@ -67,27 +67,24 @@ def _normalize_difficulty(name: str) -> str:
     return f"Data_{name}"
 
 
-def _extract_index(stem: str) -> Optional[int]:
-    matches = _INDEX_RE.findall(stem)
-    if not matches:
-        return None
-    return int(matches[-1])
-
-
-def _index_files(dir_path: Path, exts: Tuple[str, ...]) -> Tuple[Dict[int, Path], List[Path], bool]:
+def _index_files(dir_path: Path, exts: Tuple[str, ...]) -> Dict[int, Path]:
     indexed: Dict[int, Path] = {}
-    ordered: List[Path] = []
-    has_index = True
-    for p in sorted(dir_path.iterdir()):
-        if not p.is_file() or p.suffix.lower() not in exts:
+    for path in sorted(dir_path.iterdir()):
+        if path.suffix.lower() not in exts or not path.is_file():
             continue
-        idx = _extract_index(p.stem)
-        if idx is None:
-            has_index = False
+        prefix = _FRAME_PREFIX.match(path.stem)
+        if prefix:
+            index = int(prefix[1])
         else:
-            indexed[idx] = p
-        ordered.append(p)
-    return indexed, ordered, has_index
+            # Some exports use names like frame000123 instead of a numeric prefix.
+            tokens = re.findall(r"\d+", path.stem)
+            if len(tokens) != 1:
+                raise ValueError(f"Cannot identify the source frame number in {path}.")
+            index = int(tokens[0])
+        if index in indexed:
+            raise ValueError(f"Duplicate frame ID {index}: {indexed[index]} and {path}.")
+        indexed[index] = path
+    return indexed
 
 
 def _resolve_pose_file(seq_dir: Path, camera_name: str) -> Path:
@@ -216,12 +213,11 @@ def _apply_tartanair_convention(poses: np.ndarray) -> np.ndarray:
 
 def _read_depth_png(path: Path) -> np.ndarray:
     with Image.open(path) as im:
-        img = np.array(im)
-    if img.ndim == 3 and img.shape[2] == 4 and img.dtype == np.uint8:
-        buf = np.ascontiguousarray(img)
-        depth = buf.view("<f4")
-        return np.squeeze(depth, axis=-1)
-    return img.astype(np.float32)
+        if im.mode == "RGBA":
+            # TartanAir packs each float in OpenCV's BGRA byte order.
+            packed = im.tobytes("raw", "BGRA")
+            return np.frombuffer(packed, dtype="<f4").reshape(im.height, im.width)
+        return np.array(im, dtype=np.float32)
 
 
 def _load_depth(path: Path) -> np.ndarray:
@@ -242,12 +238,6 @@ def _ray_norm_map(K: np.ndarray, height: int, width: int) -> np.ndarray:
     x = (u - cx) / fx
     y = (v - cy) / fy
     return np.sqrt(x * x + y * y + 1.0).astype(np.float32)
-
-
-def _distance_to_planar(depth: np.ndarray, ray_norm: np.ndarray) -> np.ndarray:
-    if depth.shape != ray_norm.shape:
-        raise ValueError(f"Depth shape {depth.shape} does not match ray norm {ray_norm.shape}")
-    return depth / ray_norm
 
 
 def _compute_intrinsics(width: int, height: int, args: argparse.Namespace) -> np.ndarray:
@@ -301,7 +291,7 @@ def _K_from_params(params: Dict[str, object]) -> np.ndarray:
 
 
 def _link_or_copy(src: Path, dst: Path, mode: str) -> None:
-    if dst.exists():
+    if dst.exists() or dst.is_symlink():
         dst.unlink()
     if mode == "copy":
         shutil.copy2(src, dst)
@@ -330,28 +320,21 @@ def _prepare_sequence(
     if not depth_dir.exists():
         raise FileNotFoundError(f"Missing {depth_dir}")
 
-    img_map, img_list, img_has_idx = _index_files(image_dir, (".png", ".jpg", ".jpeg"))
-    depth_map, depth_list, depth_has_idx = _index_files(depth_dir, (".png", ".npy", ".npz"))
-
-    if img_has_idx and depth_has_idx:
-        frame_ids = sorted(set(img_map.keys()) & set(depth_map.keys()))
-        img_paths = [img_map[i] for i in frame_ids]
-        depth_paths = [depth_map[i] for i in frame_ids]
-    else:
-        count = min(len(img_list), len(depth_list))
-        img_paths = img_list[:count]
-        depth_paths = depth_list[:count]
-        frame_ids = list(range(count))
-
-    if stride <= 0:
-        raise ValueError("--stride must be > 0")
-    img_paths = img_paths[::stride]
-    depth_paths = depth_paths[::stride]
-    frame_ids = frame_ids[::stride]
-    if max_frames is not None:
-        img_paths = img_paths[:max_frames]
-        depth_paths = depth_paths[:max_frames]
-        frame_ids = frame_ids[:max_frames]
+    img_map = _index_files(image_dir, (".png", ".jpg", ".jpeg"))
+    depth_map = _index_files(depth_dir, (".png", ".npy", ".npz"))
+    if img_map.keys() != depth_map.keys():
+        raise ValueError(
+            f"Unpaired source frames in {seq_dir}: missing depth for "
+            f"{sorted(img_map.keys() - depth_map.keys())[:5]}, missing RGB for "
+            f"{sorted(depth_map.keys() - img_map.keys())[:5]}."
+        )
+    if stride <= 0 or (max_frames is not None and max_frames <= 0):
+        raise ValueError("stride and max_frames must be positive.")
+    if depth_mode != "npy":
+        raise ValueError("TartanAir preparation requires depth_mode=npy.")
+    frame_ids = sorted(img_map)[::stride][:max_frames]
+    img_paths = [img_map[i] for i in frame_ids]
+    depth_paths = [depth_map[i] for i in frame_ids]
 
     if not img_paths:
         raise ValueError(f"No frames found in {image_dir}")
@@ -366,28 +349,43 @@ def _prepare_sequence(
     poses = _apply_tartanair_convention(poses)
 
     K = _load_intrinsics(args, image_dir, img_paths[0])
+    # Native cube faces store optical-axis Z. The TartanAir customizer resamples ray distance.
+    is_native_camera = re.fullmatch(r"[lr]cam_(front|back|left|right|top|bottom)", camera_name)
     ray_norm: Optional[np.ndarray] = None
 
     out_image_dir = out_dir / "image"
     out_depth_dir = out_dir / "depth"
+    image_names = [f"{i:06d}{path.suffix.lower()}" for i, path in enumerate(img_paths)]
+    depth_names = [f"{i:06d}.npy" for i in range(len(img_paths))]
+    for directory, names, extensions in (
+        (out_image_dir, image_names, {".png", ".jpg", ".jpeg"}),
+        (out_depth_dir, depth_names, {".npy"}),
+    ):
+        if directory.exists():
+            existing = {p.name for p in directory.iterdir() if p.suffix.lower() in extensions}
+            stale = existing.difference(names)
+            if stale:
+                raise ValueError(
+                    f"Existing frame {directory / min(stale)} falls outside the requested "
+                    "output. Choose a fresh output directory for this selection."
+                )
     out_image_dir.mkdir(parents=True, exist_ok=True)
     out_depth_dir.mkdir(parents=True, exist_ok=True)
 
-    for out_idx, (img_path, depth_path) in enumerate(zip(img_paths, depth_paths)):
-        out_name = f"{out_idx:06d}"
-        out_img = out_image_dir / f"{out_name}{img_path.suffix.lower()}"
+    for img_path, depth_path, image_name, depth_name in zip(
+        img_paths, depth_paths, image_names, depth_names, strict=True
+    ):
+        out_img = out_image_dir / image_name
         _link_or_copy(img_path, out_img, image_mode)
 
-        if depth_mode == "link":
-            raise ValueError(
-                "depth_mode=link is unsupported for TartanAir v2 (depth requires conversion)."
-            )
-
         depth = _load_depth(depth_path)
-        if ray_norm is None or ray_norm.shape != depth.shape:
-            ray_norm = _ray_norm_map(K, depth.shape[0], depth.shape[1])
-        depth = _distance_to_planar(depth, ray_norm)
-        np.save(out_depth_dir / f"{out_name}.npy", depth.astype(np.float32))
+        if depth.ndim != 2:
+            raise ValueError(f"Expected a 2D depth map in {depth_path}, got {depth.shape}")
+        if is_native_camera is None:
+            if ray_norm is None or ray_norm.shape != depth.shape:
+                ray_norm = _ray_norm_map(K, *depth.shape)
+            depth = depth / ray_norm
+        np.save(out_depth_dir / depth_name, depth)
         if progress is not None:
             progress.update(1)
 
@@ -480,7 +478,7 @@ def parse_args() -> argparse.Namespace:
         "--depth-mode",
         choices=["npy"],
         default="npy",
-        help="Depth is converted to planar and saved as .npy.",
+        help="Save metric optical-axis depth as float32 .npy files.",
     )
     p.add_argument("--workers", type=int, default=1, help="Parallel workers over sequences.")
 

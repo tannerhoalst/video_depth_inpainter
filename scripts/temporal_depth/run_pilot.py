@@ -23,10 +23,10 @@ from temporal_depth import (
     calibrate_temporal_prior_blend,
     check_checkpoint_promotion,
     evaluate_depth_methods,
-    fit_confidence_calibration,
+    fit_evaluation_calibration,
     load_compatible_analytic_report,
     load_stabilizer_checkpoint,
-    load_training_manifest,
+    load_training_manifest_snapshot,
     run_analytic_overfit,
     run_one_batch_resume_smoke,
     train_stabilizer,
@@ -68,7 +68,7 @@ def main() -> None:
         position=0,
         leave=True,
     )
-    manifest = load_training_manifest(training.manifest)
+    manifest, manifest_sha256 = load_training_manifest_snapshot(training.manifest)
     prior_payload = dict(payload.get("temporal_prior", {}))
     if "blend_ratios" in prior_payload:
         prior_payload["blend_ratios"] = tuple(prior_payload["blend_ratios"])
@@ -165,6 +165,7 @@ def main() -> None:
     workflow.set_postfix(stage="pilot-training")
     training_report = train_stabilizer(
         training,
+        expected_manifest_sha256=manifest_sha256,
         resume=args.resume,
         progress_position=1,
         leave_progress=False,
@@ -219,15 +220,12 @@ def main() -> None:
     )
     workflow.update()
     for evaluation in (calibration_evaluation, validation_evaluation):
+        evaluation["manifest_sha256"] = manifest_sha256
         evaluation["checkpoint_sha256"] = training_report[
             "inference_checkpoint_sha256"
         ]
-    rows = calibration_evaluation["calibration_rows"]
     workflow.set_postfix(stage="confidence-calibration")
-    calibration = fit_confidence_calibration(
-        torch.tensor(rows["confidence"]),
-        torch.tensor(rows["improved"]),
-    )
+    calibration = fit_evaluation_calibration(calibration_evaluation)
     workflow.update()
     workflow.set_postfix(stage="promotion-decision")
     thresholds = PromotionThresholds(**dict(payload.get("promotion_thresholds", {})))
@@ -238,11 +236,14 @@ def main() -> None:
         analytic_passed=bool(analytic["passed"]),
         smoke_passed=bool(smoke["passed"]),
     )
+    learned_checkpoint_qualified = bool(training_report["best_validation"])
+    promotion["checks"]["learned_checkpoint_selected"] = learned_checkpoint_qualified
+    if not learned_checkpoint_qualified:
+        promotion["decision"] = "reject"
     _write(report_dir / "calibration_evaluation.json", calibration_evaluation)
     _write(report_dir / "validation_evaluation.json", validation_evaluation)
     _write(report_dir / "calibration.json", asdict(calibration))
     _write(report_dir / "promotion.json", promotion)
-    learned_checkpoint_qualified = bool(training_report["best_validation"])
     learned_promoted = promotion["decision"] == "promote"
     deployment_method = (
         "learned-stabilizer"

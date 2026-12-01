@@ -7,17 +7,20 @@ import argparse
 import json
 from pathlib import Path
 
+from temporal_depth.analytic import SMOKE_REPORT_SCHEMA_VERSION
 from temporal_depth.config import load_config
 
 from temporal_depth import (
+    ANALYTIC_REPORT_SCHEMA_VERSION,
     PromotionThresholds,
     check_checkpoint_promotion,
     load_calibration,
 )
 
 
-def _passed(path: Path) -> bool:
-    return bool(json.loads(path.read_text(encoding="utf-8")).get("passed", False))
+def _passed(path: Path, schema: str) -> bool:
+    report = json.loads(path.read_text(encoding="utf-8"))
+    return report.get("schema_version") == schema and report.get("passed") is True
 
 
 def main() -> None:
@@ -39,8 +42,8 @@ def main() -> None:
         json.loads(args.evaluation.read_text(encoding="utf-8")),
         load_calibration(args.calibration),
         thresholds=thresholds,
-        analytic_passed=_passed(args.analytic),
-        smoke_passed=_passed(args.smoke),
+        analytic_passed=_passed(args.analytic, ANALYTIC_REPORT_SCHEMA_VERSION),
+        smoke_passed=_passed(args.smoke, SMOKE_REPORT_SCHEMA_VERSION),
     )
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")

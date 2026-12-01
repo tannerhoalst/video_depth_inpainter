@@ -7,13 +7,15 @@ import json
 import math
 import os
 import random
+import shutil
 import tempfile
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
-from typing import Any, Iterator, Mapping
+from typing import Any, Iterator, Mapping, TypedDict
 
 import numpy as np
 import torch
+from filelock import FileLock, Timeout
 from torch import Tensor
 from torch.optim import AdamW
 from torch.optim.lr_scheduler import LambdaLR
@@ -28,7 +30,12 @@ from .dataset import (
     TemporalWindowDatasetConfig,
     collate_paired_temporal_windows,
 )
-from .evaluation import PRIOR_CALIBRATION_SCHEMA_VERSION
+from .evaluation import (
+    EVALUATION_SCHEMA_VERSION,
+    PRIOR_CALIBRATION_SCHEMA_VERSION,
+    evaluate_depth_methods,
+    relative_error_reduction,
+)
 from .losses import (
     TemporalDepthLossConfig,
     cross_window_consistency_loss,
@@ -37,7 +44,7 @@ from .losses import (
     temporal_improvement_confidence_terms,
     temporal_prior_improvement_terms,
 )
-from .manifest import load_training_manifest
+from .manifest import load_training_manifest_snapshot
 from .model import (
     TemporalDepthBatch,
     TemporalDepthStabilizer,
@@ -45,7 +52,7 @@ from .model import (
 )
 from .prior import CalibratedTemporalDepthPriorConfig
 
-TRAINING_CHECKPOINT_SCHEMA_VERSION = "temporal-depth-training-checkpoint-v6"
+TRAINING_CHECKPOINT_SCHEMA_VERSION = "temporal-depth-training-checkpoint-v10"
 
 
 def _load_temporal_prior_calibration(path: Path) -> Mapping[str, Any]:
@@ -128,8 +135,9 @@ class StabilizerTrainingConfig:
             "maximum_validation_metric_regression",
             "maximum_validation_boundary_regression",
         ):
-            if getattr(self, name) < 0:
-                raise ValueError(f"{name} must be non-negative.")
+            value = getattr(self, name)
+            if not math.isfinite(value) or value < 0:
+                raise ValueError(f"{name} must be finite and non-negative.")
         if not 0 <= self.minimum_temporal_prior_improvement < 1:
             raise ValueError("minimum_temporal_prior_improvement must lie in [0,1).")
         if self.amp_dtype not in {"bfloat16", "float16", "float32"}:
@@ -171,33 +179,21 @@ class StabilizerTrainingConfig:
                 raw_path if raw_path.is_absolute() else (base_dir / raw_path).resolve()
             )
             values["temporal_prior_calibration"] = calibration_path
-        if "model" in values:
-            model_payload = dict(values["model"])
-            if "channels" in model_payload:
-                model_payload["channels"] = tuple(model_payload["channels"])
-            if calibration_path is not None:
-                calibration = _load_temporal_prior_calibration(calibration_path)
-                calibrated_ratio = float(calibration["selected_blend_ratio"])
-                configured_ratio = model_payload.get("temporal_prior_blend_ratio")
-                if configured_ratio is not None and not math.isclose(
-                    float(configured_ratio),
-                    calibrated_ratio,
-                    rel_tol=0,
-                    abs_tol=1e-12,
-                ):
-                    raise ValueError("Configured temporal-prior ratio disagrees with calibration.")
-                model_payload["temporal_prior_blend_ratio"] = calibrated_ratio
-            model = TemporalDepthStabilizerConfig(**model_payload)
-            if calibration_path is not None:
-                _validate_temporal_prior_calibration(calibration, model)
-            values["model"] = model
-        elif calibration_path is not None:
+        model_payload = dict(values.get("model", {}))
+        if "channels" in model_payload:
+            model_payload["channels"] = tuple(model_payload["channels"])
+        if calibration_path is not None:
             calibration = _load_temporal_prior_calibration(calibration_path)
-            model = TemporalDepthStabilizerConfig(
-                temporal_prior_blend_ratio=float(calibration["selected_blend_ratio"])
-            )
+            ratio = float(calibration["selected_blend_ratio"])
+            configured = model_payload.get("temporal_prior_blend_ratio", ratio)
+            if not math.isclose(float(configured), ratio, rel_tol=0, abs_tol=1e-12):
+                raise ValueError("Configured temporal-prior ratio disagrees with calibration.")
+            model_payload["temporal_prior_blend_ratio"] = ratio
+            model = TemporalDepthStabilizerConfig(**model_payload)
             _validate_temporal_prior_calibration(calibration, model)
             values["model"] = model
+        elif "model" in values:
+            values["model"] = TemporalDepthStabilizerConfig(**model_payload)
         if "losses" in values:
             values["losses"] = TemporalDepthLossConfig(**dict(values["losses"]))
         return cls(**values)
@@ -255,22 +251,24 @@ class StatefulShuffleSampler(Sampler[int]):
         self.cursor = cursor
 
 
-def _config_payload(config: StabilizerTrainingConfig) -> dict[str, Any]:
+def _config_sha256(config: StabilizerTrainingConfig, manifest_sha256: str | None = None) -> str:
     payload = asdict(config)
+    # Local-only checkpoints predate the opt-in frame head and share its disabled identity.
+    if config.model.frame_correction_start == "zero":
+        del payload["model"]["frame_correction_start"]
+    if not config.model.frame_correction:
+        del payload["model"]["frame_correction"]
+    payload["training_schema"] = TRAINING_CHECKPOINT_SCHEMA_VERSION
     payload["manifest"] = str(config.manifest.resolve())
-    payload["manifest_sha256"] = sha256_file(config.manifest)
+    payload["manifest_sha256"] = manifest_sha256 or sha256_file(config.manifest)
     payload["output_dir"] = str(config.output_dir.resolve())
     if config.temporal_prior_calibration is not None:
         payload["temporal_prior_calibration"] = str(config.temporal_prior_calibration.resolve())
         payload["temporal_prior_calibration_sha256"] = sha256_file(
             config.temporal_prior_calibration
         )
-    return payload
-
-
-def _config_sha256(config: StabilizerTrainingConfig) -> str:
     encoded = json.dumps(
-        _config_payload(config),
+        payload,
         sort_keys=True,
         separators=(",", ":"),
     ).encode()
@@ -278,7 +276,10 @@ def _config_sha256(config: StabilizerTrainingConfig) -> str:
 
 
 def _numpy_rng_state() -> dict[str, Any]:
-    name, keys, position, has_gauss, cached_gaussian = np.random.get_state()
+    state = np.random.get_state(legacy=True)
+    if not isinstance(state, tuple):
+        raise ValueError("Training checkpoints require the legacy NumPy MT19937 RNG state.")
+    name, keys, position, has_gauss, cached_gaussian = state
     return {
         "name": name,
         "keys": torch.from_numpy(keys.copy()),
@@ -367,6 +368,14 @@ def _atomic_json_save(path: Path, payload: Mapping[str, Any]) -> None:
             temporary_path.unlink(missing_ok=True)
 
 
+@dataclass
+class _RunHistory:
+    config_sha256: str
+    metrics: dict[str, float] = field(default_factory=dict)
+    best_validation: dict[str, Any] = field(default_factory=dict)
+    fallback_sha256: str | None = None
+
+
 def save_training_checkpoint(
     path: Path,
     *,
@@ -377,6 +386,7 @@ def save_training_checkpoint(
     scaler: torch.amp.GradScaler,
     sampler: StatefulShuffleSampler,
     global_step: int,
+    history: _RunHistory | None = None,
 ) -> None:
     if global_step < 0:
         raise ValueError("global_step must be non-negative.")
@@ -384,7 +394,9 @@ def save_training_checkpoint(
         path,
         {
             "schema_version": TRAINING_CHECKPOINT_SCHEMA_VERSION,
-            "config_sha256": _config_sha256(config),
+            "config_sha256": history.config_sha256
+            if history is not None
+            else _config_sha256(config),
             "model_state": {
                 name: tensor.detach().cpu() for name, tensor in model.state_dict().items()
             },
@@ -394,6 +406,7 @@ def save_training_checkpoint(
             "sampler_state": sampler.state_dict(),
             "global_step": global_step,
             "rng_state": _rng_state(),
+            "history": asdict(history) if history is not None else None,
         },
     )
 
@@ -408,13 +421,15 @@ def load_training_checkpoint(
     scaler: torch.amp.GradScaler,
     sampler: StatefulShuffleSampler,
     device: torch.device,
+    history: _RunHistory | None = None,
 ) -> int:
     payload = torch.load(path, map_location="cpu", weights_only=True)
     if not isinstance(payload, Mapping):
         raise ValueError("Training checkpoint root must be a mapping.")
     if payload.get("schema_version") != TRAINING_CHECKPOINT_SCHEMA_VERSION:
         raise ValueError("Incompatible training checkpoint schema.")
-    if payload.get("config_sha256") != _config_sha256(config):
+    expected_config = history.config_sha256 if history is not None else _config_sha256(config)
+    if payload.get("config_sha256") != expected_config:
         raise ValueError("Training configuration changed across resume.")
     model.load_state_dict(payload["model_state"], strict=True)
     model.to(device)
@@ -426,6 +441,11 @@ def load_training_checkpoint(
     global_step = int(payload.get("global_step", -1))
     if global_step < 0:
         raise ValueError("Invalid global step in training checkpoint.")
+    if history is not None and payload.get("history") is not None:
+        saved = _RunHistory(**payload["history"])
+        history.metrics = saved.metrics
+        history.best_validation = saved.best_validation
+        history.fallback_sha256 = saved.fallback_sha256
     return global_step
 
 
@@ -489,14 +509,17 @@ def compute_training_losses(
         config=config.losses,
     )
     losses = {
-        name: (first_supervised[name] + second_supervised[name]) / 2 for name in first_supervised
+        name: (value + second_supervised[name]) / (1 if name.startswith("denominator/") else 2)
+        for name, value in first_supervised.items()
     }
     alternate = model.forward_encoded(
         _alternate_context(first.model, global_step),
         encoded.time_slice(0, model.config.window_size),
     )
-    cross = cross_window_consistency_loss(first_output, alternate)
+    # The full window supplies the target when training with a dropped context frame.
+    cross = cross_window_consistency_loss(alternate, first_output)
     temporal_terms = motion_compensated_temporal_gradient_terms(
+        per_image=True,
         target_depth_m=first_output.depth_m,
         neighbor_depth_m=second_output.depth_m,
         target_ground_truth_m=first.ground_truth_depth_m[:, target],
@@ -572,10 +595,19 @@ def _amp_dtype(name: str) -> torch.dtype:
     }[name]
 
 
+class _SelectionMeasurements(TypedDict):
+    temporal_error: float
+    prior_temporal_error: float
+    prior_temporal_improvement: float | None
+    metric_regression: float
+    boundary_regression: float
+    eligible: bool
+
+
 def _checkpoint_selection_measurements(
     validation: Mapping[str, Any],
     config: StabilizerTrainingConfig,
-) -> dict[str, float | bool]:
+) -> _SelectionMeasurements:
     raw = validation["methods"]["raw_depth_pro"]
     prior = validation["methods"]["temporal_prior"]
     stabilizer = validation["methods"]["stabilizer"]
@@ -585,10 +617,7 @@ def _checkpoint_selection_measurements(
     )
     stabilizer_temporal = float(stabilizer["motion_compensated_temporal_gradient_mae"])
     prior_temporal = float(prior["motion_compensated_temporal_gradient_mae"])
-    prior_temporal_improvement = 1 - stabilizer_temporal / max(
-        prior_temporal,
-        1e-8,
-    )
+    prior_temporal_improvement = relative_error_reduction(prior_temporal, stabilizer_temporal)
     return {
         "temporal_error": stabilizer_temporal,
         "prior_temporal_error": prior_temporal,
@@ -596,11 +625,192 @@ def _checkpoint_selection_measurements(
         "metric_regression": metric_regression,
         "boundary_regression": boundary_regression,
         "eligible": (
-            prior_temporal_improvement >= config.minimum_temporal_prior_improvement
+            prior_temporal_improvement is not None
+            and prior_temporal_improvement > 0
+            and prior_temporal_improvement >= config.minimum_temporal_prior_improvement
             and metric_regression <= config.maximum_validation_metric_regression
             and boundary_regression <= config.maximum_validation_boundary_regression
         ),
     }
+
+
+def _update_metrics(
+    names: tuple[str, ...], rows: list[Tensor], fractions: list[float]
+) -> dict[str, float]:
+    """Report the objective actually differentiated and the total support in this update."""
+    columns = zip(*torch.stack(rows).cpu().tolist(), strict=True)
+    metrics = {}
+    for name, values in zip(names, columns, strict=True):
+        if name.startswith("denominator/"):
+            metrics[name] = sum(values)
+        else:
+            metrics[name] = sum(v * f for v, f in zip(values, fractions, strict=True))
+    for name in names:
+        if name.startswith("empty/"):
+            metrics[name] = float(metrics["denominator/" + name.removeprefix("empty/")] == 0)
+    return metrics
+
+
+def _optimizer_step(
+    model: TemporalDepthStabilizer,
+    optimizer: AdamW,
+    scaler: torch.amp.GradScaler,
+    config: StabilizerTrainingConfig,
+    metrics: dict[str, float],
+    smoke_test: bool,
+) -> bool:
+    """Apply accumulated gradients, returning False if AMP skipped the update."""
+    if not math.isfinite(metrics["total"]):
+        raise FloatingPointError("Nonfinite training objective before optimizer update.")
+    scaler.unscale_(optimizer)
+    if config.gradient_clip_norm > 0:
+        torch.nn.utils.clip_grad_norm_(
+            model.parameters(),
+            config.gradient_clip_norm,
+            error_if_nonfinite=not scaler.is_enabled(),
+        )
+    elif not scaler.is_enabled():
+        gradients = [p.grad for p in model.parameters() if p.grad is not None]
+        torch.nn.utils.get_total_norm(gradients, error_if_nonfinite=True)
+    before = (
+        {p: p.detach().clone() for p in model.correction_head.parameters()} if smoke_test else {}
+    )
+    if before:
+        gradients = [p.grad for p in before if p.grad is not None]
+        metrics["correction_gradient_norm"] = float(torch.nn.utils.get_total_norm(gradients))
+
+    previous_scale = scaler.get_scale() if scaler.is_enabled() else None
+    scaler.step(optimizer)
+    scaler.update()
+    optimizer.zero_grad(set_to_none=True)
+    if previous_scale is not None:
+        scale = scaler.get_scale()
+        if scale < previous_scale:
+            if scale == 0:
+                raise FloatingPointError("FP16 overflow exhausted the loss scale.")
+            return False
+    if before:
+        correction_norm = metrics["correction_gradient_norm"]
+        if not math.isfinite(correction_norm) or correction_norm <= 0:
+            raise RuntimeError("Resume smoke found no finite, nonzero correction gradient.")
+        if all(torch.equal(p, old) for p, old in before.items()):
+            raise RuntimeError("Resume smoke found no correction parameter update.")
+    return True
+
+
+def _copy_checkpoint(source: Path, destination: Path) -> None:
+    """Publish a checkpoint copy without exposing partial writes to readers."""
+    with tempfile.NamedTemporaryFile(dir=destination.parent, delete=False) as handle:
+        temporary = Path(handle.name)
+    try:
+        shutil.copyfile(source, temporary)
+        os.replace(temporary, destination)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def _best_weights_path(directory: Path, step: int) -> Path:
+    return directory / f"stabilizer_best_step_{step:08d}.pt"
+
+
+def _restore_best(
+    config: StabilizerTrainingConfig, history: _RunHistory, global_step: int, *, legacy: bool
+) -> None:
+    report = config.output_dir / "validation_best.json"
+    alias = config.output_dir / "stabilizer_best_constrained.pt"
+    selection = history.best_validation
+    if legacy and report.is_file():
+        selection = json.loads(report.read_text(encoding="utf-8"))
+    if selection.get("evaluation_schema") != EVALUATION_SCHEMA_VERSION:
+        selection = {}
+    if selection:
+        step = selection.get("global_step")
+        digest = selection.get("checkpoint_sha256")
+        valid = (
+            selection.get("config_sha256") == history.config_sha256
+            and selection.get("eligible") is True
+            and isinstance(step, int)
+            and 0 < step <= global_step
+        )
+        if legacy:
+            # Old runs published only an alias and a sidecar, sometimes ahead of the sampler.
+            if valid and alias.is_file() and sha256_file(alias) == digest:
+                _, metadata = load_stabilizer_checkpoint(alias, expected_sha256=digest)
+                valid = metadata.global_step == step and metadata.model_config == config.model
+                if valid:
+                    _copy_checkpoint(alias, _best_weights_path(config.output_dir, step))
+            else:
+                valid = False
+        if valid:
+            weights = _best_weights_path(config.output_dir, step)
+            if not weights.is_file() or sha256_file(weights) != digest:
+                if not alias.is_file() or sha256_file(alias) != digest:
+                    raise ValueError(f"Saved best checkpoint at step {step} is missing or changed.")
+                _copy_checkpoint(alias, weights)
+            if not alias.is_file() or sha256_file(alias) != digest:
+                _copy_checkpoint(weights, alias)
+            selection = {**selection, "checkpoint": str(weights)}
+        elif legacy:
+            selection = {}
+        else:
+            raise ValueError("Best checkpoint is inconsistent with the saved training state.")
+    history.best_validation = selection
+    if not selection and alias.is_file():
+        # Keep the weights for inspection while withdrawing the obsolete best-model alias.
+        alias.replace(config.output_dir / f"stabilizer_unselected_{sha256_file(alias)}.pt")
+    if selection or report.exists():
+        _atomic_json_save(report, selection)
+
+
+def _validate_candidate(
+    model: TemporalDepthStabilizer,
+    validation_dataset: TemporalWindowDataset,
+    config: StabilizerTrainingConfig,
+    history: _RunHistory,
+    *,
+    epoch: int,
+    global_step: int,
+    progress_position: int,
+    leave_progress: bool,
+) -> dict[str, Any]:
+    last_validation = evaluate_depth_methods(
+        model,
+        validation_dataset,
+        device=config.device,
+        batch_size=1,
+        progress_position=progress_position,
+        leave_progress=leave_progress,
+    )
+    last_validation["epoch"] = epoch
+    last_validation["global_step"] = global_step
+    _atomic_json_save(
+        config.output_dir / "validation_latest.json",
+        last_validation,
+    )
+    selection = _checkpoint_selection_measurements(
+        last_validation,
+        config,
+    )
+    current_best = float(history.best_validation.get("temporal_error", float("inf")))
+    if selection["eligible"] and selection["temporal_error"] < current_best:
+        best_checkpoint = _best_weights_path(config.output_dir, global_step)
+        best_sha256 = save_stabilizer_checkpoint(
+            best_checkpoint,
+            model,
+            epoch=epoch,
+            global_step=global_step,
+        )
+        history.best_validation = {
+            **selection,
+            "evaluation_schema": EVALUATION_SCHEMA_VERSION,
+            "config_sha256": history.config_sha256,
+            "epoch": epoch,
+            "global_step": global_step,
+            "checkpoint": str(best_checkpoint),
+            "checkpoint_sha256": best_sha256,
+        }
+    model.train()
+    return last_validation
 
 
 def train_stabilizer(
@@ -608,14 +818,50 @@ def train_stabilizer(
     *,
     resume: bool = True,
     stop_after_steps: int | None = None,
+    expected_manifest_sha256: str | None = None,
+    smoke_test: bool = False,
     progress_position: int = 0,
     leave_progress: bool = True,
 ) -> dict[str, Any]:
+    """Run a single writer per output directory, including checkpoint recovery."""
+    config.output_dir.mkdir(parents=True, exist_ok=True)
+    lock = FileLock(config.output_dir / ".training.lock")
+    try:
+        ownership = lock.acquire(timeout=0)
+    except Timeout as exc:
+        raise RuntimeError(f"Another trainer is writing to {config.output_dir}.") from exc
+    with ownership:
+        return _train_stabilizer(
+            config,
+            resume=resume,
+            stop_after_steps=stop_after_steps,
+            expected_manifest_sha256=expected_manifest_sha256,
+            smoke_test=smoke_test,
+            progress_position=progress_position,
+            leave_progress=leave_progress,
+        )
+
+
+def _train_stabilizer(
+    config: StabilizerTrainingConfig,
+    *,
+    resume: bool,
+    stop_after_steps: int | None,
+    expected_manifest_sha256: str | None,
+    smoke_test: bool,
+    progress_position: int,
+    leave_progress: bool,
+) -> dict[str, Any]:
+    if stop_after_steps is not None and stop_after_steps < 0:
+        raise ValueError("stop_after_steps must be non-negative.")
     _seed_everything(config.seed)
     device = torch.device(config.device)
     if device.type == "cuda" and not torch.cuda.is_available():
         raise RuntimeError("CUDA training was requested but CUDA is unavailable.")
-    manifest = load_training_manifest(config.manifest)
+    manifest, manifest_sha256 = load_training_manifest_snapshot(config.manifest)
+    if expected_manifest_sha256 is not None and expected_manifest_sha256 != manifest_sha256:
+        raise ValueError("Training manifest changed since pilot calibration.")
+    history = _RunHistory(_config_sha256(config, manifest_sha256))
     dataset = TemporalWindowDataset(
         manifest,
         "train",
@@ -645,38 +891,20 @@ def train_stabilizer(
                 seed=config.seed,
             ),
         )
-        if manifest.entries("validation")
+        if not smoke_test and manifest.entries("validation")
         else None
     )
     loader = DataLoader(
         dataset,
         batch_size=config.batch_size,
         sampler=sampler,
+        generator=torch.Generator().manual_seed(config.seed),
         num_workers=config.num_workers,
         collate_fn=collate_paired_temporal_windows,
         pin_memory=device.type == "cuda",
     )
-    config.output_dir.mkdir(parents=True, exist_ok=True)
     model = TemporalDepthStabilizer(config.model).to(device).train()
     prior_fallback_path = config.output_dir / "stabilizer_prior_fallback.pt"
-    if prior_fallback_path.is_file():
-        fallback_model, fallback_metadata = load_stabilizer_checkpoint(
-            prior_fallback_path,
-        )
-        if fallback_metadata.model_config != config.model:
-            raise ValueError(
-                "Existing temporal-prior fallback checkpoint has an incompatible "
-                "model configuration."
-            )
-        prior_fallback_sha256 = fallback_metadata.sha256
-        del fallback_model
-    else:
-        prior_fallback_sha256 = save_stabilizer_checkpoint(
-            prior_fallback_path,
-            model,
-            epoch=0,
-            global_step=0,
-        )
     optimizer = AdamW(
         model.parameters(),
         lr=config.learning_rate,
@@ -684,7 +912,9 @@ def train_stabilizer(
     )
     batches_per_epoch = math.ceil(len(dataset) / config.batch_size)
     steps_per_epoch = math.ceil(batches_per_epoch / config.gradient_accumulation_steps)
-    total_steps = config.maximum_steps or steps_per_epoch * config.epochs
+    epoch_steps = steps_per_epoch * config.epochs
+    total_steps = min(config.maximum_steps or epoch_steps, epoch_steps)
+    run_until = total_steps if stop_after_steps is None else min(stop_after_steps, total_steps)
     scheduler = _scheduler(
         optimizer,
         warmup_steps=config.warmup_steps,
@@ -694,7 +924,8 @@ def train_stabilizer(
     scaler = torch.amp.GradScaler("cuda", enabled=use_scaler)
     checkpoint_path = config.output_dir / "training_latest.pt"
     global_step = 0
-    if resume and checkpoint_path.is_file():
+    resuming = resume and checkpoint_path.is_file()
+    if resuming:
         global_step = load_training_checkpoint(
             checkpoint_path,
             config=config,
@@ -704,17 +935,69 @@ def train_stabilizer(
             scaler=scaler,
             sampler=sampler,
             device=device,
+            history=history,
         )
     autocast_dtype = _amp_dtype(config.amp_dtype)
     autocast_enabled = device.type == "cuda" and config.amp_dtype != "float32"
-    last_metrics: dict[str, float] = {}
     last_validation: dict[str, Any] = {}
-    best_selection: dict[str, Any] = {}
-    best_selection_path = config.output_dir / "validation_best.json"
-    if resume and best_selection_path.is_file():
-        loaded_selection = json.loads(best_selection_path.read_text(encoding="utf-8"))
-        if loaded_selection.get("config_sha256") == _config_sha256(config):
-            best_selection = loaded_selection
+    legacy = resuming and history.fallback_sha256 is None
+    # Older checkpoints scheduled decay past the last epoch when the step cap was oversized.
+    if legacy and config.maximum_steps is not None and config.maximum_steps > epoch_steps:
+        rates = [
+            base_lr * schedule(global_step)
+            for base_lr, schedule in zip(scheduler.base_lrs, scheduler.lr_lambdas, strict=True)
+        ]
+        scheduler.load_state_dict({**scheduler.state_dict(), "_last_lr": rates})
+        for group, rate in zip(optimizer.param_groups, rates, strict=True):
+            group["lr"] = rate
+    saved_fallback = history.fallback_sha256
+    with torch.random.fork_rng(devices=[]):
+        # Reading legacy weights or rebuilding a fallback must preserve the resumed RNG stream.
+        _restore_best(config, history, global_step, legacy=legacy)
+        if (
+            history.fallback_sha256 is None
+            or not prior_fallback_path.is_file()
+            or sha256_file(prior_fallback_path) != history.fallback_sha256
+        ):
+            if resuming or config.model.frame_correction_start == "median":
+                torch.default_generator.manual_seed(config.seed)
+                # A rejected run must fall back to the calibrated prior even when its
+                # initial learned candidate already applies a frame-wide median.
+                fallback = TemporalDepthStabilizer(
+                    replace(config.model, frame_correction_start="zero")
+                )
+            else:
+                fallback = model
+            history.fallback_sha256 = save_stabilizer_checkpoint(
+                prior_fallback_path, fallback, epoch=0, global_step=0
+            )
+
+    published_selection = history.best_validation
+
+    def save_progress() -> None:
+        nonlocal published_selection
+        save_training_checkpoint(
+            checkpoint_path,
+            config=config,
+            model=model,
+            optimizer=optimizer,
+            scheduler=scheduler,
+            scaler=scaler,
+            sampler=sampler,
+            global_step=global_step,
+            history=history,
+        )
+
+        if history.best_validation is not published_selection:
+            selection = history.best_validation
+            _copy_checkpoint(
+                Path(selection["checkpoint"]), config.output_dir / "stabilizer_best_constrained.pt"
+            )
+            _atomic_json_save(config.output_dir / "validation_best.json", selection)
+            published_selection = selection
+
+    if not resuming or saved_fallback != history.fallback_sha256:
+        save_progress()
     optimizer.zero_grad(set_to_none=True)
     progress = tqdm(
         total=total_steps,
@@ -726,9 +1009,12 @@ def train_stabilizer(
         leave=leave_progress,
     )
     try:
-        while sampler.epoch < config.epochs and global_step < total_steps:
+        while sampler.epoch < config.epochs and global_step < run_until:
             dataset.set_epoch(sampler.epoch)
-            accumulated = 0
+            group_start = sampler.cursor
+            group_capacity = config.batch_size * config.gradient_accumulation_steps
+            rows: list[Tensor] = []
+            fractions: list[float] = []
             for raw_batch in loader:
                 batch = raw_batch.to(device)
                 with torch.autocast(
@@ -742,56 +1028,40 @@ def train_stabilizer(
                         config,
                         global_step=global_step,
                     )
-                    scaled_loss = losses["total"] / config.gradient_accumulation_steps
+                    group_size = min(group_capacity, sampler.length - group_start)
+                    fraction = batch.rgb.shape[0] / group_size
+                    scaled_loss = losses["total"] * fraction
                 scaler.scale(scaled_loss).backward()
-                accumulated += 1
+                if not rows:
+                    names = tuple(losses)
+                rows.append(torch.stack([losses[name].detach().float() for name in names]))
+                fractions.append(fraction)
                 epoch_finished = sampler.cursor == sampler.length
-                if accumulated < config.gradient_accumulation_steps and not epoch_finished:
+                if sampler.cursor - group_start < group_size:
                     continue
-                scaler.unscale_(optimizer)
-                if accumulated < config.gradient_accumulation_steps:
-                    correction = config.gradient_accumulation_steps / accumulated
-                    for parameter in model.parameters():
-                        if parameter.grad is not None:
-                            parameter.grad.mul_(correction)
-                if config.gradient_clip_norm > 0:
-                    torch.nn.utils.clip_grad_norm_(
-                        model.parameters(),
-                        config.gradient_clip_norm,
-                    )
-                scaler.step(optimizer)
-                scaler.update()
-                optimizer.zero_grad(set_to_none=True)
+                metrics = _update_metrics(names, rows, fractions)
+                # A skipped FP16 update must replay every microbatch in the group.
+                updated = _optimizer_step(model, optimizer, scaler, config, metrics, smoke_test)
+                if not updated:
+                    sampler.cursor = group_start
+                    break
+                group_start = sampler.cursor
                 scheduler.step()
-                accumulated = 0
+                rows.clear()
+                fractions.clear()
                 global_step += 1
-                last_metrics = {
-                    name: float(value.detach().float().cpu()) for name, value in losses.items()
-                }
+                history.metrics = metrics
                 progress.set_postfix(
-                    loss=f"{last_metrics['total']:.4f}",
-                    coverage=f"{last_metrics['coverage/metric']:.3f}",
+                    loss=f"{history.metrics['total']:.4f}",
+                    coverage=f"{history.metrics['coverage/metric']:.3f}",
                     lr=f"{scheduler.get_last_lr()[0]:.2e}",
                 )
                 progress.update()
-                if (
-                    global_step % config.checkpoint_every_steps == 0
-                    or global_step >= total_steps
-                    or (stop_after_steps is not None and global_step >= stop_after_steps)
+                if not epoch_finished and (
+                    global_step % config.checkpoint_every_steps == 0 or global_step >= run_until
                 ):
-                    save_training_checkpoint(
-                        checkpoint_path,
-                        config=config,
-                        model=model,
-                        optimizer=optimizer,
-                        scheduler=scheduler,
-                        scaler=scaler,
-                        sampler=sampler,
-                        global_step=global_step,
-                    )
-                if global_step >= total_steps or (
-                    stop_after_steps is not None and global_step >= stop_after_steps
-                ):
+                    save_progress()
+                if global_step >= run_until:
                     break
             if sampler.cursor == sampler.length:
                 completed_epoch = sampler.epoch
@@ -803,66 +1073,40 @@ def train_stabilizer(
                 )
                 if (
                     validation_dataset is not None
+                    and global_step < total_steps
+                    and completed_epoch + 1 < config.epochs
                     and (completed_epoch + 1) % config.validation_every_epochs == 0
                 ):
-                    from .evaluation import evaluate_depth_methods
-
-                    validation_dataset.set_epoch(0)
-                    last_validation = evaluate_depth_methods(
+                    last_validation = _validate_candidate(
                         model,
                         validation_dataset,
-                        device=device,
-                        batch_size=1,
+                        config,
+                        history,
+                        epoch=completed_epoch + 1,
+                        global_step=global_step,
                         progress_position=progress_position,
                         leave_progress=leave_progress,
                     )
-                    last_validation["epoch"] = completed_epoch + 1
-                    last_validation["global_step"] = global_step
-                    _atomic_json_save(
-                        config.output_dir / "validation_latest.json",
-                        last_validation,
-                    )
-                    selection = _checkpoint_selection_measurements(
-                        last_validation,
-                        config,
-                    )
-                    current_best = float(best_selection.get("temporal_error", float("inf")))
-                    if (
-                        bool(selection["eligible"])
-                        and float(selection["temporal_error"]) < current_best
-                    ):
-                        best_checkpoint = config.output_dir / "stabilizer_best_constrained.pt"
-                        best_sha256 = save_stabilizer_checkpoint(
-                            best_checkpoint,
-                            model,
-                            epoch=completed_epoch + 1,
-                            global_step=global_step,
-                        )
-                        best_selection = {
-                            **selection,
-                            "config_sha256": _config_sha256(config),
-                            "epoch": completed_epoch + 1,
-                            "global_step": global_step,
-                            "checkpoint": str(best_checkpoint),
-                            "checkpoint_sha256": best_sha256,
-                        }
-                        _atomic_json_save(best_selection_path, best_selection)
-                    model.train()
                 sampler.next_epoch()
-                save_training_checkpoint(
-                    checkpoint_path,
-                    config=config,
-                    model=model,
-                    optimizer=optimizer,
-                    scheduler=scheduler,
-                    scaler=scaler,
-                    sampler=sampler,
-                    global_step=global_step,
-                )
-            if stop_after_steps is not None and global_step >= stop_after_steps:
-                break
+                save_progress()
     finally:
         progress.close()
+    finished = global_step >= total_steps or sampler.epoch >= config.epochs
+    if validation_dataset is not None and finished:
+        previous_best = history.best_validation
+        last_validation = _validate_candidate(
+            model,
+            validation_dataset,
+            config,
+            history,
+            epoch=sampler.epoch,
+            global_step=global_step,
+            progress_position=progress_position,
+            leave_progress=leave_progress,
+        )
+        if history.best_validation is not previous_best:
+            save_progress()
+    best_selection = history.best_validation
     latest_checkpoint = config.output_dir / "stabilizer_latest.pt"
     latest_sha256 = save_stabilizer_checkpoint(
         latest_checkpoint,
@@ -876,7 +1120,7 @@ def train_stabilizer(
         checkpoint_selection = "best-validation-temporal-improvement-over-prior-under-constraints"
     else:
         inference_checkpoint = prior_fallback_path
-        inference_sha256 = prior_fallback_sha256
+        inference_sha256 = history.fallback_sha256
         checkpoint_selection = "calibrated-temporal-prior-fallback-no-qualifying-learned-checkpoint"
     return {
         "global_step": global_step,
@@ -888,10 +1132,10 @@ def train_stabilizer(
         "latest_checkpoint": str(latest_checkpoint),
         "latest_checkpoint_sha256": latest_sha256,
         "prior_fallback_checkpoint": str(prior_fallback_path),
-        "prior_fallback_checkpoint_sha256": prior_fallback_sha256,
+        "prior_fallback_checkpoint_sha256": history.fallback_sha256,
         "checkpoint_selection": checkpoint_selection,
         "best_validation": best_selection,
-        "metrics": last_metrics,
+        "metrics": history.metrics,
         "validation": last_validation,
     }
 

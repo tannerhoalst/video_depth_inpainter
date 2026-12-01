@@ -14,7 +14,7 @@ from temporal_depth import (
     TemporalWindowDatasetConfig,
     evaluate_depth_methods,
     load_stabilizer_checkpoint,
-    load_training_manifest,
+    load_training_manifest_snapshot,
 )
 
 
@@ -30,7 +30,7 @@ def main() -> None:
     parser.add_argument("--crop-height", type=int)
     parser.add_argument("--crop-width", type=int)
     args = parser.parse_args()
-    manifest = load_training_manifest(args.manifest)
+    manifest, manifest_sha256 = load_training_manifest_snapshot(args.manifest)
     model, metadata = load_stabilizer_checkpoint(
         args.checkpoint,
         device=args.device,
@@ -54,6 +54,7 @@ def main() -> None:
         device=torch.device(args.device),
         batch_size=args.batch_size,
     )
+    report["manifest_sha256"] = manifest_sha256
     report["checkpoint_sha256"] = metadata.sha256
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")

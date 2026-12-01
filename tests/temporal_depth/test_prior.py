@@ -241,3 +241,47 @@ def test_correction_is_bounded_in_log_inverse_depth() -> None:
     correction = raw[:, 2].log() - prior.depth_m.log()
 
     assert torch.all(correction.abs() <= 0.100001)
+
+
+def test_off_center_target_counts_only_complete_bracketing_pairs():
+    inputs = _inputs()
+    inputs["target_index"] = 1
+    inputs["correspondence_valid"].fill_(True)
+    inputs["correspondence_confidence"].fill_(1)
+    inputs["raw_depth_m"][:, 3:].fill_(50)
+    opts = dict(
+        **inputs,
+        blend_ratio=1,
+        minimum_depth_m=0.05,
+        maximum_depth_m=500,
+        maximum_log_inverse_depth_correction=2.0,
+    )
+    prior = build_temporal_depth_prior(**opts)
+    torch.testing.assert_close(prior.depth_m, torch.full_like(prior.depth_m, 2.0))
+    assert not build_temporal_depth_prior(
+        **opts, minimum_supporting_neighbors=3
+    ).temporal_support.any()
+
+
+def test_uniform_depth_estimate_survives_small_positive_confidence():
+    inputs = _inputs()
+    inputs["raw_depth_m"].fill_(4)
+    inputs["correspondence_confidence"].fill_(1e-30)
+    prior = build_temporal_depth_prior(
+        **inputs, blend_ratio=1, minimum_depth_m=0.05, maximum_depth_m=500
+    )
+    assert prior.temporal_support.all()
+    torch.testing.assert_close(
+        (-prior.robust_log_inverse_depth).exp(), torch.full_like(prior.depth_m, 4.0)
+    )
+    torch.testing.assert_close(
+        prior.blend_weight, torch.full_like(prior.blend_weight, 1e-30), atol=0, rtol=1e-5
+    )
+
+
+def test_frame_median_is_per_frame_and_handles_empty_support():
+    from temporal_depth.prior import frame_median
+
+    values = torch.tensor([[[9.0, 3.0, 1.0]], [[2.0, 7.0, 5.0]], [[8.0, 4.0, 6.0]]])
+    valid = torch.tensor([[[False, True, True]], [[True, True, True]], [[False, False, False]]])
+    torch.testing.assert_close(frame_median(values, valid).flatten(), torch.tensor([1.0, 5.0, 0.0]))

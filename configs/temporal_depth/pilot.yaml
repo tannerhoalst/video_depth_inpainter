@@ -1,4 +1,4 @@
-report_dir: ../../artifacts/temporal_depth/pilot_v5_noharm/reports
+report_dir: ../../artifacts/temporal_depth/pilot_median_start/reports
 
 temporal_prior:
   blend_ratios:
@@ -31,11 +31,13 @@ temporal_prior:
 
 training:
   manifest: ../../manifests/temporal_depth/tartanairv2_pilot.json
-  output_dir: ../../artifacts/temporal_depth/pilot_v5_noharm
+  output_dir: ../../artifacts/temporal_depth/pilot_median_start
   model:
     window_size: 5
     channels: [16, 24, 32]
     attention_samples: 3
+    frame_correction: true
+    frame_correction_start: median
     maximum_deform_offset_px: 1.5
     maximum_log_inverse_depth_correction: 0.20
     minimum_depth_m: 0.05
@@ -65,7 +67,7 @@ training:
 
 analytic:
   steps: 500
-  learning_rate: 0.002
+  learning_rate: 0.0003
   batch_size: 7
   height: 32
   width: 48

@@ -93,7 +93,11 @@ Report:
 
 A model that predicts uniformly low confidence can appear safe but is not useful. Always report
 coverage alongside risk on accepted pixels. Confidence is calibrated on a dedicated split after
-model selection and before final validation.
+model selection and before final validation. The confidence fit records the checkpoint and manifest
+digests. Promotion applies its frozen temperature and bias to validation observations from the same
+checkpoint and manifest. The promotion report gives validation ECE and Brier score. The fit
+artifact gives the corresponding in-sample scores. Each split uses a reproducible uniform sample
+of up to 262,144 valid pixels across all its frames.
 
 ## 7. Stereo warp and mask quality
 
@@ -214,12 +218,26 @@ A checkpoint is releasable only if:
 
 ### Locked temporal-depth matrix
 
-The temporal-depth evaluator compares these four frozen alternatives in one pass:
+The pilot compares raw Depth Pro (`raw_depth_pro`), same-pixel EMA (`ema`), the
+full-strength bracketing prior (`flow_robust`), the calibration-selected prior
+(`temporal_prior`), and the learned output (`stabilizer`) on the same adjacent frames.
 
-- `raw_depth_pro`;
-- `simple_ema`, with `ema_alpha` from the evaluation config;
-- `geometry_aware_robust`, with fixed neighbor weight and log-residual scale;
-- `rgbd_temporal_stabilizer`.
+The matrix requires finite scores from all five methods. Spatial metrics use the same raw-depth
+and ground-truth support for every method. An invalid prediction on a scored pixel fails
+evaluation. Boundary scoring requires at least one adjacent pair of valid pixels in the split.
+
+The checkpoint temporal score is the correspondence-confidence-weighted MAE between predicted and
+ground-truth changes in log inverse depth. Compute each change by sampling the neighbor in log
+space. Require valid target depth and valid depth at every neighbor with positive bilinear weight
+for all compared methods and ground truth. Pool weighted errors over the split before dividing
+by total confidence. A split with zero total confidence cannot qualify a checkpoint.
+Equal baseline and candidate errors yield zero relative improvement. A positive error against a
+zero-error baseline fails the comparison and the report records a null percentage.
+
+Regenerate the prior calibration and validation reports, both checkpoint evaluations, confidence
+fit, and promotion decision when migrating from the previous scoring rules. Existing learned
+weights can be evaluated directly. Resumed training selects checkpoints using the current scoring
+rules.
 
 The required promotion metrics are motion-compensated inverse-depth stability, right-eye disparity
 flicker in pixels, depth-boundary F1, thin-structure recall, dynamic ghosting, stereo warp-hole

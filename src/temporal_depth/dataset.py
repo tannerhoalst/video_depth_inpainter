@@ -5,24 +5,26 @@ from __future__ import annotations
 import random
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 import numpy as np
 import torch
 from PIL import Image
 from torch import Tensor
-from torch.nn import functional as F
 from torch.utils.data import Dataset
 
 from .artifacts import (
     CORRESPONDENCE_PAIR_KIND,
     LoadedArtifact,
     load_tensor_artifact,
+    validate_pair_grid,
+    validate_raw_depth_grid,
 )
 from .contracts import ProviderIdentity
-from .correspondence import resize_flow
+from .correspondence import flow_destinations_in_bounds, resize_correspondence
 from .manifest import SequenceManifestEntry, TrainingManifest
 from .model import TemporalDepthBatch
+from .rigid_flow import rigid_correspondence
 
 
 @dataclass(frozen=True, slots=True)
@@ -214,38 +216,15 @@ def _load_pair_direction(
     low_index: int,
     full_size: tuple[int, int],
 ) -> tuple[Tensor, Tensor, Tensor]:
-    stored_full_size = []
-    for name in ("full_height", "full_width"):
-        value = artifact.tensors.get(name)
-        if value is None or value.numel() != 1:
-            raise ValueError(f"Correspondence pair is missing scalar {name}.")
-        stored_full_size.append(int(value.item()))
-    if tuple(stored_full_size) != full_size:
-        raise ValueError(
-            "Correspondence-pair source resolution does not match the RGB frame."
-        )
+    validate_pair_grid(artifact.tensors, full_size)
     direction = "low_to_high" if target_index == low_index else "high_to_low"
-    try:
-        stored_flow = artifact.tensors[f"flow_{direction}"].float()
-        stored_confidence = artifact.tensors[f"confidence_{direction}"].float()
-        stored_valid = artifact.tensors[f"valid_{direction}"].bool()
-    except KeyError as error:
-        raise ValueError(
-            f"Correspondence pair is missing directional tensor {error.args[0]!r}."
-        ) from error
-    flow = resize_flow(stored_flow, full_size)
-    confidence = F.interpolate(
-        stored_confidence[None, None],
-        size=full_size,
-        mode="bilinear",
-        align_corners=False,
-    )[0, 0].clamp_(0, 1)
-    valid = F.interpolate(
-        stored_valid[None, None].float(),
-        size=full_size,
-        mode="nearest",
-    )[0, 0].bool()
-    return flow, confidence, valid
+    stored_flow = artifact.tensors[f"flow_{direction}"].float()
+    stored_confidence = artifact.tensors[f"confidence_{direction}"].float()
+    stored_valid = artifact.tensors[f"valid_{direction}"]
+    flow, confidence, valid = resize_correspondence(
+        stored_flow[None], stored_confidence[None], stored_valid[None], full_size,
+    )
+    return flow[0], confidence[0], valid[0]
 
 
 def load_rgb_frame(path: Path) -> Tensor:
@@ -275,6 +254,8 @@ class TemporalWindowDataset(Dataset[dict[str, Any]]):
         manifest: TrainingManifest,
         split: str,
         config: TemporalWindowDatasetConfig | None = None,
+        *,
+        file_verified: Callable[[Path], None] | None = None,
     ) -> None:
         self.manifest = manifest
         self.split = split
@@ -283,6 +264,7 @@ class TemporalWindowDataset(Dataset[dict[str, Any]]):
         radius = self.config.window_size // 2
         self.samples: list[tuple[SequenceManifestEntry, int]] = []
         for entry in manifest.entries(split):
+            entry.verify_sources(file_verified=file_verified)
             for start, stop in zip(
                 entry.shot_boundaries[:-1],
                 entry.shot_boundaries[1:],
@@ -304,10 +286,9 @@ class TemporalWindowDataset(Dataset[dict[str, Any]]):
     def __len__(self) -> int:
         return len(self.samples)
 
-    def _crop(self, tensors: Mapping[str, Tensor], sample_index: int) -> dict[str, Tensor]:
+    def _crop_slices(self, height: int, width: int, sample_index: int) -> tuple[slice, slice]:
         if self.config.crop_height is None or self.config.crop_width is None:
-            return dict(tensors)
-        height, width = next(iter(tensors.values())).shape[-2:]
+            return slice(0, height), slice(0, width)
         crop_height = self.config.crop_height
         crop_width = self.config.crop_width
         if crop_height > height or crop_width > width:
@@ -323,10 +304,7 @@ class TemporalWindowDataset(Dataset[dict[str, Any]]):
             )
             top = rng.randint(0, height - crop_height)
             left = rng.randint(0, width - crop_width)
-        return {
-            name: value[..., top : top + crop_height, left : left + crop_width]
-            for name, value in tensors.items()
-        }
+        return slice(top, top + crop_height), slice(left, left + crop_width)
 
     def __getitem__(self, sample_index: int) -> dict[str, Any]:
         entry, target = self.samples[sample_index]
@@ -354,6 +332,8 @@ class TemporalWindowDataset(Dataset[dict[str, Any]]):
             )
             if depth_artifact.metadata.shot_id != shot_id:
                 raise ValueError("Raw-depth artifact has an incompatible shot identity.")
+            size = tuple(rgb[-1].shape[-2:])
+            validate_raw_depth_grid(depth_artifact.tensors, size)
             depth = depth_artifact.tensors["depth_m"].float()
             depth_valid = (
                 depth_artifact.tensors["valid"].bool()
@@ -368,30 +348,57 @@ class TemporalWindowDataset(Dataset[dict[str, Any]]):
                 minimum_depth_m=self.config.minimum_depth_m,
                 maximum_depth_m=self.config.maximum_depth_m,
             )
+            if gt.shape != size:
+                raise ValueError(
+                    f"Ground truth {entry.ground_truth_files[frame_index]} has shape "
+                    f"{tuple(gt.shape)}, expected RGB grid {size}."
+                )
             ground_truth.append(gt)
             ground_truth_valid.append(gt_valid)
+
+        height, width = ground_truth[0].shape
+        if any(frame.shape != (height, width) for frame in ground_truth[1:]):
+            raise ValueError("Temporal windows must share one RGB and depth resolution.")
+        rows, cols = self._crop_slices(height, width, sample_index)
+        if entry.training_camera is not None and entry.training_camera.image_size != (
+            height,
+            width,
+        ):
+            raise ValueError("Training camera calibration does not match the source RGB grid.")
+        cropped_shape = ground_truth[0][rows, cols].shape
 
         def load_evidence(evidence_target: int) -> tuple[Tensor, Tensor, Tensor]:
             flow = []
             flow_valid = []
             flow_confidence = []
-            height, width = ground_truth[indices.index(evidence_target)].shape
             window_indices = range(
                 evidence_target - radius,
                 evidence_target + radius + 1,
             )
             for frame_index in window_indices:
                 if frame_index == evidence_target:
-                    flow.append(torch.zeros((2, height, width)))
-                    flow_valid.append(torch.zeros((height, width), dtype=torch.bool))
-                    flow_confidence.append(torch.zeros((height, width)))
+                    flow.append(torch.zeros((2, *cropped_shape)))
+                    flow_valid.append(torch.zeros(cropped_shape, dtype=torch.bool))
+                    flow_confidence.append(torch.zeros(cropped_shape))
+                    continue
+                if entry.training_camera is not None:
+                    delta, confidence, visible = rigid_correspondence(
+                        ground_truth[evidence_target - indices[0]][rows, cols],
+                        ground_truth[frame_index - indices[0]][rows, cols],
+                        entry.training_camera,
+                        evidence_target,
+                        frame_index,
+                        top=rows.start,
+                        left=cols.start,
+                    )
+                    flow.append(delta)
+                    flow_confidence.append(confidence)
+                    flow_valid.append(visible)
                     continue
                 low_index = min(evidence_target, frame_index)
                 high_index = max(evidence_target, frame_index)
                 artifact = load_tensor_artifact(
-                    root
-                    / entry.correspondence_dir
-                    / f"{low_index:06d}_{high_index:06d}.npz",
+                    root / entry.correspondence_dir / f"{low_index:06d}_{high_index:06d}.npz",
                     expected_kind=CORRESPONDENCE_PAIR_KIND,
                 )
                 _assert_provider(artifact, self.manifest.flow_provider)
@@ -413,9 +420,9 @@ class TemporalWindowDataset(Dataset[dict[str, Any]]):
                         full_size=(height, width),
                     )
                 )
-                flow.append(directional_flow)
-                flow_valid.append(directional_valid)
-                flow_confidence.append(directional_confidence)
+                flow.append(directional_flow[:, rows, cols])
+                flow_valid.append(directional_valid[rows, cols])
+                flow_confidence.append(directional_confidence[rows, cols])
             return (
                 torch.stack(flow),
                 torch.stack(flow_valid),
@@ -425,18 +432,23 @@ class TemporalWindowDataset(Dataset[dict[str, Any]]):
         targets = (target, target + 1) if self.config.paired_targets else (target,)
         evidence = [load_evidence(evidence_target) for evidence_target in targets]
 
-        values = self._crop(
-            {
-                "rgb": torch.stack(rgb),
-                "raw_depth_m": torch.stack(raw_depth),
-                "raw_depth_valid": torch.stack(raw_valid),
-                "ground_truth_depth_m": torch.stack(ground_truth),
-                "ground_truth_valid": torch.stack(ground_truth_valid),
-                "flow_target_to_frame": torch.stack([item[0] for item in evidence]),
-                "correspondence_valid": torch.stack([item[1] for item in evidence]),
-                "correspondence_confidence": torch.stack([item[2] for item in evidence]),
-            },
-            sample_index,
+        values = {
+            "rgb": torch.stack([v[:, rows, cols] for v in rgb]),
+            "raw_depth_m": torch.stack([v[rows, cols] for v in raw_depth]),
+            "raw_depth_valid": torch.stack([v[rows, cols] for v in raw_valid]),
+            "ground_truth_depth_m": torch.stack([v[rows, cols] for v in ground_truth]),
+            "ground_truth_valid": torch.stack([v[rows, cols] for v in ground_truth_valid]),
+            "flow_target_to_frame": torch.stack([item[0] for item in evidence]),
+            "correspondence_valid": torch.stack([item[1] for item in evidence]),
+            "correspondence_confidence": torch.stack([item[2] for item in evidence]),
+        }
+        # Cropping preserves displacements, but a destination can leave the smaller viewport.
+        valid = values["correspondence_valid"] & flow_destinations_in_bounds(
+            values["flow_target_to_frame"]
+        )
+        values["correspondence_valid"] = valid
+        values["correspondence_confidence"] = torch.where(
+            valid, values["correspondence_confidence"], 0
         )
         return {
             **values,

@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 
 import torch
 from torch import Tensor
 from torch.nn import functional as F
 
-from .correspondence import sample_with_flow
+from .correspondence import sample_with_flow, temporal_log_depth_changes
+from .gradients import valid_forward_differences
 from .model import TemporalDepthOutput
 
 
@@ -16,39 +18,53 @@ def masked_mean(value: Tensor, valid: Tensor) -> Tensor:
     return masked_mean_with_count(value, valid)[0]
 
 
-def masked_mean_with_count(value: Tensor, valid: Tensor) -> tuple[Tensor, Tensor]:
+def masked_mean_with_count(
+    value: Tensor, valid: Tensor, *, per_image: bool = False
+) -> tuple[Tensor, Tensor]:
     if value.shape != valid.shape or valid.dtype is not torch.bool:
         raise ValueError("value and boolean valid mask must have identical shape.")
-    weight = valid.to(value.dtype)
-    denominator = weight.sum()
-    return (value * weight).sum() / denominator.clamp_min(1), denominator
+    dtype = torch.promote_types(value.dtype, torch.float32)
+    dims = (-2, -1) if per_image else None
+    denominator = valid.sum(dim=dims, dtype=dtype)
+    numerator = torch.where(valid, value, 0).sum(dim=dims, dtype=dtype)
+    mean = numerator / denominator.clamp_min(1)
+    return (mean.mean(), denominator.sum()) if per_image else (mean, denominator)
+
+
+def _image_mean(value: Tensor, valid: Tensor) -> Tensor:
+    """Average valid pixels within each sampled image, then average the images."""
+    return masked_mean_with_count(value, valid, per_image=True)[0]
 
 
 def weighted_masked_mean_with_count(
     value: Tensor,
     valid: Tensor,
     confidence: Tensor,
+    *,
+    per_image: bool = False,
 ) -> tuple[Tensor, Tensor]:
     if (
         value.shape != valid.shape
         or value.shape != confidence.shape
         or valid.dtype is not torch.bool
     ):
-        raise ValueError(
-            "value, boolean valid, and confidence tensors must have identical shape."
-        )
+        raise ValueError("value, boolean valid, and confidence tensors must have identical shape.")
     if not confidence.is_floating_point():
         raise TypeError("confidence must use a floating dtype.")
-    weight = confidence.clamp(0, 1).to(value.dtype) * valid.to(value.dtype)
-    denominator = weight.sum()
-    return (value * weight).sum() / denominator.clamp_min(1), denominator
+    dtype = torch.promote_types(torch.promote_types(value.dtype, confidence.dtype), torch.float32)
+    weight = torch.where(valid, confidence, 0).clamp(0, 1).to(dtype)
+    dims = (-2, -1) if per_image else None
+    denominator = weight.sum(dim=dims)
+    numerator = (torch.where(weight != 0, value, 0) * weight).sum(dim=dims)
+    mean = numerator / torch.where(denominator > 0, denominator, 1.0)
+    return (mean.mean(), denominator.sum()) if per_image else (mean, denominator)
 
 
 def _valid_log_inverse(depth_m: Tensor, valid: Tensor) -> tuple[Tensor, Tensor]:
     finite_positive = torch.isfinite(depth_m) & (depth_m > 0)
     canonical_valid = valid & finite_positive
     safe_depth = torch.where(canonical_valid, depth_m, torch.ones_like(depth_m))
-    return -safe_depth.log(), canonical_valid
+    return -safe_depth.to(torch.promote_types(depth_m.dtype, torch.float32)).log(), canonical_valid
 
 
 def _gradient_loss(prediction: Tensor, target: Tensor, valid: Tensor) -> Tensor:
@@ -58,15 +74,14 @@ def _gradient_loss(prediction: Tensor, target: Tensor, valid: Tensor) -> Tensor:
     target_x = target[..., 1:] - target[..., :-1]
     pred_y = prediction[..., 1:, :] - prediction[..., :-1, :]
     target_y = target[..., 1:, :] - target[..., :-1, :]
-    return masked_mean((pred_x - target_x).abs(), valid_x) + masked_mean(
+    return _image_mean((pred_x - target_x).abs(), valid_x) + _image_mean(
         (pred_y - target_y).abs(),
         valid_y,
     )
 
 
-def _gradient_magnitude(value: Tensor) -> Tensor:
-    dx = F.pad(value[..., 1:] - value[..., :-1], (0, 1, 0, 0))
-    dy = F.pad(value[..., 1:, :] - value[..., :-1, :], (0, 0, 0, 1))
+def _gradient_magnitude(value: Tensor, valid: Tensor) -> Tensor:
+    dx, dy = valid_forward_differences(value, valid)
     return torch.sqrt(dx.square() + dy.square() + 1e-8)
 
 
@@ -102,16 +117,17 @@ class TemporalDepthLossConfig:
             "correction_bound_weight",
             "confidence_brier_weight",
             "temporal_confidence_brier_weight",
-            "scale_invariant_lambda",
         ):
             value = getattr(self, name)
-            if value < 0:
+            if not math.isfinite(value) or value < 0:
                 raise ValueError(f"{name} must be non-negative.")
-        if self.confidence_improvement_temperature <= 0:
+        if not 0 <= self.scale_invariant_lambda <= 1:
+            raise ValueError("scale_invariant_lambda must lie in [0,1].")
+        if not 0 < self.confidence_improvement_temperature < math.inf:
             raise ValueError("confidence_improvement_temperature must be positive.")
-        if self.thin_boundary_log_gradient <= 0:
+        if not 0 < self.thin_boundary_log_gradient < math.inf:
             raise ValueError("thin_boundary_log_gradient must be positive.")
-        if self.maximum_log_inverse_depth_correction <= 0:
+        if not 0 < self.maximum_log_inverse_depth_correction < math.inf:
             raise ValueError("maximum_log_inverse_depth_correction must be positive.")
         if not 0 < self.correction_bound_fraction < 1:
             raise ValueError("correction_bound_fraction must lie in (0,1).")
@@ -147,43 +163,49 @@ def supervised_stabilizer_losses(
     valid = predicted_valid & target_valid & raw_valid
 
     log_residual = predicted_log_rho - target_log_rho
-    metric_log_l1 = masked_mean(log_residual.abs(), valid)
-    metric_relative_l1 = masked_mean(
-        (output.depth_m - ground_truth_depth_m).abs()
-        / ground_truth_depth_m.clamp_min(1e-6),
+    metric_log_l1 = _image_mean(log_residual.abs(), valid)
+    metric_relative_l1 = _image_mean(
+        (
+            torch.where(valid, output.depth_m, 1.0) / torch.where(valid, ground_truth_depth_m, 1.0)
+            - 1
+        ).abs(),
         valid,
     )
     predicted_rho = predicted_log_rho.exp()
     target_rho = target_log_rho.exp()
-    inverse_depth_l1 = masked_mean((predicted_rho - target_rho).abs(), valid)
+    inverse_depth_l1 = _image_mean((predicted_rho - target_rho).abs(), valid)
 
-    residual_mean = masked_mean(log_residual, valid)
-    residual_square_mean = masked_mean(log_residual.square(), valid)
-    scale_invariant = (
-        residual_square_mean - cfg.scale_invariant_lambda * residual_mean.square()
-    ).clamp_min(0)
+    # Estimate each image's log-scale offset from its own valid pixels.
+    count = valid.sum(dim=(-2, -1), keepdim=True)
+    image_mean = torch.where(valid, log_residual, 0).sum(dim=(-2, -1), keepdim=True)
+    image_mean = image_mean / count.clamp_min(1)
+    scale_invariant = _image_mean(
+        (log_residual - image_mean).square()
+        + (1 - cfg.scale_invariant_lambda) * image_mean.square(),
+        valid,
+    )
     boundary = _gradient_loss(predicted_log_rho, target_log_rho, valid)
-    target_gradient = _gradient_magnitude(target_log_rho)
-    raw_gradient = _gradient_magnitude(raw_log_rho)
+    target_gradient = _gradient_magnitude(target_log_rho, valid)
+    raw_gradient = _gradient_magnitude(raw_log_rho, valid)
     thin_boundary_valid = valid & (
         (target_gradient >= cfg.thin_boundary_log_gradient)
         | (raw_gradient >= cfg.thin_boundary_log_gradient)
     )
-    thin_boundary = masked_mean(
-        (_gradient_magnitude(predicted_log_rho) - target_gradient).abs(),
+    thin_boundary = _image_mean(
+        (_gradient_magnitude(predicted_log_rho, valid) - target_gradient).abs(),
         thin_boundary_valid,
     )
     weak_temporal_support = ~output.temporal_support
     anchor_importance = (
         1
         + 2 * weak_temporal_support.to(output.depth_m.dtype)
-        + (raw_gradient / cfg.thin_boundary_log_gradient).clamp(0, 4)
+        + (_gradient_magnitude(raw_log_rho, raw_valid) / cfg.thin_boundary_log_gradient).clamp(0, 4)
     )
-    raw_anchor = masked_mean(
+    raw_anchor = _image_mean(
         output.log_inverse_depth_correction.abs() * anchor_importance,
         output.valid,
     )
-    correction_regularization = masked_mean(
+    correction_regularization = _image_mean(
         output.learned_log_inverse_depth_residual.square(),
         output.valid,
     )
@@ -191,7 +213,7 @@ def supervised_stabilizer_losses(
         output.learned_log_inverse_depth_residual.abs()
         / cfg.maximum_log_inverse_depth_correction
     )
-    correction_bound = masked_mean(
+    correction_bound = _image_mean(
         F.relu(normalized_correction - cfg.correction_bound_fraction).square(),
         output.valid,
     )
@@ -200,15 +222,16 @@ def supervised_stabilizer_losses(
         output.prior_depth_m,
         output.valid,
     )
-    valid &= prior_valid
+    confidence_valid = valid & prior_valid & output.temporal_support
     prior_error = (prior_log_rho - target_log_rho).abs()
     refined_error = log_residual.abs()
     improvement_target = torch.sigmoid(
         (prior_error - refined_error) / cfg.confidence_improvement_temperature
     ).detach()
-    confidence_brier = masked_mean(
+    confidence_brier, confidence_count = masked_mean_with_count(
         (output.correction_confidence - improvement_target).square(),
-        valid,
+        confidence_valid,
+        per_image=True,
     )
     total = (
         cfg.metric_log_l1_weight * metric_log_l1
@@ -222,14 +245,10 @@ def supervised_stabilizer_losses(
         + cfg.correction_bound_weight * correction_bound
         + cfg.confidence_brier_weight * confidence_brier
     )
-    valid_count = valid.sum().to(output.depth_m.dtype)
-    output_valid_count = output.valid.sum().to(output.depth_m.dtype)
-    thin_count = thin_boundary_valid.sum().to(output.depth_m.dtype)
-    pixel_count = torch.tensor(
-        valid.numel(),
-        device=output.depth_m.device,
-        dtype=output.depth_m.dtype,
-    )
+    valid_count = valid.sum(dtype=metric_log_l1.dtype)
+    output_valid_count = output.valid.sum(dtype=metric_log_l1.dtype)
+    thin_count = thin_boundary_valid.sum(dtype=metric_log_l1.dtype)
+    pixel_count = valid.numel()
     return {
         "total": total,
         "metric_log_l1": metric_log_l1,
@@ -246,9 +265,11 @@ def supervised_stabilizer_losses(
         "denominator/metric": valid_count,
         "denominator/thin_boundary": thin_count,
         "denominator/raw_anchor": output_valid_count,
-        "denominator/confidence": valid_count,
-        "coverage/metric": valid_count / pixel_count.clamp_min(1),
-        "coverage/thin_boundary": thin_count / pixel_count.clamp_min(1),
+        "denominator/confidence": confidence_count,
+        "coverage/metric": valid_count / max(pixel_count, 1),
+        "coverage/thin_boundary": thin_count / max(pixel_count, 1),
+        "coverage/confidence": confidence_count / max(pixel_count, 1),
+        "empty/confidence": (confidence_count == 0).float(),
         "coverage/temporal_support": output.temporal_support.float().mean(),
         "empty/metric": (valid_count == 0).to(output.depth_m.dtype),
         "empty/thin_boundary": (thin_count == 0).to(output.depth_m.dtype),
@@ -259,22 +280,23 @@ def cross_window_consistency_loss(
     first: TemporalDepthOutput,
     second: TemporalDepthOutput,
 ) -> dict[str, Tensor]:
-    """Require the same target prediction to agree under two valid context windows."""
+    """Train the first prediction against the detached second on mutually supported pixels."""
 
     if first.depth_m.shape != second.depth_m.shape:
         raise ValueError("Cross-window outputs must have matching shapes.")
-    valid = first.valid & second.valid
+    valid = first.valid & second.valid & first.temporal_support & second.temporal_support
     first_log_rho, first_valid = _valid_log_inverse(first.depth_m, valid)
-    second_log_rho, second_valid = _valid_log_inverse(second.depth_m, valid)
+    second_log_rho, second_valid = _valid_log_inverse(second.depth_m.detach(), valid)
     valid &= first_valid & second_valid
     loss, denominator = masked_mean_with_count(
         F.smooth_l1_loss(
             first_log_rho,
-            second_log_rho.detach(),
+            second_log_rho,
             reduction="none",
             beta=0.01,
         ),
         valid,
+        per_image=True,
     )
     pixel_count = torch.tensor(
         valid.numel(),
@@ -302,6 +324,7 @@ def motion_compensated_temporal_gradient_terms(
     neighbor_valid: Tensor,
     target_ground_truth_valid: Tensor,
     neighbor_ground_truth_valid: Tensor,
+    per_image: bool = False,
 ) -> dict[str, Tensor]:
     """Match predicted depth evolution to ground-truth evolution along correspondence.
 
@@ -334,58 +357,21 @@ def motion_compensated_temporal_gradient_terms(
     if not correspondence_confidence.is_floating_point():
         raise TypeError("correspondence_confidence must use a floating dtype.")
 
-    target_log_rho, target_pred_valid = _valid_log_inverse(target_depth_m, target_valid)
-    neighbor_log_rho, neighbor_pred_valid = _valid_log_inverse(
-        neighbor_depth_m,
-        neighbor_valid,
-    )
-    target_gt_log_rho, target_gt_valid = _valid_log_inverse(
-        target_ground_truth_m,
-        target_ground_truth_valid,
-    )
-    neighbor_gt_log_rho, neighbor_gt_valid = _valid_log_inverse(
-        neighbor_ground_truth_m,
-        neighbor_ground_truth_valid,
-    )
-    sampled_neighbor_pred, pred_in_bounds = sample_with_flow(
-        neighbor_log_rho.unsqueeze(1),
+    changes, valid = temporal_log_depth_changes(
+        torch.stack((target_depth_m, target_ground_truth_m), dim=1),
+        torch.stack((neighbor_depth_m, neighbor_ground_truth_m), dim=1),
+        target_valid & target_ground_truth_valid,
+        neighbor_valid & neighbor_ground_truth_valid,
         flow_target_to_neighbor,
+        correspondence_valid,
     )
-    sampled_neighbor_gt, gt_in_bounds = sample_with_flow(
-        neighbor_gt_log_rho.unsqueeze(1),
-        flow_target_to_neighbor,
-    )
-    sampled_pred_valid, _ = sample_with_flow(
-        neighbor_pred_valid.unsqueeze(1).float(),
-        flow_target_to_neighbor,
-        mode="nearest",
-    )
-    sampled_gt_valid, _ = sample_with_flow(
-        neighbor_gt_valid.unsqueeze(1).float(),
-        flow_target_to_neighbor,
-        mode="nearest",
-    )
-    valid = (
-        correspondence_valid
-        & target_pred_valid
-        & target_gt_valid
-        & pred_in_bounds
-        & gt_in_bounds
-        & sampled_pred_valid[:, 0].bool()
-        & sampled_gt_valid[:, 0].bool()
-    )
-    predicted_change = target_log_rho - sampled_neighbor_pred[:, 0]
-    ground_truth_change = target_gt_log_rho - sampled_neighbor_gt[:, 0]
-    temporal_error = F.smooth_l1_loss(
-        predicted_change,
-        ground_truth_change,
-        reduction="none",
-        beta=0.02,
-    )
+    predicted_change, ground_truth_change = changes.unbind(dim=1)
+    temporal_error = (predicted_change - ground_truth_change).abs()
     loss, denominator = weighted_masked_mean_with_count(
         temporal_error,
         valid,
         correspondence_confidence,
+        per_image=per_image,
     )
     pixel_count = torch.tensor(
         valid.numel(),
@@ -470,81 +456,35 @@ def temporal_improvement_confidence_terms(
         if value.shape != reference_shape:
             raise ValueError(f"{name} must have shape {reference_shape}.")
 
-    target_refined_log, target_refined_valid = _valid_log_inverse(
-        target_output.depth_m,
-        target_output.valid,
-    )
-    neighbor_refined_log, neighbor_refined_valid = _valid_log_inverse(
-        neighbor_output.depth_m,
-        neighbor_output.valid,
-    )
-    target_reference_log, target_reference_canonical = _valid_log_inverse(
-        target_reference_depth_m,
-        target_reference_valid,
-    )
-    neighbor_reference_log, neighbor_reference_canonical = _valid_log_inverse(
-        neighbor_reference_depth_m,
-        neighbor_reference_valid,
-    )
-    target_gt_log, target_gt_valid = _valid_log_inverse(
-        target_ground_truth_m,
-        target_ground_truth_valid,
-    )
-    neighbor_gt_log, neighbor_gt_valid = _valid_log_inverse(
-        neighbor_ground_truth_m,
-        neighbor_ground_truth_valid,
-    )
-
-    neighbor_channels = torch.stack(
-        (
-            neighbor_refined_log,
-            neighbor_reference_log,
-            neighbor_gt_log,
-            neighbor_output.correction_confidence,
-            neighbor_refined_valid.float(),
-            neighbor_reference_canonical.float(),
-            neighbor_gt_valid.float(),
+    changes, valid = temporal_log_depth_changes(
+        torch.stack(
+            (target_output.depth_m, target_reference_depth_m, target_ground_truth_m), dim=1
         ),
-        dim=1,
-    )
-    sampled, in_bounds = sample_with_flow(
-        neighbor_channels,
+        torch.stack(
+            (neighbor_output.depth_m, neighbor_reference_depth_m, neighbor_ground_truth_m), dim=1
+        ),
+        target_output.valid & target_reference_valid & target_ground_truth_valid,
+        neighbor_output.valid & neighbor_reference_valid & neighbor_ground_truth_valid,
         flow_target_to_neighbor,
+        correspondence_valid,
     )
-    valid = (
-        correspondence_valid
-        & in_bounds
-        & target_refined_valid
-        & target_reference_canonical
-        & target_gt_valid
-        & (sampled[:, 4] >= 0.5)
-        & (sampled[:, 5] >= 0.5)
-        & (sampled[:, 6] >= 0.5)
-    )
-    ground_truth_change = target_gt_log - sampled[:, 2]
-    reference_error = (
-        target_reference_log - sampled[:, 1] - ground_truth_change
-    ).abs()
-    refined_error = (
-        target_refined_log - sampled[:, 0] - ground_truth_change
-    ).abs()
+    refined_change, reference_change, ground_truth_change = changes.unbind(dim=1)
+    reference_error = (reference_change - ground_truth_change).abs()
+    refined_error = (refined_change - ground_truth_change).abs()
     improvement_delta = reference_error - refined_error
-    improvement_target = torch.sigmoid(
-        improvement_delta / improvement_temperature
-    ).detach()
-    evidence_strength = (
-        1
-        - torch.exp(
-            -improvement_delta.abs() / improvement_temperature
-        )
-    ).detach()
+    improvement_target = torch.sigmoid(improvement_delta / improvement_temperature).detach()
+    evidence_strength = (1 - torch.exp(-improvement_delta.abs() / improvement_temperature)).detach()
+    sampled_confidence, _ = sample_with_flow(
+        neighbor_output.correction_confidence[:, None], flow_target_to_neighbor
+    )
     pair_confidence = (
-        target_output.correction_confidence + sampled[:, 3].clamp(0, 1)
+        target_output.correction_confidence + sampled_confidence[:, 0].clamp(0, 1)
     ) / 2
     brier, denominator = weighted_masked_mean_with_count(
         (pair_confidence - improvement_target).square(),
         valid,
         correspondence_confidence * evidence_strength,
+        per_image=True,
     )
     pixel_count = torch.tensor(
         valid.numel(),
@@ -594,94 +534,52 @@ def temporal_prior_improvement_terms(
         if value.shape != reference_shape:
             raise ValueError(f"{name} must have shape {reference_shape}.")
 
-    target_refined, target_refined_valid = _valid_log_inverse(
-        target_output.depth_m,
-        target_output.valid,
-    )
-    neighbor_refined, neighbor_refined_valid = _valid_log_inverse(
-        neighbor_output.depth_m,
-        neighbor_output.valid,
-    )
-    target_prior, target_prior_valid = _valid_log_inverse(
-        target_output.prior_depth_m,
-        target_output.valid,
-    )
-    neighbor_prior, neighbor_prior_valid = _valid_log_inverse(
-        neighbor_output.prior_depth_m,
-        neighbor_output.valid,
-    )
-    target_gt, target_gt_valid = _valid_log_inverse(
-        target_ground_truth_m,
-        target_ground_truth_valid,
-    )
-    neighbor_gt, neighbor_gt_valid = _valid_log_inverse(
-        neighbor_ground_truth_m,
-        neighbor_ground_truth_valid,
-    )
-    neighbor_channels = torch.stack(
-        (
-            neighbor_refined,
-            neighbor_prior,
-            neighbor_gt,
+    changes, valid = temporal_log_depth_changes(
+        torch.stack(
+            (target_output.depth_m, target_output.prior_depth_m.detach(), target_ground_truth_m),
+            dim=1,
         ),
-        dim=1,
-    )
-    sampled, in_bounds = sample_with_flow(
-        neighbor_channels,
-        flow_target_to_neighbor,
-    )
-    sampled_valid, _ = sample_with_flow(
         torch.stack(
             (
-                neighbor_refined_valid,
-                neighbor_prior_valid,
-                neighbor_gt_valid,
+                neighbor_output.depth_m,
+                neighbor_output.prior_depth_m.detach(),
+                neighbor_ground_truth_m,
             ),
             dim=1,
-        ).float(),
+        ),
+        target_output.valid & target_ground_truth_valid,
+        neighbor_output.valid & neighbor_ground_truth_valid,
         flow_target_to_neighbor,
-        mode="nearest",
+        correspondence_valid,
     )
-    valid = (
-        correspondence_valid
-        & in_bounds
-        & target_refined_valid
-        & target_prior_valid
-        & target_gt_valid
-        & sampled_valid[:, 0].bool()
-        & sampled_valid[:, 1].bool()
-        & sampled_valid[:, 2].bool()
-    )
-    ground_truth_change = target_gt - sampled[:, 2]
-    refined_error = (
-        target_refined - sampled[:, 0] - ground_truth_change
-    ).abs()
-    prior_error = (
-        target_prior.detach()
-        - sampled[:, 1].detach()
-        - ground_truth_change
-    ).abs()
+    refined_change, prior_change, ground_truth_change = changes.unbind(dim=1)
+    refined_error = (refined_change - ground_truth_change).abs()
+    prior_error = (prior_change - ground_truth_change).abs()
     improvement_target = prior_error * (1 - minimum_relative_improvement)
     hinge = torch.relu(refined_error - improvement_target)
     loss, denominator = weighted_masked_mean_with_count(
         hinge,
         valid,
         correspondence_confidence,
+        per_image=True,
     )
     refined_mean, _ = weighted_masked_mean_with_count(
         refined_error.detach(),
         valid,
         correspondence_confidence,
+        per_image=True,
     )
     prior_mean, _ = weighted_masked_mean_with_count(
         prior_error,
         valid,
         correspondence_confidence,
+        per_image=True,
     )
     violation, _ = weighted_masked_mean_with_count(
         (refined_error.detach() > prior_error).to(refined_error.dtype),
         valid,
         correspondence_confidence,
+        per_image=True,
     )
     pixel_count = torch.tensor(
         valid.numel(),

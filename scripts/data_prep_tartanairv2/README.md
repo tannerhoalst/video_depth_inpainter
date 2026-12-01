@@ -69,7 +69,17 @@ Each customized folder also contains `camera_model_params_*` with intrinsics; th
 ## 3) Prepare sequences for training
 
 The temporal-depth loaders use a simple layout with `image/`, `depth/`, `K.npy`, and `poses.npy`.
-The script below prepares that structure and converts depth to float32 `.npy`.
+The script below saves optical-axis depth in metres as float32 `.npy`. Native TartanAir
+pinhole cameras already supply this depth. For customized pinhole cameras, the script converts
+the resampled ray distance to optical-axis depth using the camera intrinsics.
+
+Preparation matches RGB files, depth files, and pose rows by source frame number before
+applying stride or a frame limit. In `000123_lcam_custom0_pinhole.png`, frame 123 uses pose row
+123. Duplicate, ambiguous, and unpaired frame IDs stop preparation. Choose a fresh output
+directory when a different selection would leave old frames alongside the new ones.
+
+For datasets prepared with the older decoder, rerun preparation from the original files and
+rebuild the manifest in step 4 so its ground-truth checksums match the corrected labels.
 
 ```bash
 .venv/bin/python scripts/data_prep_tartanairv2/prepare_tartanairv2.py \

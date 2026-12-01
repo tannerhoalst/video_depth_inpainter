@@ -41,23 +41,107 @@ def resize_flow(flow: Tensor, size: tuple[int, int]) -> Tensor:
     return resized[0] if squeeze else resized
 
 
+def resize_correspondence(
+    flow: Tensor,
+    confidence: Tensor,
+    valid: Tensor,
+    size: tuple[int, int],
+) -> tuple[Tensor, Tensor, Tensor]:
+    """Resize batched flow and its evidence on one grid, rejecting mixed footprints."""
+    resized_flow = resize_flow(flow, size)
+    evidence = torch.stack((confidence, (~valid).to(confidence.dtype)), dim=1)
+    confidence_out, invalid_mass = F.interpolate(
+        evidence,
+        size=size,
+        mode="bilinear",
+        align_corners=True,
+    ).unbind(dim=1)
+    keep = invalid_mass == 0
+    return (
+        torch.where(keep[:, None], resized_flow, 0.0),
+        torch.where(keep, confidence_out.clamp(0, 1), 0.0),
+        keep,
+    )
+
+
 def _target_coordinates(
     flow: Tensor,
 ) -> tuple[Tensor, Tensor, Tensor]:
-    batch, _, height, width = flow.shape
+    height, width = flow.shape[-2:]
+    dtype = torch.promote_types(flow.dtype, torch.float32)
     y, x = torch.meshgrid(
-        torch.arange(height, device=flow.device, dtype=flow.dtype),
-        torch.arange(width, device=flow.device, dtype=flow.dtype),
+        torch.arange(height, device=flow.device, dtype=dtype),
+        torch.arange(width, device=flow.device, dtype=dtype),
         indexing="ij",
     )
-    sample_x = x.unsqueeze(0) + flow[:, 0]
-    sample_y = y.unsqueeze(0) + flow[:, 1]
+    sample_x = x + flow[..., 0, :, :]
+    sample_y = y + flow[..., 1, :, :]
     in_bounds = (
-        (sample_x >= 0)
-        & (sample_x <= width - 1)
-        & (sample_y >= 0)
-        & (sample_y <= height - 1)
+        (sample_x >= 0) & (sample_x <= width - 1) & (sample_y >= 0) & (sample_y <= height - 1)
     )
+    return sample_x, sample_y, in_bounds
+
+
+def flow_destinations_in_bounds(flow: Tensor) -> Tensor:
+    """Check endpoints against the current raster for flow shaped [...,2,H,W]."""
+    return _target_coordinates(flow)[2]
+
+
+def _bilinear_pixels(field: Tensor, x: Tensor, y: Tensor) -> Tensor:
+    """Border-padded sampling in pixel coordinates using deterministic-capable gather."""
+    batch, channels, height, width = field.shape
+    # grid_sample's border padding has zero coordinate gradient at and beyond the border.
+    x = torch.where((x > 0) & (x < width - 1), x, x.detach().clamp(0, width - 1))
+    y = torch.where((y > 0) & (y < height - 1), y, y.detach().clamp(0, height - 1))
+    left, top = x.floor().long(), y.floor().long()
+    right, bottom = (left + 1).clamp_max(width - 1), (top + 1).clamp_max(height - 1)
+    wx, wy = (x - left).unsqueeze(1), (y - top).unsqueeze(1)
+    flat = field.to(torch.promote_types(field.dtype, x.dtype)).flatten(2)
+
+    def at(row: Tensor, col: Tensor) -> Tensor:
+        index = (row * width + col).reshape(batch, 1, -1).expand(-1, channels, -1)
+        return flat.gather(2, index).reshape_as(field)
+
+    upper = at(top, left) * (1 - wx) + at(top, right) * wx
+    lower = at(bottom, left) * (1 - wx) + at(bottom, right) * wx
+    return upper * (1 - wy) + lower * wy
+
+
+def temporal_log_depth_changes(
+    target_m: Tensor,
+    neighbor_m: Tensor,
+    target_valid: Tensor,
+    neighbor_valid: Tensor,
+    flow: Tensor,
+    correspondence_valid: Tensor,
+) -> tuple[Tensor, Tensor]:
+    """Aligned change in log inverse depth for co-scored [B,C,H,W] metric fields.
+
+    Every channel shares the same support. Sampling the invalid indicator alongside
+    the log fields rejects every invalid contributor with positive bilinear weight.
+    """
+    if target_m.ndim != 4 or neighbor_m.shape != target_m.shape:
+        raise ValueError("Paired depth fields must have the same [B,C,H,W] shape.")
+    batch, _, height, width = target_m.shape
+    if flow.shape != (batch, 2, height, width):
+        raise ValueError("Temporal flow must have shape [B,2,H,W] on the depth grid.")
+    flow, _ = _batched_flow(flow, "flow")
+    for mask in (target_valid, neighbor_valid, correspondence_valid):
+        if mask.shape != (batch, height, width) or mask.dtype != torch.bool:
+            raise ValueError("Temporal validity masks must be boolean with shape [B,H,W].")
+    target_ok = target_valid & (torch.isfinite(target_m) & (target_m > 0)).all(dim=1)
+    neighbor_ok = neighbor_valid & (torch.isfinite(neighbor_m) & (neighbor_m > 0)).all(dim=1)
+    target_log = -torch.where(target_ok[:, None], target_m, 1.0).log()
+    neighbor_log = -torch.where(neighbor_ok[:, None], neighbor_m, 1.0).log()
+    fields = torch.cat((neighbor_log, (~neighbor_ok)[:, None].to(neighbor_log.dtype)), dim=1)
+    x, y, inside = _target_coordinates(flow)
+    sampled = _bilinear_pixels(fields, x, y)
+    valid = correspondence_valid & target_ok & inside & (sampled[:, -1] == 0)
+    return target_log - sampled[:, :-1], valid
+
+
+def _normalized_grid(sample_x: Tensor, sample_y: Tensor) -> Tensor:
+    height, width = sample_x.shape[-2:]
     if width == 1:
         grid_x = torch.zeros_like(sample_x)
     else:
@@ -66,7 +150,7 @@ def _target_coordinates(
         grid_y = torch.zeros_like(sample_y)
     else:
         grid_y = 2 * sample_y / (height - 1) - 1
-    return grid_x, grid_y, in_bounds
+    return torch.stack((grid_x, grid_y), dim=-1)
 
 
 def sample_with_flow(
@@ -93,15 +177,17 @@ def sample_with_flow(
         )
     if neighbor_field.shape[0] != flow.shape[0] or neighbor_field.shape[-2:] != flow.shape[-2:]:
         raise ValueError("neighbor_field and flow batch/resolution must match.")
-    grid_x, grid_y, in_bounds = _target_coordinates(flow)
-    grid = torch.stack((grid_x, grid_y), dim=-1)
-    sampled = F.grid_sample(
-        neighbor_field,
-        grid,
-        mode=mode,
-        padding_mode="border",
-        align_corners=True,
-    )
+    x, y, in_bounds = _target_coordinates(flow)
+    if mode == "bilinear" and flow.is_cuda and torch.are_deterministic_algorithms_enabled():
+        sampled = _bilinear_pixels(neighbor_field, x, y)
+    else:
+        dtype = torch.promote_types(neighbor_field.dtype, x.dtype)
+        sampled = F.grid_sample(
+            neighbor_field.to(dtype), _normalized_grid(x.to(dtype), y.to(dtype)),
+            mode=mode,
+            padding_mode="border",
+            align_corners=True,
+        )
     if field_squeeze:
         return sampled[0], in_bounds[0]
     return sampled, in_bounds

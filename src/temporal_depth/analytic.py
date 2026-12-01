@@ -3,15 +3,18 @@
 from __future__ import annotations
 
 import json
+import math
 import tempfile
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 import torch
 from torch import Tensor
 from tqdm import tqdm
 
+from .evaluation import relative_error_reduction
 from .losses import (
     TemporalDepthLossConfig,
     motion_compensated_temporal_gradient_loss,
@@ -27,7 +30,8 @@ from .model import (
 )
 from .training import StabilizerTrainingConfig, train_stabilizer
 
-ANALYTIC_REPORT_SCHEMA_VERSION = "temporal-depth-analytic-overfit-v5"
+SMOKE_REPORT_SCHEMA_VERSION = "temporal-depth-one-batch-smoke-v6"
+ANALYTIC_REPORT_SCHEMA_VERSION = "temporal-depth-analytic-overfit-v9"
 
 
 @dataclass(frozen=True, slots=True)
@@ -37,7 +41,7 @@ class AnalyticOverfitConfig:
         attention_samples=3,
     )
     steps: int = 500
-    learning_rate: float = 2e-3
+    learning_rate: float = 3e-4
     batch_size: int = 7
     height: int = 32
     width: int = 48
@@ -68,7 +72,6 @@ def _analytic_batch(config: AnalyticOverfitConfig, device: torch.device) -> tupl
     Tensor,
     Tensor,
 ]:
-    torch.manual_seed(config.seed)
     time = config.model.window_size
     target = time // 2
     y, x = torch.meshgrid(
@@ -89,7 +92,11 @@ def _analytic_batch(config: AnalyticOverfitConfig, device: torch.device) -> tupl
         for slot in range(time):
             global_frame = sample + slot - target
             gt = base + config.true_motion_m_per_frame * global_frame
-            phase = -1.0 if global_frame % 2 else 1.0
+            # A three-frame oscillation gives the two bracketing pairs consistent evidence.
+            # A slower bias leaves a learnable residual even at the optimal fixed blend.
+            phase = 0.65 * math.cos(2 * math.pi * global_frame / 3) + 0.35 * math.sin(
+                0.55 * global_frame
+            )
             spatial_noise = phase * config.flicker_amplitude_log * (
                 0.75 + 0.25 * torch.sin(6 * torch.pi * x)
             )
@@ -137,6 +144,37 @@ def _analytic_batch(config: AnalyticOverfitConfig, device: torch.device) -> tupl
     )
 
 
+def _conflicting_context(batch: TemporalDepthBatch, target: int) -> TemporalDepthBatch:
+    """Construct two valid bracketing pairs that disagree about the target depth."""
+    depth = batch.raw_depth_m[:, target : target + 1].expand_as(batch.raw_depth_m).clone()
+    valid = torch.zeros_like(batch.correspondence_valid)
+    for offset, factor in ((1, 0.75), (2, 1.25)):
+        if offset <= target:
+            for slot in (target - offset, target + offset):
+                depth[:, slot] *= factor
+                valid[:, slot] = True
+    if target == 1:
+        # A three-frame window has only one pair. Remove future evidence to test abstention.
+        valid[:, target + 1] = False
+    return replace(batch, raw_depth_m=depth, correspondence_valid=valid)
+
+
+@contextmanager
+def _deterministic_gate(seed: int) -> Iterator[None]:
+    previous_mode = torch.get_deterministic_debug_mode()
+    benchmark = torch.backends.cudnn.benchmark
+    # The fixture and model parameters are initialized on CPU before moving to the device.
+    with torch.random.fork_rng(devices=[]):
+        try:
+            torch.default_generator.manual_seed(seed)
+            torch.backends.cudnn.benchmark = False
+            torch.use_deterministic_algorithms(True)
+            yield
+        finally:
+            torch.set_deterministic_debug_mode(previous_mode)
+            torch.backends.cudnn.benchmark = benchmark
+
+
 def _slice_output(
     output: TemporalDepthOutput,
     frame_slice: slice,
@@ -179,6 +217,24 @@ def run_analytic_overfit(
     show_progress: bool = True,
     progress_position: int = 0,
     leave_progress: bool = True,
+) -> dict[str, Any]:
+    with _deterministic_gate(config.seed):
+        return _run_analytic_overfit(
+            config,
+            enforce=enforce,
+            show_progress=show_progress,
+            progress_position=progress_position,
+            leave_progress=leave_progress,
+        )
+
+
+def _run_analytic_overfit(
+    config: AnalyticOverfitConfig,
+    *,
+    enforce: bool,
+    show_progress: bool,
+    progress_position: int,
+    leave_progress: bool,
 ) -> dict[str, Any]:
     device = torch.device(config.device)
     if device.type == "cuda" and not torch.cuda.is_available():
@@ -315,6 +371,12 @@ def run_analytic_overfit(
     model.eval()
     with torch.inference_mode():
         output = model(batch)
+        conflict = model(_conflicting_context(batch, target))
+        conflict_rejected = not conflict.temporal_support.any().item() and torch.equal(
+            conflict.depth_m,
+            batch.raw_depth_m[:, target],
+        )
+        support_fraction = output.temporal_support.float().mean().item()
     gt_target = ground_truth[:, target]
     raw_residual = batch.raw_depth_m[:, target].log() - gt_target.log()
     refined_residual = output.depth_m.log() - gt_target.log()
@@ -344,15 +406,19 @@ def run_analytic_overfit(
         target_ground_truth_valid=ground_truth_valid[:-1, target],
         neighbor_ground_truth_valid=ground_truth_valid[1:, target],
     )
-    prior_temporal_improvement = 1 - float(
-        refined_temporal_objective
-    ) / max(float(prior_temporal_objective), 1e-8)
+    prior_temporal_improvement = relative_error_reduction(
+        float(prior_temporal_objective), float(refined_temporal_objective)
+    )
     raw_flicker = float(raw_residual.std(dim=0).mean())
     refined_flicker = float(refined_residual.std(dim=0).mean())
     log_depth_mae = float(refined_residual.abs().mean())
-    flicker_reduction = 1 - refined_flicker / max(raw_flicker, 1e-8)
+    flicker_reduction = relative_error_reduction(raw_flicker, refined_flicker)
     passed = (
-        flicker_reduction >= config.minimum_flicker_reduction
+        conflict_rejected
+        and support_fraction > 0
+        and flicker_reduction is not None
+        and flicker_reduction >= config.minimum_flicker_reduction
+        and prior_temporal_improvement is not None
         and prior_temporal_improvement
         >= config.minimum_prior_temporal_improvement
         and log_depth_mae <= config.maximum_log_depth_mae
@@ -360,11 +426,11 @@ def run_analytic_overfit(
     report = {
         "schema_version": ANALYTIC_REPORT_SCHEMA_VERSION,
         "config": asdict(config),
+        "supported_fraction": support_fraction,
+        "conflicting_context_rejected": conflict_rejected,
         "raw_flicker": raw_flicker,
         "refined_flicker": refined_flicker,
-        "refined_to_refined_temporal_objective": float(
-            refined_temporal_objective
-        ),
+        "refined_to_refined_temporal_objective": float(refined_temporal_objective),
         "prior_temporal_objective": float(prior_temporal_objective),
         "prior_temporal_improvement": prior_temporal_improvement,
         "flicker_reduction": flicker_reduction,
@@ -409,6 +475,7 @@ def run_one_batch_resume_smoke(
         first = train_stabilizer(
             smoke,
             resume=False,
+            smoke_test=True,
             stop_after_steps=1,
             progress_position=progress_position,
             leave_progress=leave_progress,
@@ -416,6 +483,7 @@ def run_one_batch_resume_smoke(
         second = train_stabilizer(
             smoke,
             resume=True,
+            smoke_test=True,
             progress_position=progress_position,
             leave_progress=leave_progress,
         )
@@ -427,9 +495,11 @@ def run_one_batch_resume_smoke(
         if first["global_step"] != 1 or second["global_step"] != 2:
             raise RuntimeError("One-batch resume smoke did not advance exactly one resumed step.")
         return {
-            "schema_version": "temporal-depth-one-batch-smoke-v2",
+            "schema_version": SMOKE_REPORT_SCHEMA_VERSION,
             "first_step": first["global_step"],
             "resumed_step": second["global_step"],
+            "first_correction_gradient_norm": first["metrics"]["correction_gradient_norm"],
+            "resumed_correction_gradient_norm": second["metrics"]["correction_gradient_norm"],
             "peak_memory_bytes": peak_memory,
             "passed": True,
         }

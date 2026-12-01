@@ -8,9 +8,7 @@ import json
 from dataclasses import asdict
 from pathlib import Path
 
-import torch
-
-from temporal_depth import fit_confidence_calibration
+from temporal_depth import fit_evaluation_calibration
 
 
 def main() -> None:
@@ -19,11 +17,7 @@ def main() -> None:
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     evaluation = json.loads(args.evaluation.read_text(encoding="utf-8"))
-    rows = evaluation["calibration_rows"]
-    calibration = fit_confidence_calibration(
-        torch.tensor(rows["confidence"], dtype=torch.float32),
-        torch.tensor(rows["improved"], dtype=torch.float32),
-    )
+    calibration = fit_evaluation_calibration(evaluation)
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(
         json.dumps(asdict(calibration), indent=2) + "\n",

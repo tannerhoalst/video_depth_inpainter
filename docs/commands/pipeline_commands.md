@@ -269,7 +269,9 @@ The first pilot is deliberately bounded to 6 training, 2 calibration, 2 validati
 sequences, capped at 128 available frames per sequence. Selection remains source-group-disjoint.
 The manifest records ordered RGB and metric-ground-truth paths, per-file SHA-256 digests, shot
 boundaries, source groups, frame rate, artifact directories, and exact Depth Pro/RAFT provider
-identities. The loader rejects duplicate sequences and any source group crossing split boundaries.
+identities. Discovery pairs RGB and depth by frame ID. The loader checks those IDs and rejects
+duplicate sequences and source groups crossing split boundaries. Each training, resume, or
+evaluation run verifies the source checksums for the splits it opens before loading windows.
 Virtual KITTI 2, Dynamic Replica, and real-video adapters are not implemented yet.
 
 ## 3. Precompute the exact raw-depth input
@@ -350,8 +352,11 @@ python scripts/temporal_depth/precompute_correspondence.py \
 The stage computes full-resolution bidirectional flow and its validation evidence, then writes one
 compact artifact per unordered pair. Each artifact contains both flow directions, calibrated
 confidence, and conservative validity at quarter resolution. This avoids duplicate ordered files
-and excludes unused full-resolution diagnostics from the training cache. It does not write
-corrected depth. After both precomputes, require complete compatible artifacts:
+and excludes unused full-resolution diagnostics from the training cache. The loader checks the
+stored grids against the source RGB dimensions before cropping. When expanding compact flow,
+every coarse sample with positive bilinear weight must be valid. The cropped validity mask also
+requires the destination to lie inside the crop. Resume reuses correctly shaped artifacts and
+recomputes incompatible ones. After both precomputes, require complete compatible artifacts:
 
 ```bash
 python scripts/temporal_depth/validate_manifests.py \
@@ -366,6 +371,26 @@ evaluation and complete non-finite corpus scanning remain release work.
 After changing only the Depth Pro focal policy, rerun this correspondence command with `--resume`.
 Every compatible RAFT pair should be reported as reused rather than recomputed.
 
+### Use simulator geometry for TartanAir training
+
+Generate a separate manifest from the corrected labels and the matching prepared TartanAir
+camera trajectories. The command verifies the RGB digest for each numbered camera row and
+embeds the selected poses and intrinsics in the training manifest.
+
+```bash
+python scripts/temporal_depth/build_geometry_manifest.py \
+  --manifest manifests/temporal_depth/tartanairv2_pilot.json \
+  --prepared-root /mnt/vrdata/depth_ground_truth/tartanairv2_prepared \
+  --output manifests/temporal_depth/tartanairv2_pilot_geometry.json
+```
+
+Use a copy of the pilot configuration with `training.manifest` pointing to this file and with
+separate `training.output_dir` and `report_dir`. The normal trainer computes both directions
+from ground-truth depth and the recorded camera poses as it loads each training window.
+The correspondence precompute command skips those training sequences. Calibration, validation
+and test entries retain the RGB-derived correspondence provider. Depth Pro inputs and the
+production stereo pipeline use the existing paths.
+
 ## 5. Analytic overfit gate
 
 Before corpus training, overfit a deterministic sequence containing known camera-space depth
@@ -377,19 +402,21 @@ python scripts/temporal_depth/run_analytic_overfit.py \
   --report artifacts/temporal_depth/analytic.json
 ```
 
-The gate requires:
+The default 500-step gate uses a fixed seed, strict PyTorch deterministic algorithms, and a
+bilinear sampler with deterministic CUDA backward. The synthetic clip contains real depth change,
+a thin foreground stripe, and flicker on two time scales. The report records the fraction of
+pixels where the model can make a correction. A separate probe supplies conflicting bracketing
+observations and requires the model to preserve the raw depth exactly.
 
-- direct refined-frame `t` to refined-frame `t+1` temporal supervision;
-- substantial motion-compensated flicker reduction;
-- correct changing camera-space depth;
-- retained thin-boundary detail;
-- overfit completion within the declared step budget.
+Passing requires positive correction support, successful rejection of the conflicting observations,
+at least 50% flicker reduction, at least 5% improvement over the configured prior's temporal
+error, and mean absolute log-depth error at or below 0.03. Failure blocks corpus training.
+Repeatability is tested on the same device and software stack.
 
-Failure blocks larger training.
-
-The pilot proves an actual training checkpoint can resume exactly after one optimizer step after
-the temporal prior has passed its locked validation gate. To rerun that smoke independently after a
-successful pilot:
+After locked prior validation, the pilot runs one optimizer update, saves the training state,
+and resumes for a second update. Both updates must produce finite, nonzero gradients in the
+depth correction head and change its parameters. The smoke report includes both gradient norms.
+To run this check independently after a successful pilot:
 
 ```bash
 python scripts/temporal_depth/run_training_smoke.py \
@@ -399,13 +426,15 @@ python scripts/temporal_depth/run_training_smoke.py \
 
 ## 6. Pilot training
 
-The pilot uses small sequence-disjoint subsets from every supervised dataset:
+The median-initialized frame-wide pilot uses the corrected, sequence-disjoint TartanAir manifest. To start it with fresh weights, run
 
 ```bash
 python scripts/temporal_depth/run_pilot.py \
-  --config configs/temporal_depth/pilot.yaml \
-  --resume
+  --config configs/temporal_depth/pilot.yaml
 ```
+
+Results are written to `artifacts/temporal_depth/pilot_median_start/`. Add `--resume` to
+continue an interrupted run with the same configuration and manifest.
 
 The runner performs:
 
@@ -426,14 +455,42 @@ ratios are effectively tied.
 
 The runner also evaluates the learned residual candidate. A learned checkpoint qualifies only
 when it improves the fixed prior by at least 5% while satisfying the same metric and boundary
-constraints. The historical first-generation pilot selected blend ratio `0.8`; the fixed prior
-passed locked validation, while the learned candidate did not improve on it. That prior later
-failed full-resolution downstream inspection; its reports are schema-incompatible with the
-repaired algorithm and must not be reused.
+constraints. Training, blend selection, and checkpoint comparison score the confidence-weighted
+mean absolute error in the change of log depth along flow. Every neighbor with positive
+bilinear weight must have valid depth. The historical pilot used incorrectly decoded labels and
+an incompatible scoring rule. Regenerate the labels, calibration, locked validation, analytic
+report, and training checkpoints before comparing candidates again. Training and inference
+checkpoints and qualification reports carry new schema versions for these changes. Start a fresh
+training run on the corrected manifest before using `--resume` with the new checkpoints.
 
 Until this workflow produces a new passing calibration and downstream qualification, the
 production release config uses `temporal_depth_mode: raw-depth`. A zero-residual checkpoint
 remains only as an evaluation fixture for comparing the learned interface with the fixed prior.
+
+Checkpoint selection evaluates the final learned weights whenever a run reaches its epoch or
+optimizer-step limit, including a mid-epoch finish. An intentional mid-run pause preserves the
+validation schedule. In FP16, an overflow replays the full gradient accumulation group at the
+reduced loss scale. Only a successful optimizer update advances the step and learning rate.
+
+The learning-rate schedule uses the number of optimizer updates available across the configured
+epochs, capped by `maximum_steps`. The Python trainer treats `stop_after_steps` as an absolute
+update count, so repeating a pause at the same step preserves optimizer and sampler state.
+
+The resume checkpoint records the manifest fingerprint used at startup, the latest update's
+metrics, the selected validation checkpoint, and the zero-step fallback digest. Each qualifying
+best model has a step-specific weights file. Resume verifies its digest and can restore the
+`stabilizer_best_constrained.pt` alias. One trainer at a time can write to a run directory.
+
+Update metrics cover the whole gradient accumulation group. Losses and coverage average over
+the sampled window pairs, denominators add across the group, and an empty flag means the
+entire group lacked support for that term. A nonfinite objective or an unrecoverable gradient
+failure stops training before the optimizer changes the weights.
+
+The encoder-aligned model uses training checkpoint v10, analytic report v9, and resume-smoke
+report v6. Start fresh optimizer state and regenerate both gates for training with this alignment.
+Inference checkpoints record their feature grid. The loader evaluates v5 inference weights using
+their original feature alignment. Regenerate prior calibration and locked validation reports
+using v7 for the updated confidence normalization.
 
 The smoke report records peak CUDA allocation. A separate production-resolution throughput gate
 is still required. The pilot qualifies the temporal-depth method on its development corpus; it

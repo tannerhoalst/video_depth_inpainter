@@ -13,7 +13,10 @@ import torch
 from .artifacts import sha256_file
 from .model import TemporalDepthStabilizer, TemporalDepthStabilizerConfig
 
-STABILIZER_CHECKPOINT_SCHEMA_VERSION = "temporal-depth-stabilizer-checkpoint-v4"
+STABILIZER_CHECKPOINT_SCHEMA_VERSION = "temporal-depth-stabilizer-checkpoint-v8"
+_ZERO_START_SCHEMA = "temporal-depth-stabilizer-checkpoint-v7"
+_LOCAL_SCHEMA = "temporal-depth-stabilizer-checkpoint-v6"
+_LEGACY_RESIZE_SCHEMA = "temporal-depth-stabilizer-checkpoint-v5"
 
 
 @dataclass(frozen=True, slots=True)
@@ -91,12 +94,25 @@ def load_stabilizer_checkpoint(
         "root",
     )
     schema = payload.get("schema_version")
-    if schema != STABILIZER_CHECKPOINT_SCHEMA_VERSION:
+    legacy_schemas = (_ZERO_START_SCHEMA, _LOCAL_SCHEMA, _LEGACY_RESIZE_SCHEMA)
+    if schema not in (STABILIZER_CHECKPOINT_SCHEMA_VERSION, *legacy_schemas):
         raise ValueError(
             f"Incompatible temporal-depth checkpoint schema {schema!r}; "
             f"expected {STABILIZER_CHECKPOINT_SCHEMA_VERSION!r}."
         )
     config_payload = dict(_mapping(payload.get("model_config"), "model_config"))
+    if schema == _LEGACY_RESIZE_SCHEMA:
+        config_payload["feature_grid"] = "legacy_resize"
+    elif "feature_grid" not in config_payload:
+        raise ValueError("Stabilizer checkpoint is missing its feature grid.")
+    if schema in (_LEGACY_RESIZE_SCHEMA, _LOCAL_SCHEMA):
+        config_payload["frame_correction"] = False
+    elif not isinstance(config_payload.get("frame_correction"), bool):
+        raise ValueError("Stabilizer checkpoint is missing its frame correction mode.")
+    if schema in legacy_schemas:
+        config_payload["frame_correction_start"] = "zero"
+    elif "frame_correction_start" not in config_payload:
+        raise ValueError("Stabilizer checkpoint is missing its frame correction initialization.")
     known_config = set(TemporalDepthStabilizerConfig.__dataclass_fields__)
     unknown_config = set(config_payload) - known_config
     if unknown_config:
@@ -113,7 +129,7 @@ def load_stabilizer_checkpoint(
     if not isinstance(global_step, int) or global_step < 0:
         raise ValueError("Checkpoint global_step must be a non-negative integer.")
     return model, StabilizerCheckpointMetadata(
-        schema_version=STABILIZER_CHECKPOINT_SCHEMA_VERSION,
+        schema_version=schema,
         epoch=epoch,
         global_step=global_step,
         model_config=config,

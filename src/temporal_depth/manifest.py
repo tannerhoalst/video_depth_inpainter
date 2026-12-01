@@ -10,19 +10,25 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
+from .artifacts import sha256_file
 from .contracts import ProviderIdentity
+from .rigid_flow import TrainingCamera
 
-TRAINING_MANIFEST_SCHEMA_VERSION = "temporal-depth-training-manifest-v2"
+TRAINING_MANIFEST_SCHEMA_VERSION = "temporal-depth-training-manifest-v3"
+_CACHED_FLOW_SCHEMA = "temporal-depth-training-manifest-v2"
 _SPLITS = ("train", "calibration", "validation", "test")
 _SHA256_HEX_LENGTH = 64
 
 
-def _sha256_file(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
+def _check_frame_pairs(rgb_files: Sequence[str | Path], depths: Sequence[str | Path]) -> None:
+    seen = set()
+    for rgb, depth in zip(rgb_files, depths, strict=True):
+        frame_id = Path(rgb).stem
+        if frame_id != Path(depth).stem:
+            raise ValueError(f"RGB/depth frame ID mismatch: {rgb} and {depth}.")
+        if frame_id in seen:
+            raise ValueError(f"Duplicate source frame ID: {frame_id}.")
+        seen.add(frame_id)
 
 
 def _validate_digests(values: tuple[str, ...], *, name: str, expected: int) -> None:
@@ -49,8 +55,14 @@ class SequenceManifestEntry:
     fps: float
     depthpro_dir: str = "depthpro_artifacts"
     correspondence_dir: str = "correspondence"
+    training_camera: TrainingCamera | None = None
 
     def __post_init__(self) -> None:
+        if (
+            self.training_camera is not None
+            and len(self.training_camera.camera_to_world) != self.frame_count
+        ):
+            raise ValueError("Training poses must match manifest frame order and count.")
         if not self.sequence_id or not self.source_group or not self.root:
             raise ValueError("Sequence identity, source group, and root must be non-empty.")
         if len(self.rgb_files) < 1:
@@ -78,8 +90,25 @@ class SequenceManifestEntry:
             raise ValueError("shot_boundaries must be strictly increasing.")
         if self.fps <= 0:
             raise ValueError("fps must be positive.")
-        if len(set(self.rgb_files)) != len(self.rgb_files):
-            raise ValueError("RGB frame paths must be unique within a sequence.")
+        _check_frame_pairs(self.rgb_files, self.ground_truth_files)
+
+    def verify_sources(
+        self,
+        *,
+        rgb_only: bool = False,
+        file_verified: Callable[[Path], None] | None = None,
+    ) -> None:
+        """Check the snapshot used by a run, including labels, before loading any windows."""
+        groups = [("RGB", self.rgb_files, self.rgb_sha256)]
+        if not rgb_only:
+            groups.append(("Ground-truth", self.ground_truth_files, self.ground_truth_sha256))
+        for kind, paths, digests in groups:
+            for relative, expected in zip(paths, digests, strict=True):
+                path = Path(self.root) / relative
+                if sha256_file(path) != expected:
+                    raise ValueError(f"{kind} checksum mismatch: {path}")
+                if file_verified is not None:
+                    file_verified(path)
 
     @property
     def frame_count(self) -> int:
@@ -104,7 +133,7 @@ class TrainingManifest:
     schema_version: str = TRAINING_MANIFEST_SCHEMA_VERSION
 
     def __post_init__(self) -> None:
-        if self.schema_version != TRAINING_MANIFEST_SCHEMA_VERSION:
+        if self.schema_version not in (_CACHED_FLOW_SCHEMA, TRAINING_MANIFEST_SCHEMA_VERSION):
             raise ValueError(f"Unsupported training manifest schema: {self.schema_version!r}.")
         unknown = set(self.splits) - set(_SPLITS)
         if unknown:
@@ -116,6 +145,10 @@ class TrainingManifest:
         group_owners: dict[str, str] = {}
         for split, entries in self.splits.items():
             for entry in entries:
+                if entry.training_camera is not None and (
+                    split != "train" or self.schema_version == _CACHED_FLOW_SCHEMA
+                ):
+                    raise ValueError("Simulator cameras require a v3 training-split entry.")
                 if entry.sequence_id in sequence_ids:
                     raise ValueError(f"Duplicate sequence ID: {entry.sequence_id}.")
                 sequence_ids.add(entry.sequence_id)
@@ -137,6 +170,8 @@ def _provider_payload(provider: ProviderIdentity) -> dict[str, str]:
 
 def _entry_payload(entry: SequenceManifestEntry) -> dict[str, Any]:
     payload = asdict(entry)
+    if entry.training_camera is None:
+        del payload["training_camera"]
     for key in (
         "rgb_files",
         "rgb_sha256",
@@ -189,8 +224,15 @@ def _provider(value: Any, name: str) -> ProviderIdentity:
 
 
 def load_training_manifest(path: Path) -> TrainingManifest:
+    return load_training_manifest_snapshot(path)[0]
+
+
+def load_training_manifest_snapshot(path: Path) -> tuple[TrainingManifest, str]:
+    """Parse and fingerprint the same bytes, even if the file is replaced during a run."""
     path = Path(path)
-    payload = json.loads(path.read_text(encoding="utf-8"))
+    contents = path.read_bytes()
+    payload = json.loads(contents)
+    digest = hashlib.sha256(contents).hexdigest()
     if not isinstance(payload, Mapping):
         raise ValueError("Training manifest root must be a mapping.")
     raw_splits = payload.get("splits")
@@ -206,6 +248,8 @@ def load_training_manifest(path: Path) -> TrainingManifest:
             if not isinstance(raw_entry, Mapping):
                 raise ValueError(f"Split {split!r} contains a non-mapping entry.")
             value = dict(raw_entry)
+            if value.get("training_camera") is not None:
+                value["training_camera"] = TrainingCamera(**value["training_camera"])
             for key in (
                 "rgb_files",
                 "rgb_sha256",
@@ -219,12 +263,13 @@ def load_training_manifest(path: Path) -> TrainingManifest:
                 value["root"] = str((path.parent / root).resolve())
             entries.append(SequenceManifestEntry(**value))
         splits[split] = tuple(entries)
-    return TrainingManifest(
+    manifest = TrainingManifest(
         schema_version=str(payload.get("schema_version", "")),
         splits=splits,
         depth_provider=_provider(payload.get("depth_provider"), "depth_provider"),
         flow_provider=_provider(payload.get("flow_provider"), "flow_provider"),
     )
+    return manifest, digest
 
 
 def discover_prepared_sequence(
@@ -240,14 +285,23 @@ def discover_prepared_sequence(
     if maximum_frames is not None and maximum_frames < 1:
         raise ValueError("maximum_frames must be positive when provided.")
     root = Path(root).resolve()
-    rgb_files = sorted(
+    rgb_files = [
         path
         for path in (root / "image").iterdir()
         if path.suffix.lower() in {".png", ".jpg", ".jpeg"}
-    )
-    ground_truth_files = sorted((root / "depth").glob("*.npy"))
-    if not rgb_files or len(rgb_files) != len(ground_truth_files):
+    ]
+    depths_by_id = {path.stem: path for path in (root / "depth").glob("*.npy")}
+    if not rgb_files or len(rgb_files) != len(depths_by_id):
         raise ValueError(f"Prepared sequence has mismatched RGB/depth frames: {root}.")
+    if all(path.stem.isdecimal() for path in rgb_files):
+        rgb_files.sort(key=lambda path: int(path.stem))
+    else:
+        rgb_files.sort(key=lambda path: path.stem)
+    try:
+        ground_truth_files = [depths_by_id[path.stem] for path in rgb_files]
+    except KeyError as error:
+        raise ValueError(f"Missing depth for RGB frame ID {error.args[0]!r} in {root}.") from error
+    _check_frame_pairs(rgb_files, ground_truth_files)
     if maximum_frames is not None:
         rgb_files = rgb_files[:maximum_frames]
         ground_truth_files = ground_truth_files[:maximum_frames]
@@ -258,12 +312,12 @@ def discover_prepared_sequence(
     boundaries = tuple(shot_boundaries or (0, len(rgb_files)))
     rgb_sha256 = []
     for path in rgb_files:
-        rgb_sha256.append(_sha256_file(path))
+        rgb_sha256.append(sha256_file(path))
         if file_hashed is not None:
             file_hashed(path)
     ground_truth_sha256 = []
     for path in ground_truth_files:
-        ground_truth_sha256.append(_sha256_file(path))
+        ground_truth_sha256.append(sha256_file(path))
         if file_hashed is not None:
             file_hashed(path)
     return SequenceManifestEntry(
@@ -285,5 +339,6 @@ __all__ = [
     "TrainingManifest",
     "discover_prepared_sequence",
     "load_training_manifest",
+    "load_training_manifest_snapshot",
     "save_training_manifest",
 ]

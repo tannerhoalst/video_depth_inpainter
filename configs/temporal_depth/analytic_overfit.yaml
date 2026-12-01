@@ -3,7 +3,7 @@ model:
   channels: [8, 12, 16]
   attention_samples: 3
 steps: 500
-learning_rate: 0.002
+learning_rate: 0.0003
 batch_size: 7
 height: 32
 width: 48

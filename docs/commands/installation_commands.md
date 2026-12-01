@@ -101,11 +101,10 @@ bash scripts/get_pretrained_models.sh
 ```
 
 The script downloads the available base assets—Depth Pro, M2SVid, and OpenCLIP—into ignored
-`checkpoints/` paths and verifies their SHA-256 digests. Existing verified files are reused. The
-temporal-depth checkpoint is produced by this repository's training and promotion workflow; it is
-not a downloadable pretrained asset. The placeholder path and all-zero digest in
-`configs/pipeline/production.yaml` must be replaced by the promoted checkpoint and its real digest.
-The production pipeline intentionally fails closed until that happens.
+`checkpoints/` paths and verifies their SHA-256 digests. Existing verified files are reused.
+The default [production configuration](../../configs/pipeline/production.yaml) uses Depth Pro
+directly and can run with these base assets. To experiment with a learned temporal-depth
+checkpoint, see the [training and evaluation workflow](../temporal_depth_stabilizer.md).
 
 ## 4. Verify the installation
 

@@ -180,8 +180,9 @@ reviewed cleanup command. They must never be removed as an incidental code migra
 
 - [x] Add supervised metric/inverse-depth accuracy losses on valid ground truth.
 - [x] Add scale-aware and scale-invariant terms without discarding metric scale.
-- [x] Add flow-valid motion-compensated temporal consistency.
-- [x] Add boundary and thin-structure preservation.
+- [x] Share confidence-weighted, bilinear log-depth temporal scoring across training, prior
+  calibration, and checkpoint selection.
+- [x] Score boundary and thin-structure gradients only along axes with valid endpoints.
 - [x] Add raw-Depth-Pro anchoring and bounded-correction regularization.
 - [x] Add a proper confidence-improvement objective and held-out calibration.
 - [x] Ensure dynamic or invalid correspondence contributes no false temporal equality loss.
@@ -233,8 +234,8 @@ A new learned temporal-depth experiment may begin only when:
 - [ ] Sections 2 through 6 pass their unit and analytic tests.
 - [ ] Train/calibration/validation/test splits are leakage-free.
 - [ ] Depth Pro and flow caches are complete and version compatible.
-- [ ] The analytic sequence can be overfit and its injected flicker is removed without erasing
-  real motion.
+- [x] Verify repeatable overfitting of the synthetic moving-depth clip and exact fallback on
+  conflicting observations on the RTX 5090. The pilot reruns this gate with its selected prior.
 - [ ] A one-batch forward/backward/resume smoke test passes within the RTX 5090 memory budget.
 
 ## 8. Rectilinear right-eye renderer

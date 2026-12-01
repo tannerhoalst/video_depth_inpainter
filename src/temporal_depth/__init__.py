@@ -60,6 +60,7 @@ from .evaluation import (
     evaluate_depth_methods,
     evaluate_temporal_prior_blends,
     fit_confidence_calibration,
+    fit_evaluation_calibration,
     load_calibration,
     validate_locked_temporal_prior_blend,
 )
@@ -86,6 +87,7 @@ from .manifest import (
     TrainingManifest,
     discover_prepared_sequence,
     load_training_manifest,
+    load_training_manifest_snapshot,
     save_training_manifest,
 )
 from .model import (
@@ -205,6 +207,7 @@ __all__ = [
     "evaluate_depth_methods",
     "evaluate_temporal_prior_blends",
     "fit_confidence_calibration",
+    "fit_evaluation_calibration",
     "flow_robust_log_inverse_depth",
     "forward_backward_cycle_error",
     "detect_hard_cut_boundaries",
@@ -220,6 +223,7 @@ __all__ = [
     "load_stabilizer_checkpoint",
     "load_training_checkpoint",
     "load_training_manifest",
+    "load_training_manifest_snapshot",
     "load_rgb_frame",
     "precompute_depth_sequence",
     "precompute_flow_sequence",

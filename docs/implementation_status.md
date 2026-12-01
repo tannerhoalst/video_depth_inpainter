@@ -58,12 +58,11 @@ Required production properties include:
 
 The conservative prior, runtime contracts, bounded checkpoint-free full-shot inference, corpus
 preprocessing, calibration, locked baseline evaluation, and end-to-end integration are
-implemented. The first-generation prior selected blend ratio `0.8` on the sequence-disjoint
-TartanAir pilot, but failed full-resolution downstream inspection on Savannah by introducing
-visible artifacts. Its calibration and deployment claim are retired. Production now uses exact
-raw Depth Pro until the repaired prior passes new calibration, locked validation, full-resolution
-diagnostics, and downstream stereo gates. The learned residual candidate is not part of
-deployment.
+implemented. Incorrect TartanAir ground-truth labels invalidated the first pilot calibration and
+model comparison. The first-generation prior also introduced visible artifacts on Savannah.
+Production uses raw Depth Pro until the repaired prior passes calibration on corrected labels,
+locked validation, full-resolution diagnostics, and downstream stereo gates. The learned
+residual remains experimental.
 
 ## Implemented product components
 
@@ -184,7 +183,8 @@ completion path therefore remains frozen base M2SVid.
 - exact raw Depth Pro fallback when temporal evidence is invalid;
 - positive finite metric output over one unchanged target grid;
 - supervised metric, inverse-depth, scale-invariant, boundary, correction, and confidence losses;
-- motion-compensated temporal-gradient supervision that preserves real camera-space depth change.
+- confidence-weighted temporal log-depth MAE shared by supervision, calibration, and selection;
+- bilinear validity across all contributing depth samples and axis-specific boundary validity;
 - raw-depth anchoring weighted toward thin/raw boundaries and weak temporal support;
 - bounded-correction and near-bound regularization;
 - alternate-context cross-window consistency;
@@ -203,9 +203,10 @@ completion path therefore remains frozen base M2SVid.
 - resumable pinned Depth Pro and bidirectional RAFT corpus preprocessing;
 - a reproducible Depth Pro CUDA benchmark with stage-level JSON, PyTorch Chrome traces, optional
   Nsight Systems capture, fixed-focal FOV skipping, and bounded pipelined frame I/O;
-- deterministic BF16/FP16/FP32 training with exact optimizer, scaler, scheduler, sampler, and RNG
+- seeded BF16/FP16/FP32 training with optimizer, scaler, scheduler, sampler, and RNG
   resume;
-- a deterministic injected-flicker analytic overfit gate and exact one-batch resume smoke gate;
+- a strict deterministic overfit gate for learnable flicker and conflicting context, plus a
+  one-batch resume smoke gate;
 - calibration-only raw/conservative-prior log-depth blend selection with one locked validation
   check;
 - schema-pinned prior calibration and locked validation that must be rerun after algorithm changes;

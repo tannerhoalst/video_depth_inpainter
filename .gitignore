@@ -21,3 +21,5 @@ build/
 reports/
 manifests/
 calibrations/
+
+AGENTS.md

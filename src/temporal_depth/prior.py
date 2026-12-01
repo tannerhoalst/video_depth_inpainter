@@ -65,7 +65,7 @@ class CalibratedTemporalDepthPriorConfig:
 
 def _log_inverse(depth_m: Tensor, valid: Tensor) -> Tensor:
     safe_depth = torch.where(valid, depth_m, torch.ones_like(depth_m))
-    return -safe_depth.clamp_min(1e-6).log()
+    return -safe_depth.to(torch.promote_types(depth_m.dtype, torch.float32)).clamp_min(1e-6).log()
 
 
 def _depth_boundary_mask(
@@ -99,6 +99,20 @@ def _depth_boundary_mask(
             F.max_pool2d(flat, kernel, stride=1, padding=dilation_px).reshape_as(boundary) > 0
         )
     return boundary
+
+
+def prior_log_depth_change(prior_m: Tensor, raw_m: Tensor) -> Tensor:
+    """Signed log-depth evidence shared by the fixed and learned median rules."""
+    return prior_m.clamp_min(1e-6).log() - raw_m.clamp_min(1e-6).log()
+
+
+def frame_median(values: Tensor, valid: Tensor) -> Tensor:
+    """Median over observed pixels in each frame, or zero for an empty frame."""
+    # CUDA median-with-indices is nondeterministic. Select the lower midpoint explicitly.
+    ordered = values.float().masked_fill(~valid, torch.inf).flatten(1).sort(dim=1).values
+    count = valid.flatten(1).sum(dim=1, keepdim=True)
+    median = ordered.gather(1, (count - 1).clamp_min(0) // 2)
+    return torch.where(count > 0, median, 0.0).unsqueeze(-1)
 
 
 def _symmetric_masked_median(values: Tensor, valid: Tensor) -> tuple[Tensor, Tensor]:
@@ -209,7 +223,7 @@ def flow_robust_log_inverse_depth(
             flow_target_to_frame[:, slot],
             mode="nearest",
         )
-        confidence = correspondence_confidence[:, slot]
+        confidence = correspondence_confidence[:, slot].to(all_log_inverse.dtype)
         valid = (
             target_interior
             & context_frame_valid[:, slot, None, None]
@@ -219,24 +233,22 @@ def flow_robust_log_inverse_depth(
             & ~sampled_boundary[:, 0].bool()
             & (confidence > 0)
         )
-        sampled_values[slot] = sampled_depth[:, 0]
+        sampled_values[slot] = sampled_depth[:, 0].to(all_log_inverse.dtype)
         sampled_confidence[slot] = confidence
         sampled_validity[slot] = valid
 
     candidates: list[Tensor] = []
     candidate_confidence: list[Tensor] = []
     candidate_validity: list[Tensor] = []
-    candidate_neighbors: list[tuple[int, int]] = []
     radius = min(target_index, time - target_index - 1)
     for offset in range(1, radius + 1):
         past = target_index - offset
         future = target_index + offset
         candidate = (sampled_values[past] + sampled_values[future]) * 0.5
-        confidence = torch.sqrt(sampled_confidence[past] * sampled_confidence[future])
+        confidence = sampled_confidence[past].sqrt() * sampled_confidence[future].sqrt()
         candidates.append(candidate)
         candidate_confidence.append(confidence)
         candidate_validity.append(sampled_validity[past] & sampled_validity[future])
-        candidate_neighbors.append((past, future))
 
     candidate_values = torch.stack(candidates, dim=1)
     pair_confidence = torch.stack(candidate_confidence, dim=1)
@@ -245,23 +257,15 @@ def flow_robust_log_inverse_depth(
     deviation = (candidate_values - center.unsqueeze(1)).abs()
     inlier = pair_valid & (deviation <= maximum_pair_disagreement_log)
 
-    contributing_neighbors = []
-    for slot in range(time):
-        if slot == target_index:
-            continue
-        memberships = [
-            inlier[:, pair_index]
-            for pair_index, pair in enumerate(candidate_neighbors)
-            if slot in pair
-        ]
-        contributing_neighbors.append(torch.stack(memberships, dim=1).any(dim=1))
-    neighbor_count = torch.stack(contributing_neighbors, dim=1).sum(dim=1)
+    # Each symmetric offset owns two distinct frames, including for off-center targets.
+    neighbor_count = 2 * inlier.sum(dim=1)
 
     weights = pair_confidence * inlier.to(pair_confidence.dtype)
     weight_sum = weights.sum(dim=1)
-    estimate = (candidate_values * weights).sum(dim=1) / weight_sum.clamp_min(1e-6)
+    normalizer = torch.where(weight_sum > 0, weight_sum, 1.0)
+    estimate = (candidate_values * weights).sum(dim=1) / normalizer
     mean_confidence = weight_sum / inlier.sum(dim=1).clamp_min(1)
-    mean_deviation = (deviation * weights).sum(dim=1) / weight_sum.clamp_min(1e-6)
+    mean_deviation = (deviation * weights).sum(dim=1) / normalizer
     consensus_strength = (1 - mean_deviation / maximum_pair_disagreement_log).clamp(0, 1)
     support = (
         target_interior
@@ -337,6 +341,9 @@ def build_temporal_depth_prior(
     depth_m = torch.exp(-blended_log_inverse).clamp(
         minimum_depth_m,
         maximum_depth_m,
+    )
+    depth_m = torch.where(
+        blend_weight > 0, depth_m, target_depth.clamp(minimum_depth_m, maximum_depth_m)
     )
     depth_m = torch.where(target_valid, depth_m, torch.zeros_like(depth_m))
     return TemporalDepthPrior(

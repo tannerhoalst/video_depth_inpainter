@@ -1,101 +1,26 @@
-# Video Depth Inpainter
+# Video Depth Inpainter documentation
 
-Photographs and illustrations are supported through a separate image entry point using Depth Pro
-or Depth Anything 3, the shared stereo renderer, and StereoGen. The illustration profile supports
-foreground-caption depth and text preservation. See [image-to-stereo conversion](images.md) for
-installation, model downloads, stage diagnostics, PNG export, and the M2SVid comparison backend.
-
-Video Depth Inpainter converts a normal rectangular 2D video into rectangular stereoscopic video.
-The input is the left eye. The system estimates temporally stable depth, renders a virtual right
-eye, uses M2SVid to complete right-eye disocclusions, and exports the pair in left-first
-side-by-side form.
-
-For text-to-video input, `scripts/generate_vr_video.py` runs the locally installed H3 generator
-and then this stereo pipeline with one command. See
-[prompt-to-stereo usage](commands/pipeline_commands.md#generate-a-stereo-video-from-a-text-prompt).
-
-```text
-rectangular left video
-        ↓
-temporally stable metric depth + focal calibration
-        ↓
-calibrated rectangular left-to-right warp
-        ↓
-disocclusion mask + occluder-relative depth bounds
-        ↓
-depth-conditioned M2SVid right-eye completion
-        ↓
-use complete M2SVid-predicted right eye
-        ↓
-[ LEFT | RIGHT ] full side-by-side video
-```
-
-This is the complete product pipeline. It is intentionally not a general 3D reconstruction system.
+Video Depth Inpainter converts an ordinary 2D video into a left-first, side-by-side stereo video.
+The [project overview](../README.md) explains how it works and shows how to convert an existing clip.
 
 ## Generate a stereo video and save every stage
 
-Run from `/mnt/vrdata/video_depth_inpainter` with the local H3 and Metric Video Depth Anything
-Large installations available:
+If you also want to generate the source footage, the optional H3 workflow can produce a clip
+from a text prompt and pass it through the stereo converter. On a workstation with H3 and
+Metric Video Depth Anything installed, run the following command from the repository root.
 
 ```bash
 .venv/bin/python scripts/generate_vr_video.py \
-  --prompt "a sexy blonde girl in lingerie and stockings. looking sexy." \
-  --output artifacts/generated_videos/test_girl_vda/forest_scene_Full_SBS.mp4 \
+  --prompt "A camera moves slowly along a woodland path in morning sunlight." \
+  --output artifacts/generated_videos/forest/forest_Full_SBS.mp4 \
   --depth-model video-depth-anything \
-  --tile-size 576 \
-  --temporal-overlap 20 \
   --save-stages
 ```
 
-```bash
-.venv/bin/python scripts/generate_vr_video.py \
-  --prompt "a sexy blonde girl in lingerie and stockings. looking sexy." \
-  --output artifacts/generated_videos/test_girl_depthdirector/forest_scene_Full_SBS.mp4 \
-  --depth-model video-depth-anything \
-  --inpainter depthdirector \
-  --depthdirector-width 1280 \
-  --depthdirector-steps 30 \
-  --depthdirector-window 81 \
-  --depthdirector-overlap 20 \
-  --save-stages
-```
-
-```bash
-.venv/bin/python scripts/generate_vr_video.py \
-  --prompt "a hot girl doing a strip tease in sexy white lingerie" \
-  --output test_output_folder2/sexy_girl.mp4 \
-  --depth-model video-depth-anything \
-  --depth-surface-smoothing \
-  --inpainter stereocrafter2 \
-  --stereocrafter2-width 1344 \
-  --stereocrafter2-repair-small-holes \
-  --stereocrafter2-steps 10 \
-  --stereocrafter2-window 81 \
-  --stereocrafter2-overlap 20 \
-  --save-stages
-```
-
---prompt "a sexy blonde girl with blue eyes, in lingerie and stockings. looking seductive." \
---prompt "a sexy blonde girl with blue eyes, in lingerie and stockings. looking seductive." \
---prompt "a sexy blonde girl with blue eyes, in lingerie and stockings. looking seductive." \
-
-This uses the video-depth model tested on `test_girl`, with its 32-frame temporal windows.
-The command creates `artifacts/generated_videos/test_girl_vda/` automatically and saves the final
-`[ LEFT | RIGHT ]` video there as `forest_scene_Full_SBS.mp4`.
-The adjacent `forest_scene_Full_SBS_stages/` folder contains `left.mp4`, `left_depth.mp4`,
-`right_warp.mp4`, `right_inpainted.mp4`, and `inpaint_mask.mp4`, plus raw frame images and
-metric depth arrays under `raw/sequence/`. The original generated video is retained within the
-same scene folder as `.forest_scene_Full_SBS.run/source.mp4`.
-
-The new output folder keeps the earlier Depth Pro run intact. Numerical depth is saved as
-float32 metre-valued arrays in `raw/sequence/video_depth_anything/`; `left_depth.mp4` visualizes
-those same maps. Depth Pro is used only for the fixed focal calibration. Camera separation is
-selected per shot using the existing parallax limit. Omitting `--depth-model` selects Depth Pro.
-The installed Video Depth Anything Large weights have a noncommercial license.
-
-Replace the prompt and output filename for a new scene. To resume the same run, repeat the
-command with `--resume`. See [the pipeline commands](commands/pipeline_commands.md#generate-a-stereo-video-from-a-text-prompt)
-for generation settings, depth visualization details, and other examples.
+The adjacent `forest_Full_SBS_stages/` folder contains videos of the left view, estimated depth,
+warped right view, edit mask, and completed right view. See the [prompt-to-stereo guide](commands/pipeline_commands.md#generate-a-stereo-video-from-a-text-prompt)
+for generation settings and backend comparisons. For still photographs or illustrations, use
+the separate [image-to-stereo workflow](images.md).
 
 ## Core design rules
 

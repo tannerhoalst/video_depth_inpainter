@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
@@ -26,6 +27,7 @@ from temporal_depth import (
     precompute_depth_sequence,
     precompute_flow_sequence,
     save_training_manifest,
+    write_tensor_artifact,
 )
 
 
@@ -384,3 +386,116 @@ def test_known_focal_is_recorded_and_invalidates_depth_only(tmp_path: Path) -> N
     assert changed["computed"] == 7
     assert depth.focal_lengths == [320.0] * 7 + [321.0] * 7
     assert float(artifact.tensors["focal_length_px"]) == 321.0
+
+
+def test_manifest_rejects_shifted_depth_ids_even_at_equal_counts(tmp_path):
+    _prepared_sequence(tmp_path)
+    entry = discover_prepared_sequence(tmp_path)
+    depths = entry.ground_truth_files
+    with pytest.raises(ValueError, match="frame ID mismatch"):
+        replace(entry, ground_truth_files=depths[1:] + depths[:1])
+    (tmp_path / depths[0]).rename(tmp_path / "depth" / "000007.npy")
+    with pytest.raises(ValueError, match="Missing depth for RGB frame ID"):
+        discover_prepared_sequence(tmp_path, maximum_frames=5)
+
+
+def test_caches_must_match_the_source_grid_before_cropping_and_on_resume(tmp_path):
+    _prepared_sequence(tmp_path, frame_count=5)
+    manifest = _manifest(tmp_path)
+    entry = manifest.entries("train")[0]
+    depth_provider = _MetricDepth()
+    precompute_depth_sequence(entry, depth_provider, manifest.depth_provider, device="cpu")
+    flow_provider = FrozenBidirectionalRAFT(
+        FrozenRAFTConfig(autocast_dtype=None), estimator=_CountingZeroFlow()
+    )
+    precompute_flow_sequence(entry, flow_provider, manifest.flow_provider, device="cpu")
+    dataset = TemporalWindowDataset(
+        manifest, "train", TemporalWindowDatasetConfig(crop_height=32, crop_width=32)
+    )
+    depth_path = tmp_path / entry.depthpro_dir / "000002.npz"
+    corrupt = load_tensor_artifact(depth_path)
+    for fields, message in (
+        ({"valid": torch.ones(1, 40, dtype=torch.bool)}, "validity"),
+        ({"depth_m": torch.ones(64, 64)}, "Raw depth"),
+    ):
+        write_tensor_artifact(
+            depth_path, metadata=corrupt.metadata, tensors={**corrupt.tensors, **fields}
+        )
+        with pytest.raises(ValueError, match=message):
+            dataset[0]
+        repaired = precompute_depth_sequence(
+            entry, depth_provider, manifest.depth_provider, device="cpu"
+        )
+        assert repaired["computed"] == 1 and repaired["reused"] == 4
+
+    pair_path = tmp_path / entry.correspondence_dir / "000000_000002.npz"
+    pair = load_tensor_artifact(pair_path)
+    write_tensor_artifact(
+        pair_path,
+        metadata=pair.metadata,
+        tensors={**pair.tensors, "flow_high_to_low": torch.zeros(2, 5, 5, dtype=torch.float16)},
+    )
+    with pytest.raises(ValueError, match="flow_high_to_low"):
+        dataset[0]
+    repaired = precompute_flow_sequence(entry, flow_provider, manifest.flow_provider, device="cpu")
+    assert repaired["computed_pairs"] == 1
+    pair = load_tensor_artifact(pair_path)
+    # 35 and 36 both compact to 9 rows. Internal cache dimensions alone cannot detect this.
+    write_tensor_artifact(
+        pair_path,
+        metadata=pair.metadata,
+        tensors={**pair.tensors, "full_height": torch.tensor(35)},
+    )
+    with pytest.raises(ValueError, match="does not match the RGB grid"):
+        dataset[0]
+    repaired = precompute_flow_sequence(entry, flow_provider, manifest.flow_provider, device="cpu")
+    assert repaired["computed_pairs"] == 1
+    pair = load_tensor_artifact(pair_path)
+    fields = dict(pair.tensors)
+    # Four full-resolution pixels of horizontal motion, valid throughout the crop in the source.
+    fields["flow_high_to_low"][0].fill_(1)
+    fields["valid_high_to_low"].fill_(True)
+    fields["confidence_high_to_low"].fill_(1)
+    write_tensor_artifact(pair_path, metadata=pair.metadata, tensors=fields)
+    cropped = dataset[0]
+    mask = cropped["correspondence_valid"][0, 0]
+    assert mask[:, :-4].all() and not mask[:, -4:].any()
+    assert not cropped["correspondence_confidence"][0, 0, :, -4:].any()
+
+    # A newly fingerprinted label can still have the wrong resolution.
+    np.save(tmp_path / "depth/000002.npy", np.ones((64, 64), dtype=np.float32))
+    new_manifest = _manifest(tmp_path)
+    with pytest.raises(ValueError, match="Ground truth.*RGB grid"):
+        TemporalWindowDataset(new_manifest, "train", dataset.config)[0]
+
+
+def test_simulator_training_window_needs_no_flow_cache(tmp_path):
+    from temporal_depth.rigid_flow import TrainingCamera
+
+    root = tmp_path / "sequence"
+    _prepared_sequence(root)
+    manifest = _manifest(root)
+    (entry,) = manifest.entries("train")
+    camera = TrainingCamera(
+        (36, 40),
+        [[32, 0, 19.5], [0, 32, 17.5], [0, 0, 1]],
+        [np.eye(4).tolist()] * entry.frame_count,
+    )
+    entry = replace(entry, training_camera=camera)
+    split = {**manifest.splits, "train": (entry,)}
+    manifest = replace(manifest, splits=split)
+    path = tmp_path / "geometry.json"
+    save_training_manifest(path, manifest)
+    precompute_depth_sequence(entry, _MetricDepth(), manifest.depth_provider, device="cpu")
+    windows = TemporalWindowDataset(
+        load_training_manifest(path),
+        "train",
+        TemporalWindowDatasetConfig(paired_targets=True, crop_height=32, crop_width=32),
+    )
+    sample = windows[0]
+    assert sample["correspondence_valid"][:, 1].any()
+    assert not sample["correspondence_valid"][:, 2].any()
+    assert sample["flow_target_to_frame"].shape == (2, 5, 2, 32, 32)
+    assert not (root / entry.correspondence_dir).exists()
+    with pytest.raises(ValueError, match="training-split"):
+        replace(manifest, splits={**split, "train": (), "validation": (entry,)})

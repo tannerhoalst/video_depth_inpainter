@@ -8,7 +8,7 @@ from pathlib import Path
 
 from tqdm import tqdm
 
-from temporal_depth import TemporalWindowDataset, load_training_manifest, sha256_file
+from temporal_depth import TemporalWindowDataset, load_training_manifest
 
 
 def _parse_args() -> argparse.Namespace:
@@ -29,6 +29,7 @@ def main() -> None:
         for entry in manifest.entries(split)
     )
     window_count = 0
+    datasets = []
     with tqdm(
         total=2 * frame_count,
         desc="Source checksum validation",
@@ -37,34 +38,17 @@ def main() -> None:
         mininterval=0.2,
     ) as progress:
         for split in splits:
-            for entry in manifest.entries(split):
-                root = Path(entry.root)
-                progress.set_postfix(
-                    split=split,
-                    sequence=entry.sequence_id,
-                    refresh=False,
+            progress.set_postfix(split=split, refresh=False)
+            if args.require_artifacts and manifest.entries(split):
+                dataset = TemporalWindowDataset(
+                    manifest, split, file_verified=lambda _: progress.update()
                 )
-                for index, relative in enumerate(entry.rgb_files):
-                    path = root / relative
-                    if not path.is_file():
-                        raise FileNotFoundError(path)
-                    if sha256_file(path) != entry.rgb_sha256[index]:
-                        raise ValueError(f"RGB checksum mismatch: {path}")
-                    progress.update()
-                for index, relative in enumerate(entry.ground_truth_files):
-                    path = root / relative
-                    if not path.is_file():
-                        raise FileNotFoundError(path)
-                    if sha256_file(path) != entry.ground_truth_sha256[index]:
-                        raise ValueError(f"Ground-truth checksum mismatch: {path}")
-                    progress.update()
+                datasets.append((split, dataset))
+            else:
+                for entry in manifest.entries(split):
+                    entry.verify_sources(file_verified=lambda _: progress.update())
 
-    if args.require_artifacts:
-        datasets = [
-            (split, TemporalWindowDataset(manifest, split))
-            for split in splits
-            if manifest.entries(split)
-        ]
+    if datasets:
         window_count = sum(len(dataset) for _, dataset in datasets)
         with tqdm(
             total=window_count,

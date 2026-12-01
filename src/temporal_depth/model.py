@@ -9,8 +9,9 @@ import torch
 from torch import Tensor, nn
 from torch.nn import functional as F
 
-from .correspondence import resize_flow, sample_with_flow
-from .prior import build_temporal_depth_prior
+from .correspondence import resize_correspondence, sample_with_flow
+from .gradients import valid_forward_differences
+from .prior import build_temporal_depth_prior, frame_median, prior_log_depth_change
 
 
 @dataclass(frozen=True, slots=True)
@@ -23,8 +24,17 @@ class TemporalDepthStabilizerConfig:
     temporal_prior_blend_ratio: float = 0.0
     minimum_depth_m: float = 0.05
     maximum_depth_m: float = 500.0
+    feature_grid: str = "encoder_stride"
+    frame_correction: bool = False
+    frame_correction_start: str = "zero"
 
     def __post_init__(self) -> None:
+        if self.frame_correction_start not in {"zero", "median"}:
+            raise ValueError("Unknown frame correction initialization.")
+        if self.frame_correction_start == "median" and not self.frame_correction:
+            raise ValueError("Median initialization requires the frame correction head.")
+        if self.feature_grid not in {"encoder_stride", "legacy_resize"}:
+            raise ValueError("Unknown stabilizer feature grid.")
         if self.window_size < 3 or self.window_size % 2 == 0:
             raise ValueError("window_size must be odd and at least three.")
         if len(self.channels) != 3 or any(channel < 8 for channel in self.channels):
@@ -232,9 +242,10 @@ def _base_offsets(samples: int) -> Tensor:
 
 
 class _FlowGuidedLocalAttention(nn.Module):
-    def __init__(self, channels: int, config: TemporalDepthStabilizerConfig) -> None:
+    def __init__(self, channels: int, config: TemporalDepthStabilizerConfig, stride: int) -> None:
         super().__init__()
         self.channels = channels
+        self.stride = stride if config.feature_grid == "encoder_stride" else None
         self.samples = config.attention_samples
         self.maximum_offset = config.maximum_deform_offset_px
         self.query = nn.Conv2d(channels, channels, 1)
@@ -266,22 +277,29 @@ class _FlowGuidedLocalAttention(nn.Module):
         values: list[Tensor] = []
         masks: list[Tensor] = []
         confidences: list[Tensor] = []
+        if self.stride is None:
+            fields = resize_correspondence(
+                flows.flatten(0, 1),
+                confidence.flatten(0, 1),
+                validity.flatten(0, 1),
+                (height, width),
+            )
+            flows, confidence, validity = (v.unflatten(0, (batch, neighbor_count)) for v in fields)
+        else:
+            # Symmetric convolution padding places feature (y, x) at input (s*y, s*x).
+            step = self.stride
+            validity = validity[..., ::step, ::step]
+            confidence = confidence[..., ::step, ::step]
+            validity = validity & (confidence > 0)
+            confidence = torch.where(validity, confidence, 0)
+            flows = torch.where(validity[:, :, None], flows[..., ::step, ::step] / step, 0)
         for neighbor_index in range(neighbor_count):
             neighbor = neighbors[:, neighbor_index]
             key = self.key(neighbor)
             value = self.value(neighbor)
-            flow = resize_flow(flows[:, neighbor_index], (height, width))
-            valid = F.interpolate(
-                validity[:, neighbor_index].unsqueeze(1).float(),
-                size=(height, width),
-                mode="nearest",
-            )[:, 0].bool()
-            conf = F.interpolate(
-                confidence[:, neighbor_index].unsqueeze(1),
-                size=(height, width),
-                mode="bilinear",
-                align_corners=False,
-            )[:, 0].clamp(0, 1)
+            flow = flows[:, neighbor_index]
+            conf = confidence[:, neighbor_index]
+            valid = validity[:, neighbor_index]
             center_key, center_in_bounds = sample_with_flow(key, flow)
             learned_offsets = (
                 torch.tanh(self.offsets(torch.cat((target, center_key, conf.unsqueeze(1)), dim=1)))
@@ -351,6 +369,47 @@ class _FlowGuidedLocalAttention(nn.Module):
         return fused, temporal_weight
 
 
+class _FrameCorrection(nn.Module):
+    """Estimate a shared log-depth shift from the time-bracketed depth measurements."""
+
+    def __init__(self, start: str) -> None:
+        super().__init__()
+        self.start = start
+        self.head = nn.Sequential(nn.Linear(4, 16), nn.SiLU(), nn.Linear(16, 2))
+        nn.init.zeros_(self.head[-1].weight)
+        nn.init.zeros_(self.head[-1].bias)
+
+    def forward(
+        self, evidence: Tensor, supported: Tensor, valid: Tensor, limit: float
+    ) -> tuple[Tensor, Tensor, Tensor]:
+        count = supported.sum(dim=(-2, -1), keepdim=True)
+        coverage = count / valid.sum(dim=(-2, -1), keepdim=True).clamp_min(1)
+        median = frame_median(evidence, supported)
+        summed_evidence = evidence.masked_fill(~supported, 0).sum(dim=(-2, -1), keepdim=True)
+        deviation = (evidence - median).abs().masked_fill(~supported, 0)
+        normalizer = count.clamp_min(1) * limit
+        statistics = torch.cat(
+            (
+                median / limit,
+                summed_evidence / normalizer,
+                deviation.sum(dim=(-2, -1), keepdim=True) / normalizer,
+                coverage,
+            ),
+            dim=1,
+        ).squeeze(-1)
+        gain, confidence_logit = self.head(statistics).float().unbind(1)
+        # A few isolated matches cannot establish a frame-wide change of scale.
+        usable = (count >= 16) & (coverage >= 0.01) & (median != 0)
+        confidence = confidence_logit.sigmoid()[:, None, None] * usable
+        if self.start == "median":
+            # The comparator uses the lower median in log depth. Our residual is log inverse depth.
+            scale = (1 + gain).clamp(0, 2)[:, None, None]
+            shift = -median * scale * usable
+        else:
+            shift = 2 * gain.tanh()[:, None, None] * median * confidence
+        return shift, confidence, usable
+
+
 class TemporalDepthStabilizer(nn.Module):
     """Five-frame, identity-safe RGB-D temporal stabilizer."""
 
@@ -359,9 +418,9 @@ class TemporalDepthStabilizer(nn.Module):
         self.config = config or TemporalDepthStabilizerConfig()
         quarter, eighth, sixteenth = self.config.channels
         self.encoder = _RGBDEncoder(self.config.channels)
-        self.attention_quarter = _FlowGuidedLocalAttention(quarter, self.config)
-        self.attention_eighth = _FlowGuidedLocalAttention(eighth, self.config)
-        self.attention_sixteenth = _FlowGuidedLocalAttention(sixteenth, self.config)
+        self.attention_quarter = _FlowGuidedLocalAttention(quarter, self.config, stride=4)
+        self.attention_eighth = _FlowGuidedLocalAttention(eighth, self.config, stride=8)
+        self.attention_sixteenth = _FlowGuidedLocalAttention(sixteenth, self.config, stride=16)
         self.fuse_sixteenth = nn.Sequential(
             nn.Conv2d(2 * sixteenth, sixteenth, 3, padding=1),
             _ResidualBlock(sixteenth),
@@ -384,14 +443,30 @@ class TemporalDepthStabilizer(nn.Module):
         nn.init.zeros_(self.correction_head.bias)
         nn.init.zeros_(self.gate_head.weight)
         nn.init.constant_(self.gate_head.bias, -4.0)
+        self.frame_correction = (
+            _FrameCorrection(self.config.frame_correction_start)
+            if self.config.frame_correction
+            else None
+        )
+
+    def _upsample(self, value: Tensor, size: tuple[int, int], stride: int) -> Tensor:
+        if self.config.feature_grid == "legacy_resize":
+            return F.interpolate(value, size=size, mode="bilinear", align_corners=False)
+        # Interpolate between the actual feature centers. Extend the last center to the image edge.
+        h, w = value.shape[-2:]
+        span = ((h - 1) * stride + 1, (w - 1) * stride + 1)
+        sampled = F.interpolate(value, size=span, mode="bilinear", align_corners=True)
+        pad_h, pad_w = size[0] - span[0], size[1] - span[1]
+        if not (0 <= pad_h < stride and 0 <= pad_w < stride):
+            raise ValueError("Decoder grid does not match the encoder stride.")
+        return F.pad(sampled, (0, pad_w, 0, pad_h), mode="replicate") if pad_h or pad_w else sampled
 
     @staticmethod
     def _rgbd_input(rgb: Tensor, depth_m: Tensor, valid: Tensor) -> Tensor:
         safe_depth = torch.where(valid, depth_m, torch.ones_like(depth_m))
         log_inverse = -safe_depth.log()
         log_inverse = torch.where(valid, log_inverse, torch.zeros_like(log_inverse))
-        dx = F.pad(log_inverse[..., 1:] - log_inverse[..., :-1], (0, 1, 0, 0))
-        dy = F.pad(log_inverse[..., 1:, :] - log_inverse[..., :-1, :], (0, 0, 0, 1))
+        dx, dy = valid_forward_differences(log_inverse, valid)
         return torch.cat(
             (
                 rgb.mul(2).sub(1),
@@ -512,28 +587,13 @@ class TemporalDepthStabilizer(nn.Module):
             confidence,
         )
         decoded = self.fuse_sixteenth(torch.cat((target_features[2], context_sixteenth), dim=1))
-        decoded = F.interpolate(
-            decoded,
-            size=target_features[1].shape[-2:],
-            mode="bilinear",
-            align_corners=False,
-        )
+        decoded = self._upsample(decoded, target_features[1].shape[-2:], stride=2)
         decoded = self.fuse_eighth(torch.cat((decoded, target_features[1], context_eighth), dim=1))
-        decoded = F.interpolate(
-            decoded,
-            size=target_features[0].shape[-2:],
-            mode="bilinear",
-            align_corners=False,
-        )
+        decoded = self._upsample(decoded, target_features[0].shape[-2:], stride=2)
         decoded = self.fuse_quarter(
             torch.cat((decoded, target_features[0], context_quarter), dim=1)
         )
-        decoded = F.interpolate(
-            decoded,
-            size=(height, width),
-            mode="bilinear",
-            align_corners=False,
-        )
+        decoded = self._upsample(decoded, (height, width), stride=4)
         prior = build_temporal_depth_prior(
             raw_depth_m=batch.raw_depth_m,
             raw_depth_valid=batch.raw_depth_valid,
@@ -559,24 +619,9 @@ class TemporalDepthStabilizer(nn.Module):
         decoded = self.detail(torch.cat((decoded, target_input, prior_features), dim=1))
 
         support = (
-            F.interpolate(
-                support_quarter.unsqueeze(1),
-                size=(height, width),
-                mode="bilinear",
-                align_corners=False,
-            )[:, 0]
-            + F.interpolate(
-                support_eighth.unsqueeze(1),
-                size=(height, width),
-                mode="bilinear",
-                align_corners=False,
-            )[:, 0]
-            + F.interpolate(
-                support_sixteenth.unsqueeze(1),
-                size=(height, width),
-                mode="bilinear",
-                align_corners=False,
-            )[:, 0]
+            self._upsample(support_quarter.unsqueeze(1), (height, width), stride=4)[:, 0]
+            + self._upsample(support_eighth.unsqueeze(1), (height, width), stride=8)[:, 0]
+            + self._upsample(support_sixteenth.unsqueeze(1), (height, width), stride=16)[:, 0]
         ) / 3
         temporal_support = validity.any(dim=1) & (support > 1e-6) & prior.temporal_support
         gate = torch.sigmoid(self.gate_head(decoded)[:, 0])
@@ -594,11 +639,34 @@ class TemporalDepthStabilizer(nn.Module):
             self.config.maximum_depth_m,
         )
         raw_log_inverse = -safe_raw_depth.log()
+        if self.frame_correction is not None:
+            limit = self.config.maximum_log_inverse_depth_correction
+            if self.config.frame_correction_start == "median":
+                evidence = prior_log_depth_change(prior.depth_m, raw_depth)
+                # The fixed median rule keeps the prior wherever local observations are trusted.
+                raw_weight = (~prior.temporal_support).to(raw_depth.dtype)
+            else:
+                evidence = prior.robust_log_inverse_depth - raw_log_inverse
+                raw_weight = 1 - prior.blend_weight
+            shift, confidence, usable = self.frame_correction(
+                evidence,
+                prior.temporal_support,
+                raw_valid,
+                limit,
+            )
+            learned_residual = (learned_residual + raw_weight * shift).clamp(-limit, limit)
+            learned_residual = learned_residual * raw_valid
+            temporal_support = temporal_support | (usable & raw_valid)
+            gate = torch.where(usable, gate.lerp(confidence.expand_as(gate), raw_weight), gate)
+            gate = gate * raw_valid
         log_inverse = prior.log_inverse_depth + learned_residual
-        stabilized = torch.exp(-log_inverse).clamp(
-            self.config.minimum_depth_m,
-            self.config.maximum_depth_m,
-        )
+        if self.frame_correction is None:
+            stabilized = torch.exp(-log_inverse)
+        else:
+            # Multiplication preserves the exact prior when both learned heads are neutral.
+            stabilized = prior.depth_m * (-learned_residual).exp()
+        stabilized = stabilized.clamp(self.config.minimum_depth_m, self.config.maximum_depth_m)
+        stabilized = torch.where(temporal_support, stabilized, prior.depth_m)
         stabilized = torch.where(raw_valid, stabilized, torch.zeros_like(stabilized))
         return TemporalDepthOutput(
             depth_m=stabilized,

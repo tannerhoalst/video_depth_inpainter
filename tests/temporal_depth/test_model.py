@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import pytest
 import torch
 
 from temporal_depth import (
@@ -136,3 +137,137 @@ def test_identity_initialization_outputs_calibrated_flow_robust_prior() -> None:
     torch.testing.assert_close(output.depth_m, output.prior_depth_m)
     assert torch.all(output.prior_blend_weight == 0.5)
     assert not output.learned_log_inverse_depth_residual.any()
+
+def test_encoder_masks_invalid_depth_differences_per_axis():
+    depth = torch.tensor([[[4.0, 0], [8.0, 4.0]]])
+    features = TemporalDepthStabilizer._rgbd_input(torch.zeros(1, 3, 2, 2), depth, depth > 0)
+    dx, dy = features[0, 4:6]
+    assert dx[0, 0] == 0 and dy[0, 1] == 0
+    torch.testing.assert_close(dy[0, 0], -torch.tensor(2.0).log())
+    torch.testing.assert_close(dx[1, 0], torch.tensor(2.0).log())
+
+
+@pytest.mark.parametrize("height,width", [(32, 48), (35, 47)])
+@pytest.mark.parametrize("level,stride", [("quarter", 4), ("eighth", 8), ("sixteenth", 16)])
+def test_attention_uses_the_strided_encoder_grid(height, width, level, stride):
+    model = TemporalDepthStabilizer(
+        TemporalDepthStabilizerConfig(channels=(8, 8, 8), attention_samples=1)
+    )
+    attention = getattr(model, f"attention_{level}")
+    # Zero logits give equal weight to the neighbor and the zero-valued self token.
+    with torch.no_grad():
+        for layer in (attention.query, attention.key, attention.self_value, attention.value):
+            layer.weight.zero_()
+            layer.bias.zero_()
+        attention.value.weight[0, 0] = 1
+    h, w = (height - 1) // stride + 1, (width - 1) // stride + 1
+    feature = torch.arange(w).float().expand(1, 8, h, w)
+    flow = torch.zeros(1, 1, 2, height, width)
+    flow[:, :, 0] = torch.arange(width) * 0.25 + stride * 0.5
+    valid = torch.ones(1, 1, height, width, dtype=torch.bool)
+    valid[..., stride, stride] = False
+    fused, support = attention(feature, feature[:, None], flow, valid, valid.float())
+    assert support[0, 0, 1].item() == pytest.approx(0.5)
+    assert fused[0, 0, 0, 1].item() == pytest.approx(0.5 * 1.75)
+    assert support[0, 1, 1].item() == 0
+
+    # Decoder features and confidence must reproduce the samples at the same centers.
+    y = torch.arange(h).float()[:, None]
+    decoded = model._upsample(feature[:, :1] + y, (height, width), stride)
+    expected_x = (torch.arange(width) / stride).clamp_max(w - 1)
+    expected_y = (torch.arange(height) / stride).clamp_max(h - 1)
+    torch.testing.assert_close(decoded[0, 0], expected_y[:, None] + expected_x)
+
+
+def test_frame_correction_uses_shared_evidence_and_keeps_invalid_pixels_invalid():
+    batch = _batch()
+    batch.raw_depth_m.fill_(4.0)
+    batch.raw_depth_m[:, 2].fill_(5.0)
+    batch.correspondence_valid[..., :20] = False
+    batch.raw_depth_valid[:, 2, 0, 0] = False
+    model = TemporalDepthStabilizer(
+        TemporalDepthStabilizerConfig(
+            channels=(8, 12, 16),
+            attention_samples=3,
+            temporal_prior_blend_ratio=0.9,
+            frame_correction=True,
+        )
+    )
+    initial = model(batch)
+    assert torch.equal(initial.depth_m, initial.prior_depth_m)
+    # Only the right half has local matches. Supervision on the left must train the frame head.
+    initial.depth_m[:, 1:, :20].mean().backward()
+    assert model.frame_correction.head[-1].bias.grad[0].abs() > 0
+    with torch.no_grad():
+        model.frame_correction.head[-1].bias[0] = 1.0
+        corrected = model(batch)
+    assert corrected.depth_m[0, 0, 0] == 0
+    assert not corrected.temporal_support[0, 0, 0]
+    ratio = corrected.depth_m[corrected.valid] / corrected.prior_depth_m[corrected.valid]
+    assert (ratio < 1).all()
+    # With no local blend the full scale applies. Locally corrected pixels retain only
+    # their raw share of that same log-scale adjustment.
+    raw_weight = 1 - corrected.prior_blend_weight[corrected.valid]
+    shifts = ratio.log() / raw_weight
+    torch.testing.assert_close(shifts, shifts[0].expand_as(shifts), atol=2e-6, rtol=1e-4)
+
+
+def test_frame_correction_preserves_bracketed_motion_and_rejects_isolated_matches():
+    batch = _batch()
+    model = TemporalDepthStabilizer(
+        TemporalDepthStabilizerConfig(
+            channels=(8, 12, 16),
+            attention_samples=3,
+            temporal_prior_blend_ratio=0.9,
+            frame_correction=True,
+        )
+    )
+    with torch.no_grad():
+        model.frame_correction.head[-1].bias[0] = 4.0
+        for i in range(5):
+            batch.raw_depth_m[:, i].fill_(2.0 ** (i + 1))
+        output = model(batch)
+        torch.testing.assert_close(output.depth_m, batch.raw_depth_m[:, 2])
+        batch.raw_depth_m[:, 2].fill_(7.0)
+        batch.correspondence_valid.fill_(False)
+        batch.correspondence_valid[:, :, 16, 20] = True
+        output = model(batch)
+        assert output.depth_m[0, 0, 0] == 7.0
+        assert not output.temporal_support[0, 0, 0]
+
+
+def test_median_start_matches_fixed_rule_and_can_suppress_or_strengthen_it():
+    batch = _batch()
+    batch.raw_depth_m.fill_(4.0)
+    batch.raw_depth_m[:, 2].fill_(5.0)
+    batch.correspondence_valid[..., :20] = False
+    batch.raw_depth_valid[:, 2, 0, 0] = False
+    model = TemporalDepthStabilizer(
+        TemporalDepthStabilizerConfig(
+            channels=(8, 12, 16),
+            attention_samples=3,
+            frame_correction=True,
+            frame_correction_start="median",
+            temporal_prior_blend_ratio=0.5,
+        )
+    )
+    out = model(batch)
+    supported = out.prior_blend_weight > 0
+    raw = batch.raw_depth_m[:, 2]
+    shift = (out.prior_depth_m[supported].log() - raw[supported].log()).median()
+    expected = torch.where(supported, out.prior_depth_m, raw * shift.exp())
+    torch.testing.assert_close(out.depth_m[out.valid], expected[out.valid], atol=0, rtol=0)
+    assert out.depth_m[0, 0, 0] == 0
+    out.depth_m[:, 1:, :20].mean().backward()
+    assert model.frame_correction.head[-1].bias.grad[0].abs() > 0
+    with torch.no_grad():
+        model.frame_correction.head[-1].bias[0] = -1
+        assert torch.equal(model(batch).depth_m, out.prior_depth_m)
+        model.frame_correction.head[-1].bias[0] = 1
+        stronger = model(batch)
+        torch.testing.assert_close(stronger.depth_m[supported], out.prior_depth_m[supported])
+        assert (stronger.depth_m[out.valid & ~supported] < expected[out.valid & ~supported]).all()
+        batch.correspondence_valid.fill_(False)
+        batch.correspondence_valid[:, :, 16, 20] = True
+        weak = model(batch)
+        assert torch.equal(weak.depth_m, weak.prior_depth_m)

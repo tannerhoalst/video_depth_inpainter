@@ -56,10 +56,20 @@ def _parse_args() -> argparse.Namespace:
 
 def main() -> None:
     args = _parse_args()
+    manifest = load_training_manifest(args.manifest)
+    splits = args.splits or ["train", "calibration", "validation", "test"]
+    entries = [
+        entry
+        for split in splits
+        for entry in manifest.entries(split)
+        if entry.training_camera is None
+    ]
+    if not entries:
+        print("Selected splits require no cached RAFT correspondence.")
+        return
     device = torch.device(args.device)
     if device.type == "cuda" and not torch.cuda.is_available():
         raise RuntimeError("CUDA correspondence preprocessing requested without CUDA.")
-    manifest = load_training_manifest(args.manifest)
     provider = FrozenBidirectionalRAFT(FrozenRAFTConfig(weights=args.weights))
     with tqdm(
         total=2,
@@ -83,8 +93,6 @@ def main() -> None:
                 f"got {actual_config_sha256}."
             )
         setup_progress.update()
-    splits = args.splits or ["train", "calibration", "validation", "test"]
-    entries = [entry for split in splits for entry in manifest.entries(split)]
     counts = {"computed": 0, "reused": 0}
     with tqdm(
         total=sum(_required_pair_count(entry, args.radius) for entry in entries),

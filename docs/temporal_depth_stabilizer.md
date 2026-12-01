@@ -146,6 +146,11 @@ $$
 then clamped to the declared valid metric range. Invalid target pixels remain invalid rather than
 borrowing unsupported depth from another frame.
 
+Each accepted symmetric pair contributes two distinct neighbors. For an off-center target, only
+offsets with frames on both sides participate. Positive pair weights are normalized by their
+actual sum, including for very weak evidence. Their absolute confidence still scales the final
+blend toward raw depth.
+
 ## 4. Safety properties of the repaired candidate
 
 This method satisfies the actual product need with the smallest measured system:
@@ -161,9 +166,121 @@ This method satisfies the actual product need with the smallest measured system:
 - it uses bounded memory for videos of arbitrary duration;
 - it requires no temporal-depth training checkpoint.
 
-The pilot's learned attention residual did not beat this prior. Additional learned temporal
-aggregation is therefore not part of the production path. It may be reconsidered only after a
-specific downstream failure is measured and a locked candidate improves on this baseline.
+The corrected-label local-only pilot reduced validation temporal error by 0.10% over the
+calibrated prior at its final epoch. Local matches allowed changes to 10.2% of valid
+validation pixels.
+
+### Frame-wide correction experiment
+
+With `frame_correction: true` and `frame_correction_start: zero`, the model can also apply one multiplicative depth scale to all
+valid pixels in each input window's target image. During the pilot, that image is a 256×384 crop.
+The head uses the median and mean signed log-inverse-depth correction proposed by bracketing
+neighbors, mean absolute deviation from the median, and coverage. A learned signed gain and confidence scale the
+median. The gain starts at zero. A zero median, fewer than 16 supported pixels, or support below
+1% of valid pixels disables the shared adjustment. The established local head still requires
+local evidence. The shared scale applies to the raw contribution to the blend, so a local
+estimate that already incorporated the same evidence receives a proportionally smaller change.
+The combined log-depth adjustment is bounded by the existing residual limit.
+
+The fixed median comparator measures a different, fully specified rule. It keeps the calibrated
+prior on supported pixels and scales raw depth elsewhere by the median prior-to-raw depth ratio
+of supported pixels (computed in log depth). The model and the comparator use only inference
+inputs. Promotion requires beating the best quality-eligible baseline on validation. Checkpoint
+version 8 records the initialization. Version 7 uses the zero-start behavior. Versions 5 and 6
+load as local-only models.
+
+The four-epoch frame-correction pilot completed 728 optimizer updates. The table gives
+relative reductions in motion-compensated temporal error against the calibrated prior on the
+same 248 validation windows. Each column uses the prior evaluated at that image size.
+
+| Method | Center crop (256×384) | Full frame (640×640) |
+| --- | ---: | ---: |
+| Previous local-only model | 0.10% | 0.10% |
+| Frame-correction model at epoch 4 | 3.60% | 2.94% |
+| Same weights with the frame head disabled | 0.11% | 0.09% |
+| Fixed frame median | 11.40% | 8.31% |
+| Same-pixel moving average | 14.51% | 15.17% |
+
+The learned model stayed within the depth and boundary limits. Its validation gain fell below
+the 5% checkpoint-selection requirement in every epoch, so the pilot selected the calibrated
+prior. These are development-set measurements on two validation sequences. The component
+comparisons and per-sequence measurements are in
+`artifacts/temporal_depth/pilot_frame_correction/reports/component_validation_{crop,full}.json`.
+
+### Median-initialized pilot
+
+With `frame_correction_start: median`, the local head starts at zero and the frame head starts at
+a multiplier of one. It uses the same signed log-depth observations and median convention as the
+fixed comparator. On eligible frames the initial prediction keeps the calibrated prior at locally
+supported pixels and extends the median correction to the other valid pixels, subject to the
+configured residual bound. The same coverage and minimum-count requirements apply as in the
+zero-start pilot. With insufficient evidence the initial prediction equals the calibrated prior.
+
+Training can reduce the multiplier to zero or increase it to two. The confidence output is
+trained separately from this multiplier. The frame and local corrections retain the existing
+depth range and residual bounds. A rejected run's fallback checkpoint still returns the
+calibrated prior. The two experiments use separate output directories and the same optimizer,
+schedule, splits, seed and selection criteria.
+
+The median-initialized pilot selected epoch four (728 updates). On the same 248 validation
+windows, temporal error fell by the following percentages relative to the calibrated prior.
+
+| Method | Center crop (256×384) | Full frame (640×640) |
+| --- | ---: | ---: |
+| Previous trained frame head | 3.60% | 2.94% |
+| Median-initialized model before training | 10.79% | 8.24% |
+| Median-initialized model after training | 11.48% | 8.90% |
+| Fixed median rule | 11.40% | 8.31% |
+| Same-pixel moving average | 14.51% | 15.17% |
+
+The initial model exactly reproduced the fixed rule on eligible frames and retained the prior
+on the others. Training reduced temporal error by 0.78% relative to its own initialization on
+crops and 0.72% on full frames. The typical learned multiplier was 0.85 in both evaluations.
+The two validation sequences differed in whether the trained head beat the fixed rule.
+The selected checkpoint passed the metric-depth, boundary and confidence criteria. The
+moving average had the lowest eligible temporal error, so the pilot rejected deployment of
+the learned model. The measurements, checkpoint digests and per-sequence results are in
+`artifacts/temporal_depth/pilot_median_start/reports/comparison_{crop,full}.json`.
+
+### Static-scene correspondence experiment
+
+The optional TartanAir training variant uses metric optical-axis depth, pinhole intrinsics,
+and frame-aligned camera-to-world poses. For a source pixel, back-project using its depth,
+transform by the inverse destination pose times the source pose, and project into the destination.
+Subtracting the source pixel yields the target-to-neighbor displacement used by the existing
+attention, prior and temporal objectives. Each direction uses its own source depth.
+
+Projection requires positive depths, a visible destination inside the training crop, and agreement
+between projected Z and all destination depths contributing to bilinear sampling. The tolerance
+is 2 cm plus 1% of projected depth. Accepted correspondences receive weight one. This binary
+visibility check can reject occlusions and some moving surfaces. Independently moving objects can
+still violate rigid geometry, especially when their motion preserves depth.
+
+Only training entries can carry these cameras. Validation still exercises the same RAFT-based
+inputs as ordinary video inference. The experiment measures transfer from simulator-derived
+training correspondences to ordinary RGB video.
+
+The four-epoch pilot used the same six training sequences, seed, optimizer and crop schedule as
+the RAFT-trained pilot. It selected epoch three (step 546 of 728). Both checkpoints were
+evaluated with RAFT on 248 validation windows from two trajectories. Lower motion-compensated
+temporal-gradient mean absolute error is better.
+
+| Method | 256 × 384 center crop | 640 × 640 full frame |
+| --- | ---: | ---: |
+| Calibrated temporal prior | 0.051826 | 0.050609 |
+| RAFT-trained model | 0.045877 | 0.046104 |
+| Geometry-trained model | 0.045853 | 0.046081 |
+| Exponential moving average | 0.044306 | 0.042934 |
+
+Geometry removed the need to prepare RAFT caches for the training split. In a spot-check of
+36 training pairs, median accepted coverage rose from 31.6% to 73.8%. On pixels accepted by
+both methods, the median of the per-pair median displacement differences was 0.21 pixels.
+The geometry-trained checkpoint reduced full-frame temporal error by 0.05% relative to
+the RAFT-trained checkpoint and by 8.95% relative to the calibrated prior. One seed and two
+validation trajectories provide limited evidence about differences this small. The deployment
+gate retained the calibrated prior because the learned checkpoint missed the required temporal
+improvement over the strongest baseline. The experiment reports are in
+`artifacts/temporal_depth/pilot_static_geometry/reports/`.
 
 ## 5. Calibration and data discipline
 
@@ -181,6 +298,12 @@ Depth Pro preprocessing must use:
 Flow preprocessing must store both directions, validity, confidence, and compatibility identity.
 Partial or stale artifacts fail closed.
 
+The learned model uses encoder strides 4, 8, and 16. At stride $s$, feature $(i,j)$ is centered
+on input pixel $(si,sj)$. Attention reads the vector, confidence, and validity at that pixel and
+divides the displacement by $s$. Decoding interpolates between the same centers and extends the
+last sample to the frame edge. Flow coordinates use at least float32 precision so subpixel
+displacements survive near the edges of wide frames.
+
 The calibrated blend ratio is a release asset. Changing the flow model, validity thresholds,
 Depth Pro model, focal policy, depth range, window size, crop policy, or evaluation masks requires
 recalibration.
@@ -192,7 +315,8 @@ The locked comparison matrix is:
 1. raw Depth Pro;
 2. same-pixel EMA;
 3. conservative bracketing flow prior;
-4. calibration-selected temporal prior.
+4. calibration-selected temporal prior;
+5. fixed frame-median correction.
 
 Required depth metrics include:
 
@@ -204,6 +328,29 @@ Required depth metrics include:
 - dynamic-object ghosting;
 - unsupported-region coverage.
 
+Training, the calibration blend sweep, and checkpoint selection compute the same temporal error.
+For each valid correspondence, bilinearly sample the neighbor's log inverse depth for both
+prediction and ground truth, then compare the predicted change with the true change. Average the
+absolute difference using correspondence confidence. Both target depths and every neighbor with
+positive interpolation weight must be valid, positive, and finite. At an integer coordinate only
+the sampled pixel contributes. Evaluation requires at least one adjacent pair with positive total
+weight across the split.
+
+During training, normalize each image or adjacent-window pair by its own valid pixel or
+confidence mass. A pair with no support for a term contributes zero to that term. Average
+pairs equally across the optimizer update, including a short final microbatch. The scale-invariant
+term estimates each image's log-depth offset independently. Checkpoint evaluation pools
+correspondence-weighted temporal errors across the validation split.
+
+For same-target context consistency, the full window supplies a detached target. The model
+learns to match it with one context frame dropped at pixels where both windows support a
+correction. Spatial confidence supervision also requires an active correction gate. These masks
+keep the fixed fallback out of the gradients and support counts for those objectives.
+
+For encoder depth-gradient inputs and thin-boundary supervision, each spatial difference requires two valid
+endpoints. The other axis can still supply evidence. The prediction, raw depth, and ground truth
+use the same supported axes when selecting and scoring an edge.
+
 Required downstream stereo metrics include:
 
 - right-eye disparity flicker;
@@ -213,25 +360,20 @@ Required downstream stereo metrics include:
 - headset comfort under the shot-stable baseline policy.
 
 A candidate passes only when temporal improvement exceeds the locked minimum and metric and
-boundary regressions remain below their limits. Aggregate temporal smoothness alone is
-insufficient.
+boundary regressions remain below their limits. Equal errors score zero improvement, including
+a tie at zero. A regression from a perfect baseline has no defined percentage and fails the
+improvement gate.
 
 ## 7. Qualification status
 
-The retired first-generation prior selected $\alpha=0.8$ on the sequence-disjoint TartanAir
-pilot. Its historical locked-validation measurements were:
-
-| Method | Motion-compensated temporal error |
-| --- | ---: |
-| Raw Depth Pro | 0.108655 |
-| Same-pixel EMA | 0.097840 |
-| Flow-robust median | 0.080490 |
-| Calibrated temporal prior | 0.080065 |
-
-Those aggregate pilot metrics did not predict the observed full-resolution Savannah result: the
-old prior introduced visible artifacts and did not produce a useful downstream stereo
-improvement. That result invalidates the old deployment claim and its `0.8` blend calibration for
-the repaired algorithm.
+The original TartanAir pilot calibration and scores are retired. Its prepared ground truth used
+the wrong packed-PNG channel order and applied a ray-distance conversion to native optical-axis
+depth. Rebuild the labels and manifest from the raw PNGs before recalibration. Separately, the
+first-generation prior introduced visible artifacts in the full-resolution Savannah evaluation.
+The earlier GPU overfit check also produced different pass/fail decisions at the same seed. The
+replacement uses strict deterministic operations and separately tests learning with supported
+evidence and exact fallback when bracketing observations disagree. Its pass thresholds are
+unchanged. Re-run calibration and checkpoint selection under the revised temporal metric.
 
 The production release therefore uses exact raw Depth Pro as a fail-safe while the repaired prior
 is recalibrated. Promotion requires a new schema-compatible calibration plus locked validation,

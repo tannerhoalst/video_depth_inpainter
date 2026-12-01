@@ -21,6 +21,7 @@ dependencies = [
     "scipy==1.18.0",
     "opencv-python-headless==5.0.0.93",
     "ninja==1.13.0",
+    "filelock==3.29.0",
     "tqdm==4.69.0",
     "transformers @ git+https://github.com/huggingface/transformers@9ed46fb37cf4c7f885677ad194d2797265e89186",
     "xformers==0.0.35",

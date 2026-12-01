@@ -5,29 +5,49 @@ from __future__ import annotations
 import hashlib
 import json
 import math
-from dataclasses import asdict, dataclass
+import re
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
+import numpy as np
 import torch
 from torch import Tensor
 from torch.utils.data import DataLoader
 from tqdm import tqdm
 
-from .correspondence import sample_with_flow
+from .correspondence import temporal_log_depth_changes
 from .dataset import (
     TemporalTrainingBatch,
     TemporalWindowDataset,
     collate_temporal_windows,
 )
 from .model import TemporalDepthStabilizer
-from .prior import CalibratedTemporalDepthPriorConfig, build_temporal_depth_prior
+from .prior import (
+    CalibratedTemporalDepthPriorConfig,
+    TemporalDepthPrior,
+    build_temporal_depth_prior,
+    frame_median,
+    prior_log_depth_change,
+)
 
-EVALUATION_SCHEMA_VERSION = "temporal-depth-evaluation-v6"
-CALIBRATION_SCHEMA_VERSION = "temporal-depth-calibration-v1"
-PROMOTION_SCHEMA_VERSION = "temporal-depth-promotion-v6"
-PRIOR_CALIBRATION_SCHEMA_VERSION = "temporal-depth-prior-calibration-v3"
-PRIOR_VALIDATION_SCHEMA_VERSION = "temporal-depth-prior-validation-v3"
+EVALUATION_SCHEMA_VERSION = "temporal-depth-evaluation-v10"
+CALIBRATION_SCHEMA_VERSION = "temporal-depth-calibration-v3"
+PROMOTION_SCHEMA_VERSION = "temporal-depth-promotion-v10"
+PRIOR_CALIBRATION_SCHEMA_VERSION = "temporal-depth-prior-calibration-v7"
+PRIOR_VALIDATION_SCHEMA_VERSION = "temporal-depth-prior-validation-v7"
+
+
+_BASELINES = ("raw_depth_pro", "ema", "flow_robust", "temporal_prior", "frame_median")
+
+
+def relative_error_reduction(baseline: float, candidate: float) -> float | None:
+    """Return the fractional decrease. A regression from zero has no finite percentage."""
+    if not all(math.isfinite(error) and error >= 0 for error in (baseline, candidate)):
+        raise ValueError("Comparison requires finite, nonnegative errors.")
+    if baseline == candidate:
+        return 0.0
+    return (baseline - candidate) / baseline if baseline > 0 else None
 
 
 def _log_inverse(depth: Tensor, valid: Tensor) -> Tensor:
@@ -50,11 +70,11 @@ def _ema_prediction(batch: TemporalTrainingBatch, target: int) -> Tensor:
     return torch.exp(-average)
 
 
-def _robust_flow_prediction(
+def _robust_flow_prior(
     batch: TemporalTrainingBatch,
     target: int,
     config: CalibratedTemporalDepthPriorConfig,
-) -> Tensor:
+) -> TemporalDepthPrior:
     return build_temporal_depth_prior(
         raw_depth_m=batch.model.raw_depth_m,
         raw_depth_valid=batch.model.raw_depth_valid,
@@ -71,7 +91,7 @@ def _robust_flow_prediction(
         maximum_log_inverse_depth_correction=(config.maximum_log_inverse_depth_correction),
         boundary_threshold_log=config.boundary_threshold_log,
         boundary_dilation_px=config.boundary_dilation_px,
-    ).depth_m
+    )
 
 
 @dataclass(slots=True)
@@ -87,13 +107,15 @@ class _MetricAccumulator:
     def add(self, prediction: Tensor, target: Tensor, valid: Tensor) -> None:
         canonical = (
             valid
-            & torch.isfinite(prediction)
             & torch.isfinite(target)
-            & (prediction >= self.minimum_depth_m)
-            & (prediction <= self.maximum_depth_m)
             & (target >= self.minimum_depth_m)
             & (target <= self.maximum_depth_m)
         )
+        prediction_in_range = (
+            (prediction >= self.minimum_depth_m) & (prediction <= self.maximum_depth_m)
+        )
+        if (canonical & ~prediction_in_range).any():
+            raise ValueError("Invalid predicted depth on a scored pixel.")
         log_error = (prediction.clamp_min(1e-6).log() - target.clamp_min(1e-6).log()).abs()
         self.absolute_log_error += float(log_error.masked_select(canonical).sum())
         relative = (prediction - target).abs() / target.clamp_min(1e-6)
@@ -112,126 +134,90 @@ class _MetricAccumulator:
         self.boundary_pixels += int(valid_x.sum() + valid_y.sum())
 
     def result(self) -> dict[str, float | int]:
+        if not self.valid_pixels or not self.boundary_pixels:
+            raise ValueError("Depth scoring requires valid pixels and adjacent valid pixel pairs.")
         return {
-            "metric_log_mae": self.absolute_log_error / max(self.valid_pixels, 1),
-            "metric_relative_mae": self.relative_error / max(self.valid_pixels, 1),
-            "boundary_gradient_mae": self.boundary_error / max(self.boundary_pixels, 1),
+            "metric_log_mae": self.absolute_log_error / self.valid_pixels,
+            "metric_relative_mae": self.relative_error / self.valid_pixels,
+            "boundary_gradient_mae": self.boundary_error / self.boundary_pixels,
             "valid_pixels": self.valid_pixels,
             "boundary_pixels": self.boundary_pixels,
         }
 
 
 @dataclass(frozen=True, slots=True)
-class _PredictionRecord:
-    prediction: Tensor
-    ground_truth: Tensor
+class _TemporalRecord:
+    # Channels are the prediction(s) followed by ground truth.
+    depths_m: Tensor
     valid: Tensor
     flow_to_next: Tensor
     correspondence_to_next: Tensor
+    confidence_to_next: Tensor
+
+    @classmethod
+    def from_batch(
+        cls,
+        depths: Sequence[Tensor],
+        valid: Tensor,
+        batch: TemporalTrainingBatch,
+        sample: int,
+        target: int,
+    ) -> _TemporalRecord:
+        following = (sample, target + 1)
+        return cls(
+            depths_m=torch.stack([depth[sample] for depth in depths]).float().cpu(),
+            valid=valid[sample].cpu(),
+            flow_to_next=batch.model.flow_target_to_frame[following].float().cpu(),
+            correspondence_to_next=batch.model.correspondence_valid[following].cpu(),
+            confidence_to_next=batch.model.correspondence_confidence[following].float().cpu(),
+        )
 
 
-@dataclass(frozen=True, slots=True)
-class _BlendPredictionRecord:
-    raw_depth: Tensor
-    robust_depth: Tensor
-    ground_truth: Tensor
-    valid: Tensor
-    flow_to_next: Tensor
-    correspondence_to_next: Tensor
+class _TemporalScores:
+    """Accumulate errors from ordered windows, retaining only the last frame."""
 
+    def __init__(self, count: int, blend_ratios: Sequence[float] | None = None) -> None:
+        self._ratios = None if blend_ratios is None else torch.tensor(blend_ratios)[:, None, None]
+        self._sums = torch.zeros(count, dtype=torch.float64)
+        self._weight = 0.0
+        self._next_key: tuple[str, int] | None = None
+        self._previous: _TemporalRecord | None = None
 
-def _temporal_metric(records: Mapping[tuple[str, int], _PredictionRecord]) -> float:
-    error_sum = 0.0
-    valid_count = 0
-    for (sequence_id, frame_index), current in records.items():
-        following = records.get((sequence_id, frame_index + 1))
-        if following is None:
-            continue
-        sampled_prediction, in_bounds = sample_with_flow(
-            following.prediction[None, None],
+    def add_batch(
+        self, depths: Sequence[Tensor], valid: Tensor, batch: TemporalTrainingBatch, target: int
+    ) -> None:
+        for i, sequence_id in enumerate(batch.sequence_ids):
+            record = _TemporalRecord.from_batch(depths, valid, batch, i, target)
+            self.add(sequence_id, int(batch.target_frame_indices[i]), record)
+
+    def add(self, sequence_id: str, index: int, following: _TemporalRecord) -> None:
+        current = self._previous
+        adjacent = self._next_key == (sequence_id, index)
+        self._previous = following
+        self._next_key = (sequence_id, index + 1)
+        if current is None or not adjacent:
+            return
+        changes, valid = temporal_log_depth_changes(
+            current.depths_m[None],
+            following.depths_m[None],
+            current.valid[None],
+            following.valid[None],
             current.flow_to_next[None],
+            current.correspondence_to_next[None],
         )
-        sampled_gt, gt_in_bounds = sample_with_flow(
-            following.ground_truth[None, None],
-            current.flow_to_next[None],
-        )
-        sampled_valid, _ = sample_with_flow(
-            following.valid[None, None].float(),
-            current.flow_to_next[None],
-            mode="nearest",
-        )
-        valid = (
-            current.valid
-            & current.correspondence_to_next
-            & in_bounds[0]
-            & gt_in_bounds[0]
-            & sampled_valid[0, 0].bool()
-        )
-        predicted_change = (
-            current.prediction.clamp_min(1e-6).log()
-            - sampled_prediction[0, 0].clamp_min(1e-6).log()
-        )
-        true_change = (
-            current.ground_truth.clamp_min(1e-6).log() - sampled_gt[0, 0].clamp_min(1e-6).log()
-        )
-        error_sum += float((predicted_change - true_change).abs().masked_select(valid).sum())
-        valid_count += int(valid.sum())
-    return error_sum / max(valid_count, 1)
+        prediction = changes[0, :-1]
+        if self._ratios is not None:
+            # Interpolation and temporal differencing are both linear in log depth.
+            prediction = torch.lerp(prediction[0], prediction[1], self._ratios)
+        error = (prediction - changes[0, -1]).abs()
+        weight = current.confidence_to_next * valid[0]
+        self._sums += (error * weight).sum(dim=(-2, -1), dtype=torch.float64)
+        self._weight += weight.sum(dtype=torch.float64).item()
 
-
-def _blend_temporal_metrics(
-    records: Mapping[tuple[str, int], _BlendPredictionRecord],
-    ratios: Sequence[float],
-) -> list[float]:
-    ratio_tensor = torch.tensor(tuple(ratios), dtype=torch.float32)
-    error_sums = torch.zeros_like(ratio_tensor, dtype=torch.float64)
-    valid_count = 0
-    for (sequence_id, frame_index), current in records.items():
-        following = records.get((sequence_id, frame_index + 1))
-        if following is None:
-            continue
-        following_channels = torch.stack(
-            (
-                following.raw_depth.clamp_min(1e-6).log(),
-                following.robust_depth.clamp_min(1e-6).log(),
-                following.ground_truth.clamp_min(1e-6).log(),
-            ),
-            dim=0,
-        )
-        sampled, in_bounds = sample_with_flow(
-            following_channels[None],
-            current.flow_to_next[None],
-        )
-        sampled_valid, _ = sample_with_flow(
-            following.valid[None, None].float(),
-            current.flow_to_next[None],
-            mode="nearest",
-        )
-        valid = (
-            current.valid
-            & current.correspondence_to_next
-            & in_bounds[0]
-            & sampled_valid[0, 0].bool()
-        )
-        if not valid.any():
-            continue
-        current_raw = current.raw_depth.clamp_min(1e-6).log()
-        current_robust = current.robust_depth.clamp_min(1e-6).log()
-        current_gt = current.ground_truth.clamp_min(1e-6).log()
-        raw_change = current_raw - sampled[0, 0]
-        robust_change = current_robust - sampled[0, 1]
-        true_change = current_gt - sampled[0, 2]
-        alpha = ratio_tensor.to(raw_change.device)[:, None, None]
-        predicted_change = torch.lerp(
-            raw_change.unsqueeze(0),
-            robust_change.unsqueeze(0),
-            alpha,
-        )
-        errors = (predicted_change - true_change).abs()
-        selected = errors[:, valid]
-        error_sums += selected.double().sum(dim=1).cpu()
-        valid_count += int(valid.sum())
-    return (error_sums / max(valid_count, 1)).tolist()
+    def result(self) -> list[float]:
+        if self._weight == 0:
+            raise ValueError("Temporal scoring requires adjacent frames with valid correspondence.")
+        return (self._sums / self._weight).tolist()
 
 
 def _validate_blend_ratios(ratios: Sequence[float]) -> tuple[float, ...]:
@@ -334,7 +320,7 @@ def evaluate_temporal_prior_blends(
         maximum_depth_m=maximum_depth_m,
     )
     accumulators = [_MetricAccumulator(minimum_depth_m, maximum_depth_m) for _ in canonical_ratios]
-    records: dict[tuple[str, int], _BlendPredictionRecord] = {}
+    scores = _TemporalScores(len(canonical_ratios), canonical_ratios)
     target = dataset.config.window_size // 2
     for raw_batch in tqdm(
         loader,
@@ -350,7 +336,7 @@ def evaluate_temporal_prior_blends(
         batch = raw_batch.to(device)
         with torch.inference_mode():
             raw_prediction = _raw_prediction(batch, target)
-            robust_prediction = _robust_flow_prediction(batch, target, prior_config)
+            robust_prediction = _robust_flow_prior(batch, target, prior_config).depth_m
             raw_log_inverse = -raw_prediction.clamp_min(1e-6).log()
             robust_log_inverse = -robust_prediction.clamp_min(1e-6).log()
         ground_truth = batch.ground_truth_depth_m[:, target]
@@ -361,26 +347,9 @@ def evaluate_temporal_prior_blends(
             strict=True,
         ):
             prediction = torch.exp(-torch.lerp(raw_log_inverse, robust_log_inverse, ratio))
-            accumulator.add(prediction, ground_truth, valid)
-        for sample_index, sequence_id in enumerate(batch.sequence_ids):
-            frame_index = int(batch.target_frame_indices[sample_index])
-            records[(sequence_id, frame_index)] = _BlendPredictionRecord(
-                raw_depth=raw_prediction[sample_index].float().cpu(),
-                robust_depth=robust_prediction[sample_index].float().cpu(),
-                ground_truth=ground_truth[sample_index].float().cpu(),
-                valid=valid[sample_index].cpu(),
-                flow_to_next=batch.model.flow_target_to_frame[
-                    sample_index,
-                    target + 1,
-                ]
-                .float()
-                .cpu(),
-                correspondence_to_next=batch.model.correspondence_valid[
-                    sample_index,
-                    target + 1,
-                ].cpu(),
-            )
-    temporal = _blend_temporal_metrics(records, canonical_ratios)
+            accumulator.add(prediction.clamp(minimum_depth_m, maximum_depth_m), ground_truth, valid)
+        scores.add_batch((raw_prediction, robust_prediction, ground_truth), valid, batch, target)
+    temporal = scores.result()
     methods = {}
     for ratio, accumulator, temporal_error in zip(
         canonical_ratios,
@@ -456,10 +425,14 @@ def calibrate_temporal_prior_blend(
         eligible,
         relative_tolerance=cfg.temporal_selection_relative_tolerance,
     )
-    temporal_improvement = 1 - float(selected["motion_compensated_temporal_gradient_mae"]) / max(
-        float(raw["motion_compensated_temporal_gradient_mae"]), 1e-8
+    temporal_improvement = relative_error_reduction(
+        float(raw["motion_compensated_temporal_gradient_mae"]),
+        float(selected["motion_compensated_temporal_gradient_mae"]),
     )
-    passed = temporal_improvement >= cfg.minimum_calibration_temporal_improvement
+    passed = (
+        temporal_improvement is not None
+        and temporal_improvement >= cfg.minimum_calibration_temporal_improvement
+    )
     return {
         "schema_version": PRIOR_CALIBRATION_SCHEMA_VERSION,
         "selection_split": "calibration",
@@ -521,12 +494,14 @@ def validate_locked_temporal_prior_blend(
     boundary_regression = float(selected["boundary_gradient_mae"]) - float(
         raw["boundary_gradient_mae"]
     )
-    temporal_improvement = 1 - float(selected["motion_compensated_temporal_gradient_mae"]) / max(
-        float(raw["motion_compensated_temporal_gradient_mae"]), 1e-8
+    temporal_improvement = relative_error_reduction(
+        float(raw["motion_compensated_temporal_gradient_mae"]),
+        float(selected["motion_compensated_temporal_gradient_mae"]),
     )
     checks = {
         "temporal_improvement": (
-            temporal_improvement >= cfg.minimum_validation_temporal_improvement
+            temporal_improvement is not None
+            and temporal_improvement >= cfg.minimum_validation_temporal_improvement
         ),
         "metric_regression": (metric_regression <= cfg.maximum_metric_log_regression),
         "boundary_regression": (boundary_regression <= cfg.maximum_boundary_regression),
@@ -552,6 +527,44 @@ def validate_locked_temporal_prior_blend(
     }
 
 
+class _ConfidenceSample:
+    """Retain the pixels with the smallest independent random priorities across the split."""
+
+    def __init__(self, capacity: int) -> None:
+        self.capacity = capacity
+        self.population = 0
+        self._rng = np.random.default_rng(0)
+        self._chunks: list[np.ndarray] = []
+        self._size = 0
+        self._cutoff = 1.0
+
+    def add(self, confidence: Tensor, improved: Tensor) -> None:
+        self.population += confidence.numel()
+        keys = self._rng.random(confidence.numel())
+        keep = keys < self._cutoff
+        if keep.any():
+            chunk = np.column_stack((keys[keep], confidence.numpy()[keep], improved.numpy()[keep]))
+            self._chunks.append(chunk)
+            self._size += len(chunk)
+        if self._size >= 2 * self.capacity:
+            self._compact()
+
+    def _compact(self) -> np.ndarray:
+        rows = np.concatenate(self._chunks) if self._chunks else np.empty((0, 3))
+        if len(rows) > self.capacity:
+            selected = np.argpartition(rows[:, 0], self.capacity - 1)[:self.capacity]
+            rows = rows[selected]
+            self._cutoff = rows[:, 0].max()
+        self._chunks = [rows]
+        self._size = len(rows)
+        return rows
+
+    def report_rows(self) -> dict[str, list[float]]:
+        rows = self._compact()
+        rows = rows[rows[:, 0].argsort()]
+        return {"confidence": rows[:, 1].tolist(), "improved": rows[:, 2].tolist()}
+
+
 def evaluate_depth_methods(
     model: TemporalDepthStabilizer,
     dataset: TemporalWindowDataset,
@@ -574,13 +587,7 @@ def evaluate_depth_methods(
         num_workers=0,
         collate_fn=collate_temporal_windows,
     )
-    names = (
-        "raw_depth_pro",
-        "ema",
-        "flow_robust",
-        "temporal_prior",
-        "stabilizer",
-    )
+    names = (*_BASELINES, "stabilizer")
     accumulators = {
         name: _MetricAccumulator(
             minimum_depth_m=model.config.minimum_depth_m,
@@ -588,11 +595,8 @@ def evaluate_depth_methods(
         )
         for name in names
     }
-    records: dict[str, dict[tuple[str, int], _PredictionRecord]] = {name: {} for name in names}
-    confidence_values = []
-    improvement_values = []
-    calibration_population = 0
-    calibration_quota = math.ceil(maximum_calibration_samples / max(len(loader), 1))
+    scores = _TemporalScores(len(names))
+    sample = _ConfidenceSample(maximum_calibration_samples)
     target = model.config.target_index
     prior_config = CalibratedTemporalDepthPriorConfig(
         window_size=model.config.window_size,
@@ -614,15 +618,28 @@ def evaluate_depth_methods(
         batch = raw_batch.to(device)
         with torch.inference_mode():
             output = model(batch.model)
+            robust = _robust_flow_prior(batch, target, prior_config)
+            raw = _raw_prediction(batch, target)
+            offset = frame_median(
+                prior_log_depth_change(output.prior_depth_m, raw),
+                robust.temporal_support,
+            )
             predictions = {
                 "raw_depth_pro": _raw_prediction(batch, target),
-                "ema": _ema_prediction(batch, target),
-                "flow_robust": _robust_flow_prediction(batch, target, prior_config),
+                "ema": _ema_prediction(batch, target).clamp(
+                    model.config.minimum_depth_m, model.config.maximum_depth_m
+                ),
+                "flow_robust": robust.depth_m,
+                "frame_median": torch.where(
+                    robust.temporal_support, output.prior_depth_m, raw * offset.exp()
+                ).clamp(model.config.minimum_depth_m, model.config.maximum_depth_m),
                 "temporal_prior": output.prior_depth_m,
                 "stabilizer": output.depth_m,
             }
         ground_truth = batch.ground_truth_depth_m[:, target]
-        valid = batch.ground_truth_valid[:, target] & output.valid
+        valid = batch.ground_truth_valid[:, target] & batch.model.raw_depth_valid[:, target]
+        if (valid & ~output.valid).any():
+            raise ValueError("Stabilizer marked a scored input pixel invalid.")
         reference_error = (
             predictions["temporal_prior"].clamp_min(1e-6).log() - ground_truth.clamp_min(1e-6).log()
         ).abs()
@@ -631,64 +648,31 @@ def evaluate_depth_methods(
         ).abs()
         batch_confidence = output.correction_confidence.masked_select(valid).float().cpu()
         batch_improvement = (refined_error < reference_error).masked_select(valid).float().cpu()
-        calibration_population += batch_confidence.numel()
-        if batch_confidence.numel() > calibration_quota:
-            selected = (
-                torch.linspace(
-                    0,
-                    batch_confidence.numel() - 1,
-                    calibration_quota,
-                    dtype=torch.float64,
-                )
-                .round()
-                .long()
-            )
-            batch_confidence = batch_confidence[selected]
-            batch_improvement = batch_improvement[selected]
-        confidence_values.append(batch_confidence)
-        improvement_values.append(batch_improvement)
+        sample.add(batch_confidence, batch_improvement)
         for method, prediction in predictions.items():
             accumulators[method].add(prediction, ground_truth, valid)
-            for sample_index, sequence_id in enumerate(batch.sequence_ids):
-                frame_index = int(batch.target_frame_indices[sample_index])
-                records[method][(sequence_id, frame_index)] = _PredictionRecord(
-                    prediction=prediction[sample_index].float().cpu(),
-                    ground_truth=ground_truth[sample_index].float().cpu(),
-                    valid=valid[sample_index].cpu(),
-                    flow_to_next=batch.model.flow_target_to_frame[
-                        sample_index,
-                        target + 1,
-                    ]
-                    .float()
-                    .cpu(),
-                    correspondence_to_next=batch.model.correspondence_valid[
-                        sample_index,
-                        target + 1,
-                    ].cpu(),
-                )
-    methods = {}
-    for name in names:
-        methods[name] = {
+        depth_fields = [predictions[name] for name in names] + [ground_truth]
+        scores.add_batch(depth_fields, valid, batch, target)
+    methods = {
+        name: {
             **accumulators[name].result(),
-            "motion_compensated_temporal_gradient_mae": _temporal_metric(records[name]),
+            "motion_compensated_temporal_gradient_mae": score,
         }
-    confidence = torch.cat(confidence_values) if confidence_values else torch.empty(0)
-    improvement = torch.cat(improvement_values) if improvement_values else torch.empty(0)
-    confidence = confidence[:maximum_calibration_samples]
-    improvement = improvement[:maximum_calibration_samples]
+        for name, score in zip(names, scores.result(), strict=True)
+    }
+    rows = sample.report_rows()
     return {
         "schema_version": EVALUATION_SCHEMA_VERSION,
+        "split": dataset.split,
         "sample_count": len(dataset),
         "prior_config": asdict(prior_config),
         "methods": methods,
-        "calibration_rows": {
-            "confidence": confidence.tolist(),
-            "improved": improvement.tolist(),
-        },
+        "calibration_rows": rows,
         "calibration_sampling": {
-            "strategy": "deterministic-even-per-batch",
-            "population_count": calibration_population,
-            "sample_count": confidence.numel(),
+            "strategy": "uniform-pixel-priority",
+            "seed": 0,
+            "population_count": sample.population,
+            "sample_count": len(rows["confidence"]),
             "maximum_samples": maximum_calibration_samples,
         },
     }
@@ -702,11 +686,34 @@ class ConfidenceCalibration:
     expected_calibration_error: float
     sample_count: int
     schema_version: str = CALIBRATION_SCHEMA_VERSION
+    bins: int = 15
+    checkpoint_sha256: str | None = None
+    manifest_sha256: str | None = None
+
+    def __post_init__(self) -> None:
+        if not math.isfinite(self.temperature) or self.temperature <= 0:
+            raise ValueError("Calibration temperature must be finite and positive.")
+        if not math.isfinite(self.bias) or self.bins < 1 or self.sample_count < 2:
+            raise ValueError("Invalid calibration bias, bin count, or sample count.")
 
 
-def _calibrated_probability(confidence: Tensor, temperature: Tensor, bias: Tensor) -> Tensor:
-    logits = torch.logit(confidence.clamp(1e-5, 1 - 1e-5))
-    return torch.sigmoid(logits / temperature.clamp_min(1e-3) + bias)
+def _calibration_data(confidence: Tensor, improved: Tensor) -> tuple[Tensor, Tensor]:
+    confidence = confidence.detach().to(device="cpu", dtype=torch.float32).flatten()
+    improved = improved.detach().to(device="cpu", dtype=torch.float32).flatten()
+    if confidence.shape != improved.shape or confidence.numel() < 2:
+        raise ValueError("Calibration requires at least two paired confidence labels.")
+    if not ((confidence >= 0) & (confidence <= 1)).all():
+        raise ValueError("Confidence must lie in [0,1].")
+    if not ((improved == 0) | (improved == 1)).all():
+        raise ValueError("Calibration requires binary improvement labels.")
+    return torch.logit(confidence, eps=1e-5), improved
+
+
+def _reliability(probability: Tensor, improved: Tensor, bins: int) -> tuple[float, float]:
+    residual = (probability - improved).double()
+    bin_id = (probability * bins).long().clamp_max(bins - 1)
+    totals = torch.bincount(bin_id, weights=residual, minlength=bins)
+    return float(residual.square().mean()), float(totals.abs().sum() / residual.numel())
 
 
 def fit_confidence_calibration(
@@ -715,12 +722,9 @@ def fit_confidence_calibration(
     *,
     bins: int = 15,
 ) -> ConfidenceCalibration:
-    confidence = confidence.detach().float().flatten()
-    improved = improved.detach().float().flatten()
-    if confidence.shape != improved.shape or confidence.numel() < 2:
-        raise ValueError("Calibration requires at least two paired confidence labels.")
-    if torch.any((confidence < 0) | (confidence > 1)):
-        raise ValueError("Confidence must lie in [0,1].")
+    if bins < 1:
+        raise ValueError("Calibration requires at least one bin.")
+    logits, improved = _calibration_data(confidence, improved)
     log_temperature = torch.zeros((), requires_grad=True)
     bias = torch.zeros((), requires_grad=True)
     optimizer = torch.optim.LBFGS(
@@ -732,36 +736,51 @@ def fit_confidence_calibration(
 
     def closure() -> Tensor:
         optimizer.zero_grad()
-        probability = _calibrated_probability(
-            confidence,
-            log_temperature.exp(),
-            bias,
-        )
-        loss = torch.nn.functional.binary_cross_entropy(probability, improved)
+        scaled_logits = logits / log_temperature.exp().clamp_min(1e-3) + bias
+        loss = torch.nn.functional.binary_cross_entropy_with_logits(scaled_logits, improved)
         loss.backward()
         return loss
 
     optimizer.step(closure)
-    temperature = log_temperature.detach().exp()
-    calibrated = _calibrated_probability(confidence, temperature, bias.detach())
-    brier = float((calibrated - improved).square().mean())
-    ece = 0.0
-    for index in range(bins):
-        low = index / bins
-        high = (index + 1) / bins
-        selected = (calibrated >= low) & (
-            calibrated <= high if index == bins - 1 else calibrated < high
-        )
-        if selected.any():
-            ece += float(selected.float().mean()) * abs(
-                float(calibrated[selected].mean() - improved[selected].mean())
-            )
+    temperature = log_temperature.detach().exp().clamp_min(1e-3)
+    calibrated = torch.sigmoid(logits / temperature + bias.detach())
+    brier, ece = _reliability(calibrated, improved, bins)
     return ConfidenceCalibration(
         temperature=float(temperature),
         bias=float(bias.detach()),
         brier_score=brier,
         expected_calibration_error=ece,
-        sample_count=confidence.numel(),
+        sample_count=improved.numel(),
+        bins=bins,
+    )
+
+
+def _report_identity(report: Mapping[str, Any], field: str) -> str | None:
+    value = report.get(field)
+    return value if isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value) else None
+
+
+def _confidence_rows(report: Mapping[str, Any]) -> tuple[Tensor, Tensor]:
+    rows = report.get("calibration_rows")
+    if not isinstance(rows, Mapping) or not {"confidence", "improved"} <= rows.keys():
+        raise ValueError("Evaluation report is missing paired confidence rows.")
+    return torch.as_tensor(rows["confidence"]), torch.as_tensor(rows["improved"])
+
+
+def fit_evaluation_calibration(report: Mapping[str, Any]) -> ConfidenceCalibration:
+    """Fit only on the reserved calibration split and bind the fit to its inputs."""
+    if report.get("schema_version") != EVALUATION_SCHEMA_VERSION:
+        raise ValueError("Confidence calibration requires a current evaluation report.")
+    if report.get("split") != "calibration":
+        raise ValueError("Confidence fitting requires the calibration split.")
+    checkpoint = _report_identity(report, "checkpoint_sha256")
+    manifest = _report_identity(report, "manifest_sha256")
+    if checkpoint is None or manifest is None:
+        raise ValueError("Calibration requires checkpoint and manifest SHA-256 identities.")
+    return replace(
+        fit_confidence_calibration(*_confidence_rows(report)),
+        checkpoint_sha256=checkpoint,
+        manifest_sha256=manifest,
     )
 
 
@@ -782,52 +801,67 @@ def check_checkpoint_promotion(
     smoke_passed: bool,
 ) -> dict[str, Any]:
     cfg = thresholds or PromotionThresholds()
-    checkpoint_sha256 = str(evaluation.get("checkpoint_sha256", ""))
-    checkpoint_identity_valid = len(checkpoint_sha256) == 64 and all(
-        character in "0123456789abcdef" for character in checkpoint_sha256
-    )
-    methods = evaluation["methods"]
-    raw = methods["raw_depth_pro"]
-    stabilizer = methods["stabilizer"]
-    candidate_baseline_names = [
-        name
-        for name in ("raw_depth_pro", "ema", "flow_robust", "temporal_prior")
-        if name in methods
-    ]
-    baseline_names = [
-        name
-        for name in candidate_baseline_names
-        if (
-            float(methods[name]["metric_log_mae"]) - float(raw["metric_log_mae"])
-            <= cfg.maximum_metric_log_regression
-            and float(methods[name]["boundary_gradient_mae"]) - float(raw["boundary_gradient_mae"])
-            <= cfg.maximum_boundary_regression
-        )
-    ]
-    if not baseline_names:
-        baseline_names = ["raw_depth_pro"]
-    best_baseline_name = min(
-        baseline_names,
-        key=lambda name: float(methods[name]["motion_compensated_temporal_gradient_mae"]),
-    )
-    baseline_temporal = float(
-        methods[best_baseline_name]["motion_compensated_temporal_gradient_mae"]
-    )
-    stabilizer_temporal = float(stabilizer["motion_compensated_temporal_gradient_mae"])
-    temporal_improvement = 1 - stabilizer_temporal / max(baseline_temporal, 1e-8)
-    metric_regression = float(stabilizer["metric_log_mae"]) - float(raw["metric_log_mae"])
-    boundary_regression = float(stabilizer["boundary_gradient_mae"]) - float(
-        raw["boundary_gradient_mae"]
-    )
+    checkpoint_sha256 = _report_identity(evaluation, "checkpoint_sha256")
+    manifest_sha256 = _report_identity(evaluation, "manifest_sha256")
+    validation_brier = validation_ece = None
+    if evaluation.get("split") == "validation" and evaluation.get("calibration_rows") is not None:
+        logits, improved = _calibration_data(*_confidence_rows(evaluation))
+        probability = torch.sigmoid(logits / calibration.temperature + calibration.bias)
+        validation_brier, validation_ece = _reliability(probability, improved, calibration.bins)
+    methods = evaluation.get("methods", {})
+    temporal = "motion_compensated_temporal_gradient_mae"
+    metric = "metric_log_mae"
+    boundary = "boundary_gradient_mae"
+
+    def valid_scores(name: str) -> bool:
+        scores = methods.get(name)
+        if not isinstance(scores, Mapping):
+            return False
+        values = (scores.get(field) for field in (temporal, metric, boundary))
+        return all(isinstance(v, (int, float)) and math.isfinite(v) and v >= 0 for v in values)
+
+    matrix_complete = all(valid_scores(name) for name in (*_BASELINES, "stabilizer"))
+    best_baseline_name = temporal_improvement = metric_regression = boundary_regression = None
+    if matrix_complete:
+        raw, stabilizer = methods["raw_depth_pro"], methods["stabilizer"]
+        eligible = [
+            name
+            for name in _BASELINES
+            if methods[name][metric] - raw[metric] <= cfg.maximum_metric_log_regression
+            and methods[name][boundary] - raw[boundary] <= cfg.maximum_boundary_regression
+        ]
+        if eligible:
+            best_baseline_name = min(eligible, key=lambda name: methods[name][temporal])
+            temporal_improvement = relative_error_reduction(
+                methods[best_baseline_name][temporal], stabilizer[temporal]
+            )
+        metric_regression = stabilizer[metric] - raw[metric]
+        boundary_regression = stabilizer[boundary] - raw[boundary]
     checks = {
-        "checkpoint_identity": checkpoint_identity_valid,
+        "evaluation_schema": evaluation.get("schema_version") == EVALUATION_SCHEMA_VERSION,
+        "validation_split": evaluation.get("split") == "validation",
+        "calibration_schema": calibration.schema_version == CALIBRATION_SCHEMA_VERSION,
+        "checkpoint_identity": checkpoint_sha256 is not None
+        and checkpoint_sha256 == calibration.checkpoint_sha256,
+        "manifest_identity": manifest_sha256 is not None
+        and manifest_sha256 == calibration.manifest_sha256,
+        "baseline_matrix": matrix_complete,
         "analytic": analytic_passed,
         "one_batch_resume_smoke": smoke_passed,
-        "temporal_improvement": temporal_improvement >= cfg.minimum_temporal_improvement,
-        "metric_regression": metric_regression <= cfg.maximum_metric_log_regression,
-        "boundary_regression": (boundary_regression <= cfg.maximum_boundary_regression),
+        "temporal_improvement": (
+            temporal_improvement is not None
+            and temporal_improvement > 0
+            and temporal_improvement >= cfg.minimum_temporal_improvement
+        ),
+        "metric_regression": (
+            metric_regression is not None and metric_regression <= cfg.maximum_metric_log_regression
+        ),
+        "boundary_regression": (
+            boundary_regression is not None
+            and boundary_regression <= cfg.maximum_boundary_regression
+        ),
         "confidence_calibration": (
-            calibration.expected_calibration_error <= cfg.maximum_calibration_ece
+            validation_ece is not None and validation_ece <= cfg.maximum_calibration_ece
         ),
     }
     return {
@@ -839,7 +873,8 @@ def check_checkpoint_promotion(
             "temporal_improvement": temporal_improvement,
             "metric_log_regression": metric_regression,
             "boundary_regression": boundary_regression,
-            "calibration_ece": calibration.expected_calibration_error,
+            "calibration_ece": validation_ece,
+            "validation_brier_score": validation_brier,
             "best_temporal_baseline": best_baseline_name,
         },
         "thresholds": asdict(cfg),
@@ -867,6 +902,7 @@ __all__ = [
     "evaluate_depth_methods",
     "evaluate_temporal_prior_blends",
     "fit_confidence_calibration",
+    "fit_evaluation_calibration",
     "load_calibration",
     "validate_locked_temporal_prior_blend",
 ]
