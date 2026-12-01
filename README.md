@@ -2,9 +2,11 @@
 
 Convert an ordinary 2D video into a **side-by-side 3D video** for a VR headset or 3D player. The original footage becomes the left-eye view. The pipeline generates a second view from a few centimeters to the right, then saves the synchronized pair in **[ LEFT | RIGHT ]** order.
 
-![A potter holds a mug close to the camera. The preview alternates the left and right eye views of a single frame.](docs/media/pottery-preview.webp)
+![Four synchronized views of a moving forest shot. Top left is the input video (left eye), top right is estimated left-eye depth, bottom left is the warped right eye, and bottom right is the inpainted right eye.](docs/media/forest-stages.webp)
 
-**Look through the mug handle as the view switches eyes.** The mug shifts across the potter’s face and the shelves behind him. Both views come from the same instant, so you can see the stereo effect on an ordinary screen. The source clip was generated with H3 and converted with Depth Pro and M2SVid. [Download the silent side-by-side video](docs/media/pottery-stereo.mp4?raw=true)
+**Watch the edges of the nearest trunks.** In the depth map, warmer colors mark closer surfaces. Shifting the left-eye pixels to the right-eye viewpoint exposes gaps along the trunks. The bottom row shows those gaps before and after M2SVid fills them.
+
+The four panels share the same center crop. The stereo download preserves the full width of each eye. [Download the silent stereo MP4](docs/media/forest-stereo.mp4?raw=true) · [Original forest footage on Mixkit](https://mixkit.co/free-stock-video/forest-with-rugged-and-mossy-tree-trunks-50853/)
 
 ## How it works
 
