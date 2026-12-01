@@ -2,15 +2,17 @@
 
 Convert an ordinary 2D video into a **side-by-side 3D video** for a VR headset or 3D player. The original footage becomes the left-eye view. The pipeline generates a second view from a few centimeters to the right, then saves the synchronized pair in **[ LEFT | RIGHT ]** order.
 
-![Silent garden demo showing the original video and its estimated depth above the synchronized left-eye and right-eye views.](docs/media/garden-preview.webp)
+![A potter holds a mug close to the camera. The preview alternates the left and right eye views of a single frame.](docs/media/pottery-preview.webp)
 
-In this five-second demo, watch the edge of the stone wall against the trees. It shifts farther between the two eyes because it is closer to the camera. The garden footage was generated with H3 and converted with Depth Pro and M2SVid. [Download the silent stereo MP4](docs/media/garden-stereo.mp4?raw=true)
+**Look through the mug handle as the view switches eyes.** The mug shifts across the potter’s face and the shelves behind him. Both views come from the same instant, so you can see the stereo effect on an ordinary screen. The source clip was generated with H3 and converted with Depth Pro and M2SVid. [Download the silent side-by-side video](docs/media/pottery-stereo.mp4?raw=true)
 
 ## How it works
 
 1. **Estimate distance.** Depth Pro estimates how far each pixel is from the camera.
 2. **Render the right eye.** A virtual camera shifts the viewpoint slightly to the right. Nearby objects shift farther across the image than distant ones. That difference gives the viewer a sense of depth.
 3. **Fill newly visible regions.** Imagine the camera moving just far enough to see behind a fence post. The renderer marks the newly exposed strip of background. M2SVid uses the surrounding video frames to fill regions like this, and its complete prediction becomes the right-eye frame.
+
+The garden example shows the original video, estimated depth, and finished stereo pair together. [View the garden walkthrough](docs/media/garden-preview.webp) · [Download the garden stereo video](docs/media/garden-stereo.mp4?raw=true)
 
 ## Convert a video
 
