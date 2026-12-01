@@ -2,7 +2,7 @@
 
 Convert an ordinary 2D video into a **side-by-side 3D video** for a VR headset or 3D player. The original footage becomes the left-eye view. The pipeline generates a second view from a few centimeters to the right, then saves the synchronized pair in **[ LEFT | RIGHT ]** order.
 
-![Five synchronized views of a forest shot. The top row shows the input and its depth map. The middle row shows the warped and inpainted right eye. The bottom panel overlays the left and finished right views in red and cyan.](docs/media/forest-stages.webp)
+![Five synchronized views of a forest shot. The top row shows the input and its depth map. The middle row shows the warped and inpainted right eye. The bottom panel overlays the left and finished right views in red and cyan.](docs/media/forest-five-panel.webp)
 
 **Watch the edges of the nearest trunks.** Warmer colors in the depth map mark closer surfaces. The middle row shows gaps along the trunks after the viewpoint shifts, then the same scene after M2SVid fills them.
 
