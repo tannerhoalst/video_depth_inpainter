@@ -7,21 +7,19 @@ operators; the toolkit is retained for the complete GPU video/visualization depe
 
 ## 1. System prerequisites
 
-Install Python 3.12 development headers, a C/C++ toolchain, Git, CMake, FFmpeg, and the CUDA 13.2
+Install Python 3.12 development headers, a C/C++ toolchain, Git, FFmpeg, and the CUDA 13.2
 toolkit. Verify them before creating the environment:
 
 ```bash
 python3.12 --version
 git --version
-cmake --version
 ffmpeg -version
 /usr/local/cuda-13.2/bin/nvcc --version
 nvidia-smi
 ```
 
-`CMakeLists.txt` is intentionally a minimal packaging project and does not compile a custom CUDA
-kernel. PyTorch, torchvision, and xformers still must be the declared CUDA 13.0/SM120-compatible
-wheels.
+The project wheel contains Python code. GPU execution uses the pinned CUDA-compatible PyTorch,
+torchvision, and xformers wheels.
 
 ## 2. Create the complete environment
 

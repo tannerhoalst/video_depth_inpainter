@@ -85,7 +85,7 @@ requires = [
 build-backend = "scikit_build_core.build"
 
 [tool.scikit-build]
-cmake.version = ">=3.24"
+wheel.cmake = false
 wheel.packages = [
     "src/depth_pro",
     "src/temporal_depth",
