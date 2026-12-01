@@ -778,6 +778,10 @@ def test_video_runner_conditions_on_source_fps_and_rejects_stale_render_cache(
     monkeypatch.setattr(run_stereo_pipeline, "_probe", lambda *_: metadata)
     monkeypatch.setattr(run_stereo_pipeline, "_decode", lambda *args, **kwargs: None)
     monkeypatch.setattr(run_stereo_pipeline, "_encode_outputs", lambda *args: None)
+    # These tools are never invoked by the mocked video I/O.
+    ffmpeg, ffprobe = tmp_path / "ffmpeg", tmp_path / "ffprobe"
+    ffmpeg.touch()
+    ffprobe.touch()
     render = run_stereo_pipeline._render_and_inpaint  # noqa: SLF001
 
     def render_on_cpu(*args, **kwargs):
@@ -798,6 +802,10 @@ def test_video_runner_conditions_on_source_fps_and_rejects_stale_render_cache(
             str(config),
             "--work-dir",
             str(sequence.parent),
+            "--ffmpeg",
+            str(ffmpeg),
+            "--ffprobe",
+            str(ffprobe),
             "--resume",
             "--keep-work-dir",
             "--no-viewable-mp4",
