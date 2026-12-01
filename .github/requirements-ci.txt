@@ -1,0 +1,17 @@
+# CPU test environment for GitHub-hosted Linux runners.
+--extra-index-url https://download.pytorch.org/whl/cpu
+torch==2.13.0+cpu
+torchvision==0.28.0+cpu
+
+av==18.0.0
+matplotlib==3.11.1
+numpy==2.4.4
+opencv-python-headless==5.0.0.93
+pillow==12.2.0
+pillow-heif==1.4.0
+pytest==9.1.1
+PyYAML==6.0.3
+ruff==0.16.0
+scipy==1.18.0
+timm==1.0.28
+tqdm==4.69.0

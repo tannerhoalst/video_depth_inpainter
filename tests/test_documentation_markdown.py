@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import json
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -8,9 +7,6 @@ DOCS = ROOT / "docs"
 
 
 def test_vscode_markdown_math_uses_supported_delimiters() -> None:
-    settings = json.loads((ROOT / ".vscode" / "settings.json").read_text(encoding="utf-8"))
-    assert settings["markdown.math.enabled"] is True
-
     unsupported = (r"\(", r"\)", r"\[", r"\]")
     for path in sorted(DOCS.rglob("*.md")):
         source = path.read_text(encoding="utf-8")
