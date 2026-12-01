@@ -2,11 +2,13 @@
 
 Convert an ordinary 2D video into a **side-by-side 3D video** for a VR headset or 3D player. The original footage becomes the left-eye view. The pipeline generates a second view from a few centimeters to the right, then saves the synchronized pair in **[ LEFT | RIGHT ]** order.
 
-![Four synchronized views of a moving forest shot. Top left is the input video (left eye), top right is estimated left-eye depth, bottom left is the warped right eye, and bottom right is the inpainted right eye.](docs/media/forest-stages.webp)
+![Five synchronized views of a forest shot. The top row shows the input and its depth map. The middle row shows the warped and inpainted right eye. The bottom panel overlays the left and finished right views in red and cyan.](docs/media/forest-stages.webp)
 
-**Watch the edges of the nearest trunks.** In the depth map, warmer colors mark closer surfaces. Shifting the left-eye pixels to the right-eye viewpoint exposes gaps along the trunks. The bottom row shows those gaps before and after M2SVid fills them.
+**Watch the edges of the nearest trunks.** Warmer colors in the depth map mark closer surfaces. The middle row shows gaps along the trunks after the viewpoint shifts, then the same scene after M2SVid fills them.
 
-The four panels share the same center crop. The stereo download preserves the full width of each eye. [Download the silent stereo MP4](docs/media/forest-stereo.mp4?raw=true) · [Original forest footage on Mixkit](https://mixkit.co/free-stock-video/forest-with-rugged-and-mossy-tree-trunks-50853/)
+The bottom panel magnifies a strip from the center of the frame. Red comes from the input left eye and cyan from the finished right eye. Matching brightness appears gray. Look for paired red and cyan outlines where a trunk shifts between eyes. Changes in brightness or texture from inpainting can also add color.
+
+The stereo download preserves the full width of each eye. [Download the silent stereo MP4](docs/media/forest-stereo.mp4?raw=true) · [Original forest footage on Mixkit](https://mixkit.co/free-stock-video/forest-with-rugged-and-mossy-tree-trunks-50853/)
 
 ## How it works
 
