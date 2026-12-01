@@ -2,6 +2,10 @@
 
 Convert an ordinary 2D video into a **side-by-side 3D video** for a VR headset or 3D player. The original footage becomes the left-eye view. The pipeline generates a second view from a few centimeters to the right, then saves the synchronized pair in **[ LEFT | RIGHT ]** order.
 
+![Silent garden demo showing the original video and its estimated depth above the synchronized left-eye and right-eye views.](docs/media/garden-preview.webp)
+
+In this five-second demo, watch the edge of the stone wall against the trees. It shifts farther between the two eyes because it is closer to the camera. The garden footage was generated with H3 and converted with Depth Pro and M2SVid. [Download the silent stereo MP4](docs/media/garden-stereo.mp4?raw=true)
+
 ## How it works
 
 1. **Estimate distance.** Depth Pro estimates how far each pixel is from the camera.
