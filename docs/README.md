@@ -18,7 +18,7 @@ Start with [Convert a video](commands/pipeline_commands.md) to turn a rectangula
 - [Stereo geometry](geometry.md) defines camera coordinates, disparity, visibility, and masks.
 - [Inpainting](inpainter.md) describes M2SVid conditioning, frame composition, and temporal overlap.
 - [Data and artifacts](data.md) defines the training inputs and cache contracts.
-- [Implementation status](implementation_status.md) tracks what ships and the open research questions. [Evaluation](evaluation.md) defines the quality criteria.
+- [Evaluation](evaluation.md) defines the quality criteria.
 
 ## Inspect the evidence
 
