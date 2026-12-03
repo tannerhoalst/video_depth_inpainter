@@ -1,5 +1,78 @@
 # Temporal depth stabilization
 
+## Training the RAFT-free smoother
+
+The active research pilot learns a weight for each frame at each pixel. It takes five
+shot-local RGB frames in [0, 1], their metric Depth Pro estimates, and boolean depth
+validity masks. A small shared CNN sees the local color, depth, and differences from the
+center frame. It adjusts the weights of the RGB-guided geometric mean described below.
+Zero-initializing its final layer reproduces that baseline before the first optimizer step.
+An invalid center pixel remains invalid.
+
+With `symmetric_depth_weights: true`, the same CNN scores the measured neighbor-minus-center
+log-depth differences and their sign reversal. The average of the two bounded scores sets
+the weight. RGB, center depth, validity, and the actual depths being averaged are identical
+in both passes. Missing measurements contribute zero to the depth-difference feature.
+The checkpoint records this weighting rule for inference and resume.
+
+From the repository root, run the two-step GPU check or the four-epoch pilot.
+The single training entry point defaults to `configs/temporal_depth/rgbd_pilot.yaml`.
+
+```bash
+OMP_NUM_THREADS=2 .venv/bin/python scripts/temporal_depth/run_training.py --smoke
+OMP_NUM_THREADS=2 .venv/bin/python scripts/temporal_depth/run_training.py
+```
+
+The config points to the corrected pilot manifest and the prepared TartanAir root.
+Training and validation need RGB, verified raw Depth Pro artifacts, metric ground truth,
+and aligned simulator cameras. Each sample contains two overlapping five-frame windows from
+one shot. Only the supervision path uses camera poses and ground-truth depth, to track
+visible surfaces between the two center frames. Flow caches and RAFT weights are unnecessary.
+
+Training uses random 256 × 384 crops. The loss sums log-depth MAE, inverse-depth MAE near
+ground-truth edges, and four times the error in log-depth change along visible surfaces.
+After each epoch, full-frame validation compares the learned weights with raw Depth Pro,
+the fixed temporal average, and the initial RGB-guided average. Selection requires a lower
+temporal error than the RGB control and the previous best (absolute tolerance of 0.000001),
+edge error at most that of the RGB control, and log-depth MAE within 0.01 above raw. Epoch
+zero is the fallback. A separate product decision requires comparing against the published
+flow-guided benchmark on the same split and inspecting stereo output on fresh footage.
+
+`artifacts/temporal_depth/rgbd_symmetric_pilot/` holds one atomic checkpoint (`training.pt`) with
+latest and selected weights, optimizer state, and epoch history. `training_report.json`
+records the scores and selected epoch. The smoke check uses its own `smoke/` subdirectory.
+Add `--resume` to the same command to resume from the last completed epoch. For prediction
+on a five-frame window, `load_rgbd_smoother(checkpoint)` in `temporal_depth.rgbd_smoother`
+loads the selected weights and returns a model callable as `model(rgb, depth_m, valid)`.
+The directional pilot used `symmetric_depth_weights: false` and
+`artifacts/temporal_depth/rgbd_pilot/`.
+
+### Four-epoch symmetry experiment
+
+The four epochs used the original seed (17), six training trajectories, 726 optimizer
+steps per epoch, and the original loss and selection rules. All four epochs improved
+HongKong's pooled temporal and edge errors relative to the fixed RGB-weighted average.
+Epoch one had the lowest eligible temporal error. We then froze that checkpoint and
+evaluated the first 128 frames each from Office P000 and OldBrickHouseDay P001, two
+environments outside every pilot split. Each environment provided 124 scored center frames.
+Lower values are better.
+
+| Method | HongKong temporal | HongKong edge (1/m) | Fresh environments temporal | Fresh environments edge (1/m) |
+| --- | ---: | ---: | ---: | ---: |
+| Fixed RGB-weighted average | 0.055222 | 0.165531 | 0.035289 | 0.112929 |
+| Original directional epoch four | 0.057149 | 0.171299 | 0.033995 | 0.107192 |
+| Symmetry applied after directional training | 0.054173 | 0.162846 | 0.033563 | 0.106480 |
+| Trained with symmetry, selected epoch one | 0.054130 | 0.164367 | 0.033463 | 0.108331 |
+
+Compared with the fixed RGB-weighted average, the selected model reduced flicker error
+by 7.35% on Office and 3.50% on OldBrickHouseDay. Edge error fell 7.76% on Office and
+rose 0.63% on OldBrickHouseDay. The post-training symmetry experiment retained the best
+pooled edge accuracy among these four methods. The measurements concern synthetic depth;
+stereo output quality on ordinary video remains unmeasured in this experiment.
+
+The following sections document the flow-guided benchmark, including the earlier geometry
+pilot and the measured controls used to design the RGB-D experiment.
+
 ## 1. Purpose
 
 Depth Pro estimates each video frame independently. The temporal-depth stage is intended to
@@ -281,6 +354,57 @@ validation trajectories provide limited evidence about differences this small. T
 gate retained the calibrated prior because the learned checkpoint missed the required temporal
 improvement over the strongest baseline. The experiment reports are in
 `artifacts/temporal_depth/pilot_static_geometry/reports/`.
+
+### Using geometry to supervise a smoother for ordinary video
+
+A wall 5 m in front of a camera becomes 4 m away after the camera moves 1 m straight toward
+it. The temporal objective follows visible points and compares their predicted change in log
+depth with their ground-truth change. This allows real depth changes while penalizing excess
+frame-to-frame variation. The camera pose alone gives the relative rotation and translation.
+Metric depth and camera intrinsics locate each observed surface in 3D.
+
+The five-frame filter experiment uses simulator matches to score candidate smoothers on
+732 center crops (256 × 384) from six training trajectories. At prediction time, the filters
+average log depth at the same image pixel across the five frames. One family fits a single
+temporal decay. The other keeps the original temporal decay and gives less weight to a
+neighbor when its RGB differs from the center frame at that pixel. Both can run on video
+using Depth Pro's estimates. Neither requires a camera pose or RAFT to make a prediction.
+
+For each family, choose the lowest training temporal error among candidates whose log-depth
+and spatial gradient errors each stay within 0.01 of raw Depth Pro. Freeze both choices
+before evaluating the 248 full-size validation windows. Score the **same predictions** twice,
+once with the historical RAFT matches and once with simulator matches on visible surfaces.
+The two scorers cover different sets of pixels. Compare methods within each scorer. A third
+metric measures inverse-depth error near ground-truth depth discontinuities, where stereo
+disparity is especially sensitive to mixing near and far surfaces.
+
+The two validation trajectories are HongKong P000 and P001. Lower is better in every column.
+
+| Method | Temporal error, RAFT matches | Temporal error, simulator matches | Log-depth error | Edge inverse-depth error (1/m) |
+| --- | ---: | ---: | ---: | ---: |
+| Raw Depth Pro | 0.061536 | 0.072311 | 0.534724 | 0.161257 |
+| Original five-frame average | 0.042934 | 0.055031 | 0.537278 | 0.168500 |
+| Fitted temporal decay (2) | 0.048934 | 0.059382 | 0.534900 | 0.164360 |
+| RGB-weighted average (bandwidth 0.12 on 0–1 RGB) | 0.043073 | 0.055222 | 0.535309 | 0.165531 |
+| RAFT-trained neural smoother | 0.046104 | 0.061449 | 0.532449 | 0.160877 |
+| Geometry-trained neural smoother | 0.046081 | 0.061421 | 0.532630 | 0.160868 |
+
+The RGB-weighted smoother retained nearly all of the original average’s temporal benefit
+and reduced its edge inverse-depth error by 1.8%. Both neural checkpoints preserved edges
+better than the averages. Geometry training reduced temporal error by roughly 0.05% under
+either scorer relative to RAFT training. This is a trade-off on previously used validation
+footage, with no measurement of final stereo video quality.
+
+Reproduce the comparison, including both frozen neural checkpoints, with the pilot artifacts.
+
+```bash
+OMP_NUM_THREADS=2 .venv/bin/python scripts/experiments/fit_geometry_smoother.py \
+  --manifest manifests/temporal_depth/tartanairv2_pilot_geometry.json \
+  --prepared-root /mnt/vrdata/depth_ground_truth/tartanairv2_prepared \
+  --raft-trained-checkpoint artifacts/temporal_depth/pilot_median_start/stabilizer_best_constrained.pt \
+  --geometry-trained-checkpoint artifacts/temporal_depth/pilot_static_geometry/stabilizer_best_constrained.pt \
+  --device cuda --output artifacts/temporal_depth/geometry_smoother_report.json
+```
 
 ## 5. Calibration and data discipline
 

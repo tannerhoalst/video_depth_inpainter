@@ -12,6 +12,7 @@ from temporal_depth.evaluation import (
     _select_temporal_plateau_candidate,
     _TemporalRecord,
     _TemporalScores,
+    same_pixel_depth_average,
 )
 
 from temporal_depth import (
@@ -23,6 +24,24 @@ from temporal_depth import (
     fit_evaluation_calibration,
     motion_compensated_temporal_gradient_loss,
 )
+
+
+def test_same_pixel_smoother_decay_and_missing_neighbors() -> None:
+    depth = torch.tensor([float("nan"), 2.0, 8.0, 2.0, float("nan")]).view(1, 5, 1, 1)
+    valid = depth.isfinite()
+    uniform = same_pixel_depth_average(depth, valid, 2, decay=0.0)
+    assert uniform.item() == pytest.approx((2 * 8 * 2) ** (1 / 3))
+    original = same_pixel_depth_average(depth, valid, 2)
+    weight = math.exp(-1)
+    assert original.item() == pytest.approx(2 ** ((3 + 2 * weight) / (1 + 2 * weight)))
+    center_only = torch.zeros_like(depth)
+    center_only[:, 2] = 1
+    assert same_pixel_depth_average(depth, valid, 2, neighbor_weights=center_only).item() == 8.0
+    torch.testing.assert_close(
+        same_pixel_depth_average(depth, valid, 2, neighbor_weights=torch.ones_like(depth)), original
+    )
+    with pytest.raises(ValueError, match="decay"):
+        same_pixel_depth_average(depth, valid, 2, decay=-1)
 
 
 def test_confidence_calibration_is_finite_and_schema_versioned() -> None:

@@ -1,0 +1,11 @@
+architecture: rgbd-window
+manifest: ../../manifests/temporal_depth/tartanairv2_pilot_geometry.json
+prepared_root: /mnt/vrdata/depth_ground_truth/tartanairv2_prepared
+output_dir: ../../artifacts/temporal_depth/rgbd_symmetric_pilot
+symmetric_depth_weights: true
+epochs: 4
+crop_height: 256
+crop_width: 384
+learning_rate: 0.0002
+seed: 17
+device: cuda

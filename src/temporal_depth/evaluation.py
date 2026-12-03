@@ -30,6 +30,7 @@ from .prior import (
     frame_median,
     prior_log_depth_change,
 )
+from .rgbd_smoother import same_pixel_depth_average
 
 EVALUATION_SCHEMA_VERSION = "temporal-depth-evaluation-v10"
 CALIBRATION_SCHEMA_VERSION = "temporal-depth-calibration-v3"
@@ -50,24 +51,8 @@ def relative_error_reduction(baseline: float, candidate: float) -> float | None:
     return (baseline - candidate) / baseline if baseline > 0 else None
 
 
-def _log_inverse(depth: Tensor, valid: Tensor) -> Tensor:
-    safe = torch.where(valid, depth, torch.ones_like(depth))
-    return -safe.clamp_min(1e-6).log()
-
-
 def _raw_prediction(batch: TemporalTrainingBatch, target: int) -> Tensor:
     return batch.model.raw_depth_m[:, target]
-
-
-def _ema_prediction(batch: TemporalTrainingBatch, target: int) -> Tensor:
-    time = batch.model.raw_depth_m.shape[1]
-    offsets = torch.arange(time, device=batch.model.raw_depth_m.device) - target
-    weights = torch.exp(-offsets.abs().float())
-    valid = batch.model.raw_depth_valid
-    log_rho = _log_inverse(batch.model.raw_depth_m, valid)
-    weighted = valid.to(log_rho.dtype) * weights[None, :, None, None]
-    average = (log_rho * weighted).sum(dim=1) / weighted.sum(dim=1).clamp_min(1e-6)
-    return torch.exp(-average)
 
 
 def _robust_flow_prior(
@@ -626,9 +611,9 @@ def evaluate_depth_methods(
             )
             predictions = {
                 "raw_depth_pro": _raw_prediction(batch, target),
-                "ema": _ema_prediction(batch, target).clamp(
-                    model.config.minimum_depth_m, model.config.maximum_depth_m
-                ),
+                "ema": same_pixel_depth_average(
+                    batch.model.raw_depth_m, batch.model.raw_depth_valid, target
+                ).clamp(model.config.minimum_depth_m, model.config.maximum_depth_m),
                 "flow_robust": robust.depth_m,
                 "frame_median": torch.where(
                     robust.temporal_support, output.prior_depth_m, raw * offset.exp()

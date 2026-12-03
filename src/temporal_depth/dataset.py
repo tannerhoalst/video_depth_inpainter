@@ -24,7 +24,7 @@ from .contracts import ProviderIdentity
 from .correspondence import flow_destinations_in_bounds, resize_correspondence
 from .manifest import SequenceManifestEntry, TrainingManifest
 from .model import TemporalDepthBatch
-from .rigid_flow import rigid_correspondence
+from .rigid_flow import TrainingCamera, rigid_correspondence
 
 
 @dataclass(frozen=True, slots=True)
@@ -256,10 +256,17 @@ class TemporalWindowDataset(Dataset[dict[str, Any]]):
         config: TemporalWindowDatasetConfig | None = None,
         *,
         file_verified: Callable[[Path], None] | None = None,
+        label_cameras: Mapping[str, TrainingCamera] | None = None,
     ) -> None:
         self.manifest = manifest
         self.split = split
         self.config = config or TemporalWindowDatasetConfig()
+        self.label_cameras = label_cameras
+        if label_cameras is not None:
+            if not self.config.paired_targets:
+                raise ValueError("Geometry labels require adjacent target windows.")
+            if set(label_cameras) != {entry.sequence_id for entry in manifest.entries(split)}:
+                raise ValueError("Geometry labels require a camera for every sequence.")
         self.epoch = 0
         radius = self.config.window_size // 2
         self.samples: list[tuple[SequenceManifestEntry, int]] = []
@@ -366,6 +373,31 @@ class TemporalWindowDataset(Dataset[dict[str, Any]]):
         ):
             raise ValueError("Training camera calibration does not match the source RGB grid.")
         cropped_shape = ground_truth[0][rows, cols].shape
+        values = {
+            "rgb": torch.stack([v[:, rows, cols] for v in rgb]),
+            "raw_depth_m": torch.stack([v[rows, cols] for v in raw_depth]),
+            "raw_depth_valid": torch.stack([v[rows, cols] for v in raw_valid]),
+            "ground_truth_depth_m": torch.stack([v[rows, cols] for v in ground_truth]),
+            "ground_truth_valid": torch.stack([v[rows, cols] for v in ground_truth_valid]),
+        }
+        if self.label_cameras is not None:
+            camera = self.label_cameras[entry.sequence_id]
+            if (
+                camera.image_size != (height, width)
+                or len(camera.camera_to_world) != entry.frame_count
+            ):
+                raise ValueError("Label camera must match the source grid and frame count.")
+            centers = values["ground_truth_depth_m"][radius : radius + 2]
+            flow, _, visible = rigid_correspondence(
+                *centers, camera, target, target + 1, top=rows.start or 0, left=cols.start or 0
+            )
+            _, _, shot_stop = entry.shot_for_frame(target)
+            return {
+                **values,
+                "label_flow": flow,
+                "label_visible": visible,
+                "last_pair": indices[-1] == shot_stop - 1,
+            }
 
         def load_evidence(evidence_target: int) -> tuple[Tensor, Tensor, Tensor]:
             flow = []
@@ -388,8 +420,8 @@ class TemporalWindowDataset(Dataset[dict[str, Any]]):
                         entry.training_camera,
                         evidence_target,
                         frame_index,
-                        top=rows.start,
-                        left=cols.start,
+                        top=rows.start or 0,
+                        left=cols.start or 0,
                     )
                     flow.append(delta)
                     flow_confidence.append(confidence)
@@ -432,16 +464,11 @@ class TemporalWindowDataset(Dataset[dict[str, Any]]):
         targets = (target, target + 1) if self.config.paired_targets else (target,)
         evidence = [load_evidence(evidence_target) for evidence_target in targets]
 
-        values = {
-            "rgb": torch.stack([v[:, rows, cols] for v in rgb]),
-            "raw_depth_m": torch.stack([v[rows, cols] for v in raw_depth]),
-            "raw_depth_valid": torch.stack([v[rows, cols] for v in raw_valid]),
-            "ground_truth_depth_m": torch.stack([v[rows, cols] for v in ground_truth]),
-            "ground_truth_valid": torch.stack([v[rows, cols] for v in ground_truth_valid]),
-            "flow_target_to_frame": torch.stack([item[0] for item in evidence]),
-            "correspondence_valid": torch.stack([item[1] for item in evidence]),
-            "correspondence_confidence": torch.stack([item[2] for item in evidence]),
-        }
+        values.update(
+            flow_target_to_frame=torch.stack([item[0] for item in evidence]),
+            correspondence_valid=torch.stack([item[1] for item in evidence]),
+            correspondence_confidence=torch.stack([item[2] for item in evidence]),
+        )
         # Cropping preserves displacements, but a destination can leave the smaller viewport.
         valid = values["correspondence_valid"] & flow_destinations_in_bounds(
             values["flow_target_to_frame"]

@@ -496,7 +496,16 @@ The smoke report records peak CUDA allocation. A separate production-resolution 
 is still required. The pilot qualifies the temporal-depth method on its development corpus; it
 cannot approve the complete stereo product.
 
-## 7. Optional learned temporal-depth research
+## 7. Learned temporal-depth research
+
+The current RGB-D pilot trains and validates without RAFT. Use the existing training
+entry point with its default configuration. [Setup, selection and resume instructions](../temporal_depth_stabilizer.md#training-the-raft-free-smoother)
+
+```bash
+OMP_NUM_THREADS=2 .venv/bin/python scripts/temporal_depth/run_training.py
+```
+
+To reproduce the earlier flow-guided training configuration, use its explicit config.
 
 ```bash
 python scripts/temporal_depth/run_training.py \

@@ -499,3 +499,50 @@ def test_simulator_training_window_needs_no_flow_cache(tmp_path):
     assert not (root / entry.correspondence_dir).exists()
     with pytest.raises(ValueError, match="training-split"):
         replace(manifest, splits={**split, "train": (), "validation": (entry,)})
+
+
+@pytest.mark.parametrize("symmetric", [False, True])
+def test_rgbd_pilot_resumes_without_flow_caches(tmp_path, monkeypatch, symmetric):
+    from temporal_depth.rgbd_smoother import load_rgbd_smoother
+
+    from temporal_depth import rgbd_training
+
+    entries = {}
+    for split in ("train", "validation"):
+        root = tmp_path / split
+        _prepared_sequence(root)
+        for path in (root / "depth").glob("*.npy"):
+            depth = np.load(path)
+            depth[:, 20:] += 2.0
+            np.save(path, depth)
+        np.save(root / "K.npy", np.array([[30, 0, 19], [0, 30, 17], [0, 0, 1]]))
+        np.save(root / "poses.npy", np.repeat(np.eye(4)[None], 7, axis=0))
+        entry = discover_prepared_sequence(root, sequence_id=split, source_group=split, fps=10)
+        precompute_depth_sequence(entry, _MetricDepth(), _identity("depth"), device="cpu")
+        entries[split] = (entry,)
+    manifest = TrainingManifest(
+        {**entries, "calibration": (), "test": ()}, _identity("depth"), _identity("unused")
+    )
+    path = tmp_path / "manifest.json"
+    save_training_manifest(path, manifest)
+    config = rgbd_training.RGBDTrainingConfig(
+        path, tmp_path, tmp_path / "run", epochs=2, crop_height=32, crop_width=32, device="cpu",
+        symmetric_depth_weights=symmetric,
+    )
+    save = rgbd_training._atomic_torch_save
+
+    def interrupt_after_epoch(path, state):
+        save(path, state)
+        raise InterruptedError
+
+    with monkeypatch.context() as patch:
+        patch.setattr(rgbd_training, "_atomic_torch_save", interrupt_after_epoch)
+        with pytest.raises(InterruptedError):
+            rgbd_training.train_rgbd(config, resume=False, smoke=False)
+    report = rgbd_training.train_rgbd(config, resume=True, smoke=False)
+    assert [epoch["steps"] for epoch in report["epochs"]] == [2, 2]
+    assert report["selected_epoch"] == 0  # Constant raw estimates give every method the same depth.
+    model = load_rgbd_smoother(config.output_dir / "training.pt")
+    assert model.symmetric_depth_weights is symmetric
+    depth = torch.full((1, 5, 8, 8), 2.0)
+    torch.testing.assert_close(model(torch.zeros(1, 5, 3, 8, 8), depth, depth > 0), depth[:, 2])

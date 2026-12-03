@@ -10,6 +10,9 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
+import numpy as np
+from PIL import Image
+
 from .artifacts import sha256_file
 from .contracts import ProviderIdentity
 from .rigid_flow import TrainingCamera
@@ -123,6 +126,23 @@ class SequenceManifestEntry:
             if start <= frame_index < stop:
                 return f"{self.sequence_id}:shot-{shot_index:04d}", start, stop
         raise RuntimeError("Frame was not assigned to a shot.")
+
+
+def load_prepared_camera(entry: SequenceManifestEntry, prepared_root: Path) -> TrainingCamera:
+    """Load TartanAir poses in manifest order after verifying the prepared RGB frames."""
+    sequence = prepared_root / entry.sequence_id
+    poses = np.load(sequence / "poses.npy", allow_pickle=False)
+    k = np.load(sequence / "K.npy", allow_pickle=False)
+    indices = []
+    for rgb_file, expected in zip(entry.rgb_files, entry.rgb_sha256, strict=True):
+        image = sequence / "image" / Path(rgb_file).name
+        if not image.stem.isdecimal() or sha256_file(image) != expected:
+            raise ValueError(f"Prepared camera row cannot be matched to manifest RGB: {image}")
+        # The preparer numbers output image files and pose rows together, even for strided input.
+        indices.append(int(image.stem))
+    with Image.open(sequence / "image" / Path(entry.rgb_files[0]).name) as image:
+        size = (image.height, image.width)
+    return TrainingCamera(size, k.tolist(), poses[indices].tolist())
 
 
 @dataclass(frozen=True, slots=True)
