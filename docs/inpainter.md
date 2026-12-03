@@ -295,14 +295,7 @@ use the same aspect-preserving resize, conservative mask reduction, replicate pa
 384-pixel window. This avoids confusing a resolution change with the effect of removing tiling.
 These diagnostics do not change production configuration.
 
-`scripts/inpainter/measure_context_audit.py` computes bidirectional RAFT on the original left and
-existing production right. All experimental right eyes share the same reference flow and
-forward/backward validity. No photometric rejection removes high-residual pixels. Reports include
-accepted coverage, motion-compensated RGB/depth/disparity residuals, mask changes, generated border
-and interior regions, changes introduced by the model on source-supported regions, and descriptive
-associations with window boundaries and trajectories crossing original tile edges. Empty regions
-are missing values, not zero error. The first and last 12 frames are excluded from aggregate
-comparisons to avoid shortened-context effects.
+The historical RAFT audit measured motion-compensated residuals on the left and generated right. Its scorer, command line and reference metrics are available in the [tagged flow-guided benchmark](https://github.com/tannerhoalst/depth/tree/temporal-depth-raft-benchmark-v1). The current spatial audit still generates and compares the tile variants.
 
 The estimated flow is not ground truth; temporal residuals alone cannot establish perceptual
 quality or stereo fidelity. Blurring or erasing a detail can lower a temporal score. Compare
@@ -321,7 +314,7 @@ Example (run from the repository root with the pinned environment and GPU access
 
 .venv/bin/python scripts/inpainter/audit_spatial_context.py sweep \
   --cache /tmp/stereo_context_audit/savannah_event.npz \
-  --output artifacts/context_audit_20261023/savannah_event --measure
+  --output artifacts/context_audit_20261023/savannah_event
 
 .venv/bin/python scripts/inpainter/audit_spatial_context.py overview \
   --cache /tmp/stereo_context_audit/savannah_event.npz \

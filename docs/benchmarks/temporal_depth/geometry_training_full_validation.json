@@ -1,0 +1,67 @@
+{
+  "split": "validation",
+  "full_image": true,
+  "windows": 248,
+  "validation_source": "cached RAFT on the original manifest",
+  "checkpoint_sha256": "e3586a01bb0033fc669ad0cc07cb4e512a55f5f483a70dc29c026a52e6f4bed0",
+  "epoch": 3,
+  "methods": {
+    "raw_depth_pro": {
+      "metric_log_mae": 0.534724028435019,
+      "metric_relative_mae": 0.7840727137324889,
+      "boundary_gradient_mae": 0.017276586406905804,
+      "valid_pixels": 101031733,
+      "boundary_pixels": 201691240,
+      "motion_compensated_temporal_gradient_mae": 0.06153557979670373
+    },
+    "ema": {
+      "metric_log_mae": 0.5372775587961804,
+      "metric_relative_mae": 0.7937664007644633,
+      "boundary_gradient_mae": 0.01651454517307812,
+      "valid_pixels": 101031733,
+      "boundary_pixels": 201691240,
+      "motion_compensated_temporal_gradient_mae": 0.04293417476962568
+    },
+    "flow_robust": {
+      "metric_log_mae": 0.5346107040463837,
+      "metric_relative_mae": 0.7837727591271991,
+      "boundary_gradient_mae": 0.01758124097006983,
+      "valid_pixels": 101031733,
+      "boundary_pixels": 201691240,
+      "motion_compensated_temporal_gradient_mae": 0.050457354594355415
+    },
+    "temporal_prior": {
+      "metric_log_mae": 0.5346193562629847,
+      "metric_relative_mae": 0.783787262150967,
+      "boundary_gradient_mae": 0.017529134471461334,
+      "valid_pixels": 101031733,
+      "boundary_pixels": 201691240,
+      "motion_compensated_temporal_gradient_mae": 0.050608854128035764
+    },
+    "frame_median": {
+      "metric_log_mae": 0.5319109311118616,
+      "metric_relative_mae": 0.7780419572636896,
+      "boundary_gradient_mae": 0.017409174872358425,
+      "valid_pixels": 101031733,
+      "boundary_pixels": 201691240,
+      "motion_compensated_temporal_gradient_mae": 0.04640484527837293
+    },
+    "stabilizer": {
+      "metric_log_mae": 0.532630494792166,
+      "metric_relative_mae": 0.7792869723447434,
+      "boundary_gradient_mae": 0.01742220531785018,
+      "valid_pixels": 101031733,
+      "boundary_pixels": 201691240,
+      "motion_compensated_temporal_gradient_mae": 0.04608112321853436
+    }
+  },
+  "previous_model": {
+    "temporal_error": 0.04610411671655006,
+    "metric_log_mae": 0.5324488210164003,
+    "metric_relative_mae": 0.7790157640449585,
+    "boundary_gradient_mae": 0.017416219176990263,
+    "valid_pixels": 101031733,
+    "boundary_pixels": 201691240
+  },
+  "previous_checkpoint_sha256": "95f4943e368c8942029f90dfd4203c119ee5d691e596f54a550421d306e8cf67"
+}

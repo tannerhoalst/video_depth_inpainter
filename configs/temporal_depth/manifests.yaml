@@ -1,5 +1,5 @@
 # Canonical sequence-disjoint manifest for the first TartanAir v2 pilot.
-root: /mnt/vrdata/depth_ground_truth/tartanairv2_prepared
+root: /mnt/vrdata/depth_ground_truth/tartanairv2_pilot_corrected
 split_file: /mnt/vrdata/depth_ground_truth/tartanairv2_prepared/splits/tartanairv2_splits.json
 output: ../../manifests/temporal_depth/tartanairv2_pilot.json
 source_group_mode: prefix
@@ -17,9 +17,3 @@ depth_provider:
   version: depth-pro-v1
   checkpoint_sha256: 3eb35ca68168ad3d14cb150f8947a4edf85589941661fdb2686259c80685c0ce
   config_sha256: 422e5c04890dca6b1e0d56a230fb69ce6a4a99cd7e3e4cf370364df8a6f85f9e
-
-flow_provider:
-  name: torchvision-raft-large
-  version: C_T_SKHT_V2
-  checkpoint_sha256: ff5fadd56d26b40647388883af1547351ea17868b765c05b27231e72dd16a322
-  config_sha256: c0d5bc1c0c6c92349eec4166f90765d4800c7ac73fa9361bf7bcdbcfb11c6427

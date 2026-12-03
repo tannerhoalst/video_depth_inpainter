@@ -1,0 +1,241 @@
+{
+  "manifest_sha256": "ff161f6dd5dcc11632caf7fd365432119d9686287fb3475f0f52506f4537186e",
+  "window_size": 5,
+  "fit_crop_hw": [
+    256,
+    384
+  ],
+  "train_correspondence": "simulator geometry",
+  "validation_correspondence": "cached RAFT and independent simulator geometry, scoring only",
+  "max_absolute_regression_vs_raw": 0.01,
+  "filters": {
+    "decay_0": {
+      "decay": 0.0,
+      "rgb_bandwidth": null
+    },
+    "decay_0.25": {
+      "decay": 0.25,
+      "rgb_bandwidth": null
+    },
+    "decay_0.5": {
+      "decay": 0.5,
+      "rgb_bandwidth": null
+    },
+    "decay_0.75": {
+      "decay": 0.75,
+      "rgb_bandwidth": null
+    },
+    "decay_1": {
+      "decay": 1.0,
+      "rgb_bandwidth": null
+    },
+    "decay_1.5": {
+      "decay": 1.5,
+      "rgb_bandwidth": null
+    },
+    "decay_2": {
+      "decay": 2.0,
+      "rgb_bandwidth": null
+    },
+    "rgb_0.03": {
+      "decay": 1.0,
+      "rgb_bandwidth": 0.03
+    },
+    "rgb_0.06": {
+      "decay": 1.0,
+      "rgb_bandwidth": 0.06
+    },
+    "rgb_0.12": {
+      "decay": 1.0,
+      "rgb_bandwidth": 0.12
+    },
+    "rgb_0.24": {
+      "decay": 1.0,
+      "rgb_bandwidth": 0.24
+    },
+    "rgb_0.48": {
+      "decay": 1.0,
+      "rgb_bandwidth": 0.48
+    }
+  },
+  "train": {
+    "windows": 732,
+    "edge_pixels": 16560397,
+    "methods": {
+      "raw": {
+        "metric_log_mae": 0.3468273690501613,
+        "metric_relative_mae": 0.26555960558790337,
+        "boundary_gradient_mae": 0.051919995435621216,
+        "valid_pixels": 69439790,
+        "boundary_pixels": 138182477,
+        "motion_compensated_temporal_gradient_mae": 0.05538592958095615,
+        "edge_inverse_depth_mae_per_m": 0.023804281708383886
+      },
+      "decay_0": {
+        "metric_log_mae": 0.4049548112647077,
+        "metric_relative_mae": 0.34340308418659576,
+        "boundary_gradient_mae": 0.054608534709169765,
+        "valid_pixels": 69439790,
+        "boundary_pixels": 138182477,
+        "motion_compensated_temporal_gradient_mae": 0.06868407567430744,
+        "edge_inverse_depth_mae_per_m": 0.033634937860859686
+      },
+      "decay_0.25": {
+        "metric_log_mae": 0.3969668126681054,
+        "metric_relative_mae": 0.32956726898538646,
+        "boundary_gradient_mae": 0.05380321196853708,
+        "valid_pixels": 69439790,
+        "boundary_pixels": 138182477,
+        "motion_compensated_temporal_gradient_mae": 0.06312030688534777,
+        "edge_inverse_depth_mae_per_m": 0.03239741130568619
+      },
+      "decay_0.5": {
+        "metric_log_mae": 0.3889557316095804,
+        "metric_relative_mae": 0.3168743950476568,
+        "boundary_gradient_mae": 0.05312708302882082,
+        "valid_pixels": 69439790,
+        "boundary_pixels": 138182477,
+        "motion_compensated_temporal_gradient_mae": 0.05836382442759072,
+        "edge_inverse_depth_mae_per_m": 0.031145306498355188
+      },
+      "decay_0.75": {
+        "metric_log_mae": 0.3813033551612326,
+        "metric_relative_mae": 0.30571386325620525,
+        "boundary_gradient_mae": 0.0525909746292966,
+        "valid_pixels": 69439790,
+        "boundary_pixels": 138182477,
+        "motion_compensated_temporal_gradient_mae": 0.054701302997039805,
+        "edge_inverse_depth_mae_per_m": 0.029925485016305344
+      },
+      "decay_1": {
+        "metric_log_mae": 0.37434071216814235,
+        "metric_relative_mae": 0.2962977455788497,
+        "boundary_gradient_mae": 0.05218615420132339,
+        "valid_pixels": 69439790,
+        "boundary_pixels": 138182477,
+        "motion_compensated_temporal_gradient_mae": 0.05212157472269395,
+        "edge_inverse_depth_mae_per_m": 0.028783246936157067
+      },
+      "decay_1.5": {
+        "metric_log_mae": 0.3632532842924233,
+        "metric_relative_mae": 0.2826449296832202,
+        "boundary_gradient_mae": 0.05169914508975144,
+        "valid_pixels": 69439790,
+        "boundary_pixels": 138182477,
+        "motion_compensated_temporal_gradient_mae": 0.04968378453764487,
+        "edge_inverse_depth_mae_per_m": 0.02686065796097917
+      },
+      "decay_2": {
+        "metric_log_mae": 0.3559320006813355,
+        "metric_relative_mae": 0.2745215643516885,
+        "boundary_gradient_mae": 0.05151267506117998,
+        "valid_pixels": 69439790,
+        "boundary_pixels": 138182477,
+        "motion_compensated_temporal_gradient_mae": 0.04968291140303387,
+        "edge_inverse_depth_mae_per_m": 0.02548151130693643
+      },
+      "rgb_0.03": {
+        "metric_log_mae": 0.3479792643669024,
+        "metric_relative_mae": 0.26687797509737166,
+        "boundary_gradient_mae": 0.05453368013243539,
+        "valid_pixels": 69439790,
+        "boundary_pixels": 138182477,
+        "motion_compensated_temporal_gradient_mae": 0.04713928853975555,
+        "edge_inverse_depth_mae_per_m": 0.023932801450522567
+      },
+      "rgb_0.06": {
+        "metric_log_mae": 0.3502618831837085,
+        "metric_relative_mae": 0.26919099282233727,
+        "boundary_gradient_mae": 0.05413910359135735,
+        "valid_pixels": 69439790,
+        "boundary_pixels": 138182477,
+        "motion_compensated_temporal_gradient_mae": 0.04558912705314778,
+        "edge_inverse_depth_mae_per_m": 0.024311554705637173
+      },
+      "rgb_0.12": {
+        "metric_log_mae": 0.3542387261139572,
+        "metric_relative_mae": 0.27318189087664785,
+        "boundary_gradient_mae": 0.05324633082781351,
+        "valid_pixels": 69439790,
+        "boundary_pixels": 138182477,
+        "motion_compensated_temporal_gradient_mae": 0.04513194685693959,
+        "edge_inverse_depth_mae_per_m": 0.02503888605510505
+      },
+      "rgb_0.24": {
+        "metric_log_mae": 0.3595321520833519,
+        "metric_relative_mae": 0.27863160495234657,
+        "boundary_gradient_mae": 0.05232147520290052,
+        "valid_pixels": 69439790,
+        "boundary_pixels": 138182477,
+        "motion_compensated_temporal_gradient_mae": 0.04585906670365478,
+        "edge_inverse_depth_mae_per_m": 0.026041499917544834
+      },
+      "rgb_0.48": {
+        "metric_log_mae": 0.3648989949855524,
+        "metric_relative_mae": 0.2845019149645517,
+        "boundary_gradient_mae": 0.051842857631319114,
+        "valid_pixels": 69439790,
+        "boundary_pixels": 138182477,
+        "motion_compensated_temporal_gradient_mae": 0.047549339936636174,
+        "edge_inverse_depth_mae_per_m": 0.027060821159246334
+      }
+    }
+  },
+  "eligible_on_train": [
+    "raw",
+    "decay_2",
+    "rgb_0.03",
+    "rgb_0.06",
+    "rgb_0.12"
+  ],
+  "selected_on_train": {
+    "temporal_decay": "decay_2",
+    "rgb_weighting": "rgb_0.12"
+  },
+  "full_frame_validation": {
+    "windows": 248,
+    "edge_pixels": 13891088,
+    "methods": {
+      "raw": {
+        "metric_log_mae": 0.534724028435019,
+        "metric_relative_mae": 0.7840727137324889,
+        "boundary_gradient_mae": 0.017276586406905804,
+        "valid_pixels": 101031733,
+        "boundary_pixels": 201691240,
+        "motion_compensated_temporal_gradient_mae": 0.06153557979670373,
+        "edge_inverse_depth_mae_per_m": 0.16125670314603674,
+        "geometry_temporal_mae": 0.07231085579882124
+      },
+      "decay_1": {
+        "metric_log_mae": 0.5372775587961804,
+        "metric_relative_mae": 0.7937664007644633,
+        "boundary_gradient_mae": 0.01651454517307812,
+        "valid_pixels": 101031733,
+        "boundary_pixels": 201691240,
+        "motion_compensated_temporal_gradient_mae": 0.04293417476962568,
+        "edge_inverse_depth_mae_per_m": 0.16850026882110547,
+        "geometry_temporal_mae": 0.05503114690072504
+      },
+      "decay_2": {
+        "metric_log_mae": 0.5348995283692822,
+        "metric_relative_mae": 0.7848203039181512,
+        "boundary_gradient_mae": 0.016612528579672232,
+        "valid_pixels": 101031733,
+        "boundary_pixels": 201691240,
+        "motion_compensated_temporal_gradient_mae": 0.04893408170956085,
+        "edge_inverse_depth_mae_per_m": 0.16436021903796483,
+        "geometry_temporal_mae": 0.05938189575603335
+      },
+      "rgb_0.12": {
+        "metric_log_mae": 0.5353088712159253,
+        "metric_relative_mae": 0.7863513375050193,
+        "boundary_gradient_mae": 0.019962423590063488,
+        "valid_pixels": 101031733,
+        "boundary_pixels": 201691240,
+        "motion_compensated_temporal_gradient_mae": 0.043072544724203875,
+        "edge_inverse_depth_mae_per_m": 0.1655311804874796,
+        "geometry_temporal_mae": 0.05522221349485143
+      }
+    }
+  }
+}

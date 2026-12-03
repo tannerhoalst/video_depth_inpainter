@@ -62,42 +62,11 @@ otherwise:
 Report static background, dynamic foreground, occlusion boundary, and unsupported regions
 separately. A raw same-pixel frame difference is not a motion-compensated flicker metric.
 
-## 5. Temporal correspondence quality
+## 5. Simulator label quality
 
-Report:
-
-- optical-flow EPE and outlier rate where ground truth exists;
-- forward/backward cycle-consistency error and accepted-match coverage;
-- directional occlusion precision, recall, and boundary F1;
-- confidence Brier score, reliability curves, accepted coverage, and empirical failure rate;
-- flow direction and resize-scaling correctness;
-- direct versus composed longer-offset correspondence;
-- rejection recall on cuts, corrupt pairs, and out-of-bounds motion;
-- downstream temporal-depth error conditioned on accepted correspondence.
-
-Include static, dynamic, small-motion, large-motion, blur, compression, illumination change,
-repeated texture, image-boundary, and shot-boundary subsets. Report ground-truth and frozen runtime
-providers separately.
-
-## 6. Stabilizer confidence quality
-
-Report:
-
-- correction-benefit Brier score and reliability;
-- expected calibration error;
-- sparsification error/AUSE;
-- accepted correction coverage;
-- correction magnitude by confidence bin;
-- failure-region rejection precision and recall;
-- calibration slices by motion, boundary, occlusion, depth range, and dataset.
-
-A model that predicts uniformly low confidence can appear safe but is not useful. Always report
-coverage alongside risk on accepted pixels. Confidence is calibrated on a dedicated split after
-model selection and before final validation. The confidence fit records the checkpoint and manifest
-digests. Promotion applies its frozen temperature and bias to validation observations from the same
-checkpoint and manifest. The promotion report gives validation ECE and Brier score. The fit
-artifact gives the corresponding in-sample scores. Each split uses a reproducible uniform sample
-of up to 262,144 valid pixels across all its frames.
+Verify transform direction, crop-adjusted intrinsics, occlusion rejection and the fraction of
+visible points in each sequence. Score temporal depth on the same visible surfaces for all
+methods. Record independent motion and disocclusions as separate evaluation conditions.
 
 ## 7. Stereo warp and mask quality
 
@@ -169,7 +138,6 @@ Measure end-to-end wall time and peak memory, plus each stage independently:
 
 - decode and preprocessing;
 - Depth Pro;
-- bidirectional optical flow and validity;
 - RGB-D temporal depth stabilizer;
 - stereo rendering;
 - video inpainting;
@@ -216,34 +184,19 @@ A checkpoint is releasable only if:
    headsets;
 11. a complete machine-readable evaluation report is archived with the checkpoint.
 
-### Locked temporal-depth matrix
+### Pilot selection and downstream evaluation
 
-The pilot compares raw Depth Pro (`raw_depth_pro`), same-pixel EMA (`ema`), the
-full-strength bracketing prior (`flow_robust`), the calibration-selected prior
-(`temporal_prior`), and the learned output (`stabilizer`) on the same adjacent frames.
-
-The matrix requires finite scores from all five methods. Spatial metrics use the same raw-depth
-and ground-truth support for every method. An invalid prediction on a scored pixel fails
-evaluation. Boundary scoring requires at least one adjacent pair of valid pixels in the split.
-
-The checkpoint temporal score is the correspondence-confidence-weighted MAE between predicted and
-ground-truth changes in log inverse depth. Compute each change by sampling the neighbor in log
-space. Require valid target depth and valid depth at every neighbor with positive bilinear weight
-for all compared methods and ground truth. Pool weighted errors over the split before dividing
-by total confidence. A split with zero total confidence cannot qualify a checkpoint.
-Equal baseline and candidate errors yield zero relative improvement. A positive error against a
-zero-error baseline fails the comparison and the report records a null percentage.
-
-Regenerate the prior calibration and validation reports, both checkpoint evaluations, confidence
-fit, and promotion decision when migrating from the previous scoring rules. Existing learned
-weights can be evaluated directly. Resumed training selects checkpoints using the current scoring
-rules.
+Compare raw Depth Pro, the five-frame average, the fixed RGB-weighted average and the trained
+network on the same validation windows. Select the lowest eligible temporal error under the
+edge and metric-depth constraints. Compare the frozen finalists on unseen synthetic environments
+and on the generated right eye for ordinary video. The [pilot report](temporal_depth_stabilizer.md)
+records selection thresholds, pixel support, metrics and the historical benchmark.
 
 The required promotion metrics are motion-compensated inverse-depth stability, right-eye disparity
 flicker in pixels, depth-boundary F1, thin-structure recall, dynamic ghosting, stereo warp-hole
 ratio, inverse-depth MAE, peak memory, and 1080p throughput.
 
-The promotion command must fail closed when any quality gate fails. Temporal, disparity, and hole
+Promotion requires passing each quality gate. Temporal, disparity, and hole
 metrics must beat the best non-learned baseline; boundary F1 and thin-structure recall must not
 regress; MAE may regress only within the locked budget. Dynamic ghosting must not increase.
 Training must remain below 30 GB, inference below 28 GB, and the implementation must achieve at

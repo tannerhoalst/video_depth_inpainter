@@ -470,7 +470,7 @@ def test_render_resume_requires_and_preserves_stage_report(
         frame_count=1,
         boundaries=[0, 1],
         stabilized_depth_dir=sequence / "stabilized_depth",
-        temporal_depth_report={"method": "calibrated-prior"},
+        temporal_depth_report={"method": "rgbd-symmetric"},
         fps=30.0,
         skip_inpaint=True,
     )
@@ -489,7 +489,7 @@ def test_render_resume_requires_and_preserves_stage_report(
         release,
         [0, 1],
         sequence / "stabilized_depth",
-        temporal_depth_report={"method": "calibrated-prior"},
+        temporal_depth_report={"method": "rgbd-symmetric"},
         fps=30.0,
         device=torch.device("cpu"),
         skip_inpaint=True,
@@ -514,7 +514,7 @@ def test_render_stage_identity_changes_with_completion_mode(tmp_path: Path) -> N
         "fps": 30.0,
         "boundaries": [0, 5],
         "stabilized_depth_dir": tmp_path / "depth",
-        "temporal_depth_report": {"method": "calibrated-prior"},
+        "temporal_depth_report": {"method": "rgbd-symmetric"},
     }
 
     warp_only = run_stereo_pipeline._render_stage_identity(  # noqa: SLF001
@@ -557,7 +557,7 @@ def test_render_stage_identity_invalidates_when_temporal_depth_changes(
     prior = run_stereo_pipeline._render_stage_identity(  # noqa: SLF001
         release,
         temporal_depth_report={
-            "method": "calibrated-prior",
+            "method": "rgbd-symmetric",
             "prior_config_sha256": "a" * 64,
             "shots": [{"start": 0, "stop": 5}],
         },
@@ -588,29 +588,11 @@ def test_release_config_rejects_out_of_scope_projection(tmp_path: Path) -> None:
         run_stereo_pipeline.ReleaseConfig.load(config)
 
 
-def test_calibrated_prior_release_requires_no_attention_checkpoint(
-    tmp_path: Path,
-) -> None:
-    config = tmp_path / "release.yaml"
-    _write_release_config(
-        config,
-        "temporal_depth_mode: calibrated-prior",
-        "temporal_depth_blend_ratio: 0.8",
-    )
-
-    release = run_stereo_pipeline.ReleaseConfig.load(config)
-
-    assert release.temporal_depth_mode == "calibrated-prior"
-    assert release.temporal_depth_checkpoint is None
-    release.validate_assets(require_inpainter=False)
-
-
 def test_raw_depth_release_requires_no_temporal_checkpoint(tmp_path: Path) -> None:
     config = tmp_path / "release.yaml"
     _write_release_config(
         config,
         "temporal_depth_mode: raw-depth",
-        "temporal_depth_blend_ratio: 0.0",
     )
 
     release = run_stereo_pipeline.ReleaseConfig.load(config)
@@ -629,21 +611,13 @@ def test_checked_in_production_and_ablation_configs_declare_composition() -> Non
     masked_exact = run_stereo_pipeline.ReleaseConfig.load(
         config_dir / "masked_exact_right_ablation.yaml"
     )
-    candidate = run_stereo_pipeline.ReleaseConfig.load(
-        config_dir / "savannah_repaired_prior_ablation.yaml"
-    )
-
     assert production.temporal_depth_mode == "raw-depth"
-    assert production.temporal_depth_blend_ratio == 0
     assert production.inpainter_tile_size == 320
     assert production.right_composition_mode == "generated-full"
     assert full_generated.temporal_depth_mode == "raw-depth"
     assert full_generated.right_composition_mode == "generated-full"
     assert masked_exact.temporal_depth_mode == "raw-depth"
     assert masked_exact.right_composition_mode == "masked-exact"
-    assert candidate.temporal_depth_mode == "calibrated-prior"
-    assert candidate.temporal_depth_blend_ratio == 1
-    assert candidate.temporal_depth_maximum_correction_log == 0.12
 
 
 def test_raw_depth_mode_bypasses_temporal_processing(tmp_path: Path) -> None:
@@ -659,7 +633,6 @@ def test_raw_depth_mode_bypasses_temporal_processing(tmp_path: Path) -> None:
         inpainter_checkpoint=tmp_path / "m2svid.pt",
         open_clip_checkpoint=tmp_path / "open_clip.bin",
         temporal_depth_mode="raw-depth",
-        temporal_depth_blend_ratio=0.0,
     )
 
     render_depth_dir, report = run_stereo_pipeline._stabilize_depth(  # noqa: SLF001
@@ -683,11 +656,11 @@ def test_raw_depth_mode_bypasses_temporal_processing(tmp_path: Path) -> None:
     np.testing.assert_array_equal(loaded.squeeze().numpy(), raw_depth)
 
 
-def test_learned_release_requires_checkpoint_identity(tmp_path: Path) -> None:
+def test_retired_depth_mode_is_rejected(tmp_path: Path) -> None:
     config = tmp_path / "release.yaml"
     _write_release_config(config, "temporal_depth_mode: learned-stabilizer")
 
-    with pytest.raises(ValueError, match="require a checkpoint"):
+    with pytest.raises(ValueError, match="Unsupported temporal_depth_mode"):
         run_stereo_pipeline.ReleaseConfig.load(config)
 
 
@@ -725,7 +698,7 @@ def test_render_stage_identity_records_stitching_and_geometry_adapter(
         frame_count=1,
         boundaries=[0, 1],
         stabilized_depth_dir=tmp_path / "depth",
-        temporal_depth_report={"method": "calibrated-prior"},
+        temporal_depth_report={"method": "rgbd-symmetric"},
         fps=30.0,
         skip_inpaint=False,
     )
@@ -939,3 +912,21 @@ def test_masked_metric_accumulator_weights_selected_pixels_exactly() -> None:
 
     assert metric.count == 4
     assert metric.mean == pytest.approx(5.0)
+
+
+@pytest.mark.parametrize("method", ["rgbd-symmetric", "rgbd-posthoc"])
+def test_converter_routes_depth_override_through_bundled_smoother(tmp_path, method):
+    config = tmp_path / "release.yaml"
+    _write_release_config(config, "temporal_depth_mode: raw-depth")
+    release = run_stereo_pipeline.ReleaseConfig.load(config, depth_mode_override=method)
+    (tmp_path / "image").mkdir()
+    Image.new("RGB", (16, 8)).save(tmp_path / "image/000000.png")
+    (tmp_path / "depthpro").mkdir()
+    np.save(tmp_path / "depthpro/mono_depth_000000.npy", np.full((8, 16), 4.0, np.float32))
+    path, report = run_stereo_pipeline._stabilize_depth(  # noqa: SLF001
+        tmp_path, release, [0, 1], device=torch.device("cpu"), fps=24.0, resume=False
+    )
+    assert path == tmp_path / method
+    assert report["method"] == method
+    assert not report["flow_processing"]
+    np.testing.assert_allclose(np.load(path / "000000.npy"), 4.0, rtol=1e-6)

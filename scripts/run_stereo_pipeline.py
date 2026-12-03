@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import math
 import os
@@ -33,22 +32,10 @@ from inpainter import (
 from inpainter.stage_export import export_stages
 from inpainter.video_io import VideoMetadata, decode_video, encode_sbs, probe_video
 from PIL import Image
+from temporal_depth.rgbd_runtime import WEIGHTS, smooth_shots
+from temporal_depth.shots import HardCutDetectorConfig, detect_hard_cut_boundaries
 from tqdm import tqdm
 
-from temporal_depth import (
-    CALIBRATED_PRIOR_RUNTIME_SCHEMA_VERSION,
-    CalibratedTemporalDepthPriorConfig,
-    FrameKey,
-    FrozenBidirectionalRAFT,
-    FrozenRAFTConfig,
-    FullShotTemporalDepthPriorRuntime,
-    FullShotTemporalDepthRuntime,
-    HardCutDetectorConfig,
-    ProviderIdentity,
-    RawRGBDFrame,
-    detect_hard_cut_boundaries,
-    load_stabilizer_checkpoint,
-)
 from warping import (
     AngularParallaxBaselineSelector,
     AngularParallaxConfig,
@@ -80,20 +67,8 @@ class ReleaseConfig:
     video_depth_model_root: Path | None = None
     depth_motion_stabilization: bool = False
     depth_surface_smoothing: bool = False
-    temporal_depth_blend_ratio: float = 0.0
-    temporal_depth_window_size: int = 5
-    temporal_depth_minimum_depth_m: float = 0.05
-    temporal_depth_maximum_depth_m: float = 500.0
-    temporal_depth_minimum_supporting_neighbors: int = 2
-    temporal_depth_maximum_pair_disagreement_log: float = 0.05
-    temporal_depth_maximum_correction_log: float = 0.12
-    temporal_depth_boundary_threshold_log: float = 0.05
-    temporal_depth_boundary_dilation_px: int = 1
-    temporal_depth_checkpoint: Path | None = None
-    temporal_depth_checkpoint_sha256: str | None = None
     geometry_adapter_checkpoint: Path | None = None
     geometry_adapter_checkpoint_sha256: str | None = None
-    flow_weights: str = "C_T_SKHT_V2"
     shot_cut_threshold: float = 0.35
     baseline_m: float = 0.065
     maximum_angular_parallax_deg: float = 2.0
@@ -106,7 +81,7 @@ class ReleaseConfig:
     renderer_mask_dilation_px: int = 1
 
     @classmethod
-    def load(cls, path: Path) -> "ReleaseConfig":
+    def load(cls, path: Path, *, depth_mode_override: str | None = None) -> "ReleaseConfig":
         raw = yaml.safe_load(path.read_text(encoding="utf-8"))
         if not isinstance(raw, Mapping):
             raise ValueError(f"Release config must be a mapping: {path}")
@@ -124,12 +99,13 @@ class ReleaseConfig:
             raise ValueError(f"Missing release config keys: {sorted(missing)}")
         path_fields = {
             "video_depth_model_root",
-            "temporal_depth_checkpoint",
             "geometry_adapter_checkpoint",
             "inpainter_checkpoint",
             "open_clip_checkpoint",
         }
         values = dict(raw)
+        if depth_mode_override is not None:
+            values["temporal_depth_mode"] = depth_mode_override
         for name in path_fields:
             if values.get(name) is not None:
                 value = Path(str(values[name])).expanduser()
@@ -154,44 +130,8 @@ class ReleaseConfig:
                 raise ValueError("Experimental video backends require generated-full composition.")
             if config.geometry_adapter_checkpoint is not None:
                 raise ValueError("M2SVid geometry adapters require the M2SVid backend.")
-        if config.temporal_depth_mode not in {
-            "raw-depth",
-            "calibrated-prior",
-            "learned-stabilizer",
-            "video-depth-anything",
-        }:
-            raise ValueError(
-                "temporal_depth_mode must be 'raw-depth', 'calibrated-prior', or "
-                "'learned-stabilizer', or 'video-depth-anything'."
-            )
-        CalibratedTemporalDepthPriorConfig(
-            window_size=config.temporal_depth_window_size,
-            blend_ratio=config.temporal_depth_blend_ratio,
-            minimum_depth_m=config.temporal_depth_minimum_depth_m,
-            maximum_depth_m=config.temporal_depth_maximum_depth_m,
-            minimum_supporting_neighbors=(config.temporal_depth_minimum_supporting_neighbors),
-            maximum_pair_disagreement_log=(config.temporal_depth_maximum_pair_disagreement_log),
-            maximum_log_inverse_depth_correction=(config.temporal_depth_maximum_correction_log),
-            boundary_threshold_log=config.temporal_depth_boundary_threshold_log,
-            boundary_dilation_px=config.temporal_depth_boundary_dilation_px,
-        )
-        if config.temporal_depth_mode in {"raw-depth", "calibrated-prior", "video-depth-anything"}:
-            if (
-                config.temporal_depth_checkpoint is not None
-                or config.temporal_depth_checkpoint_sha256 is not None
-            ):
-                raise ValueError(
-                    "Raw-depth and calibrated-prior releases must not declare a learned checkpoint."
-                )
-        elif (
-            config.temporal_depth_checkpoint is None
-            or config.temporal_depth_checkpoint_sha256 is None
-        ):
-            raise ValueError("Learned-stabilizer releases require a checkpoint and SHA-256.")
-        if config.temporal_depth_mode in {"raw-depth", "video-depth-anything"} and (
-            config.temporal_depth_blend_ratio != 0
-        ):
-            raise ValueError("Raw-depth releases require temporal_depth_blend_ratio: 0.0.")
+        if config.temporal_depth_mode not in {"raw-depth", "video-depth-anything", *WEIGHTS}:
+            raise ValueError(f"Unsupported temporal_depth_mode: {config.temporal_depth_mode!r}.")
         if (
             config.temporal_depth_mode == "video-depth-anything"
             and config.video_depth_model_root is None
@@ -210,11 +150,6 @@ class ReleaseConfig:
             raise ValueError("baseline_m must be positive.")
         if not 0 < config.maximum_angular_parallax_deg < 180:
             raise ValueError("maximum_angular_parallax_deg must lie in (0,180).")
-        digest = config.temporal_depth_checkpoint_sha256
-        if digest is not None and (
-            len(digest) != 64 or any(character not in "0123456789abcdef" for character in digest)
-        ):
-            raise ValueError("temporal_depth_checkpoint_sha256 must be a lowercase SHA-256 digest.")
         adapter_fields = (
             config.geometry_adapter_checkpoint,
             config.geometry_adapter_checkpoint_sha256,
@@ -258,8 +193,6 @@ class ReleaseConfig:
 
             load_installation(self.video_depth_model_root)
         names: list[str] = []
-        if self.temporal_depth_mode == "learned-stabilizer":
-            names.append("temporal_depth_checkpoint")
         if require_inpainter and self.inpainter_backend == "depthdirector":
             from inpainter.depthdirector import load_installation
 
@@ -305,6 +238,11 @@ def _parse_args() -> argparse.Namespace:
         type=Path,
         required=True,
         help="Immutable production release YAML (aliases: --release, --config).",
+    )
+    parser.add_argument(
+        "--depth-smoother",
+        choices=("raw-depth", *WEIGHTS),
+        help="Use raw Depth Pro or a bundled RGB-D smoother.",
     )
     parser.add_argument("--work-dir", type=Path)
     parser.add_argument("--working-width", type=int, default=1280)
@@ -531,7 +469,13 @@ def _detect_shots(
     if resume and artifact_path.is_file():
         payload = json.loads(artifact_path.read_text(encoding="utf-8"))
         boundaries = [int(value) for value in payload["boundaries"]]
-        if boundaries and boundaries[0] == 0 and boundaries[-1] == len(image_paths):
+        if (
+            payload.get("threshold") == threshold
+            and boundaries
+            and boundaries[0] == 0
+            and boundaries[-1] == len(image_paths)
+            and all(start < stop for start, stop in zip(boundaries, boundaries[1:]))
+        ):
             return boundaries
     boundaries = detect_hard_cut_boundaries(
         (
@@ -550,73 +494,6 @@ def _detect_shots(
         },
     )
     return boundaries
-
-
-class _DepthProShotSource:
-    def __init__(
-        self,
-        image_paths: Sequence[Path],
-        depth_dir: Path,
-        *,
-        sequence_id: str,
-        shot_id: str,
-        global_start: int,
-        fps: float,
-        minimum_depth_m: float,
-        maximum_depth_m: float,
-    ) -> None:
-        if not image_paths:
-            raise ValueError("A shot source cannot be empty.")
-        self.image_paths = list(image_paths)
-        self.depth_dir = depth_dir
-        self.sequence_id = sequence_id
-        self.shot_id = shot_id
-        self.global_start = global_start
-        self.fps = fps
-        self.minimum_depth_m = minimum_depth_m
-        self.maximum_depth_m = maximum_depth_m
-
-    def __len__(self) -> int:
-        return len(self.image_paths)
-
-    def load(self, index: int) -> RawRGBDFrame:
-        if not 0 <= index < len(self):
-            raise IndexError(index)
-        global_index = self.global_start + index
-        rgb = _load_rgb_frame(self.image_paths[index])
-        depth_path = self.depth_dir / f"mono_depth_{global_index:06d}.npy"
-        depth_array = np.asarray(np.load(depth_path), dtype=np.float32)
-        height, width = rgb.shape[-2:]
-        if depth_array.shape != (height, width):
-            raise ValueError(
-                f"Depth shape {depth_array.shape} does not match RGB shape {(height, width)}: "
-                f"{depth_path}"
-            )
-        depth = torch.from_numpy(np.array(depth_array, copy=True))
-        valid = (
-            torch.isfinite(depth)
-            & (depth >= self.minimum_depth_m)
-            & (depth <= self.maximum_depth_m)
-        )
-        depth = torch.where(valid, depth, torch.zeros_like(depth))
-        return RawRGBDFrame(
-            frame=FrameKey(
-                sequence_id=self.sequence_id,
-                shot_id=self.shot_id,
-                frame_index=global_index,
-                timestamp_s=global_index / self.fps,
-                width=width,
-                height=height,
-            ),
-            rgb=rgb,
-            depth_m=depth,
-            valid=valid,
-        )
-
-
-def _model_config_digest(config: object) -> str:
-    payload = json.dumps(asdict(config), sort_keys=True, separators=(",", ":"))
-    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
 def _stabilize_depth(
@@ -690,155 +567,16 @@ def _stabilize_depth(
             "flow_processing": False,
         }
 
-    output_dir = sequence / "stabilized_depth"
-    correction_dir = sequence / "stabilizer_correction_confidence"
-    support_dir = sequence / "stabilizer_temporal_support"
-    manifest_path = sequence / "stabilized_depth_manifest.json"
-    for path in (output_dir, correction_dir, support_dir):
-        path.mkdir(parents=True, exist_ok=True)
-    prior_config = CalibratedTemporalDepthPriorConfig(
-        window_size=release.temporal_depth_window_size,
-        blend_ratio=release.temporal_depth_blend_ratio,
-        minimum_depth_m=release.temporal_depth_minimum_depth_m,
-        maximum_depth_m=release.temporal_depth_maximum_depth_m,
-        minimum_supporting_neighbors=(release.temporal_depth_minimum_supporting_neighbors),
-        maximum_pair_disagreement_log=(release.temporal_depth_maximum_pair_disagreement_log),
-        maximum_log_inverse_depth_correction=(release.temporal_depth_maximum_correction_log),
-        boundary_threshold_log=release.temporal_depth_boundary_threshold_log,
-        boundary_dilation_px=release.temporal_depth_boundary_dilation_px,
+    output_dir = sequence / release.temporal_depth_mode
+    report = smooth_shots(
+        image_paths,
+        sequence / "depthpro",
+        output_dir,
+        boundaries,
+        method=release.temporal_depth_mode,
+        device=device,
+        resume=resume,
     )
-    model = None
-    if release.temporal_depth_mode == "learned-stabilizer":
-        if (
-            release.temporal_depth_checkpoint is None
-            or release.temporal_depth_checkpoint_sha256 is None
-        ):
-            raise RuntimeError("Validated learned-stabilizer assets are missing.")
-        model, metadata = load_stabilizer_checkpoint(
-            release.temporal_depth_checkpoint,
-            device=device,
-            expected_sha256=release.temporal_depth_checkpoint_sha256,
-        )
-        minimum_depth_m = model.config.minimum_depth_m
-        maximum_depth_m = model.config.maximum_depth_m
-        config_digest = _model_config_digest(metadata.model_config)
-        provider = ProviderIdentity(
-            name="rgbd-temporal-depth-stabilizer",
-            version=metadata.schema_version,
-            checkpoint_sha256=metadata.sha256,
-            config_sha256=config_digest,
-        )
-        method_identity: dict[str, Any] = {
-            "checkpoint_sha256": metadata.sha256,
-            "checkpoint_epoch": metadata.epoch,
-            "checkpoint_global_step": metadata.global_step,
-            "model_config_sha256": config_digest,
-        }
-    else:
-        minimum_depth_m = prior_config.minimum_depth_m
-        maximum_depth_m = prior_config.maximum_depth_m
-        config_digest = _model_config_digest(prior_config)
-        algorithm_digest = hashlib.sha256(
-            CALIBRATED_PRIOR_RUNTIME_SCHEMA_VERSION.encode("utf-8")
-        ).hexdigest()
-        provider = ProviderIdentity(
-            name="conservative-bracketing-temporal-depth-prior",
-            version=CALIBRATED_PRIOR_RUNTIME_SCHEMA_VERSION,
-            checkpoint_sha256=algorithm_digest,
-            config_sha256=config_digest,
-        )
-        method_identity = {
-            "prior_runtime_schema": CALIBRATED_PRIOR_RUNTIME_SCHEMA_VERSION,
-            "prior_config": asdict(prior_config),
-            "prior_config_sha256": config_digest,
-        }
-    expected_identity = {
-        "schema_version": "stabilized-depth-run-v2",
-        "method": release.temporal_depth_mode,
-        "frame_count": frame_count,
-        "shot_boundaries": list(boundaries),
-        "flow_weights": release.flow_weights,
-        **method_identity,
-    }
-    if resume and manifest_path.is_file():
-        completed = json.loads(manifest_path.read_text(encoding="utf-8"))
-        identity_matches = all(
-            completed.get(name) == value for name, value in expected_identity.items()
-        )
-        file_counts_match = (
-            len(list(output_dir.glob("*.npy"))) == frame_count
-            and len(list(correction_dir.glob("*.npy"))) == frame_count
-            and len(list(support_dir.glob("*.npy"))) == frame_count
-        )
-        if identity_matches and file_counts_match:
-            return output_dir, {
-                "resumed": True,
-                **expected_identity,
-                "shots": completed.get("shots", []),
-            }
-
-    flow_provider = FrozenBidirectionalRAFT(FrozenRAFTConfig(weights=release.flow_weights))
-    shot_reports: list[dict[str, Any]] = []
-    progress = tqdm(total=frame_count, desc="Stabilizing metric depth", unit="frame")
-    try:
-        for shot_number, (start, stop) in enumerate(
-            zip(boundaries[:-1], boundaries[1:], strict=True)
-        ):
-            source = _DepthProShotSource(
-                image_paths[start:stop],
-                sequence / "depthpro",
-                sequence_id=sequence.name,
-                shot_id=f"shot-{shot_number:04d}",
-                global_start=start,
-                fps=fps,
-                minimum_depth_m=minimum_depth_m,
-                maximum_depth_m=maximum_depth_m,
-            )
-            if model is None:
-                runtime = FullShotTemporalDepthPriorRuntime(
-                    flow_provider,
-                    output_provider=provider,
-                    device=device,
-                    prior_config=prior_config,
-                )
-            else:
-                runtime = FullShotTemporalDepthRuntime(
-                    model,
-                    flow_provider,
-                    output_provider=provider,
-                )
-            for output in runtime.stabilize(source):
-                index = output.frame.frame_index
-                np.save(
-                    output_dir / f"{index:06d}.npy",
-                    output.depth_m.numpy().astype(np.float32, copy=False),
-                )
-                np.save(
-                    correction_dir / f"{index:06d}.npy",
-                    output.correction_confidence.numpy().astype(np.float32, copy=False),
-                )
-                np.save(
-                    support_dir / f"{index:06d}.npy",
-                    output.temporal_support.numpy(),
-                )
-                progress.update()
-            shot_reports.append(
-                {
-                    "start": start,
-                    "stop": stop,
-                    "encoded_frames": runtime.stats.encoded_frames,
-                    "flow_pairs": runtime.stats.flow_pairs,
-                    "maximum_feature_cache_frames": (runtime.stats.maximum_feature_cache_frames),
-                    "maximum_flow_cache_pairs": runtime.stats.maximum_flow_cache_pairs,
-                }
-            )
-    finally:
-        progress.close()
-    report = {
-        **expected_identity,
-        "shots": shot_reports,
-    }
-    _write_json_atomic(manifest_path, report)
     return output_dir, report
 
 
@@ -1772,7 +1510,7 @@ def main() -> None:
         for path in (args.output, args.right_output, viewable_output)
     ):
         raise ValueError("The PyAV backend requires .mp4 output paths.")
-    release = ReleaseConfig.load(args.release.resolve())
+    release = ReleaseConfig.load(args.release.resolve(), depth_mode_override=args.depth_smoother)
     release.validate_assets(require_inpainter=not args.skip_inpaint)
     video_depth_identity = None
     if release.temporal_depth_mode == "video-depth-anything":

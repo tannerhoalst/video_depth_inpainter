@@ -1,7 +1,6 @@
 # Experimental StereoCrafter2 comparison; research and education only.
 temporal_depth_mode: video-depth-anything
 video_depth_model_root: ~/.local/share/video_depth_inpainter/video-depth-anything
-temporal_depth_blend_ratio: 0.0
 inpainter_backend: stereocrafter2
 stereocrafter2:
   model_root: ~/.local/share/video_depth_inpainter/stereocrafter2

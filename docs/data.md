@@ -41,14 +41,9 @@ sequence/
 ├── poses.npy                      world-from-camera poses, training only
 ├── sequence.json                  geometry, timing, provenance, and shot metadata
 ├── depthpro_artifacts/            per-frame raw-depth `.npz` artifacts + `index.json`
-├── correspondence/
-│   ├── LLLLLL_HHHHHH.npz         one compact bidirectional artifact per unordered pair
-│   └── index.json                 provider, storage, pair-count, and completion identity
-├── stabilizer/
-│   ├── targets/                   training-only metric and temporal targets
-│   ├── features/                  optional resumable feature cache
-│   ├── output/                    stabilized depth, correction, and confidence
-│   └── meta/                      model, window, flow, and shot identity
+├── rgbd-symmetric/                converter output for the selected smoother
+│   ├── 000000.npy ...            metric center-frame depth, zero where invalid
+│   └── manifest.json             input, checkpoint, shot and output identities
 └── right_view/
     ├── warp/                      same-frame right RGB, depth, confidence, and masks
     ├── inpaint/                   generated right-eye predictions
@@ -57,13 +52,10 @@ sequence/
 
 Ground-truth fields are forbidden in inference manifests.
 
-The canonical training manifest is schema
-`temporal-depth-training-manifest-v2`. Each sequence entry stores ordered RGB and ground-truth
-paths plus a SHA-256 digest for every source file. Raw-depth and correspondence artifacts use
-schema `temporal-depth-v2`; they bind the provider checkpoint/configuration identity to the exact
-target RGB digest and, for flow, the exact neighbor RGB digest. Resume reuses an artifact only
-when all identities match, so changing one frame invalidates that frame's depth and only the flow
-pairs that depend on it.
+New training manifests use `temporal-depth-training-manifest-v4`. The loader also accepts
+v2 and v3 for existing pilots. Each entry identifies the ordered RGB and ground-truth files
+by SHA-256. Raw depth artifacts bind each RGB frame to the Depth Pro checkpoint,
+configuration and focal length. Training camera entries record calibration and aligned poses.
 
 ## 3. Sequence metadata
 
@@ -126,8 +118,7 @@ accepted license revision and source checksum.
 
 Real adaptation data should include handheld and static cameras, people, faces, text, thin
 structures, indoor and outdoor scenes, blur, compression, illumination changes, and fast motion.
-It does not require metric depth labels. The pinned Depth Pro output is the spatial teacher and
-validated flow supplies temporal evidence.
+Unlabeled video supports downstream stereo inspection. The supervised pilot uses simulator depth and poses.
 
 Split by original source video before clip extraction. Near-duplicate encodes, edits, and adjacent
 shots from one source remain in one split.
@@ -149,36 +140,15 @@ projection contract. It records residual vertical disparity and synchronization 
 outside configured tolerances are excluded or placed in explicit robustness subsets.
 
 Temporal-depth evaluation records trusted temporal camera poses and rolling-shutter state when
-available. Runtime stabilization still consumes only RGB, raw Depth Pro, timing, shot boundaries,
-and the frozen correspondence provider.
+available. Runtime RGB-D smoothing consumes only the left images, their Depth Pro estimates
+and shot boundaries.
 
-## 6. Correspondence artifacts
+## Simulator labels and converter depth artifacts
 
-One persistent correspondence record stores both directions for an unordered frame pair:
-
-- low-to-high and high-to-low flow;
-- calibrated directional confidence;
-- conservative directional validity.
-
-The precompute stage uses full-resolution bidirectional flow, cycle error, in-bounds tests, and
-directional occlusion evidence to derive those final confidence and validity fields. Intermediate
-diagnostics are not duplicated in the persistent training cache. The six consumed arrays are
-stored at the temporal model's quarter-resolution grid: flow and confidence use float16 and
-validity uses boolean storage. Flow remains measured in pixels of the stored grid.
-
-The loader validates both source-frame checksums, selects the requested direction, and reconstructs
-full-resolution flow with displacement scaling before crop and batching. Every artifact records
-the low/high frame IDs, original resolution, storage downsample factor, temporal offset, provider
-identity, and shot identity. Stereo correspondence is stored separately and includes source-eye
-and target-eye labels.
-
-## 7. Stabilized-depth artifacts
-
-Production inference stores one stabilized inverse-depth map, one bounded correction map, and one
-calibrated correction-confidence map per frame. They use the same frame index, resolution,
-timestamp, and shot identity. The stereo renderer loads stabilized depth and confidence together.
-Metadata records the raw Depth Pro, stabilizer, flow provider, window, cache, and calibration
-identifiers.
+The trainer calculates each center-frame displacement and its visibility from metric labels and
+camera poses at sample time. The converter writes one float32 metric depth image per frame in
+the chosen preset’s directory. Its completion manifest binds those files to the ordered RGB and
+raw-depth content, shot boundaries and checkpoint digest. [Simulator geometry](temporal_correspondence.md)
 
 ## 8. Right-view artifacts
 
@@ -200,10 +170,6 @@ exact preservation in the masked-exact comparison profile.
 Version the following with checkpoints:
 
 - RGB and inverse-depth feature normalization;
-- bounded residual scale;
-- flow-cycle, confidence, and occlusion policy;
-- correction-gate calibration;
-- window offsets and local-attention search bounds;
 - model crop, resize, and padding policy;
 - stereo-renderer confidence and mask thresholds;
 - stereo-renderer depth-bound margin and attribution policy;
@@ -216,9 +182,8 @@ Never compute a new percentile independently for each inference clip.
 
 - Geometry labels and transforms are generated in float32 or float64 as numerically appropriate.
 - Model feature caches may use float16/bfloat16 after an error-bound test.
-- Frozen temporal correspondence uses one compact pair record, quarter-resolution float16
-  flow/confidence, and conservative boolean validity. Do not persist duplicate ordered records or
-  full-resolution validation intermediates.
+- Simulator correspondences exist only for the current sample.
+
 - Depth stored in float16 must pass near/far quantization analysis; float32 is the safe default.
 - Masks are boolean or uint8.
 - Large arrays may be memory-mapped, but writes are atomic at the artifact level.
@@ -233,30 +198,14 @@ Every model field is classified as:
 - target/pseudo-target;
 - derived from one of the above.
 
-Manifest builders reject teacher-only fields in inference packs. Evaluation reports record
-correspondence source (`ground_truth`, `frozen_runtime`, or `external`) because teacher-flow scores
-are not product-runtime scores. Every runtime correspondence artifact records the provider,
-configuration, confidence policy, temporal offset, and explicit failure state.
+Manifest builders keep teacher-only geometry out of inference packs. Evaluation reports identify the correspondence source used for scoring.
 
 Real target-right RGB/depth is label-only. It may score stereo visibility, masks, and generation,
 but it may not enter an inference conditioning artifact.
 
-## 12. Temporal correspondence schema
+## 12. Temporal correspondence
 
-The persistent schema from `temporal_correspondence.md` is keyed by shot and unordered frame pair,
-with frame IDs stored in ascending order. At minimum it contains:
-
-- low and high frame IDs, timestamps, and temporal offset;
-- low-to-high and high-to-low flow in stored-grid pixels;
-- directional confidence and conservative validity;
-- original resolution, storage-grid resolution, downsample factor, and flow-vector scaling rule;
-- crop, resize, padding, and flow-vector scaling metadata;
-- provider checkpoint, preprocessing, precision, software/configuration hashes, and schema version;
-- explicit completion or failure state.
-
-Cycle, bounds, and occlusion diagnostics are transient producer inputs unless an evaluation corpus
-explicitly requests them. Rejected pairs still produce a complete metadata record, an explicit
-failure code, and zero validity. Consumers must never infer rejection from a missing file.
+See [simulator correspondence](temporal_correspondence.md) for the pixel convention and visibility criteria.
 
 ## 13. Validation
 
@@ -274,9 +223,8 @@ Before training, validate:
 - packed-eye boundaries remain isolated;
 - pose round trips are identity within tolerance;
 - correspondence has plausible in-bounds and occlusion fractions;
-- rejected or cycle-inconsistent correspondence has exactly zero validity;
+- occluded or out-of-bounds simulator matches have zero validity;
 - flow scaling and direction remain correct after every resize and crop;
-- cached and freshly computed correspondence agree within tolerance;
 - splits are disjoint;
 - training statistics reference only the training split;
 - no ground-truth path is present in runtime manifests.

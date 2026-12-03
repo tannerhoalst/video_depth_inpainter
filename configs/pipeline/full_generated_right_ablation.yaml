@@ -1,16 +1,6 @@
 # Compatibility profile for the complete M2SVid-generated right eye. This now matches the
 # production composition policy; keep it so commands and cached experiments remain reproducible.
 temporal_depth_mode: raw-depth
-temporal_depth_blend_ratio: 0.0
-temporal_depth_window_size: 5
-temporal_depth_minimum_depth_m: 0.05
-temporal_depth_maximum_depth_m: 500.0
-temporal_depth_minimum_supporting_neighbors: 2
-temporal_depth_maximum_pair_disagreement_log: 0.05
-temporal_depth_maximum_correction_log: 0.12
-temporal_depth_boundary_threshold_log: 0.05
-temporal_depth_boundary_dilation_px: 1
-flow_weights: C_T_SKHT_V2
 shot_cut_threshold: 0.35
 inpainter_checkpoint: ../../checkpoints/m2svid/m2svid_weights.pt
 open_clip_checkpoint: ../../checkpoints/m2svid/open_clip_pytorch_model.bin

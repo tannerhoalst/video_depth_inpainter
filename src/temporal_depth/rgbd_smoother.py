@@ -39,9 +39,12 @@ class RGBDWindowSmoother(nn.Module):
     window_size = 5
     rgb_bandwidth = 0.12
 
-    def __init__(self, *, symmetric_depth_weights: bool = False) -> None:
+    def __init__(
+        self, *, symmetric_depth_weights: bool = False, mask_missing_delta: bool = True
+    ) -> None:
         super().__init__()
         self.symmetric_depth_weights = symmetric_depth_weights
+        self.mask_missing_delta = mask_missing_delta
         self.reliability = nn.Sequential(
             nn.Conv2d(9, 16, 3, padding=1),
             nn.SiLU(),
@@ -74,7 +77,7 @@ class RGBDWindowSmoother(nn.Module):
             log_depth = torch.where(valid, depth_m, 1.0).log()
             center_log = log_depth[:, center : center + 1].expand_as(log_depth)
             depth_delta = log_depth - center_log
-            if self.symmetric_depth_weights:
+            if self.symmetric_depth_weights and self.mask_missing_delta:
                 # Missing measurements have no signed offset to reflect.
                 depth_delta = torch.where(valid & valid[:, center : center + 1], depth_delta, 0.0)
             features = torch.cat(

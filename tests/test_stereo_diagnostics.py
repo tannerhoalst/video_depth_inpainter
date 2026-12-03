@@ -75,3 +75,11 @@ def test_stabilized_depth_source_uses_refined_artifacts() -> None:
 
     assert root == sequence / "stabilized_depth"
     assert pattern == "{index:06d}.npy"
+
+
+def test_smoother_diagnostics_follow_render_identity_when_workdir_moves() -> None:
+    root, pattern = diagnostics._depth_source(  # noqa: SLF001
+        Path("/new/sequence"), "stabilized", Path("/original/sequence/rgbd-symmetric")
+    )
+    assert root == Path("/new/sequence/rgbd-symmetric")
+    assert pattern.format(index=8) == "000008.npy"

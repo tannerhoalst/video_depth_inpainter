@@ -1,0 +1,54 @@
+{
+  "forest": {
+    "raw": {
+      "background_track_samples": 7520,
+      "disparity_step_px": 0.09370072185993195,
+      "right_brightness_step_8bit": 3.895317792892456,
+      "baseline_m": 0.0610352447628975,
+      "outline_samples": 0,
+      "outline_distance_px": null
+    },
+    "rgbd-symmetric": {
+      "background_track_samples": 7520,
+      "disparity_step_px": 0.05256456881761551,
+      "right_brightness_step_8bit": 3.483182430267334,
+      "baseline_m": 0.06252082645893098,
+      "outline_samples": 0,
+      "outline_distance_px": null
+    },
+    "rgbd-posthoc": {
+      "background_track_samples": 7520,
+      "disparity_step_px": 0.052818071097135544,
+      "right_brightness_step_8bit": 3.511073112487793,
+      "baseline_m": 0.062446505725383766,
+      "outline_samples": 0,
+      "outline_distance_px": null
+    }
+  },
+  "pedestrians": {
+    "raw": {
+      "background_track_samples": 7479,
+      "disparity_step_px": 0.11870413273572922,
+      "right_brightness_step_8bit": 1.1004241704940796,
+      "baseline_m": 0.065,
+      "outline_samples": 8179,
+      "outline_distance_px": 1.1246082782745361
+    },
+    "rgbd-symmetric": {
+      "background_track_samples": 7479,
+      "disparity_step_px": 0.05381358414888382,
+      "right_brightness_step_8bit": 1.0074799060821533,
+      "baseline_m": 0.065,
+      "outline_samples": 8179,
+      "outline_distance_px": 1.1029603481292725
+    },
+    "rgbd-posthoc": {
+      "background_track_samples": 7479,
+      "disparity_step_px": 0.05369753763079643,
+      "right_brightness_step_8bit": 1.0050632953643799,
+      "baseline_m": 0.065,
+      "outline_samples": 8179,
+      "outline_distance_px": 1.1195783615112305
+    }
+  }
+}

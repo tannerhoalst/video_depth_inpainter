@@ -1,4 +1,0 @@
-minimum_temporal_improvement: 0.05
-maximum_metric_log_regression: 0.01
-maximum_boundary_regression: 0.01
-maximum_calibration_ece: 0.1

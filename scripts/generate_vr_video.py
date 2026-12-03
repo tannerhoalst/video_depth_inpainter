@@ -157,7 +157,6 @@ def prepare_release(
             raise ValueError("Video Depth Anything requires a model installation path.")
         release.update(
             temporal_depth_mode="video-depth-anything",
-            temporal_depth_blend_ratio=0.0,
             video_depth_model_root=str(model_root.expanduser().resolve()),
         )
     if depth_motion_stabilization and depth_surface_smoothing:

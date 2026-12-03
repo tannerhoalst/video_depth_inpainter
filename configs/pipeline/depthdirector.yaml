@@ -1,7 +1,6 @@
 # Experimental whole-view alternative; production.yaml remains the M2SVid baseline.
 temporal_depth_mode: video-depth-anything
 video_depth_model_root: ~/.local/share/video_depth_inpainter/video-depth-anything
-temporal_depth_blend_ratio: 0.0
 inpainter_backend: depthdirector
 depthdirector:
   model_root: ~/.local/share/video_depth_inpainter/depthdirector

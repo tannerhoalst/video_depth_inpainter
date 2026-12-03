@@ -87,7 +87,7 @@ def _sequence_limits(value: Any) -> dict[str, int]:
 def main() -> None:
     args = _parse_args()
     raw = load_config(args.config)
-    required = {"root", "split_file", "output", "depth_provider", "flow_provider"}
+    required = {"root", "split_file", "output", "depth_provider"}
     missing = required - set(raw)
     if missing:
         raise ValueError(f"Missing manifest configuration keys: {sorted(missing)}.")
@@ -220,7 +220,6 @@ def main() -> None:
     manifest = TrainingManifest(
         splits={name: tuple(entries) for name, entries in splits.items()},
         depth_provider=_provider(raw["depth_provider"], "depth_provider"),
-        flow_provider=_provider(raw["flow_provider"], "flow_provider"),
     )
     save_training_manifest(output, manifest)
     print(f"Wrote canonical training manifest to {output}")

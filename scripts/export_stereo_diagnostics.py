@@ -235,11 +235,12 @@ def _shot_for_frame(
 def _depth_source(
     sequence: Path,
     mode: str,
+    rendered_depth_dir: Path | None = None,
 ) -> tuple[Path, str]:
     if mode == "raw":
         return sequence / "depthpro", "mono_depth_{index:06d}.npy"
     if mode == "stabilized":
-        return sequence / "stabilized_depth", "{index:06d}.npy"
+        return sequence / (rendered_depth_dir or Path("stabilized_depth")).name, "{index:06d}.npy"
     raise ValueError(f"Unsupported diagnostic depth source: {mode!r}.")
 
 
@@ -273,7 +274,12 @@ def main() -> None:
     if intrinsics.shape != (frame_count, 3, 3):
         raise ValueError("K.npy does not match the frame count.")
     raw_root = sequence / "depthpro"
-    render_depth_root, render_depth_pattern = _depth_source(sequence, args.depth_source)
+    rendered_dir = report.get("stage_identity", {}).get("stabilized_depth_dir")
+    if args.depth_source == "stabilized" and report_depth_method == "raw-depth":
+        raise ValueError("Use --depth-source raw with a raw-depth render.")
+    render_depth_root, render_depth_pattern = _depth_source(
+        sequence, args.depth_source, Path(rendered_dir) if rendered_dir else None
+    )
     near_m, far_m = _depth_range(render_depth_root, frame_count, render_depth_pattern)
 
     with Image.open(image_paths[0]) as first:

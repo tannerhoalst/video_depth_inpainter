@@ -440,24 +440,6 @@ def sweep(args: argparse.Namespace) -> None:
     }
     cache_identity = json.loads(args.cache.with_suffix(".json").read_text())["cache_sha256"]
 
-    def measure(output: Path | None) -> None:
-        destination = (
-            args.output / "baseline_metrics.json" if output is None else output / "metrics.json"
-        )
-        command = [
-            sys.executable,
-            str(Path(__file__).with_name("measure_context_audit.py")),
-            "--cache",
-            str(args.cache),
-            "--output",
-            str(destination),
-        ]
-        if output is not None:
-            command.extend(("--variant", str(output)))
-        subprocess.run(command, check=True)
-
-    if args.measure:
-        measure(None)
     for name in args.variants:
         tile, low, aligned = variants[name]
         output = args.output / name
@@ -474,8 +456,6 @@ def sweep(args: argparse.Namespace) -> None:
                 and saved["status"] == "complete"
             ):
                 print(f"Reuse verified {name}", flush=True)
-                if args.measure:
-                    measure(output)
                 continue
             raise ValueError(f"Existing variant identity differs or is incomplete: {output}")
         command = [
@@ -500,8 +480,6 @@ def sweep(args: argparse.Namespace) -> None:
         with (output / "inference.log").open("w") as log:
             subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, check=True)
         print(f"Finished {name}: {json.loads(report.read_text())['status']}", flush=True)
-        if args.measure and json.loads(report.read_text())["status"] == "complete":
-            measure(output)
 
 
 def extract(args: argparse.Namespace) -> None:
@@ -550,7 +528,6 @@ def main() -> None:
         action="store_true",
         help="Pad narrow frames to the requested tile size; crop padding after inference.",
     )
-    parser.add_argument("--measure", action="store_true")
     parser.add_argument(
         "--variants",
         nargs="+",

@@ -10,7 +10,7 @@ The normative design remains:
 ```text
 rectangular left-eye video
 → framewise metric Depth Pro
-→ flow-guided RGB-D temporal depth stabilization
+→ optional RGB-D temporal depth stabilization
 → calibrated rectangular right-eye rendering
 → edit mask + valid occluder-relative depth bounds
 → depth-conditioned M2SVid completion
@@ -63,7 +63,7 @@ reviewed cleanup command. They must never be removed as an incidental code migra
 - [ ] Make `pip install '.[dev,inpainter]'` install every Python dependency needed for development,
   training, evaluation, rendering, inpainting, and export.
 - [ ] Maintain a compatible Python 3.12/CUDA/PyTorch constraint set for the RTX 5090.
-- [ ] Pin Depth Pro, the optical-flow provider, base M2SVid, OpenCLIP, and geometry-adapter source
+- [ ] Pin Depth Pro, RGB-D weights, base M2SVid, OpenCLIP, and geometry-adapter source
   and checkpoint identities.
 - [ ] Make asset setup resumable, checksum-verified, and independent of a developer's home
   directory.
@@ -88,21 +88,10 @@ reviewed cleanup command. They must never be removed as an incidental code migra
 - [ ] Reject teacher-only fields in inference manifests.
 - [ ] Add round-trip and incompatible-schema tests for every persisted artifact.
 
-## 4. Frozen temporal correspondence
+## 4. Simulator correspondence
 
-- [x] Select and pin the production bidirectional optical-flow model.
-- [x] Implement target-to-neighbor and neighbor-to-target flow for offsets required by the
-  five-frame window.
-- [x] Implement in-bounds validity, forward/backward cycle error, directional occlusion evidence,
-  and a deterministic confidence signal ready for held-out calibration.
-- [x] Keep flow direction explicit at every canonical correspondence API boundary.
-- [x] Reset correspondence and feature caches at shot boundaries.
-- [x] Precompute correspondence deterministically with resumable, versioned artifacts.
-- [x] Store one compact bidirectional artifact per unordered pair at the temporal feature grid.
-- [x] Support feature-space flow resizing with correct pixel-unit scaling.
-- [x] Add analytic translation, resize, direction, cycle, occlusion, and shot-reset tests.
-- [ ] Evaluate correspondence independently before allowing depth training.
-- [x] Fail closed when required correspondence is absent, stale, or incompatible.
+- [x] Derive visible surface matches from metric depth and frame-aligned camera poses.
+- [x] Use these matches for training labels and validation scoring.
 
 ## 5. Dataset and preprocessing pipeline
 
@@ -113,7 +102,7 @@ reviewed cleanup command. They must never be removed as an incidental code migra
   segmentation where available.
 - [x] Run the exact pinned Depth Pro model on every RGB frame used for training or evaluation.
 - [x] Keep ground-truth depth strictly target-only.
-- [x] Precompute Depth Pro and frozen flow once, with source/checkpoint/configuration checksums and
+- [x] Precompute Depth Pro once, with source/checkpoint/configuration checksums and
   resumable atomic completion indexes.
 - [ ] Compute normalization statistics from the training split only.
 - [x] Add split-leakage, duplicate-sequence, stale-cache, and missing-frame checks.
@@ -135,108 +124,14 @@ reviewed cleanup command. They must never be removed as an incidental code migra
 - [ ] Build a small deterministic analytic corpus containing injected depth flicker, camera
   motion, object motion, occlusion, thin structures, and shot cuts.
 
-## 6. Temporal depth stabilizer
+## 6. RGB-D depth smoothing
 
-### Conservative temporal-prior candidate
+- [x] Train and evaluate the five-frame RGB-D reliability network.
+- [x] Bundle both frozen finalists and expose them in the normal converter.
+- [x] Render a forest and a moving-foreground clip with each finalist and raw Depth Pro.
+- [ ] Extend the stereo comparison to longer, full-resolution clips and calibrated right eyes.
 
-- [x] Implement a target-centered five-frame window.
-- [x] Mask invalid, occluded, out-of-bounds, and low-confidence temporal evidence.
-- [x] Require symmetric past/future evidence and reject one-sided corrections.
-- [x] Use nearest-neighbor depth sampling and exclude depth-boundary neighborhoods.
-- [x] Weight accepted evidence by continuous correspondence confidence.
-- [x] Reject contradictory candidate pairs and hard-bound accepted corrections.
-- [x] Select a raw/robust blend using calibration only and evaluate it once on locked validation.
-- [x] Preserve raw Depth Pro exactly wherever no validated temporal support exists.
-- [x] Implement bounded full-shot prior inference with no attention checkpoint.
-- [x] Keep runtime memory constant with video duration and reset all state at shot boundaries.
-- [ ] Recalibrate the repaired algorithm on the sequence-disjoint pilot; the retired `0.8`
-  calibration is incompatible.
-- [ ] Pass full-resolution raw-versus-prior diagnostics and downstream stereo gates on Savannah
-  and diverse real videos.
-
-### Experimental learned candidate
-
-- [x] Implement the shared RGB-D spatial encoder.
-- [x] Preserve raw high-resolution Depth Pro through an explicit detail-preserving skip path.
-- [x] Implement a target-centered five-frame window.
-- [x] Implement flow-guided local deformable cross-attention around proposed correspondence.
-- [x] Mask invalid, occluded, out-of-bounds, and low-confidence temporal evidence before fusion.
-- [x] Implement target-frame self features so the model remains valid when every neighbor is
-  rejected.
-- [x] Select a raw/flow-robust log-depth blend using calibration only and evaluate it once on
-  locked validation.
-- [x] Use the selected blend as the explicit temporal prior for attention training and inference.
-- [x] Predict a bounded residual in log inverse depth rather than unconstrained absolute depth.
-- [x] Predict correction confidence and use it to gate refinement of the temporal prior.
-- [x] Penalize learned refinements that fail to improve the prior's correspondence-aligned
-  temporal error.
-- [x] Guarantee finite positive metric depth after conversion back from inverse depth.
-- [x] Prevent model evidence from crossing declared shot boundaries.
-- [x] Cache each frame's encoded features once during inference.
-- [x] Keep inference memory constant with video duration.
-- [x] Support BF16 model execution while retaining FP32 depth and projection geometry.
-
-### Stabilizer losses
-
-- [x] Add supervised metric/inverse-depth accuracy losses on valid ground truth.
-- [x] Add scale-aware and scale-invariant terms without discarding metric scale.
-- [x] Share confidence-weighted, bilinear log-depth temporal scoring across training, prior
-  calibration, and checkpoint selection.
-- [x] Score boundary and thin-structure gradients only along axes with valid endpoints.
-- [x] Add raw-Depth-Pro anchoring and bounded-correction regularization.
-- [x] Add a proper confidence-improvement objective and held-out calibration.
-- [x] Ensure dynamic or invalid correspondence contributes no false temporal equality loss.
-- [x] Log every loss denominator and valid-mask coverage to detect silently inactive objectives.
-
-### Stabilizer training and runtime
-
-- [x] Implement `scripts/temporal_depth/run_analytic_overfit.py`.
-- [x] Implement canonical manifest building, Depth Pro precompute, correspondence precompute,
-  manifest validation, pilot, production training, calibration, evaluation, and promotion
-  commands.
-- [x] Implement deterministic resume with optimizer, scaler, scheduler, sampler, RNG, and
-  checkpoint compatibility state.
-- [x] Implement atomic, schema-checked, SHA-pinned stabilizer checkpoint save/load.
-- [ ] Add visible single-line progress, ETA, memory, throughput, and resumable stage logs.
-- [ ] Fit training within the documented RTX 5090 memory budget.
-- [ ] Implement tiled/high-resolution inference without feature or depth seams.
-- [ ] Emit stabilized depth, bounded correction, calibrated confidence, and provenance.
-
-## 7. Temporal-depth evaluation and promotion
-
-- [x] Lock the same held-out windows, masks, and metrics for all temporal-depth comparisons.
-- [x] Evaluate raw Depth Pro.
-- [x] Evaluate simple EMA.
-- [x] Evaluate the flow-guided robust non-learned filter.
-- [x] Evaluate the calibration-selected temporal prior.
-- [x] Evaluate the RGB-D temporal stabilizer.
-- [x] Measure motion-compensated inverse-depth stability.
-- [x] Measure metric/inverse-depth accuracy.
-- [ ] Measure boundary F1, thin-structure recall, and dynamic-object ghosting.
-- [ ] Measure downstream disparity flicker and stereo warp-hole rate.
-- [x] Fit correction-confidence calibration and measure Brier score and expected calibration error.
-- [ ] Measure accepted-pixel risk/coverage curves.
-- [ ] Measure 1080p throughput and peak training/inference memory on the RTX 5090.
-- [x] Fail promotion on insufficient temporal gain or unacceptable metric, boundary, calibration,
-  analytic, or resume-smoke results.
-- [ ] Add dynamic-motion, memory, and throughput thresholds to automatic promotion.
-- [x] Require analytic, resume-smoke, calibration, and locked held-out gates before a stabilizer
-  checkpoint can be promoted.
-- [x] Require learned checkpoints to beat the fixed prior temporally and fall back to an exact
-  zero-residual prior checkpoint when none qualifies.
-- [ ] Deploy the repaired prior only after it passes the new locked and downstream gates;
-  production uses raw depth meanwhile.
-
-### Learned-model research gate
-
-A new learned temporal-depth experiment may begin only when:
-
-- [ ] Sections 2 through 6 pass their unit and analytic tests.
-- [ ] Train/calibration/validation/test splits are leakage-free.
-- [ ] Depth Pro and flow caches are complete and version compatible.
-- [x] Verify repeatable overfitting of the synthetic moving-depth clip and exact fallback on
-  conflicting observations on the RTX 5090. The pilot reruns this gate with its selected prior.
-- [ ] A one-batch forward/backward/resume smoke test passes within the RTX 5090 memory budget.
+See [training and benchmark results](temporal_depth_stabilizer.md).
 
 ## 8. Rectilinear right-eye renderer
 
@@ -320,12 +215,10 @@ Adapter training may begin only when:
 
 ## 12. End-to-end pipeline and export
 
-- [x] Replace the temporal-depth integration point in `scripts/run_stereo_pipeline.py` with the
-  schema-checked, SHA-pinned RGB-D stabilizer runtime. The release config remains a placeholder
-  until a checkpoint passes promotion.
-- [ ] Connect calibrated stabilizer confidence to renderer confidence and edit-mask policy.
+- [x] Expose the two frozen RGB-D presets in the standard converter.
+
 - [x] Connect renderer depth validity and occluder-relative bounds to M2SVid conditioning.
-- [x] Reset flow caches, depth windows, M2SVid overlap, and shot baseline at every hard cut.
+- [x] Reset depth windows, M2SVid overlap, and shot baseline at every hard cut.
 - [x] Keep the decoded left eye unchanged except for declared color, resize, orientation, and
   encoding operations.
 - [ ] Preserve frame count, timestamps, frame rate, orientation, and color metadata.
@@ -358,9 +251,8 @@ Adapter training may begin only when:
 
 The project is ready for real conversion runs only when all of the following are true:
 
-- [ ] A new locked, validated calibrated-prior temporal-depth configuration exists for the
-  repaired algorithm.
-- [ ] A compatible frozen flow provider passes full-resolution quality and throughput gates.
+- [ ] The selected RGB-D checkpoint passes broader quality and full-resolution throughput gates.
+
 - [ ] Renderer masks and occluder-relative bounds pass calibrated stereo evaluation.
 - [ ] A promoted M2SVid geometry-adapter checkpoint exists.
 - [ ] Complete-prediction composition beats masked-exact on locked visual, stereo, and temporal

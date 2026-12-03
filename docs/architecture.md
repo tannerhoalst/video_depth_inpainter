@@ -70,40 +70,13 @@ Fisheye, equirectangular, and spherical inputs are out of scope.
 
 ## 4. Temporally stable depth
 
-Depth Pro initializes positive optical-axis depth $Z_t$ in metres independently for every frame.
-The canonical stabilizer then uses:
+Raw Depth Pro is the default. The converter also accepts `--depth-smoother rgbd-symmetric`
+and `--depth-smoother rgbd-posthoc`. Both use the same five-frame RGB-D network and ship
+with frozen inference weights. The CNN learns how much weight to give each same-pixel depth
+observation. Training follows visible 3D surfaces using TartanAir camera poses and metric labels.
+Inference needs the left RGB frames, their Depth Pro estimates, and shot boundaries.
 
-```text
-RGB + framewise Depth Pro
-        ↓
-frozen bidirectional optical flow and validity
-        ↓
-confidence-weighted bracketing log-inverse-depth estimate
-        ↓
-calibration-locked raw/temporal blend
-        ↓
-stable metric depth
-```
-
-The stage is target-centered and bidirectional. Neighboring depth contributes only after validated
-flow alignment into target coordinates, symmetric past/future support, confidence weighting, and
-depth-boundary exclusion. Every correction is bounded. Unsupported pixels preserve raw Depth Pro
-exactly. The blend ratio is selected on calibration only under locked temporal, metric, and
-boundary constraints; no temporal-depth model checkpoint is required. Until the repaired prior is
-requalified, the production release uses raw Depth Pro as its fail-safe.
-
-The minimum contract for this stage is:
-
-- required runtime inputs are RGB, positive metric Depth Pro, timing, and shot boundaries;
-- one output depth frame matches every input frame and timestamp;
-- stable metric scale and boundaries within each shot;
-- real camera-space depth changes remain present;
-- invalid, occluded, or ambiguous correspondence cannot force a correction;
-- no frame, flow-pair cache, or temporal evidence crosses a shot boundary;
-- inference fits one 32 GB RTX 5090 under the declared resource budget.
-
-The normative design is [Temporal depth stabilizer](temporal_depth_stabilizer.md). Flow direction,
-validity, caching, and confidence follow [Temporal correspondence](temporal_correspondence.md).
+See the [RGB-D smoother and benchmark results](temporal_depth_stabilizer.md).
 
 ## 5. Virtual stereo rig
 
@@ -202,7 +175,7 @@ The full-SBS frame is twice the per-eye width. Players should use their `3D SBS`
 ## 10. Failure policy
 
 - Unreliable depth: reduce stereo strength and enlarge only the justified uncertainty mask.
-- Hard cut: reset flow caches, depth stabilization, and M2SVid overlap.
+- Hard cut: reset depth stabilization, and M2SVid overlap.
 - Unsupported dynamic motion: avoid aggressive temporal depth correction.
 - Excessive parallax: lower the shot baseline.
 - Missing M2SVid assets: fail rather than silently substitute an incompatible generator.

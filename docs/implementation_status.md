@@ -34,35 +34,13 @@ images, and spherical rendering are not part of the product path.
 
 ## Approved temporal-depth design
 
-The normative depth stage is [Temporal depth stabilizer](temporal_depth_stabilizer.md):
+Raw Depth Pro is the default. The converter also accepts `--depth-smoother rgbd-symmetric`
+and `--depth-smoother rgbd-posthoc`. Both use the same five-frame RGB-D network and ship
+with frozen inference weights. The CNN learns how much weight to give each same-pixel depth
+observation. Training follows visible 3D surfaces using TartanAir camera poses and metric labels.
+Inference needs the left RGB frames, their Depth Pro estimates, and shot boundaries.
 
-```text
-RGB + framewise Depth Pro
-→ frozen bidirectional flow and validity
-→ five-frame confidence-weighted bracketing log-inverse-depth estimate
-→ calibration-locked raw/temporal blend
-→ stabilized metric depth
-```
-
-Required production properties include:
-
-- RGB and raw Depth Pro are the only visual runtime inputs;
-- neighboring evidence is associated through validated flow before temporal aggregation;
-- accepted evidence brackets the target in time and excludes detected depth boundaries;
-- corrections scale with continuous confidence and remain hard bounded;
-- unsupported pixels preserve raw high-resolution Depth Pro exactly;
-- the blend ratio is calibration selected under metric and boundary constraints;
-- inference caches only local frames and flow pairs and uses constant memory with video duration;
-- one 32 GB RTX 5090 supports inference;
-- 1080p inference achieves at least 3 output frames/s and targets 6 output frames/s including flow.
-
-The conservative prior, runtime contracts, bounded checkpoint-free full-shot inference, corpus
-preprocessing, calibration, locked baseline evaluation, and end-to-end integration are
-implemented. Incorrect TartanAir ground-truth labels invalidated the first pilot calibration and
-model comparison. The first-generation prior also introduced visible artifacts on Savannah.
-Production uses raw Depth Pro until the repaired prior passes calibration on corrected labels,
-locked validation, full-resolution diagnostics, and downstream stereo gates. The learned
-residual remains experimental.
+See the [RGB-D smoother and benchmark results](temporal_depth_stabilizer.md).
 
 ## Implemented product components
 
@@ -163,56 +141,10 @@ completion path therefore remains frozen base M2SVid.
 
 ### Temporal-depth implementation
 
-`temporal_depth` implements the first canonical replacement layer:
-
-- strict frame, provider, metric-depth, directional-correspondence, and stabilized-depth
-  contracts;
-- atomic, versioned, pickle-free tensor artifacts;
-- source-frame SHA-256 identities that invalidate only dependent raw-depth and flow artifacts when
-  an RGB frame changes;
-- flow resizing with pixel-unit correction;
-- target-to-neighbor sampling;
-- forward/backward cycle error and resolution-aware validity;
-- explicit rejection across shot boundaries;
-- lazy frozen bidirectional RAFT using the pinned `C_T_SKHT_V2` weights;
-- cycle- and photometric-derived directional confidence and occlusion evidence;
-- one atomic compact cache record per unordered pair, with both directions stored at the
-  quarter-resolution temporal grid;
-- a target-centered five-frame conservative temporal-prior candidate;
-- confidence-weighted, bracketing flow-aligned log-inverse-depth aggregation;
-- exact raw Depth Pro fallback when temporal evidence is invalid;
-- positive finite metric output over one unchanged target grid;
-- supervised metric, inverse-depth, scale-invariant, boundary, correction, and confidence losses;
-- confidence-weighted temporal log-depth MAE shared by supervision, calibration, and selection;
-- bilinear validity across all contributing depth samples and axis-specific boundary validity;
-- raw-depth anchoring weighted toward thin/raw boundaries and weak temporal support;
-- bounded-correction and near-bound regularization;
-- alternate-context cross-window consistency;
-- denominator, coverage, and empty-mask diagnostics for every stabilizer objective;
-- a checkpoint-free conservative-prior runtime and exact raw-depth fail-safe;
-- bounded five-frame and pair-flow caches;
-- one frame load and one flow estimate per unique local pair;
-- explicit cache reset and invalid endpoint context at every shot boundary;
-- BF16 model execution with FP32 depth output;
-- atomic schema-checked checkpoints loaded with `weights_only=True`, strict state matching, and
-  required SHA-256 verification;
-- deterministic hard-cut detection for runtime state isolation.
-- sequence-disjoint train/calibration/validation/test manifests with source-group leakage
-  rejection and source-file checksums;
-- shot-safe five-frame dataset windows with deterministic crops and target-only ground truth;
-- resumable pinned Depth Pro and bidirectional RAFT corpus preprocessing;
-- a reproducible Depth Pro CUDA benchmark with stage-level JSON, PyTorch Chrome traces, optional
-  Nsight Systems capture, fixed-focal FOV skipping, and bounded pipelined frame I/O;
-- seeded BF16/FP16/FP32 training with optimizer, scaler, scheduler, sampler, and RNG
-  resume;
-- a strict deterministic overfit gate for learnable flicker and conflicting context, plus a
-  one-batch resume smoke gate;
-- calibration-only raw/conservative-prior log-depth blend selection with one locked validation
-  check;
-- schema-pinned prior calibration and locked validation that must be rerun after algorithm changes;
-- checkpoint-free prior deployment support, gated pending requalification;
-- locked raw Depth Pro, EMA, conservative-prior, temporal-prior, and learned-stabilizer evaluation;
-- held-out correction-confidence calibration and fail-closed checkpoint promotion.
+The RGB-D runtime ships two checksum-pinned inference checkpoints and uses overlapping
+spatial tiles for full-frame inference. Its cache identifies input content, weights, and shots.
+The training loader derives visibility from simulator cameras and corrected ground-truth depth.
+The [RGB-D smoother and benchmark results](temporal_depth_stabilizer.md) include synthetic and end-to-end comparisons.
 
 The first canonical manifest builder targets the prepared TartanAir v2 layout. Virtual KITTI 2,
 Dynamic Replica, and diverse real-video evaluation remain future data work. Full-resolution
@@ -237,27 +169,17 @@ quality, memory, throughput, and downstream stereo gates remain before release.
 
 Code completeness is not model-quality validation. Before calling the system production-ready:
 
-1. run canonical manifest creation and checksum validation on the prepared TartanAir v2 pilot;
-2. materialize and validate the exact pinned Depth Pro and RAFT caches;
-3. pass the analytic overfit and one-batch exact-resume gates on the RTX 5090;
-4. recalibrate the repaired prior, archive its result, and reproduce it from a clean checkout;
-5. add non-finite corpus scanning, flow-provider quality evaluation, full-resolution validation,
-   and RTX 5090 memory/throughput gates;
-6. add Virtual KITTI 2, Dynamic Replica, and diverse real-video adapters before full production
-   training;
-7. qualify the locked prior on broader sequence-disjoint synthetic and real-video evaluation;
-8. keep temporal support diagnostic-only until a downstream mask policy passes stereo evaluation;
-9. evaluate same-frame renderer masks and depth bounds against calibrated real stereo;
-10. fine-tune and calibrate the M2SVid geometry-conditioning adapter;
-11. benchmark base and depth-conditioned M2SVid on calibrated rectangular stereo;
-12. validate temporal overlap, spatial tiling, complete-prediction quality against masked-exact,
+Evaluate the smoother on longer, full-resolution clips with camera motion, fast foreground
+motion and thin structures. Measure memory, throughput, disparity stability and outline
+preservation. Add independent environments and calibrated stereo before considering promotion.
+
+1. evaluate same-frame renderer masks and depth bounds against calibrated real stereo;
+2. fine-tune and calibrate the M2SVid geometry-conditioning adapter;
+3. benchmark base and depth-conditioned M2SVid on calibrated rectangular stereo;
+4. validate temporal overlap, spatial tiling, complete-prediction quality against masked-exact,
     comfort, and SBS playback;
-13. lock color, encoder, memory, throughput, and viewing-comfort budgets.
+5. lock color, encoder, memory, throughput, and viewing-comfort budgets.
 
 If M2SVid fails a locked quality gate, first tune masks, depth, warping, overlap, or M2SVid itself.
 Consider multi-view recovery, LDI, scene flow, or another generator only after a focused ablation
 shows that the simpler fixes are insufficient.
-
-The production command currently fails safe to raw depth. A calibrated-prior release must fail
-closed until a new compatible calibration, correspondence provider, renderer, and M2SVid assets
-are present.

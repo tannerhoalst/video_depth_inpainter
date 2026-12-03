@@ -34,7 +34,7 @@ the separate [image-to-stereo workflow](images.md).
 6. The final output contains two synchronized rectangular views in `[ LEFT | RIGHT ]` order.
 
 The opt-in Video Depth Anything backend estimates depth with video context. The existing Depth
-Pro backend remains the default while its separate temporal stabilizer awaits requalification.
+Pro backend defaults to raw depth and supports opt-in RGB-D smoothing.
 The right-eye stage uses a same-frame stereo render followed by M2SVid completion. Neighboring
 RGB/depth is not explicitly reprojected into the right eye.
 
@@ -44,7 +44,7 @@ Read these pages in order:
 
 1. [System architecture](architecture.md) — the canonical product pipeline.
 2. [Geometry contract](geometry.md) — depth, intrinsics, transforms, rendering, and masks.
-3. [Temporal correspondence](temporal_correspondence.md) — bidirectional flow and validity.
+3. [Temporal correspondence](temporal_correspondence.md) — simulator projection and visibility for training.
 4. [Temporal depth stabilizer](temporal_depth_stabilizer.md) — the canonical RGB-D model.
 5. [Stereo video inpainter](inpainter.md) — M2SVid conditioning and right-eye composition.
 6. [Evaluation](evaluation.md) — release metrics and quality gates.
@@ -79,8 +79,8 @@ navigable 3D scene.
 | --- | --- |
 | Depth Pro initialization | Implemented |
 | Metric Video Depth Anything Large | Implemented as an explicit video-depth option; tested on the generated portrait clip |
-| Temporal depth stabilizer | Repaired conservative prior implemented but not yet requalified; production currently uses exact raw-depth fail-safe |
-| Bidirectional flow correspondence and caching | Frozen provider plus bounded runtime and resumable corpus caches implemented |
+| Temporal depth stabilizer | Two bundled RGB-D finalists available in the converter; raw depth is the default |
+| Simulator training labels | Metric depth and calibrated poses supply visible surface correspondences |
 | Rectilinear right-eye renderer | Implemented and unit-tested |
 | Renderer-derived edit mask | Implemented |
 | Occluder-relative disocclusion depth bounds | Implemented and unit-tested |

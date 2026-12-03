@@ -30,6 +30,6 @@ Open `clip_3d.mp4` in your player and select **Full Side-by-Side (left eye first
 
 When a frame-by-frame depth estimate changes between frames, a stationary object can appear to move toward and away from the viewer. This repository includes a **temporal depth smoother** trained in PyTorch to correct that flicker. It learns from short video clips with ground-truth depth and is evaluated against simple smoothers on held-out camera trajectories.
 
-The default converter uses Depth Pro directly. The current training experiment learns how much to trust each of five RGB and depth frames, using simulator geometry to supervise it. The model can predict depth on a new clip without camera poses or optical flow. [Training guide](docs/temporal_depth_stabilizer.md#training-the-raft-free-smoother) · [PyTorch model](src/temporal_depth/rgbd_smoother.py)
+The default converter uses Depth Pro directly. Pass `--depth-smoother rgbd-symmetric` to the conversion command to use the trained five-frame smoother. It learns how much to trust each of five RGB and depth frames, using simulator geometry to supervise it. The model can predict depth on a new clip without camera poses or optical flow. [Training guide](docs/temporal_depth_stabilizer.md#training-the-raft-free-smoother) · [PyTorch model](src/temporal_depth/rgbd_smoother.py)
 
 For more detail on how a frame becomes a stereo pair, see the [system architecture](docs/architecture.md) and [stereo rendering geometry](docs/geometry.md).

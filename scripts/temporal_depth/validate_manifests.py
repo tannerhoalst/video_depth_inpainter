@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 from pathlib import Path
 
+from temporal_depth.manifest import load_prepared_camera
 from tqdm import tqdm
 
 from temporal_depth import TemporalWindowDataset, load_training_manifest
@@ -15,6 +16,11 @@ def _parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--manifest", type=Path, required=True)
     parser.add_argument("--require-artifacts", action="store_true")
+    parser.add_argument(
+        "--prepared-root",
+        type=Path,
+        help="Prepared camera root for entries without embedded poses.",
+    )
     return parser.parse_args()
 
 
@@ -23,11 +29,7 @@ def main() -> None:
     manifest = load_training_manifest(args.manifest)
     splits = ("train", "calibration", "validation", "test")
     sequence_count = sum(len(manifest.entries(split)) for split in splits)
-    frame_count = sum(
-        entry.frame_count
-        for split in splits
-        for entry in manifest.entries(split)
-    )
+    frame_count = sum(entry.frame_count for split in splits for entry in manifest.entries(split))
     window_count = 0
     datasets = []
     with tqdm(
@@ -40,8 +42,18 @@ def main() -> None:
         for split in splits:
             progress.set_postfix(split=split, refresh=False)
             if args.require_artifacts and manifest.entries(split):
+                cameras = {}
+                for entry in manifest.entries(split):
+                    if entry.training_camera is None and args.prepared_root is None:
+                        raise ValueError("Provide --prepared-root for geometry label validation.")
+                    cameras[entry.sequence_id] = entry.training_camera or load_prepared_camera(
+                        entry, args.prepared_root
+                    )
                 dataset = TemporalWindowDataset(
-                    manifest, split, file_verified=lambda _: progress.update()
+                    manifest,
+                    split,
+                    label_cameras=cameras,
+                    file_verified=lambda _: progress.update(),
                 )
                 datasets.append((split, dataset))
             else:
@@ -59,11 +71,12 @@ def main() -> None:
         ) as progress:
             for split, dataset in datasets:
                 for index in range(len(dataset)):
-                    sample = dataset[index]
+                    dataset[index]
+                    entry, target = dataset.samples[index]
                     progress.set_postfix(
                         split=split,
-                        sequence=sample["sequence_id"],
-                        frame=int(sample["target_frame_index"]),
+                        sequence=entry.sequence_id,
+                        frame=target,
                         refresh=False,
                     )
                     progress.update()

@@ -11,17 +11,17 @@ from torch import Tensor
 from torch.utils.data import DataLoader, Subset
 from tqdm import tqdm
 
+from .artifacts import atomic_json_save, atomic_torch_save
 from .correspondence import temporal_log_depth_changes
 from .dataset import TemporalWindowDataset, TemporalWindowDatasetConfig
+from .gradients import depth_boundary_mask
 from .manifest import load_prepared_camera, load_training_manifest_snapshot
-from .prior import _depth_boundary_mask
 from .rgbd_smoother import (
     RGBD_CHECKPOINT_SCHEMA,
     SYMMETRIC_CHECKPOINT_SCHEMA,
     RGBDWindowSmoother,
     same_pixel_depth_average,
 )
-from .training import _atomic_json_save, _atomic_torch_save
 
 METRICS = ("log_depth", "edge_inverse_depth", "temporal")
 CONTROLS = ("raw", "ema", "rgb_average", "learned")
@@ -81,7 +81,7 @@ def _errors(pred: Tensor, batch: dict[str, Tensor], *, training: bool) -> tuple[
         spatial[:, 1] &= batch["last_pair"][:, None, None]
     gt = torch.where(valid, gt, 1.0)
     pred = torch.where(valid, pred, 1.0)
-    edges = _depth_boundary_mask(-gt.log(), spatial, threshold=0.05, dilation_px=1) & spatial
+    edges = depth_boundary_mask(-gt.log(), spatial, threshold=0.05, dilation_px=1) & spatial
     dtype = torch.float32 if training else torch.float64
     terms = (
         ((pred.log() - gt.log()).abs(), spatial),
@@ -139,7 +139,6 @@ def _run(config: RGBDTrainingConfig, directory: Path, resume: bool, smoke: bool)
             manifest,
             split,
             TemporalWindowDatasetConfig(
-                paired_targets=True,
                 crop_height=config.crop_height if training else None,
                 crop_width=config.crop_width if training else None,
                 crop_mode="random" if training else "center",
@@ -222,7 +221,7 @@ def _run(config: RGBDTrainingConfig, directory: Path, resume: bool, smoke: bool)
                 "validation": scores,
             }
         )
-        _atomic_torch_save(
+        atomic_torch_save(
             snapshot,
             {
                 "identity": identity,
@@ -235,5 +234,5 @@ def _run(config: RGBDTrainingConfig, directory: Path, resume: bool, smoke: bool)
             },
         )
     report = {"identity": identity, "selected_epoch": best_epoch, "epochs": history}
-    _atomic_json_save(directory / "training_report.json", report)
+    atomic_json_save(directory / "training_report.json", report)
     return report

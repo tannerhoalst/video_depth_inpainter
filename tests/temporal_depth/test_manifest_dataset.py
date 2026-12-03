@@ -8,24 +8,17 @@ import numpy as np
 import pytest
 import torch
 from PIL import Image
-from torch import nn
 
 from temporal_depth import (
-    CorrespondenceValidationConfig,
-    FrozenBidirectionalRAFT,
-    FrozenRAFTConfig,
     ProviderIdentity,
     TemporalWindowDataset,
     TemporalWindowDatasetConfig,
     TrainingManifest,
-    collate_paired_temporal_windows,
-    collate_temporal_windows,
     discover_prepared_sequence,
     load_tensor_artifact,
     load_training_manifest,
     normalize_single_depth_map,
     precompute_depth_sequence,
-    precompute_flow_sequence,
     save_training_manifest,
     write_tensor_artifact,
 )
@@ -45,20 +38,6 @@ class _MetricDepth:
         self.calls += 1
         self.focal_lengths.append(focal_length_px)
         return torch.full(rgb.shape[-2:], 2.0, device=rgb.device)
-
-
-class _CountingZeroFlow(nn.Module):
-    def __init__(self) -> None:
-        super().__init__()
-        self.calls = 0
-
-    def forward(self, image1: torch.Tensor, image2: torch.Tensor) -> torch.Tensor:
-        del image2
-        self.calls += 1
-        return torch.zeros(
-            (image1.shape[0], 2, image1.shape[-2], image1.shape[-1]),
-            device=image1.device,
-        )
 
 
 def _identity(name: str) -> ProviderIdentity:
@@ -90,7 +69,6 @@ def _prepared_sequence(root: Path, frame_count: int = 7) -> None:
 
 def _manifest(root: Path) -> TrainingManifest:
     depth_provider = _identity("depth")
-    flow_provider = _identity("flow")
     entry = discover_prepared_sequence(
         root,
         source_group="environment-a",
@@ -104,7 +82,6 @@ def _manifest(root: Path) -> TrainingManifest:
             "test": (),
         },
         depth_provider=depth_provider,
-        flow_provider=flow_provider,
     )
 
 
@@ -156,7 +133,6 @@ def test_manifest_round_trip_and_source_group_leakage(tmp_path: Path) -> None:
                 "test": (),
             },
             depth_provider=manifest.depth_provider,
-            flow_provider=manifest.flow_provider,
         )
 
 
@@ -189,33 +165,13 @@ def test_resumable_precompute_and_five_frame_loading(tmp_path: Path) -> None:
     manifest = _manifest(sequence)
     entry = manifest.entries("train")[0]
     depth = _MetricDepth()
-    estimator = _CountingZeroFlow()
-    flow = FrozenBidirectionalRAFT(
-        FrozenRAFTConfig(
-            autocast_dtype=None,
-            validity=CorrespondenceValidationConfig(
-                minimum_confidence=0,
-                maximum_occlusion_probability=1,
-            ),
-        ),
-        estimator=estimator,
-    )
-    depth_events: list[str] = []
-    flow_events: list[str] = []
-
+    depth_events = []
     depth_first = precompute_depth_sequence(
         entry,
         depth,
         manifest.depth_provider,
         device="cpu",
         progress=depth_events.append,
-    )
-    flow_first = precompute_flow_sequence(
-        entry,
-        flow,
-        manifest.flow_provider,
-        device="cpu",
-        progress=flow_events.append,
     )
     depth_second = precompute_depth_sequence(
         entry,
@@ -224,86 +180,12 @@ def test_resumable_precompute_and_five_frame_loading(tmp_path: Path) -> None:
         device="cpu",
         progress=depth_events.append,
     )
-    flow_second = precompute_flow_sequence(
-        entry,
-        flow,
-        manifest.flow_provider,
-        device="cpu",
-        progress=flow_events.append,
-    )
-
     assert depth_first["computed"] == 7
     assert depth_second["reused"] == 7
     assert depth.calls == 7
-    assert flow_first["computed_pairs"] == 11
-    assert flow_second["reused_pairs"] == 11
-    assert estimator.calls == 11
-    assert depth_events == ["computed"] * 7 + ["reused"] * 7
-    assert flow_events == ["computed"] * 11 + ["reused"] * 11
-    pair_paths = sorted((sequence / entry.correspondence_dir).glob("*.npz"))
-    assert len(pair_paths) == 11
-    pair = load_tensor_artifact(
-        pair_paths[0],
-        expected_kind="correspondence-pair",
-    )
-    assert set(pair.tensors) == {
-        "low_frame_index",
-        "high_frame_index",
-        "full_height",
-        "full_width",
-        "storage_downsample",
-        "flow_low_to_high",
-        "confidence_low_to_high",
-        "valid_low_to_high",
-        "flow_high_to_low",
-        "confidence_high_to_low",
-        "valid_high_to_low",
-    }
-    assert pair.tensors["flow_low_to_high"].shape == (2, 9, 10)
-    assert pair.tensors["flow_low_to_high"].dtype == torch.float16
-    assert pair.tensors["confidence_low_to_high"].dtype == torch.float16
-    assert pair.tensors["valid_low_to_high"].dtype == torch.bool
-
-    dataset = TemporalWindowDataset(
-        manifest,
-        "train",
-        TemporalWindowDatasetConfig(crop_height=32, crop_width=32),
-    )
-    sample = dataset[0]
-    following_sample = dataset[1]
-    batch = collate_temporal_windows([sample, sample])
-
-    assert len(dataset) == 3
-    assert batch.model.rgb.shape == (2, 5, 3, 32, 32)
-    assert batch.model.flow_target_to_frame.shape == (2, 5, 2, 32, 32)
-    assert batch.ground_truth_depth_m.shape == (2, 5, 32, 32)
-    assert not batch.model.correspondence_valid[:, 2].any()
-    torch.testing.assert_close(sample["rgb"][1:], following_sample["rgb"][:-1])
-
-    paired_dataset = TemporalWindowDataset(
-        manifest,
-        "train",
-        TemporalWindowDatasetConfig(
-            crop_height=32,
-            crop_width=32,
-            paired_targets=True,
-        ),
-    )
-    paired = collate_paired_temporal_windows(
-        [paired_dataset[0], paired_dataset[0]]
-    )
-    first = paired.window(0)
-    second = paired.window(1)
-
-    assert len(paired_dataset) == 2
-    assert paired.rgb.shape == (2, 6, 3, 32, 32)
-    assert paired.flow_target_to_frame.shape == (2, 2, 5, 2, 32, 32)
-    assert first.target_frame_indices.tolist() == [2, 2]
-    assert second.target_frame_indices.tolist() == [3, 3]
-    torch.testing.assert_close(first.model.rgb[:, 1:], second.model.rgb[:, :-1])
 
 
-def test_changed_rgb_invalidates_only_dependent_depth_and_flow_artifacts(
+def test_changed_rgb_invalidates_only_dependent_depth_artifacts(
     tmp_path: Path,
 ) -> None:
     sequence = tmp_path / "sequence"
@@ -311,19 +193,7 @@ def test_changed_rgb_invalidates_only_dependent_depth_and_flow_artifacts(
     manifest = _manifest(sequence)
     entry = manifest.entries("train")[0]
     depth = _MetricDepth()
-    estimator = _CountingZeroFlow()
-    flow = FrozenBidirectionalRAFT(
-        FrozenRAFTConfig(
-            autocast_dtype=None,
-            validity=CorrespondenceValidationConfig(
-                minimum_confidence=0,
-                maximum_occlusion_probability=1,
-            ),
-        ),
-        estimator=estimator,
-    )
     precompute_depth_sequence(entry, depth, manifest.depth_provider, device="cpu")
-    precompute_flow_sequence(entry, flow, manifest.flow_provider, device="cpu")
 
     changed = np.full((36, 40, 3), 240, dtype=np.uint8)
     Image.fromarray(changed).save(sequence / "image" / "000003.png")
@@ -335,17 +205,8 @@ def test_changed_rgb_invalidates_only_dependent_depth_and_flow_artifacts(
         updated_manifest.depth_provider,
         device="cpu",
     )
-    flow_report = precompute_flow_sequence(
-        updated_entry,
-        flow,
-        updated_manifest.flow_provider,
-        device="cpu",
-    )
-
     assert depth_report["computed"] == 1
     assert depth_report["reused"] == 6
-    assert flow_report["computed_pairs"] == 4
-    assert flow_report["reused_pairs"] == 7
 
 
 def test_known_focal_is_recorded_and_invalidates_depth_only(tmp_path: Path) -> None:
@@ -400,17 +261,19 @@ def test_manifest_rejects_shifted_depth_ids_even_at_equal_counts(tmp_path):
 
 
 def test_caches_must_match_the_source_grid_before_cropping_and_on_resume(tmp_path):
-    _prepared_sequence(tmp_path, frame_count=5)
+    _prepared_sequence(tmp_path, frame_count=6)
     manifest = _manifest(tmp_path)
     entry = manifest.entries("train")[0]
     depth_provider = _MetricDepth()
     precompute_depth_sequence(entry, depth_provider, manifest.depth_provider, device="cpu")
-    flow_provider = FrozenBidirectionalRAFT(
-        FrozenRAFTConfig(autocast_dtype=None), estimator=_CountingZeroFlow()
-    )
-    precompute_flow_sequence(entry, flow_provider, manifest.flow_provider, device="cpu")
+    from temporal_depth.rigid_flow import TrainingCamera
+
+    cams = {entry.sequence_id: TrainingCamera((36, 40), np.eye(3), [np.eye(4)] * entry.frame_count)}
     dataset = TemporalWindowDataset(
-        manifest, "train", TemporalWindowDatasetConfig(crop_height=32, crop_width=32)
+        manifest,
+        "train",
+        TemporalWindowDatasetConfig(crop_height=32, crop_width=32),
+        label_cameras=cams,
     )
     depth_path = tmp_path / entry.depthpro_dir / "000002.npz"
     corrupt = load_tensor_artifact(depth_path)
@@ -426,47 +289,13 @@ def test_caches_must_match_the_source_grid_before_cropping_and_on_resume(tmp_pat
         repaired = precompute_depth_sequence(
             entry, depth_provider, manifest.depth_provider, device="cpu"
         )
-        assert repaired["computed"] == 1 and repaired["reused"] == 4
-
-    pair_path = tmp_path / entry.correspondence_dir / "000000_000002.npz"
-    pair = load_tensor_artifact(pair_path)
-    write_tensor_artifact(
-        pair_path,
-        metadata=pair.metadata,
-        tensors={**pair.tensors, "flow_high_to_low": torch.zeros(2, 5, 5, dtype=torch.float16)},
-    )
-    with pytest.raises(ValueError, match="flow_high_to_low"):
-        dataset[0]
-    repaired = precompute_flow_sequence(entry, flow_provider, manifest.flow_provider, device="cpu")
-    assert repaired["computed_pairs"] == 1
-    pair = load_tensor_artifact(pair_path)
-    # 35 and 36 both compact to 9 rows. Internal cache dimensions alone cannot detect this.
-    write_tensor_artifact(
-        pair_path,
-        metadata=pair.metadata,
-        tensors={**pair.tensors, "full_height": torch.tensor(35)},
-    )
-    with pytest.raises(ValueError, match="does not match the RGB grid"):
-        dataset[0]
-    repaired = precompute_flow_sequence(entry, flow_provider, manifest.flow_provider, device="cpu")
-    assert repaired["computed_pairs"] == 1
-    pair = load_tensor_artifact(pair_path)
-    fields = dict(pair.tensors)
-    # Four full-resolution pixels of horizontal motion, valid throughout the crop in the source.
-    fields["flow_high_to_low"][0].fill_(1)
-    fields["valid_high_to_low"].fill_(True)
-    fields["confidence_high_to_low"].fill_(1)
-    write_tensor_artifact(pair_path, metadata=pair.metadata, tensors=fields)
-    cropped = dataset[0]
-    mask = cropped["correspondence_valid"][0, 0]
-    assert mask[:, :-4].all() and not mask[:, -4:].any()
-    assert not cropped["correspondence_confidence"][0, 0, :, -4:].any()
+        assert repaired["computed"] == 1 and repaired["reused"] == 5
 
     # A newly fingerprinted label can still have the wrong resolution.
     np.save(tmp_path / "depth/000002.npy", np.ones((64, 64), dtype=np.float32))
     new_manifest = _manifest(tmp_path)
     with pytest.raises(ValueError, match="Ground truth.*RGB grid"):
-        TemporalWindowDataset(new_manifest, "train", dataset.config)[0]
+        TemporalWindowDataset(new_manifest, "train", dataset.config, label_cameras=cams)[0]
 
 
 def test_simulator_training_window_needs_no_flow_cache(tmp_path):
@@ -490,13 +319,12 @@ def test_simulator_training_window_needs_no_flow_cache(tmp_path):
     windows = TemporalWindowDataset(
         load_training_manifest(path),
         "train",
-        TemporalWindowDatasetConfig(paired_targets=True, crop_height=32, crop_width=32),
+        TemporalWindowDatasetConfig(crop_height=32, crop_width=32),
     )
     sample = windows[0]
-    assert sample["correspondence_valid"][:, 1].any()
-    assert not sample["correspondence_valid"][:, 2].any()
-    assert sample["flow_target_to_frame"].shape == (2, 5, 2, 32, 32)
-    assert not (root / entry.correspondence_dir).exists()
+    assert sample["label_visible"].any()
+    assert sample["label_flow"].shape == (2, 32, 32)
+    assert not (root / "correspondence").exists()
     with pytest.raises(ValueError, match="training-split"):
         replace(manifest, splits={**split, "train": (), "validation": (entry,)})
 
@@ -520,23 +348,27 @@ def test_rgbd_pilot_resumes_without_flow_caches(tmp_path, monkeypatch, symmetric
         entry = discover_prepared_sequence(root, sequence_id=split, source_group=split, fps=10)
         precompute_depth_sequence(entry, _MetricDepth(), _identity("depth"), device="cpu")
         entries[split] = (entry,)
-    manifest = TrainingManifest(
-        {**entries, "calibration": (), "test": ()}, _identity("depth"), _identity("unused")
-    )
+    manifest = TrainingManifest({**entries, "calibration": (), "test": ()}, _identity("depth"))
     path = tmp_path / "manifest.json"
     save_training_manifest(path, manifest)
     config = rgbd_training.RGBDTrainingConfig(
-        path, tmp_path, tmp_path / "run", epochs=2, crop_height=32, crop_width=32, device="cpu",
+        path,
+        tmp_path,
+        tmp_path / "run",
+        epochs=2,
+        crop_height=32,
+        crop_width=32,
+        device="cpu",
         symmetric_depth_weights=symmetric,
     )
-    save = rgbd_training._atomic_torch_save
+    save = rgbd_training.atomic_torch_save
 
     def interrupt_after_epoch(path, state):
         save(path, state)
         raise InterruptedError
 
     with monkeypatch.context() as patch:
-        patch.setattr(rgbd_training, "_atomic_torch_save", interrupt_after_epoch)
+        patch.setattr(rgbd_training, "atomic_torch_save", interrupt_after_epoch)
         with pytest.raises(InterruptedError):
             rgbd_training.train_rgbd(config, resume=False, smoke=False)
     report = rgbd_training.train_rgbd(config, resume=True, smoke=False)

@@ -17,7 +17,8 @@ from .artifacts import sha256_file
 from .contracts import ProviderIdentity
 from .rigid_flow import TrainingCamera
 
-TRAINING_MANIFEST_SCHEMA_VERSION = "temporal-depth-training-manifest-v3"
+TRAINING_MANIFEST_SCHEMA_VERSION = "temporal-depth-training-manifest-v4"
+_GEOMETRY_SCHEMA = "temporal-depth-training-manifest-v3"
 _CACHED_FLOW_SCHEMA = "temporal-depth-training-manifest-v2"
 _SPLITS = ("train", "calibration", "validation", "test")
 _SHA256_HEX_LENGTH = 64
@@ -38,9 +39,8 @@ def _validate_digests(values: tuple[str, ...], *, name: str, expected: int) -> N
     if len(values) != expected:
         raise ValueError(f"{name} count must match the RGB frame count.")
     for digest in values:
-        if (
-            len(digest) != _SHA256_HEX_LENGTH
-            or any(character not in "0123456789abcdef" for character in digest)
+        if len(digest) != _SHA256_HEX_LENGTH or any(
+            character not in "0123456789abcdef" for character in digest
         ):
             raise ValueError(f"{name} must contain lowercase SHA-256 digests.")
 
@@ -57,7 +57,6 @@ class SequenceManifestEntry:
     shot_boundaries: tuple[int, ...]
     fps: float
     depthpro_dir: str = "depthpro_artifacts"
-    correspondence_dir: str = "correspondence"
     training_camera: TrainingCamera | None = None
 
     def __post_init__(self) -> None:
@@ -149,11 +148,14 @@ def load_prepared_camera(entry: SequenceManifestEntry, prepared_root: Path) -> T
 class TrainingManifest:
     splits: Mapping[str, tuple[SequenceManifestEntry, ...]]
     depth_provider: ProviderIdentity
-    flow_provider: ProviderIdentity
     schema_version: str = TRAINING_MANIFEST_SCHEMA_VERSION
 
     def __post_init__(self) -> None:
-        if self.schema_version not in (_CACHED_FLOW_SCHEMA, TRAINING_MANIFEST_SCHEMA_VERSION):
+        if self.schema_version not in (
+            _CACHED_FLOW_SCHEMA,
+            _GEOMETRY_SCHEMA,
+            TRAINING_MANIFEST_SCHEMA_VERSION,
+        ):
             raise ValueError(f"Unsupported training manifest schema: {self.schema_version!r}.")
         unknown = set(self.splits) - set(_SPLITS)
         if unknown:
@@ -168,7 +170,9 @@ class TrainingManifest:
                 if entry.training_camera is not None and (
                     split != "train" or self.schema_version == _CACHED_FLOW_SCHEMA
                 ):
-                    raise ValueError("Simulator cameras require a v3 training-split entry.")
+                    raise ValueError(
+                        "Simulator cameras require a geometry-enabled training-split entry."
+                    )
                 if entry.sequence_id in sequence_ids:
                     raise ValueError(f"Duplicate sequence ID: {entry.sequence_id}.")
                 sequence_ids.add(entry.sequence_id)
@@ -207,10 +211,8 @@ def save_training_manifest(path: Path, manifest: TrainingManifest) -> None:
     payload = {
         "schema_version": manifest.schema_version,
         "depth_provider": _provider_payload(manifest.depth_provider),
-        "flow_provider": _provider_payload(manifest.flow_provider),
         "splits": {
-            split: [_entry_payload(entry) for entry in manifest.entries(split)]
-            for split in _SPLITS
+            split: [_entry_payload(entry) for entry in manifest.entries(split)] for split in _SPLITS
         },
     }
     path = Path(path)
@@ -268,6 +270,7 @@ def load_training_manifest_snapshot(path: Path) -> tuple[TrainingManifest, str]:
             if not isinstance(raw_entry, Mapping):
                 raise ValueError(f"Split {split!r} contains a non-mapping entry.")
             value = dict(raw_entry)
+            value.pop("correspondence_dir", None)  # Retired field on v2/v3 snapshots.
             if value.get("training_camera") is not None:
                 value["training_camera"] = TrainingCamera(**value["training_camera"])
             for key in (
@@ -287,7 +290,6 @@ def load_training_manifest_snapshot(path: Path) -> tuple[TrainingManifest, str]:
         schema_version=str(payload.get("schema_version", "")),
         splits=splits,
         depth_provider=_provider(payload.get("depth_provider"), "depth_provider"),
-        flow_provider=_provider(payload.get("flow_provider"), "flow_provider"),
     )
     return manifest, digest
 
@@ -326,9 +328,7 @@ def discover_prepared_sequence(
         rgb_files = rgb_files[:maximum_frames]
         ground_truth_files = ground_truth_files[:maximum_frames]
     if shot_boundaries is not None and maximum_frames is not None:
-        raise ValueError(
-            "Explicit shot_boundaries cannot be combined with maximum_frames."
-        )
+        raise ValueError("Explicit shot_boundaries cannot be combined with maximum_frames.")
     boundaries = tuple(shot_boundaries or (0, len(rgb_files)))
     rgb_sha256 = []
     for path in rgb_files:
