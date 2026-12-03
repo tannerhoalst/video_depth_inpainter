@@ -1,6 +1,6 @@
 # Temporal depth stabilization
 
-## Training the RAFT-free smoother
+## Training the RGB-D smoother
 
 The active research pilot learns a weight for each frame at each pixel. It takes five
 shot-local RGB frames in [0, 1], their metric Depth Pro estimates, and boolean depth
@@ -27,7 +27,7 @@ The config points to the corrected pilot manifest and the prepared TartanAir roo
 Training and validation need RGB, verified raw Depth Pro artifacts, metric ground truth,
 and aligned simulator cameras. Each sample contains two overlapping five-frame windows from
 one shot. Only the supervision path uses camera poses and ground-truth depth, to track
-visible surfaces between the two center frames. Flow caches and RAFT weights are unnecessary.
+visible surfaces between the two center frames.
 
 Training uses random 256 × 384 crops. The loss sums log-depth MAE, inverse-depth MAE near
 ground-truth edges, and four times the error in log-depth change along visible surfaces.
@@ -113,25 +113,25 @@ a stronger basis for changing the default. [Per-clip measurements](benchmarks/te
 ## Archived flow-guided benchmark
 
 On 248 full-frame HongKong validation windows, the following frozen predictions were evaluated
-twice. Each temporal scorer uses its own accepted matches. Compare values within a column.
+twice. One scorer used image correspondences estimated from the video. The other projected
+visible points using simulator depth and camera poses. Each scored a different set of pixels,
+so compare methods within each column.
 
-| Method | Temporal error on RAFT matches | Temporal error on simulator matches | Log-depth error | Edge inverse-depth error (1/m) |
+| Method | Temporal error on estimated matches | Temporal error on simulator matches | Log-depth error | Edge inverse-depth error (1/m) |
 | --- | ---: | ---: | ---: | ---: |
 | Raw Depth Pro | 0.061536 | 0.072311 | 0.534724 | 0.161257 |
 | Five-frame average | 0.042934 | 0.055031 | 0.537278 | 0.168500 |
 | Fitted temporal decay | 0.048934 | 0.059382 | 0.534900 | 0.164360 |
 | RGB-weighted average | 0.043073 | 0.055222 | 0.535309 | 0.165531 |
-| RAFT-trained model | 0.046104 | 0.061449 | 0.532449 | 0.160877 |
-| Geometry-trained model with RAFT at inference | 0.046081 | 0.061421 | 0.532630 | 0.160868 |
+| Model trained on estimated matches | 0.046104 | 0.061449 | 0.532449 | 0.160877 |
+| Geometry-trained model using estimated matches at inference | 0.046081 | 0.061421 | 0.532630 | 0.160868 |
 
-The full-frame calibrated prior scored 0.050609 on RAFT matches. Geometry-supervised training
+The full-frame calibrated prior scored 0.050609 on estimated matches. Geometry-supervised training
 reduced this error by 8.95%, and the fixed average still had lower temporal error. [Full validation report](benchmarks/temporal_depth/geometry_training_full_validation.json) · [Filter comparison report](benchmarks/temporal_depth/geometry_smoother_report.json)
 
-The original
-frame-wide and median-initialized experiments, cache command, configs, audit and reproduction
-instructions are preserved in the [tagged flow-guided benchmark](https://github.com/tannerhoalst/depth/tree/temporal-depth-raft-benchmark-v1). To reproduce locally with the original data
-and checkpoint assets, use a separate worktree.
+The benchmark tag preserves the original code, configurations and reproduction instructions.
+To run it with the original data and checkpoints, create a separate worktree.
 
 ```bash
-git worktree add --detach ../depth-raft-benchmark temporal-depth-raft-benchmark-v1
+git worktree add --detach ../depth-benchmark temporal-depth-benchmark-v1
 ```

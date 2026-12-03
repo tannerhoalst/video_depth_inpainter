@@ -6,7 +6,7 @@
     384
   ],
   "train_correspondence": "simulator geometry",
-  "validation_correspondence": "cached RAFT and independent simulator geometry, scoring only",
+  "validation_correspondence": "cached image-based matches and independent simulator geometry, scoring only",
   "max_absolute_regression_vs_raw": 0.01,
   "filters": {
     "decay_0": {

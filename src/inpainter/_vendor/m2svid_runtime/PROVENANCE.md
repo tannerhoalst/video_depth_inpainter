@@ -15,7 +15,7 @@ Excluded:
 
 - nested Git repositories and submodules;
 - demos, media, datasets, preprocessing, training launchers, and documentation;
-- DepthCrafter, RAFT, BiDA, and the vendored `pytorch-msssim` checkout;
+- DepthCrafter, BiDA, and the vendored `pytorch-msssim` checkout;
 - Python bytecode, caches, and legacy `*_old.py` implementations.
 
 Local compatibility patches:

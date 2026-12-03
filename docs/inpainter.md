@@ -295,10 +295,7 @@ use the same aspect-preserving resize, conservative mask reduction, replicate pa
 384-pixel window. This avoids confusing a resolution change with the effect of removing tiling.
 These diagnostics do not change production configuration.
 
-The historical RAFT audit measured motion-compensated residuals on the left and generated right. Its scorer, command line and reference metrics are available in the [tagged flow-guided benchmark](https://github.com/tannerhoalst/depth/tree/temporal-depth-raft-benchmark-v1). The current spatial audit still generates and compares the tile variants.
-
-The estimated flow is not ground truth; temporal residuals alone cannot establish perceptual
-quality or stereo fidelity. Blurring or erasing a detail can lower a temporal score. Compare
+Blurring or erasing detail can lower a temporal residual even when stereo quality suffers. Compare
 source-supported appearance and image gradients, inspect named failures, and distinguish
 same-resolution controls from downsampled diagnostics. A newly generated 320-pixel control is
 included because reproductions of older cached outputs are not bit-exact across execution paths

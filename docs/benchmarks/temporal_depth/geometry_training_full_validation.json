@@ -2,7 +2,7 @@
   "split": "validation",
   "full_image": true,
   "windows": 248,
-  "validation_source": "cached RAFT on the original manifest",
+  "validation_source": "cached image-based matches on the original manifest",
   "checkpoint_sha256": "e3586a01bb0033fc669ad0cc07cb4e512a55f5f483a70dc29c026a52e6f4bed0",
   "epoch": 3,
   "methods": {
