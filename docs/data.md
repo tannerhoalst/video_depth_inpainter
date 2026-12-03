@@ -3,7 +3,7 @@
 This document defines dataset boundaries and persistent artifact requirements. Geometry semantics
 come from `geometry.md`; module-specific tensor semantics come from the corresponding module doc.
 
-## 1. General rules
+## General rules
 
 - Split by source sequence or environment before extracting clips.
 - Never place neighboring clips from one trajectory in different splits.
@@ -27,7 +27,7 @@ job, or evidence for a release decision. Delete disposable smoke outputs after t
 been recorded. Publish release-critical artifacts to versioned external storage with checksums;
 Git should contain their schema, producing configuration, and immutable identity, not their payload.
 
-## 2. Prepared temporal-depth sequence
+## Prepared temporal-depth sequence
 
 A prepared sequence contains the logical fields below. Physical filenames may evolve, but manifest
 keys remain stable.
@@ -57,7 +57,7 @@ v2 and v3 for existing pilots. Each entry identifies the ordered RGB and ground-
 by SHA-256. Raw depth artifacts bind each RGB frame to the Depth Pro checkpoint,
 configuration and focal length. Training camera entries record calibration and aligned poses.
 
-## 3. Sequence metadata
+## Sequence metadata
 
 `sequence.json` or the manifest entry should include:
 
@@ -77,13 +77,13 @@ configuration and focal length. Training camera entries record calibration and a
 Do not hard-code `640×640` or one intrinsic matrix as a universal contract. Those values may be a
 specific prepared TartanAir baseline.
 
-## 4. Temporal-depth datasets
+## Temporal-depth datasets
 
 The supervised training mixture must cover camera motion, dynamic objects, metric scale, and thin
 boundaries. Run the pinned Depth Pro checkpoint on every RGB frame in every dataset; those
 predictions are model inputs, while ground-truth depth remains a target.
 
-### 4.1 TartanAir v2
+### TartanAir v2
 
 TartanAir supplies varied camera motion, dense metric depth, optical flow, poses, and diverse
 synthetic environments. Preparation must:
@@ -98,7 +98,7 @@ synthetic environments. Preparation must:
 Train, calibration/validation, and test splits are environment- or trajectory-disjoint. Dataset
 licenses and downloaded source revisions are recorded outside generated model artifacts.
 
-### 4.2 Virtual KITTI 2
+### Virtual KITTI 2
 
 Virtual KITTI 2 supplies metric outdoor depth, moving vehicles, optical flow, scene flow,
 segmentation, camera parameters, and poses. Use it to train and evaluate dynamic foreground,
@@ -107,14 +107,14 @@ occlusion, large depth range, weather, and illumination behavior.
 Weather and camera variants derived from one source sequence remain in the same split. Record the
 official release identity and license.
 
-### 4.3 Dynamic Replica
+### Dynamic Replica
 
 Dynamic Replica supplies articulated people and animals in dynamic indoor scenes. Use it for
 moving-object boundaries, self-occlusion, non-rigid motion, and indoor depth ranges. Access,
 redistribution, and model-use policy must follow the dataset's license; manifests record the
 accepted license revision and source checksum.
 
-### 4.4 Real unlabeled monocular video
+### Real unlabeled monocular video
 
 Real adaptation data should include handheld and static cameras, people, faces, text, thin
 structures, indoor and outdoor scenes, blur, compression, illumination changes, and fast motion.
@@ -123,7 +123,7 @@ Unlabeled video supports downstream stereo inspection. The supervised pilot uses
 Split by original source video before clip extraction. Near-duplicate encodes, edits, and adjacent
 shots from one source remain in one split.
 
-## 5. Real stereo data
+## Real stereo data
 
 Each real stereo sequence requires:
 
@@ -148,9 +148,9 @@ and shot boundaries.
 The trainer calculates each center-frame displacement and its visibility from metric labels and
 camera poses at sample time. The converter writes one float32 metric depth image per frame in
 the chosen preset’s directory. Its completion manifest binds those files to the ordered RGB and
-raw-depth content, shot boundaries and checkpoint digest. [Simulator geometry](temporal_correspondence.md)
+raw-depth content, shot boundaries and checkpoint digest. [Simulator geometry](temporal_depth_stabilizer.md#simulator-correspondence)
 
-## 8. Right-view artifacts
+## Right-view artifacts
 
 Persisted renderer artifacts contain:
 
@@ -165,7 +165,7 @@ settings, generated prediction, and final composed right eye. Evaluation may ret
 SBS frames to verify eye order, depth-order compliance, source-supported detail retention, and
 exact preservation in the masked-exact comparison profile.
 
-## 9. Calibration and statistics
+## Calibration and statistics
 
 Version the following with checkpoints:
 
@@ -178,18 +178,17 @@ Version the following with checkpoints:
 Percentiles are computed from valid training samples with a declared sampling strategy and seed.
 Never compute a new percentile independently for each inference clip.
 
-## 10. Precision and storage
+## Precision and storage
 
 - Geometry labels and transforms are generated in float32 or float64 as numerically appropriate.
 - Model feature caches may use float16/bfloat16 after an error-bound test.
 - Simulator correspondences exist only for the current sample.
-
 - Depth stored in float16 must pass near/far quantization analysis; float32 is the safe default.
 - Masks are boolean or uint8.
 - Large arrays may be memory-mapped, but writes are atomic at the artifact level.
 - Generated metadata includes checksums or completion markers so partial precompute is detectable.
 
-## 11. Provenance and leakage
+## Provenance and leakage
 
 Every model field is classified as:
 
@@ -203,11 +202,7 @@ Manifest builders keep teacher-only geometry out of inference packs. Evaluation 
 Real target-right RGB/depth is label-only. It may score stereo visibility, masks, and generation,
 but it may not enter an inference conditioning artifact.
 
-## 12. Temporal correspondence
-
-See [simulator correspondence](temporal_correspondence.md) for the pixel convention and visibility criteria.
-
-## 13. Validation
+## Validation
 
 Before training, validate:
 

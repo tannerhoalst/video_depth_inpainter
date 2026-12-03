@@ -78,7 +78,7 @@ python -m pip install \
 This final command installs:
 
 - the repository in editable mode;
-- Depth Pro, optical flow, RGB-D temporal stabilization, warping, and export dependencies;
+- Depth Pro, RGB-D temporal stabilization, warping, and export dependencies;
 - all M2SVid/OpenCLIP runtime dependencies from the `inpainter` extra;
 - Ruff, Pytest, and Pyright from the `dev` extra.
 
@@ -113,15 +113,15 @@ python -c '
 import torch
 import torchvision
 from inpainter import M2SVideoInpainter
-from temporal_depth import FullShotTemporalDepthRuntime, TemporalDepthStabilizer
+from temporal_depth.rgbd_runtime import load_finalist
 from warping import RectilinearStereoRenderer
 print("torch", torch.__version__, "cuda", torch.version.cuda)
 print("torchvision", torchvision.__version__)
 print("gpu", torch.cuda.get_device_name(0))
 print("Rectilinear renderer", RectilinearStereoRenderer)
 print("M2SVid runtime", M2SVideoInpainter)
-print("Temporal model", TemporalDepthStabilizer)
-print("Full-shot runtime", FullShotTemporalDepthRuntime)
+smoother = load_finalist("rgbd-symmetric", torch.device("cuda"))
+print("Temporal smoother", type(smoother).__name__)
 assert torch.cuda.is_available()
 assert torch.cuda.get_device_capability(0) == (12, 0)
 '

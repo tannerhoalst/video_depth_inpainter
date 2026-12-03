@@ -5,8 +5,7 @@ canonical RGB-D temporal-depth pipeline.
 
 ## Requirements
 
-- `pip install tartanair` (already installed in `.venv` per project notes)
-- Use the venv when running these scripts:
+Use the [project environment](../../docs/commands/installation_commands.md) for downloading and preparing sequences. The optional camera-customization step also imports the TartanAir toolbox.
 
 ```bash
 .venv/bin/python scripts/data_prep_tartanairv2/download.py --help
@@ -24,18 +23,14 @@ cameras.
   --difficulty easy \
   --modalities image,depth \
   --cameras lcam_front \
-  --unzip \
   --num-workers 4
 ```
 
-To download everything:
+Downloads extract automatically. Pass `--keep-zips` to retain the archives. The single-environment example is suitable for checking preparation. For the multi-environment pilot, use the checked-in selection and set the storage path to your dataset directory.
 
 ```bash
 .venv/bin/python scripts/data_prep_tartanairv2/download.py \
-  --root /data/tartanairv2 \
-  --all \
-  --unzip \
-  --num-workers 8
+  --config configs/data_prep/tartanairv2_download.yaml --root /data/tartanairv2
 ```
 
 ## 2) Optional: customize camera models
@@ -79,7 +74,7 @@ applying stride or a frame limit. In `000123_lcam_custom0_pinhole.png`, frame 12
 directory when a different selection would leave old frames alongside the new ones.
 
 For datasets prepared with the older decoder, rerun preparation from the original files and
-rebuild the manifest in step 4 so its ground-truth checksums match the corrected labels.
+rebuild the training manifest so its ground-truth checksums match the corrected labels.
 
 ```bash
 .venv/bin/python scripts/data_prep_tartanairv2/prepare_tartanairv2.py \
@@ -94,16 +89,13 @@ Notes:
 - Default intrinsics assume 640x640 with 90 deg HFOV (fx=fy=320). Override with `--fx/--fy/--cx/--cy` if needed.
 - If a `camera_model_params_*.json` exists in the image folder (customized data), its intrinsics are used automatically.
 
-## 4) Build canonical temporal-depth manifests
+## 4) Split the prepared trajectories
+
+Once the environments are prepared, assign whole source groups to splits.
 
 ```bash
-.venv/bin/python scripts/temporal_depth/build_manifests.py \
-  --config configs/temporal_depth/manifests.yaml
+.venv/bin/python scripts/data_prep_tartanairv2/build_splits.py \
+  --config configs/data_prep/tartanairv2_splits.yaml --root /data/tartanairv2_prepared
 ```
 
-## 5) Next steps in this repo
-
-After preparing sequences, follow the canonical preprocessing, correspondence, pilot, and
-promotion workflow in
-[`docs/commands/pipeline_commands.md`](../../docs/commands/pipeline_commands.md). The
-document defines the active model inputs, artifacts, training stages, and promotion gates.
+This writes `splits/tartanairv2_splits.json` under the prepared root. Use that split file to [build the pilot manifest and train the smoother](../../docs/temporal_depth_stabilizer.md#prepare-the-pilot-inputs).

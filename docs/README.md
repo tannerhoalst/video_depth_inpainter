@@ -1,115 +1,29 @@
-# Video Depth Inpainter documentation
+# Documentation
 
-Video Depth Inpainter converts an ordinary 2D video into a left-first, side-by-side stereo video.
-The [project overview](../README.md) explains how it works and shows how to convert an existing clip.
+Start with [Convert a video](commands/pipeline_commands.md) to turn a rectangular left-eye video into a full side-by-side stereo MP4. For a finished example, download the [forest stereo clip](media/forest-stereo.mp4?raw=true) and select **Full Side-by-Side, left eye first** in your player.
 
-## Generate a stereo video and save every stage
+## Run the project
 
-If you also want to generate the source footage, the optional H3 workflow can produce a clip
-from a text prompt and pass it through the stereo converter. On a workstation with H3 and
-Metric Video Depth Anything installed, run the following command from the repository root.
-
-```bash
-.venv/bin/python scripts/generate_vr_video.py \
-  --prompt "A camera moves slowly along a woodland path in morning sunlight." \
-  --output artifacts/generated_videos/forest/forest_Full_SBS.mp4 \
-  --depth-model video-depth-anything \
-  --save-stages
-```
-
-The adjacent `forest_Full_SBS_stages/` folder contains videos of the left view, estimated depth,
-warped right view, edit mask, and completed right view. See the [prompt-to-stereo guide](commands/pipeline_commands.md#generate-a-stereo-video-from-a-text-prompt)
-for generation settings and backend comparisons. For still photographs or illustrations, use
-the separate [image-to-stereo workflow](images.md).
-
-## Core design rules
-
-1. The source video remains the left eye.
-2. Depth should be stable across time so stereo disparity does not flicker.
-3. The right eye is produced by calibrated pinhole geometry, not spherical warping.
-4. M2SVid receives the left video, warped right video, edit mask, visible target depth, and valid
-   one-sided depth bounds for attributable holes.
-5. The renderer mask defines M2SVid conditioning; production uses the model's complete predicted
-   right eye, including its refinement of source-supported regions.
-6. The final output contains two synchronized rectangular views in `[ LEFT | RIGHT ]` order.
-
-The opt-in Video Depth Anything backend estimates depth with video context. The existing Depth
-Pro backend defaults to raw depth and supports opt-in RGB-D smoothing.
-The right-eye stage uses a same-frame stereo render followed by M2SVid completion. Neighboring
-RGB/depth is not explicitly reprojected into the right eye.
-
-## Documentation map
-
-Read these pages in order:
-
-1. [System architecture](architecture.md) — the canonical product pipeline.
-2. [Geometry contract](geometry.md) — depth, intrinsics, transforms, rendering, and masks.
-3. [Temporal correspondence](temporal_correspondence.md) — simulator projection and visibility for training.
-4. [Temporal depth stabilizer](temporal_depth_stabilizer.md) — the canonical RGB-D model.
-5. [Stereo video inpainter](inpainter.md) — M2SVid conditioning and right-eye composition.
-6. [Evaluation](evaluation.md) — release metrics and quality gates.
-7. [Data and artifacts](data.md) — dataset and manifest contracts.
-8. [Implementation status](implementation_status.md) — what exists and what remains.
-9. [Implementation TODO](todo.md) — ordered work and definitions of done.
-10. [Pipeline commands](pipeline_commands.md) — workflow and command contracts.
-
-`geometry.md` is normative for projection, depth, transform direction, visibility, and mask
-semantics. `implementation_status.md` is normative for claims about existing code and checkpoints.
-For a first training experiment, use the isolated pilot in `pipeline_commands.md`; do not begin
-with the full production corpus.
-
-## Product output
-
-For decoded source frame $I_t$, the result is a synchronized pair $(I^L_t,I^R_t)$:
-
-- $I^L_t=I_t$, apart from declared resize, color conversion, and encoding;
-- $I^R_t$ is a virtual rectangular right-eye view;
-- both eyes have the same per-eye resolution, timing, orientation, and color treatment;
-- stereo strength uses one comfort-bounded baseline per shot;
-- export is full side-by-side with the left eye first;
-- the generated right eye may also be exported separately.
-
-A headset or stereoscopic player presents one rectangle to each eye. The binocular difference
-creates the depth effect. This does not turn the source into VR180, 360-degree media, or a freely
-navigable 3D scene.
-
-## Current implementation summary
-
-| Stage | Status |
+| Task | Guide |
 | --- | --- |
-| Depth Pro initialization | Implemented |
-| Metric Video Depth Anything Large | Implemented as an explicit video-depth option; tested on the generated portrait clip |
-| Temporal depth stabilizer | Two bundled RGB-D finalists available in the converter; raw depth is the default |
-| Simulator training labels | Metric depth and calibrated poses supply visible surface correspondences |
-| Rectilinear right-eye renderer | Implemented and unit-tested |
-| Renderer-derived edit mask | Implemented |
-| Occluder-relative disocclusion depth bounds | Implemented and unit-tested |
-| Released M2SVid adapter | Implemented |
-| M2SVid geometry-conditioning adapter | Runtime architecture and strict checkpoint contract implemented; calibrated-stereo training and promotion pending |
-| Temporal/spatial overlap for M2SVid | Implemented |
-| Full-frame M2SVid right-eye composition | Implemented and production-default |
-| Exact masked warp/prediction composition | Implemented comparison mode |
-| Full-SBS and standalone right-eye export | Implemented |
-| Explicit neighboring-frame right-view recovery | Removed from product scope |
-| LDI, scene-flow recovery, spherical/VR180 rendering | Out of scope |
+| Set up Python, CUDA, and model weights | [Installation](commands/installation_commands.md) |
+| Convert a video, select a depth smoother, or save intermediate frames | [Video conversion](commands/pipeline_commands.md) |
+| Use a text prompt as the video source | [Prompt-to-stereo workflow](commands/pipeline_commands.md#generate-a-stereo-video-from-a-text-prompt) |
+| Convert a photograph or illustration | [Still images](images.md) |
+| Prepare data, train the PyTorch smoother, and interpret its results | [Temporal depth training](temporal_depth_stabilizer.md) |
 
-## Scope
+## Understand the implementation
 
-The system targets offline high-quality conversion. It may use future frames for depth refinement
-and M2SVid context, but all temporal state and overlap reset at shot boundaries.
+- [Architecture](architecture.md) follows a frame from depth estimation to the generated right eye.
+- [Stereo geometry](geometry.md) defines camera coordinates, disparity, visibility, and masks.
+- [Inpainting](inpainter.md) describes M2SVid conditioning, frame composition, and temporal overlap.
+- [Data and artifacts](data.md) defines the training inputs and cache contracts.
+- [Implementation status](implementation_status.md) tracks what ships and the open research questions. [Evaluation](evaluation.md) defines the quality criteria.
 
-The first production release does not promise:
+## Inspect the evidence
 
-- a complete 3D scene or arbitrary viewpoint navigation;
-- exact reconstruction of surfaces never visible in the source;
-- perfect behavior on transparency, reflections, or severe motion blur;
-- causal or real-time execution;
-- spherical, fisheye, equirectangular, or VR180 projection conversion.
-
-## Future-work policy
-
-Do not add right-eye multi-view recovery, scene-flow rendering, layered depth, or a different
-generator merely because it is theoretically useful. First establish the canonical RGB-D
-stabilizer and depth-conditioned M2SVid pipeline on calibrated rectangular stereo. Add complexity
-only when an ablation demonstrates a specific quality gain that outweighs its runtime and failure
-modes.
+- [Smoother experiments](temporal_depth_stabilizer.md#four-epoch-symmetry-experiment) compare learned and fixed weights on synthetic depth and real stereo renders.
+- [Video backend comparisons](benchmarks/video_backends.md) cover DepthDirector, Metric Video Depth Anything, StereoCrafter2, and depth-estimation performance.
+- [Inpainting spatial-context audit](benchmarks/inpainting_spatial_context.md) compares tile sizes, overlap, and mask dilation.
+- [Stereo dataset audit](benchmarks/stereo_dataset_audit.md) documents the calibration and synchronization checks on the paired recordings.
+- [Garden walkthrough](media/garden-preview.webp) and [garden stereo MP4](media/garden-stereo.mp4?raw=true) provide a second viewing example.

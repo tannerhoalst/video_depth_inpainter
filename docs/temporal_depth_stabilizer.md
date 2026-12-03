@@ -15,7 +15,7 @@ the weight. RGB, center depth, validity, and the actual depths being averaged ar
 in both passes. Missing measurements contribute zero to the depth-difference feature.
 The checkpoint records this weighting rule for inference and resume.
 
-From the repository root, run the two-step GPU check or the four-epoch pilot.
+Once the [pilot inputs](#prepare-the-pilot-inputs) are ready, run the two-step GPU check or the four-epoch pilot from the repository root.
 The single training entry point defaults to `configs/temporal_depth/rgbd_pilot.yaml`.
 
 ```bash
@@ -47,7 +47,41 @@ loads the selected weights and returns a model callable as `model(rgb, depth_m, 
 The directional pilot used `symmetric_depth_weights: false` and
 `artifacts/temporal_depth/rgbd_pilot/`.
 
-### Four-epoch symmetry experiment
+## Prepare the pilot inputs
+
+Prepare corrected RGB and optical-axis depth and assign complete source trajectories to splits.
+Point `root` and `split_file` in the manifest config at those data. Set `prepared_root` in the
+pilot config to the directory containing the aligned simulator cameras, and use the same directory
+for `--prepared-root` below. [Dataset preparation](../scripts/data_prep_tartanairv2/README.md) · [Manifest config](../configs/temporal_depth/manifests.yaml) · [Pilot config](../configs/temporal_depth/rgbd_pilot.yaml)
+
+```bash
+camera_root=/path/to/tartanairv2_prepared
+python scripts/temporal_depth/build_manifests.py --config configs/temporal_depth/manifests.yaml
+python scripts/temporal_depth/precompute_depthpro.py --config configs/temporal_depth/depthpro.yaml --resume
+python scripts/temporal_depth/build_geometry_manifest.py \
+  --manifest manifests/temporal_depth/tartanairv2_pilot.json --prepared-root "$camera_root" \
+  --output manifests/temporal_depth/tartanairv2_pilot_geometry.json
+python scripts/temporal_depth/validate_manifests.py --require-artifacts \
+  --manifest manifests/temporal_depth/tartanairv2_pilot_geometry.json --prepared-root "$camera_root"
+```
+
+### Simulator correspondence
+
+The temporal loss follows a visible point between the two center frames of overlapping RGB-D
+windows. TartanAir supplies metric optical-axis depth, integer-center pinhole intrinsics, and a
+camera-to-world pose for each frame. To map a pixel from frame A to B, back-project it using
+A’s depth, transform the 3D point by the inverse of B’s pose times A’s pose, and project with
+B’s intrinsics. Subtracting the original pixel gives displacement in pixels. Cropping shifts
+the principal point by the crop origin.
+
+A match must project in front of the camera, land inside the crop, and agree with each
+contributing destination depth within 2 cm plus 1% of projected depth. This rejects many
+occlusions and newly revealed surfaces. Independently moving objects can violate the rigid-scene
+assumption even when their depth agrees. The loss compares predicted and labeled changes in log
+depth along accepted matches. The converter evaluates the trained CNN directly on RGB and
+metric depth. [Projection code](../src/temporal_depth/rigid_flow.py)
+
+## Four-epoch symmetry experiment
 
 The four epochs used the original seed (17), six training trajectories, 726 optimizer
 steps per epoch, and the original loss and selection rules. All four epochs improved

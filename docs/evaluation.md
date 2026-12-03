@@ -3,7 +3,7 @@
 Evaluation is hierarchical. A downstream visual score cannot excuse a broken geometry convention,
 and lower temporal flicker cannot excuse worse metric depth or stereo discomfort.
 
-## 1. Dataset policy
+## Dataset policy
 
 Maintain disjoint train, calibration, validation, and test sets. Split by environment or source
 video, not by neighboring clips from the same sequence.
@@ -19,7 +19,7 @@ calibrated stereo video for right-eye quality. Report each domain separately.
 Right-eye evaluation requires synchronized calibrated rectangular stereo targets. Include static,
 dynamic, low-motion, thin-structure, reflective, transparent, and one-sided-visibility subsets.
 
-## 2. Geometry tests
+## Geometry tests
 
 The analytic suite in `geometry.md` is a hard gate. Additionally measure:
 
@@ -32,7 +32,7 @@ The analytic suite in `geometry.md` is a hard gate. Additionally measure:
 
 No learned component is evaluated until coordinate-frame, depth-unit, and visibility tests pass.
 
-## 3. Depth quality
+## Depth quality
 
 Report at least:
 
@@ -46,7 +46,7 @@ Report at least:
 
 Compare raw Depth Pro and refined depth on identical valid masks.
 
-## 4. Temporal depth quality
+## Temporal depth quality
 
 Use motion-compensated metrics with ground-truth correspondence where available and validated flow
 otherwise:
@@ -62,13 +62,13 @@ otherwise:
 Report static background, dynamic foreground, occlusion boundary, and unsupported regions
 separately. A raw same-pixel frame difference is not a motion-compensated flicker metric.
 
-## 5. Simulator label quality
+## Simulator label quality
 
 Verify transform direction, crop-adjusted intrinsics, occlusion rejection and the fraction of
 visible points in each sequence. Score temporal depth on the same visible surfaces for all
 methods. Record independent motion and disocclusions as separate evaluation conditions.
 
-## 7. Stereo warp and mask quality
+## Stereo warp and mask quality
 
 Before M2SVid, evaluate the same-frame right-eye render:
 
@@ -85,7 +85,7 @@ Before M2SVid, evaluate the same-frame right-eye render:
 The mask should cover genuine holes and unreliable boundaries without unnecessarily hiding
 source-supported texture from M2SVid conditioning.
 
-## 8. Right-eye image quality
+## Right-eye image quality
 
 Against real calibrated rectangular stereo targets, report:
 
@@ -100,7 +100,7 @@ Against real calibrated rectangular stereo targets, report:
 
 Separate geometric holes, uncertainty bands, and source-supported pixels.
 
-## 9. Stereo geometry and comfort
+## Stereo geometry and comfort
 
 Measure on the final encoded rectangular side-by-side output after separating the two eye images:
 
@@ -116,7 +116,7 @@ Measure on the final encoded rectangular side-by-side output after separating th
 Raw disparity alone is not a universal comfort metric. The release report records both rectangular
 disparity and binocular angular parallax under the declared display/viewing profile.
 
-## 10. Human evaluation
+## Human evaluation
 
 Run blinded pairwise comparisons on representative shots. Ask separately about:
 
@@ -132,7 +132,7 @@ SBS mode. A monoscopic desktop preview is not a substitute for binocular validat
 Include a geometry-only warp, the chosen published stereo-conversion baseline, and the previous
 system checkpoint.
 
-## 11. Performance
+## Performance
 
 Measure end-to-end wall time and peak memory, plus each stage independently:
 
@@ -146,7 +146,7 @@ Measure end-to-end wall time and peak memory, plus each stage independently:
 Record resolution, frame count, precision, compiler settings, GPU, warmup, and whether model loading
 is included. Quality comparisons use equivalent stereo strength and output resolution.
 
-## 12. Determinism and robustness
+## Determinism and robustness
 
 Required tests include:
 
@@ -164,7 +164,7 @@ Required tests include:
 - large dynamic foregrounds;
 - textureless, reflective, transparent, and fine-detail regions.
 
-## 13. Release criteria
+## Release criteria
 
 A checkpoint is releasable only if:
 

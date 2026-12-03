@@ -29,7 +29,7 @@ decode, color/orientation handling, shot detection
 metric depth and focal estimation
         │
         ▼
-temporal depth refinement
+optional RGB-D depth refinement
         │
         ▼
 comfort-bounded rectangular stereo warp
@@ -120,16 +120,10 @@ should be as small as possible while covering genuine cracks and unreliable dept
 
 ## 7. M2SVid completion
 
-M2SVid is the default completion model because its released architecture directly matches this
-task. The production model initializes from those weights and uses a zero-initialized
-geometry-conditioning adapter. It conditions on:
-
-- the original left video;
-- the depth-warped right video;
-- the right-eye disocclusion/edit mask;
-- z-buffered target depth and validity;
-- renderer confidence and boundary uncertainty;
-- the valid one-sided constraint that a revealed surface lies behind its foreground occluder.
+Production uses the released M2SVid weights. The model takes the original left video, the
+depth-warped right video, and the renderer’s edit mask. The renderer also computes target depth,
+validity, confidence, and occluder-relative depth bounds. An optional geometry-conditioning
+adapter can consume these fields. The production release runs the base network.
 
 The model uses temporal context to fill missing right-eye regions and refine warp artifacts.
 The depth condition is an inequality, not a filled-in hidden-depth estimate. In metric depth,

@@ -5,7 +5,7 @@ authors = [
 ]
 version = "0.1"
 description = "CUDA-optimized monocular-video depth refinement and 2D-to-stereo conversion."
-readme = "docs/README.md"
+readme = "README.md"
 requires-python = ">=3.12,<3.13"
 dependencies = [
     # Core PyTorch/Vision/ML Stack
@@ -73,7 +73,7 @@ depth-pro-run = "depth_pro.cli:run_main"
 stereo-image = "image_inpainter.cli:main"
 
 [project.urls]
-Repository = "https://github.com/tannerhoalst/depth"
+Repository = "https://github.com/tannerhoalst/video_depth_inpainter"
 Depth-Pro = "https://github.com/apple/ml-depth-pro"
 M2SVID = "https://github.com/google-research/m2svid"
 

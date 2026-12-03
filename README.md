@@ -10,8 +10,6 @@ Convert an ordinary 2D video into a **side-by-side 3D video** for a VR headset o
 2. **Render the right eye.** A virtual camera shifts the viewpoint slightly to the right. Nearby objects shift farther across the image than distant ones. That difference gives the viewer a sense of depth.
 3. **Fill newly visible regions.** Imagine the camera moving just far enough to see behind a fence post. The renderer marks the newly exposed strip of background. M2SVid uses the surrounding video frames to fill regions like this, and its complete prediction becomes the right-eye frame.
 
-The garden example shows the original video, estimated depth, and finished stereo pair together. [View the garden walkthrough](docs/media/garden-preview.webp) · [Download the garden stereo video](docs/media/garden-stereo.mp4?raw=true)
-
 ## Convert a video
 
 After installing the models, run this command from the repository root with your own video. [Installation and model downloads](docs/commands/installation_commands.md)
@@ -32,4 +30,4 @@ When a frame-by-frame depth estimate changes between frames, a stationary object
 
 The default converter uses Depth Pro directly. Pass `--depth-smoother rgbd-symmetric` to the conversion command to use the trained five-frame smoother. It learns how much to trust each of five RGB and depth frames, using simulator geometry to supervise it. The model can predict depth on a new clip without camera poses or optical flow. [Training guide](docs/temporal_depth_stabilizer.md#training-the-rgb-d-smoother) · [PyTorch model](src/temporal_depth/rgbd_smoother.py)
 
-For more detail on how a frame becomes a stereo pair, see the [system architecture](docs/architecture.md) and [stereo rendering geometry](docs/geometry.md).
+For the architecture, training results, and additional workflows, see the [documentation index](docs/README.md).
